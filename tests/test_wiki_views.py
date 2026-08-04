@@ -64,7 +64,7 @@ def test_wiki_page_view_renders_markdown(client):
 def test_wiki_page_view_missing_page_is_friendly_404(client):
     resp = client.get("/wiki/nope.md")
     assert resp.status_code == 404
-    assert "Create it" in resp.text
+    assert "Create this page" in resp.text
 
 
 def test_wiki_page_view_strips_frontmatter_from_render(client):

@@ -38,7 +38,7 @@ from wiki_api import (
 from wiki_api.dependencies import get_storage
 from wiki_api.storage.base import WikiStorage
 from wiki_api.storage.exceptions import PageNotFoundError, VersionNotFoundError
-from wiki_api.templates import KATEX_HEAD, error_page, json_for_script, page_shell
+from wiki_api.templates import KATEX_HEAD, error_page, json_for_script, page_shell, version_badge
 
 router = APIRouter(include_in_schema=False)
 
@@ -47,9 +47,45 @@ def _page_link(path: str) -> str:
     return f'<a href="/wiki/{quote(path)}">{escape(path)}</a>'
 
 
-def _meta_span(version: str, author: str, date: str, message: str = "") -> str:
+def _format_date(date: str) -> str:
+    """Trims an ISO-8601 timestamp, as SimpleRCS's engine records it (e.g.
+    "2026-08-04T18:10:20.442418"), down to minute precision for display --
+    microseconds are noise no reader needs here. Falls back to the raw
+    string unchanged if it doesn't look like that shape, rather than risk
+    mangling a format this module doesn't own."""
+    if len(date) >= 16 and date[10] == "T":
+        return date[:16].replace("T", " ")
+    return date
+
+
+def _meta_text(author: str, date: str, message: str = "") -> str:
     suffix = f" — {escape(message)}" if message else ""
-    return f'<span class="meta">v{escape(version)} · {escape(author)} · {escape(date)}{suffix}</span>'
+    return f'<span class="meta">{escape(author)} · {escape(_format_date(date))}{suffix}</span>'
+
+
+def _doc_header(path: str, *, badge: str = "") -> str:
+    return f'<div class="doc-header"><span class="doc-path">{escape(path)}</span>{badge}</div>'
+
+
+def _render_diff_lines(diff_text: str) -> str:
+    """Colorizes a unified diff line by line (`+`/`-`/`@@`), escaping each
+    line individually rather than the whole blob first — same result,
+    but keeps the "which line gets which class" logic working on plain
+    text instead of having to reason about it post-escaping."""
+    rendered = []
+    for line in diff_text.splitlines():
+        escaped = escape(line)
+        if line.startswith(("+++", "---")):  # unified diff file headers, not add/del lines
+            rendered.append(escaped)
+        elif line.startswith("+"):
+            rendered.append(f'<span class="diff-add">{escaped}</span>')
+        elif line.startswith("-"):
+            rendered.append(f'<span class="diff-del">{escaped}</span>')
+        elif line.startswith("@@"):
+            rendered.append(f'<span class="diff-hunk">{escaped}</span>')
+        else:
+            rendered.append(escaped)
+    return "\n".join(rendered)
 
 
 # -- page list ----------------------------------------------------------------
@@ -59,13 +95,14 @@ def _meta_span(version: str, author: str, date: str, message: str = "") -> str:
 def list_pages_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
     pages = storage.list_pages()
     items = "".join(
-        f"<li>{_page_link(p.path)} {_meta_span(p.version, p.author, p.date)}</li>"
+        f"<li>{version_badge(p.version)} {_page_link(p.path)} {_meta_text(p.author, p.date)}</li>"
         for p in sorted(pages, key=lambda p: p.path)
     )
+    empty = "<li class='empty-state'>No pages yet — create the first one below.</li>"
     body = f"""
 <h1>All pages ({len(pages)})</h1>
-<p><a href="/wiki/{quote("untitled.md")}/edit">+ New page</a></p>
-<ul class="page-list">{items or "<li><em>No pages yet.</em></li>"}</ul>
+<p><a class="button" href="/wiki/{quote("untitled.md")}/edit">New page</a></p>
+<ul class="page-list">{items or empty}</ul>
 """
     return HTMLResponse(page_shell("Wiki", body))
 
@@ -90,10 +127,11 @@ def edit_page_view(path: str, storage: Annotated[WikiStorage, Depends(get_storag
     # docstring -- this exact spot is the one that had it).
     path_js = json_for_script(path)
     body = f"""
-<h1>Editing {escape(path)}</h1>
+{_doc_header(path)}
+<h1>Edit</h1>
 <textarea id="wiki-editor" class="wiki-editor">{escape(content)}</textarea>
 <div class="wiki-toolbar">
-  <input id="wiki-message" type="text" placeholder="Edit summary (optional)" style="flex:1">
+  <input id="wiki-message" type="text" placeholder="Edit summary (optional)">
   <button onclick="saveWikiPage()">Save</button>
   <a href="/wiki/{quote(path)}">Cancel</a>
 </div>
@@ -137,28 +175,44 @@ def history_view(
         # already applies for its own PageNotFoundError case.
         return HTMLResponse(error_page(404, str(exc)), status_code=404)
 
-    rows = "".join(
-        f"<li>v{escape(e.version)} — {escape(e.author)}, {escape(e.date)}"
-        f"{' — ' + escape(e.message) if e.message else ''}"
-        f' <a href="/wiki/{quote(path)}/versions/{quote(e.version)}">view</a></li>'
-        for e in entries
-    )
+    # "Delta spine": entries render newest-first (get_history's contract),
+    # so index 0 is always HEAD. Fading opacity with distance from HEAD
+    # (capped so old entries stay legible, not vanishing) visualizes the
+    # actual reverse-delta storage model underneath -- HEAD is the one full
+    # copy, everything behind it is progressively "further from the whole
+    # picture" -- rather than being purely decorative.
+    rows = []
+    for i, e in enumerate(entries):
+        fade = min(i * 0.09, 0.5)
+        head_tag = '<span class="head-tag">HEAD</span>' if i == 0 else ""
+        rows.append(
+            f'<li class="delta-node" style="--fade:{fade:.2f}">'
+            f"{head_tag}{version_badge(e.version)} "
+            f"{_meta_text(e.author, e.date, e.message)} "
+            f'<a href="/wiki/{quote(path)}/versions/{quote(e.version)}">view</a>'
+            f"</li>"
+        )
+    rows_html = "".join(rows)
+
     diff_html = ""
     if a and b:
         try:
-            diff_text = escape(storage.diff_versions(path, a, b)) or "(no textual difference)"
-            diff_html = f"<h2>Diff {escape(a)} → {escape(b)}</h2><pre>{diff_text}</pre>"
+            diff_text = storage.diff_versions(path, a, b)
+            diff_body = _render_diff_lines(diff_text) if diff_text else "(no textual difference)"
+            diff_html = f'<h2>Diff {escape(a)} → {escape(b)}</h2><pre class="diff-view">{diff_body}</pre>'
         except VersionNotFoundError as exc:
             # A sub-section of an otherwise-successful history page, so a
             # full error_page here would be wrong — show it in place.
             diff_html = f"<p class='meta'>{escape(str(exc))}</p>"
+
     body = f"""
-<h1>History: {escape(path)}</h1>
+{_doc_header(path)}
+<h1>History</h1>
 <p>{_page_link(path)}</p>
-<ul class="history-list">{rows or "<li><em>No history.</em></li>"}</ul>
-<form method="get" action="/wiki/{quote(path)}/history">
-  <label>Diff from <input name="a" value="{escape(a or "")}" size="6"></label>
-  <label>to <input name="b" value="{escape(b or "")}" size="6"></label>
+<ol class="delta-spine">{rows_html or "<li class='empty-state'>No history yet.</li>"}</ol>
+<form method="get" action="/wiki/{quote(path)}/history" class="diff-form">
+  <label>Diff <input name="a" value="{escape(a or "")}" placeholder="from"></label>
+  <label>→ <input name="b" value="{escape(b or "")}" placeholder="to"></label>
   <button type="submit">Compare</button>
 </form>
 {diff_html}
@@ -173,8 +227,8 @@ def version_view(path: str, version: str, storage: Annotated[WikiStorage, Depend
     except (PageNotFoundError, VersionNotFoundError) as exc:
         return HTMLResponse(error_page(404, str(exc)), status_code=404)
     body = f"""
-<h1>{escape(path)} @ v{escape(version)}</h1>
-<p>{_page_link(path)} · <a href="/wiki/{quote(path)}/history">history</a></p>
+{_doc_header(path, badge=version_badge(version))}
+<p class="meta">{_page_link(path)} · <a href="/wiki/{quote(path)}/history">history</a></p>
 <pre>{escape(page.content)}</pre>
 """
     return HTMLResponse(page_shell(f"{path} @ v{version}", body))
@@ -189,9 +243,10 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
         page = storage.read_page(path)
     except PageNotFoundError:
         body = f"""
+{_doc_header(path)}
 <h1>{escape(path)}</h1>
-<p><em>This page doesn't exist yet.</em></p>
-<p><a href="/wiki/{quote(path)}/edit">Create it</a></p>
+<p>This page doesn't exist yet.</p>
+<p><a class="button" href="/wiki/{quote(path)}/edit">Create this page</a></p>
 """
         return HTMLResponse(page_shell(path, body), status_code=404)
 
@@ -199,16 +254,22 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
     known_paths = storage.list_page_paths()
     content_html = render.render_page_html(body_md, known_paths)
     backlinks = storage.get_backlinks(path)
-    backlinks_html = "".join(f"<li>{_page_link(p)}</li>" for p in backlinks) or "<li><em>No backlinks.</em></li>"
+    backlinks_html = "".join(f"<li>{_page_link(p)}</li>" for p in backlinks)
+    backlinks_html = backlinks_html or "<li class='empty-state'>No backlinks.</li>"
 
     body = f"""
+{_doc_header(path, badge=version_badge(page.version, head=True))}
+<div class="page-layout">
 <article>{content_html}</article>
-<p class="meta">v{escape(page.version)} · {escape(page.author)} · {escape(page.date)}
-  · <a href="/wiki/{quote(path)}/edit">Edit</a>
-  · <a href="/wiki/{quote(path)}/history">History</a>
-</p>
-<h2>Backlinks</h2>
-<ul class="backlinks">{backlinks_html}</ul>
+<aside class="page-aside">
+  <p>{_meta_text(page.author, page.date)}<br>
+    <a href="/wiki/{quote(path)}/edit">Edit</a>
+    · <a href="/wiki/{quote(path)}/history">History</a>
+  </p>
+  <h2>Backlinks</h2>
+  <ul class="backlinks">{backlinks_html}</ul>
+</aside>
+</div>
 """
     # Only pages that actually contain math pay for loading KaTeX (a CDN
     # round-trip from the viewer's browser, not this server -- see
@@ -230,7 +291,8 @@ def tag_view(tag: str, storage: Annotated[WikiStorage, Depends(get_storage)]) ->
         content = storage.read_page(p).content
         if tag in markup.extract_tags(content):
             matches.append(p)
-    items = "".join(f"<li>{_page_link(p)}</li>" for p in sorted(matches)) or "<li><em>No pages tagged.</em></li>"
+    empty = "<li class='empty-state'>No pages tagged.</li>"
+    items = "".join(f"<li>{_page_link(p)}</li>" for p in sorted(matches)) or empty
     body = f"<h1>#{escape(tag)}</h1><ul class='page-list'>{items}</ul>"
     return HTMLResponse(page_shell(f"#{tag}", body))
 
@@ -239,7 +301,9 @@ def tag_view(tag: str, storage: Annotated[WikiStorage, Depends(get_storage)]) ->
 def recent_changes_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
     changes = storage.get_recent_changes(limit=100)
     items = "".join(
-        f"<li>{_page_link(c.path)} {_meta_span(c.version, c.author, c.date, c.message)}</li>" for c in changes
+        f"<li>{version_badge(c.version)} {_page_link(c.path)} {_meta_text(c.author, c.date, c.message)}</li>"
+        for c in changes
     )
-    body = f"<h1>Recent changes</h1><ul class='page-list'>{items or '<li><em>Nothing yet.</em></li>'}</ul>"
+    empty = "<li class='empty-state'>Nothing yet.</li>"
+    body = f"<h1>Recent changes</h1><ul class='page-list'>{items or empty}</ul>"
     return HTMLResponse(page_shell("Recent changes", body))
