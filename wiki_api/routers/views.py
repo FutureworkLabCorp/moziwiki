@@ -1,13 +1,18 @@
 """Server-rendered HTML views — the 4 screens from docs/POC_SPEC.md §5.3:
-page list, page view, page edit, and history/diff. Plus two small extras
-that fall out of the same on-the-fly philosophy: a tag index and a
-recent-changes page.
+page list, page view, page edit, and history/diff. Plus a few small extras
+that fall out of the same on-the-fly philosophy: a tag index, a
+recent-changes page, and a link-graph view.
 
 No template engine (see wiki_api/templates.py's docstring for why) and no
-JS framework. The one place this uses any JavaScript at all is the edit
+JS framework. This uses inline JavaScript in exactly two places: the edit
 page's Save button, which just `fetch()`s the existing `PUT /pages/{path}`
 JSON API rather than duplicating write_page's logic behind a second,
-form-POST code path — see `_edit_page`.
+form-POST code path (see `edit_page_view`); and the graph page's
+force-directed layout (see `_GRAPH_SCRIPT`), which is plain SVG + vanilla
+JS rather than pulling in a graphing library — the "no persisted index,
+compute on the fly" philosophy (docs/POC_SPEC.md §4) applies to the graph
+data (storage.get_link_graph), and the same "no new dependency for
+something this small" discipline applies to rendering it.
 
 Route registration order matters here exactly the way it does in
 routers/pages.py (see that file's module docstring): `/edit` and
@@ -23,6 +28,7 @@ this route hijack a real page whose path happens to contain a `versions`
 segment. Don't reorder these routes, and don't drop `:version`.
 """
 
+from dataclasses import asdict
 from html import escape
 from typing import Annotated
 from urllib.parse import quote
@@ -307,3 +313,185 @@ def recent_changes_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -
     empty = "<li class='empty-state'>Nothing yet.</li>"
     body = f"<h1>Recent changes</h1><ul class='page-list'>{items or empty}</ul>"
     return HTMLResponse(page_shell("Recent changes", body))
+
+
+# -- link graph -----------------------------------------------------------------
+
+# Plain (non-f) string on purpose: this is pure client-side JS with plenty of
+# its own literal `{}` (object literals, function bodies) — keeping it out of
+# an f-string means none of that needs doubling. The only dynamic piece is
+# GRAPH_DATA, injected as a separate <script> tag by graph_view() below via
+# templates.json_for_script (same XSS-safe pattern edit_page_view uses for
+# WIKI_PAGE_PATH — page paths and unresolved link text are both
+# attacker-controlled strings that can contain "</script").
+#
+# A small hand-rolled force-directed layout (repulsion between every node
+# pair + spring attraction along edges + a mild pull to center), not a
+# graphing library: O(n^2) repulsion is fine at the node counts a wiki like
+# this has, and it settles after a fixed number of animation frames rather
+# than running forever. Nodes stay draggable (pointer events) after it
+# settles; existing pages navigate to their page on click, unresolved
+# targets navigate to the same "doesn't exist yet" view a red wikilink
+# anywhere else in the app goes to (see render.py's _make_wikilink_renderer)
+# so creating a page from the graph works the same way it does from prose.
+_GRAPH_SCRIPT = """
+(function () {
+  const svg = document.getElementById("graph-svg");
+  const width = svg.clientWidth || 800;
+  const height = 560;
+  svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+
+  function hrefFor(id, exists) {
+    const segments = id.split("/").map(encodeURIComponent).join("/");
+    return "/wiki/" + segments + (exists ? "" : ".md");
+  }
+
+  const nodes = GRAPH_DATA.nodes.map((id) => ({ id: id, exists: true }))
+    .concat(GRAPH_DATA.unresolved.map((id) => ({ id: id, exists: false })));
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  nodes.forEach((n) => {
+    n.x = width / 2 + (Math.random() - 0.5) * width * 0.7;
+    n.y = height / 2 + (Math.random() - 0.5) * height * 0.7;
+    n.vx = 0;
+    n.vy = 0;
+  });
+  const links = GRAPH_DATA.edges
+    .map((e) => ({ source: byId.get(e.source), target: byId.get(e.target) }))
+    .filter((l) => l.source && l.target);
+
+  if (nodes.length === 0) return;
+
+  const REPULSION = 2600;
+  const SPRING = 0.02;
+  const IDEAL_LEN = 110;
+  const DAMPING = 0.85;
+  const CENTER_PULL = 0.01;
+
+  function tick() {
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        const a = nodes[i];
+        const b = nodes[j];
+        const dx = a.x - b.x;
+        const dy = a.y - b.y;
+        const distSq = Math.max(dx * dx + dy * dy, 25);
+        const dist = Math.sqrt(distSq);
+        const force = REPULSION / distSq;
+        const fx = (dx / dist) * force;
+        const fy = (dy / dist) * force;
+        if (!a.fixed) { a.vx += fx; a.vy += fy; }
+        if (!b.fixed) { b.vx -= fx; b.vy -= fy; }
+      }
+    }
+    for (const l of links) {
+      const dx = l.target.x - l.source.x;
+      const dy = l.target.y - l.source.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 0.01;
+      const force = (dist - IDEAL_LEN) * SPRING;
+      const fx = (dx / dist) * force;
+      const fy = (dy / dist) * force;
+      if (!l.source.fixed) { l.source.vx += fx; l.source.vy += fy; }
+      if (!l.target.fixed) { l.target.vx -= fx; l.target.vy -= fy; }
+    }
+    for (const n of nodes) {
+      if (n.fixed) continue;
+      n.vx += (width / 2 - n.x) * CENTER_PULL;
+      n.vy += (height / 2 - n.y) * CENTER_PULL;
+      n.vx *= DAMPING;
+      n.vy *= DAMPING;
+      n.x = Math.min(Math.max(n.x + n.vx, 16), width - 16);
+      n.y = Math.min(Math.max(n.y + n.vy, 16), height - 16);
+    }
+  }
+
+  const svgns = "http://www.w3.org/2000/svg";
+  const linkEls = links.map((l) => {
+    const line = document.createElementNS(svgns, "line");
+    line.setAttribute("class", "graph-edge");
+    svg.appendChild(line);
+    return { el: line, link: l };
+  });
+  const nodeEls = nodes.map((n) => {
+    const g = document.createElementNS(svgns, "g");
+    g.setAttribute("class", n.exists ? "graph-node" : "graph-node graph-node-unresolved");
+    const circle = document.createElementNS(svgns, "circle");
+    circle.setAttribute("r", n.exists ? 7 : 5);
+    g.appendChild(circle);
+    const label = document.createElementNS(svgns, "text");
+    label.setAttribute("class", "graph-label");
+    label.setAttribute("x", "10");
+    label.setAttribute("y", "3");
+    label.textContent = n.id.replace(/\\.md$/, "");
+    g.appendChild(label);
+    svg.appendChild(g);
+
+    let dragged = false;
+    g.addEventListener("pointerdown", (ev) => {
+      n.fixed = true;
+      dragged = false;
+      g.setPointerCapture(ev.pointerId);
+    });
+    g.addEventListener("pointermove", (ev) => {
+      if (!n.fixed) return;
+      dragged = true;
+      const rect = svg.getBoundingClientRect();
+      n.x = ((ev.clientX - rect.left) / rect.width) * width;
+      n.y = ((ev.clientY - rect.top) / rect.height) * height;
+      render();
+    });
+    g.addEventListener("pointerup", () => {
+      n.fixed = false;
+      if (!dragged) window.location.href = hrefFor(n.id, n.exists);
+    });
+    return { el: g, node: n };
+  });
+
+  function render() {
+    for (const { el, link } of linkEls) {
+      el.setAttribute("x1", link.source.x);
+      el.setAttribute("y1", link.source.y);
+      el.setAttribute("x2", link.target.x);
+      el.setAttribute("y2", link.target.y);
+    }
+    for (const { el, node } of nodeEls) {
+      el.setAttribute("transform", "translate(" + node.x + "," + node.y + ")");
+    }
+  }
+
+  let frame = 0;
+  function step() {
+    tick();
+    render();
+    frame += 1;
+    if (frame < 260) requestAnimationFrame(step);
+  }
+  step();
+})();
+"""
+
+
+@router.get("/graph-page")
+def graph_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
+    graph = storage.get_link_graph()
+    data_js = json_for_script(
+        {
+            "nodes": graph.nodes,
+            "unresolved": graph.unresolved,
+            "edges": [asdict(e) for e in graph.edges],
+        }
+    )
+    unresolved_note = f" · {len(graph.unresolved)} not created yet" if graph.unresolved else ""
+    body = f"""
+<h1>Graph</h1>
+<p class="meta">{len(graph.nodes)} pages · {len(graph.edges)} links{unresolved_note}</p>
+<div class="graph-legend">
+  <span><i class="dot"></i> existing page</span>
+  <span><i class="dot unresolved"></i> not created yet</span>
+</div>
+<svg id="graph-svg" class="wiki-graph"></svg>
+<script>
+const GRAPH_DATA = {data_js};
+</script>
+<script>{_GRAPH_SCRIPT}</script>
+"""
+    return HTMLResponse(page_shell("Graph", body))

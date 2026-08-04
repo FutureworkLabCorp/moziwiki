@@ -2,6 +2,8 @@
 /pages/{path}/backlinks, PageRead.links, and the server-rendered /wiki, /tags,
 /assets views (docs/POC_SPEC.md)."""
 
+from urllib.parse import quote
+
 
 def test_page_read_includes_resolved_links(client):
     client.put("/pages/notes/hello.md", json={"content": "hi\n"})
@@ -41,6 +43,19 @@ def test_recent_changes_respects_limit(client):
         client.put(f"/pages/{name}.md", json={"content": name})
     resp = client.get("/recent-changes", params={"limit": 2})
     assert len(resp.json()) == 2
+
+
+def test_graph_endpoint(client):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    client.put("/pages/world.md", json={"content": "See [[hello]] and [[missing]].\n"})
+
+    resp = client.get("/graph")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert sorted(body["nodes"]) == ["hello.md", "world.md"]
+    assert body["unresolved"] == ["missing"]
+    assert {"source": "world.md", "target": "hello.md"} in body["edges"]
+    assert {"source": "world.md", "target": "missing"} in body["edges"]
 
 
 # -- HTML views ---------------------------------------------------------------
@@ -151,6 +166,36 @@ def test_recent_changes_page_view(client):
     resp = client.get("/recent-changes-page")
     assert resp.status_code == 200
     assert "hello.md" in resp.text
+
+
+def test_graph_page_view_embeds_node_and_edge_data(client):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    client.put("/pages/world.md", json={"content": "See [[hello]] and [[missing]].\n"})
+
+    resp = client.get("/graph-page")
+    assert resp.status_code == 200
+    assert '<svg id="graph-svg"' in resp.text
+    assert "hello.md" in resp.text
+    assert "missing" in resp.text
+
+
+def test_graph_page_view_empty_wiki_does_not_error(client):
+    resp = client.get("/graph-page")
+    assert resp.status_code == 200
+    assert '<svg id="graph-svg"' in resp.text
+
+
+def test_graph_page_view_escapes_page_path_for_script_embedding(client):
+    # Same XSS concern json_for_script exists for on the edit page (see its
+    # docstring): a page path is otherwise-unrestricted text that could
+    # contain "</script>" and break out of the inline <script> block this
+    # view embeds GRAPH_DATA in.
+    path = "weird</script><img src=x onerror=alert(1)>.md"
+    client.put(f"/pages/{quote(path)}", json={"content": "hi\n"})
+
+    resp = client.get("/graph-page")
+    assert resp.status_code == 200
+    assert "</script><img" not in resp.text
 
 
 def test_asset_not_found_is_404(client):

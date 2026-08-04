@@ -53,3 +53,16 @@ class DiffRead(BaseModel):
     version_a: str
     version_b: str
     diff: str
+
+
+class GraphEdgeRead(BaseModel):
+    source: str
+    target: str
+
+
+class GraphRead(BaseModel):
+    """See `wiki_api.storage.base.LinkGraph` — same shape."""
+
+    nodes: list[str]
+    unresolved: list[str]
+    edges: list[GraphEdgeRead]

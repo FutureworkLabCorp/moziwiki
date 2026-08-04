@@ -49,6 +49,36 @@ class HistoryEntry:
     message: str = ""
 
 
+@dataclass(frozen=True)
+class GraphEdge:
+    """One [[wikilink]] (or ![[embed]]) from `source` to `target`.
+
+    `target` is `source`'s link resolved against real pages when possible;
+    otherwise it's the literal link text as typed, which is then also
+    listed in `LinkGraph.unresolved` — mirroring Obsidian's graph view,
+    where a link to a note that doesn't exist yet still draws an edge to
+    a distinct (dashed/hollow) node for that name, rather than being
+    dropped."""
+
+    source: str
+    target: str
+
+
+@dataclass(frozen=True)
+class LinkGraph:
+    """Wiki-wide node/edge graph for the graph view.
+
+    `nodes` are every existing page path; `unresolved` are distinct
+    [[wikilink]] targets nothing existing matches. Self-links are omitted
+    (a page linking to itself adds no information to a graph). Computed on
+    the fly by scanning every page once, same as `get_backlinks` — see
+    LocalFileStorage.get_link_graph for the cost/simplicity trade-off."""
+
+    nodes: list[str]
+    unresolved: list[str]
+    edges: list[GraphEdge]
+
+
 class WikiStorage(ABC):
     """Storage backend contract used by the `/pages` router."""
 
@@ -122,4 +152,11 @@ class WikiStorage(ABC):
     def get_recent_changes(self, limit: int | None = None) -> list[PageInfo]:
         """Wiki-wide activity feed, newest first (§4.3: `list_pages()`
         sorted by date, not a separate log store)."""
+        ...
+
+    @abstractmethod
+    def get_link_graph(self) -> LinkGraph:
+        """Wiki-wide graph of every page-to-page [[wikilink]] — see
+        `LinkGraph`'s docstring. Not part of the original 4-screen scope
+        (docs/POC_SPEC.md §5.3); added as a graph view alongside it."""
         ...

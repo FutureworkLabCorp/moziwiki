@@ -50,7 +50,7 @@ from pathlib import Path
 
 from simple_rcs.simple_rcs import SimpleRCS
 from wiki_api import markup
-from wiki_api.storage.base import HistoryEntry, PageContent, PageInfo, WikiStorage
+from wiki_api.storage.base import GraphEdge, HistoryEntry, LinkGraph, PageContent, PageInfo, WikiStorage
 from wiki_api.storage.exceptions import (
     InvalidPagePathError,
     PageConflictError,
@@ -472,3 +472,40 @@ class LocalFileStorage(WikiStorage):
     def get_recent_changes(self, limit: int | None = None) -> list[PageInfo]:
         changes = sorted(self.list_pages(), key=lambda page: page.date, reverse=True)
         return changes[:limit] if limit is not None else changes
+
+    def get_link_graph(self) -> LinkGraph:
+        # One pass over every page, building the whole graph at once --
+        # deliberately not "call get_backlinks() once per page", which
+        # would re-scan the entire wiki N times over for N pages. Same
+        # underlying resolution rules as get_backlinks (resolve against
+        # real pages; an unresolved link becomes its own node instead of
+        # being dropped), just accumulated instead of filtered to one
+        # target.
+        all_paths = self.list_page_paths()
+        unresolved: set[str] = set()
+        edges: list[GraphEdge] = []
+        seen_edges: set[tuple[str, str]] = set()
+
+        for path in all_paths:
+            with self._lock_for(path):
+                try:
+                    content = self._page_fs_path(path).read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    # Same rationale as get_backlinks: don't let one bad
+                    # file break the graph for the whole wiki.
+                    continue
+
+            for link in markup.extract_wikilinks(content):
+                resolved = markup.resolve_target_path(link.target, all_paths)
+                target = resolved if resolved is not None else link.target
+                if target == path:
+                    continue  # self-link: no information for a graph view
+                if resolved is None:
+                    unresolved.add(link.target)
+                edge_key = (path, target)
+                if edge_key in seen_edges:
+                    continue  # multiple links to the same target -> one edge
+                seen_edges.add(edge_key)
+                edges.append(GraphEdge(source=path, target=target))
+
+        return LinkGraph(nodes=sorted(all_paths), unresolved=sorted(unresolved), edges=edges)

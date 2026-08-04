@@ -213,6 +213,25 @@ textarea.wiki-editor {{
 .wiki-toolbar button:hover {{ filter: brightness(1.08); }}
 .wiki-toolbar a {{ color: var(--ink-dim); text-decoration: none; }}
 .wiki-toolbar a:hover {{ color: var(--accent); }}
+
+.wiki-graph {{
+  width: 100%; height: 560px; display: block; touch-action: none;
+  border: 1px solid var(--rule); border-radius: 5px; background: var(--bg-raised);
+}}
+.graph-edge {{ stroke: var(--rule); stroke-width: 1; }}
+.graph-node circle {{ fill: var(--accent); stroke: var(--bg-raised); stroke-width: 2; }}
+.graph-node:hover circle {{ filter: brightness(1.15); }}
+.graph-node-unresolved circle {{ fill: none; stroke: var(--del); stroke-width: 1.4; stroke-dasharray: 2 2; }}
+.graph-label {{
+  font-family: {_MONO}; font-size: 9px; fill: var(--ink-dim); pointer-events: none;
+}}
+.graph-node-unresolved .graph-label {{ fill: var(--del); }}
+.graph-legend {{ display: flex; gap: 1.3rem; margin: 0.7rem 0 1.2rem; font-size: 0.82rem; color: var(--ink-dim); }}
+.graph-legend span {{ display: inline-flex; align-items: center; gap: 0.4em; }}
+.graph-legend .dot {{ width: 8px; height: 8px; border-radius: 50%; background: var(--accent); display: inline-block; }}
+.graph-legend .dot.unresolved {{
+  background: none; border: 1.4px dashed var(--del); box-sizing: border-box;
+}}
 """
 
 
@@ -257,6 +276,7 @@ def page_shell(title: str, body: str, *, extra_head: str = "") -> str:
   <nav class="site-nav">
     <a href="/wiki">All pages</a>
     <a href="/recent-changes-page">Recent changes</a>
+    <a href="/graph-page">Graph</a>
   </nav>
 </header>
 <div class="page-wrap">
