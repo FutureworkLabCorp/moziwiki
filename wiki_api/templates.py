@@ -94,7 +94,24 @@ def json_for_script(value: object) -> str:
     Escaping `<`/`>`/`&` as their `\\uXXXX` JS-unicode-escape equivalents
     (valid anywhere inside a JS string literal) neutralizes the raw
     `</script`/`<!--`/`&`-based sequences a browser's tokenizer looks for,
-    while leaving the *value* JS ultimately parses back out unchanged.
+    while leaving the *value* JS ultimately parses back out unchanged. This
+    is the same scheme Django's `json_script` template filter uses.
+
+    U+2028/U+2029 (LINE/PARAGRAPH SEPARATOR) are also escaped explicitly,
+    even though Python's `json.dumps` already `\\u`-escapes them today via
+    its default `ensure_ascii=True` (verified: unlike JavaScript's own
+    `JSON.stringify`, which does NOT escape non-ASCII by default and is the
+    usual source of this particular gap in other languages/frameworks).
+    Escaping them here too means this function's safety doesn't silently
+    depend on that stdlib default never changing at a call site — e.g. a
+    future `json.dumps(value, ensure_ascii=False)` elsewhere reusing this
+    pattern wouldn't reopen the hole.
     """
     encoded = json.dumps(value)
-    return encoded.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    return (
+        encoded.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace(" ", "\\u2028")
+        .replace(" ", "\\u2029")
+    )
