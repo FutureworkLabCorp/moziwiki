@@ -74,6 +74,41 @@ def test_wiki_page_view_strips_frontmatter_from_render(client):
     assert "<h1" in resp.text
 
 
+def test_wiki_page_view_includes_katex_only_when_page_uses_math(client):
+    client.put("/pages/math.md", json={"content": "Einstein: $E=mc^2$.\n"})
+    client.put("/pages/plain.md", json={"content": "no math here\n"})
+
+    with_math = client.get("/wiki/math.md")
+    without_math = client.get("/wiki/plain.md")
+
+    assert "katex.min.js" in with_math.text
+    assert "katex.min.js" not in without_math.text
+
+
+def test_wiki_page_view_katex_detection_is_not_spoofable_by_literal_text(client):
+    # views.py detects math by checking the rendered HTML for the literal
+    # string 'class="math"' (the CSS class mistune's own math plugin emits)
+    # rather than re-scanning the raw markdown for $ delimiters. That's
+    # only safe because escape=True (see render.py's BlockRefHTMLRenderer)
+    # HTML-escapes '"' on every text-bearing render path, so a page author
+    # typing the literal text `class="math"` as prose can never make that
+    # exact substring appear unescaped in the output. Pin it.
+    client.put("/pages/spoof.md", json={"content": 'Just talking about class="math" in prose, no real math.\n'})
+    resp = client.get("/wiki/spoof.md")
+    assert "katex.min.js" not in resp.text
+
+
+def test_wiki_page_view_renders_block_reference_id_and_link(client):
+    client.put("/pages/target.md", json={"content": "Important note. ^myblock\n"})
+    client.put("/pages/source.md", json={"content": "See [[target#^myblock]].\n"})
+
+    target_resp = client.get("/wiki/target.md")
+    source_resp = client.get("/wiki/source.md")
+
+    assert 'id="myblock"' in target_resp.text
+    assert 'href="/wiki/target.md#myblock"' in source_resp.text
+
+
 def test_wiki_edit_view_prefills_existing_content(client):
     client.put("/pages/hello.md", json={"content": "existing content\n"})
     resp = client.get("/wiki/hello.md/edit")

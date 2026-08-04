@@ -1,6 +1,9 @@
 """Tests for wiki_api.render: the mistune pipeline (Tier 1 GFM, callouts,
-wikilinks/embeds/tags/comments) — see docs/POC_SPEC.md §5.3.
+wikilinks/embeds/tags/comments, block references, math) — see
+docs/POC_SPEC.md §5.3.
 """
+
+import re
 
 from wiki_api.render import render_page_html
 
@@ -181,3 +184,142 @@ def test_wikilink_and_tag_not_mangled_inside_fenced_code():
     assert "[[not a link]]" in html
     assert "wikilink" not in html
     assert "wikitag" not in html
+
+
+# -- block references (Tier 3) ------------------------------------------------
+
+
+def test_block_reference_id_is_stripped_and_assigned():
+    html = render("This is an important paragraph. ^myblock\n")
+    assert 'id="myblock"' in html
+    assert "^myblock" not in html
+    assert "This is an important paragraph." in html
+
+
+def test_block_reference_wikilink_resolves_to_verbatim_anchor():
+    html = render("See [[target#^myblock]].", known_paths=["target.md"])
+    assert 'href="/wiki/target.md#myblock"' in html
+
+
+def test_duplicate_block_ids_get_deduplicated():
+    html = render("First. ^dup\n\nSecond. ^dup\n")
+    assert 'id="dup"' in html
+    assert 'id="dup_1"' in html
+
+
+def test_plain_paragraph_has_no_id_leak():
+    html = render("Just a normal paragraph, no block id.\n")
+    assert "<p>Just a normal paragraph, no block id.</p>" in html
+    assert " id=" not in html
+
+
+def test_block_reference_only_matches_trailing_caret_not_mid_sentence():
+    # A caret elsewhere in the text (e.g. exponentiation-looking prose)
+    # must not be mistaken for a block-id marker -- only one at the very
+    # end of the block counts.
+    html = render("x^2 is not a block reference, only a trailing one is. ^realid\n")
+    assert 'id="realid"' in html
+    assert "x^2 is not a block reference" in html
+
+
+def test_heading_and_block_reference_ids_do_not_collide():
+    # Headings and block-ref paragraphs share the same document-wide id
+    # namespace in HTML, so a heading slug and a block-id landing on the
+    # same string (here: '## intro' and '^intro') must still dedupe against
+    # EACH OTHER, not just within their own kind -- render.py shares one
+    # used_ids set between _make_heading_id_fn and blockref() specifically
+    # for this. Regression test for a real bug this test caught during
+    # development (both were minting id="intro" independently).
+    html = render("## intro\n\nSome text. ^intro\n")
+    assert html.count('id="intro"') == 1
+    assert 'id="intro_1"' in html
+
+
+def test_heading_wins_id_collision_regardless_of_document_order():
+    # The heading claims the bare slug on a collision -- not "whichever
+    # comes first in the source" (before_render_hooks run in *registration*
+    # order, not document order; render.py registers add_toc_hook before
+    # blockref specifically so a [[Page#Heading]] wikilink reliably lands
+    # on the actual heading, not a coincidentally-matching block-ref). Both
+    # document orderings must produce the identical, heading-wins outcome.
+    heading_first = render("## intro\n\nSome text. ^intro\n")
+    blockref_first = render("Some text. ^intro\n\n## intro\n")
+    for html in (heading_first, blockref_first):
+        assert '<h2 id="intro">' in html
+        assert '<p id="intro_1">' in html
+
+
+def test_cross_base_id_collision_does_not_produce_duplicate_ids():
+    # Regression test for a real bug: deduping by counting occurrences of
+    # each *base* string independently (e.g. "foo" seen twice -> "foo",
+    # "foo_1") cannot detect that a literal, explicitly-written id (here
+    # "^foo_1") collides with a *different* base's auto-generated suffix.
+    # markup.unique_id fixes this by checking the literal candidate string
+    # against every id already used, not just against its own base's count.
+    html = render("First. ^foo\n\nSecond. ^foo\n\nThird. ^foo_1\n")
+    ids = re.findall(r'id="([^"]+)"', html)
+    assert len(ids) == len(set(ids)), f"duplicate ids in output: {ids}"
+    assert set(ids) == {"foo", "foo_1", "foo_1_1"}
+
+
+def test_tight_list_item_block_reference_marker_is_not_assigned_an_id():
+    # Pinning test, not a design flaw: a *tight* list item's content (no
+    # blank line between items -- the more common list style) becomes a
+    # bare "block_text" token with no wrapping element at all (no <p> inside
+    # <li>, per CommonMark), so blockref.py deliberately only handles
+    # "paragraph" tokens -- see its module docstring. This depends on
+    # mistune's internal token-retyping happening before our
+    # before_render_hook runs; pinned here so a future mistune version bump
+    # that changes that ordering doesn't silently start or stop stripping
+    # `^id` markers from list items with nothing catching the change.
+    html = render("- item one ^listid\n- item two\n")
+    assert " id=" not in html
+    assert "^listid" in html  # marker is left untouched, not silently swallowed
+
+
+def test_block_reference_marker_adjacent_to_code_span_is_not_stripped():
+    # Exercises the "(?:^|\s)" prefix guard specifically (as opposed to
+    # test_block_reference_only_matches_trailing_caret_not_mid_sentence,
+    # which is actually rejected by the trailing-$ anchor, not this guard):
+    # a caret glued directly to a closing code-span backtick must not be
+    # mistaken for a block-id marker.
+    html = render("See this: `^foo`\n")
+    assert " id=" not in html
+    assert "^foo" in html
+
+
+# -- math (Tier 3) --------------------------------------------------------------
+
+
+def test_inline_math_renders_katex_compatible_span():
+    html = render(r"Einstein: $E=mc^2$.")
+    assert '<span class="math">\\(E=mc^2\\)</span>' in html
+
+
+def test_block_math_renders_katex_compatible_div():
+    html = render("$$\nf(x) = x^2\n$$\n")
+    assert '<div class="math">' in html
+    assert "f(x) = x^2" in html
+
+
+def test_math_inside_list_item_and_blockquote():
+    html = render("- item with math $x+1$\n\n> quote with math $y+1$\n")
+    assert html.count('class="math"') == 2
+
+
+def test_math_inside_callout():
+    # callout.py's parse_callout parses a callout body's children using
+    # `block.block_quote_rules` -- the same list math_in_quote extends with
+    # "block_math" (see render.py's math_in_quote/math_in_list
+    # registration) -- so math inside a callout works via that shared rule
+    # list, not anything callout-specific. Regression test for that
+    # cross-feature (callouts + math, added in separate passes) interaction.
+    html = render("> [!note]\n> Inline $x+1$ and:\n>\n> $$\n> y = 2x\n> $$\n")
+    assert html.count('class="math"') == 2
+    assert '<div class="callout callout-note">' in html
+
+
+def test_math_content_is_escaped():
+    html = render(r"$a < b$")
+    assert "<b>" not in html  # would indicate unescaped '<' being parsed as a tag
+    assert "a &lt; b" in html

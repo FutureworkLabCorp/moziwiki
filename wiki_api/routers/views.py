@@ -38,7 +38,7 @@ from wiki_api import (
 from wiki_api.dependencies import get_storage
 from wiki_api.storage.base import WikiStorage
 from wiki_api.storage.exceptions import PageNotFoundError, VersionNotFoundError
-from wiki_api.templates import error_page, json_for_script, page_shell
+from wiki_api.templates import KATEX_HEAD, error_page, json_for_script, page_shell
 
 router = APIRouter(include_in_schema=False)
 
@@ -210,7 +210,14 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
 <h2>Backlinks</h2>
 <ul class="backlinks">{backlinks_html}</ul>
 """
-    return HTMLResponse(page_shell(path, body))
+    # Only pages that actually contain math pay for loading KaTeX (a CDN
+    # round-trip from the viewer's browser, not this server -- see
+    # templates.KATEX_HEAD's docstring for why that's an accepted, scoped
+    # exception rather than a silent violation of the "no external
+    # services" principle). Detected by the CSS class mistune's own math
+    # plugin renders math spans/divs with, not by re-scanning raw markdown.
+    extra_head = KATEX_HEAD if 'class="math"' in content_html else ""
+    return HTMLResponse(page_shell(path, body, extra_head=extra_head))
 
 
 # -- tags + recent changes -----------------------------------------------------

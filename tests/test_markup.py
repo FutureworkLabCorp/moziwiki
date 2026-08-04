@@ -1,6 +1,6 @@
 """Tests for wiki_api.markup: frontmatter, wikilink/tag extraction, path resolution."""
 
-from wiki_api.markup import extract_tags, extract_wikilinks, resolve_target_path, split_frontmatter
+from wiki_api.markup import extract_tags, extract_wikilinks, resolve_target_path, split_frontmatter, unique_id
 
 
 def test_split_frontmatter_extracts_yaml_and_strips_it():
@@ -83,3 +83,26 @@ def test_resolve_target_path_missing_returns_none():
 def test_resolve_target_path_ambiguous_picks_deterministic_match():
     known = ["b/dup.md", "a/dup.md"]
     assert resolve_target_path("dup", known) == "a/dup.md"  # min() -> sorts first
+
+
+def test_unique_id_first_use_is_unchanged():
+    used = set()
+    assert unique_id("foo", used) == "foo"
+    assert used == {"foo"}
+
+
+def test_unique_id_suffixes_on_repeat():
+    used = {"foo"}
+    assert unique_id("foo", used) == "foo_1"
+    assert used == {"foo", "foo_1"}
+
+
+def test_unique_id_does_not_produce_a_literal_duplicate_across_bases():
+    # The bug this function replaced a naive "count per base" scheme to
+    # fix: an explicit literal id ("foo_1") must not collide with a
+    # different base's auto-generated suffix.
+    used = set()
+    assert unique_id("foo", used) == "foo"
+    assert unique_id("foo", used) == "foo_1"  # auto-suffixed
+    assert unique_id("foo_1", used) == "foo_1_1"  # literal "foo_1" already taken -> bumped again
+    assert used == {"foo", "foo_1", "foo_1_1"}

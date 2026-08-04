@@ -39,12 +39,18 @@ from html import escape
 from urllib.parse import quote
 
 import mistune
+from mistune.plugins.math import math_in_list, math_in_quote
 from mistune.toc import add_toc_hook
 
+from wiki_api.blockref import BlockRefHTMLRenderer, blockref
 from wiki_api.callout import callout
-from wiki_api.markup import resolve_target_path
+from wiki_api.markup import resolve_target_path, unique_id
 
-_GFM_PLUGINS = ("table", "strikethrough", "task_lists", "footnotes", "mark")
+# "math" renders $inline$/$$block$$ math wrapped in \(...\)/$$...$$ delimiters
+# (already HTML-escaped by mistune itself — no new Python dependency), left
+# for a client-side renderer to pick up; see templates.katex_head() and
+# views.py's conditional injection of the KaTeX CDN tags.
+_GFM_PLUGINS = ("table", "strikethrough", "task_lists", "footnotes", "mark", "math")
 
 _WIKILINK_PATTERN = r"(?<!!)\[\[(?P<wl_target>[^\]|#]+)(?:#(?P<wl_heading>[^\]|]+))?(?:\|(?P<wl_display>[^\]]+))?\]\]"
 _EMBED_PATTERN = r"!\[\[(?P<em_target>[^\]|#]+)(?:#(?P<em_heading>[^\]|]+))?(?:\|(?P<em_display>[^\]]+))?\]\]"
@@ -70,25 +76,31 @@ def slugify_heading(text: str) -> str:
     return _SLUG_WS_RE.sub("-", text).strip("-")
 
 
-def _make_heading_id_fn():
-    """Returns a fresh `heading_id(token, index)` callback for one render call.
+def _make_heading_id_fn(used_ids: set[str]):
+    """Returns a `heading_id(token, index)` callback for one render call.
 
     mistune.toc.add_toc_hook only auto-dedupes *its own* default numbered
     ids (`toc_1`, `toc_2`, ...) — passing a custom `heading_id` callback (as
     we do, for slug-based ids) opts out of that, silently: two headings
     with the same text otherwise both get the exact same `id`, which is
     invalid HTML and breaks anchor links deterministically picking the
-    first one. `seen` needs to be a fresh dict per render (a module-level
-    one would leak duplicate counts across unrelated pages), which is why
-    this is a factory, not a plain function.
+    first one.
+
+    `used_ids` is shared with `blockref.blockref()` (see its docstring, and
+    `markup.unique_id`, which does the actual dedup): headings and block
+    references both mint `id` attributes into the same document, so they
+    need to dedupe against each other too, not just within their own kind
+    — a `## intro` heading and a `^intro` block reference wanting the same
+    id has to resolve to two distinct ids, not two identical ones. This
+    function is registered with mistune *before* `blockref`'s hook (see
+    `build_markdown`), so on a collision the heading always claims the
+    bare id — a `[[Page#Heading]]` wikilink should reliably land on the
+    actual heading, not on a paragraph whose block-id happens to match.
     """
-    seen: dict[str, int] = {}
 
     def heading_id(token: dict, index: int) -> str:
         slug = slugify_heading(token.get("text", "")) or f"section-{index + 1}"
-        count = seen.get(slug, 0)
-        seen[slug] = count + 1
-        return slug if count == 0 else f"{slug}_{count}"
+        return unique_id(slug, used_ids)
 
     return heading_id
 
@@ -143,7 +155,15 @@ def _make_wikilink_renderer(known_paths: list[str]):
             href = f"/wiki/{quote(target)}.md"
             return f'<a class="wikilink wikilink-new" href="{escape(href)}" title="Page not created yet">{label}</a>'
         href = f"/wiki/{quote(resolved)}"
-        if heading:
+        if heading.startswith("^"):
+            # Block reference ([[Page#^block-id]]), not a heading. Used
+            # verbatim (no slugify) -- block IDs are already a restricted,
+            # URL-safe charset (see blockref.py's _BLOCK_ID_RE) and, unlike
+            # headings, are exactly what blockref.py assigns as the `id`
+            # attribute on the referenced paragraph, so this must match it
+            # byte-for-byte rather than being independently normalized.
+            href += f"#{quote(heading[1:])}"
+        elif heading:
             href += f"#{quote(slugify_heading(heading))}"
         return f'<a class="wikilink" href="{escape(href)}">{label}</a>'
 
@@ -201,11 +221,37 @@ def build_markdown(known_paths: list[str]) -> mistune.Markdown:
     def comment_plugin(md: mistune.Markdown) -> None:
         md.inline.register("wikicomment", _COMMENT_PATTERN, _parse_comment, before="link")
 
+    # Shared between the heading-id generator and blockref's plugin (see
+    # both docstrings, and markup.unique_id) so headings and block
+    # references dedupe `id` attributes against each other, not just within
+    # their own kind.
+    used_ids: set[str] = set()
+
     md = mistune.create_markdown(
-        escape=True,
-        plugins=[*_GFM_PLUGINS, callout, wikilink_plugin, embed_plugin, tag_plugin, comment_plugin],
+        # BlockRefHTMLRenderer, not the default "html" -> HTMLRenderer(escape=True)
+        # shorthand: blockref.py's paragraph-id support needs a real subclass
+        # override (see its docstring for why `renderer.register()` can't do
+        # this for a token type HTMLRenderer already has a method for).
+        renderer=BlockRefHTMLRenderer(escape=True),
+        plugins=[
+            *_GFM_PLUGINS,
+            math_in_quote,
+            math_in_list,
+            callout,
+            wikilink_plugin,
+            embed_plugin,
+            tag_plugin,
+            comment_plugin,
+        ],
     )
-    add_toc_hook(md, heading_id=_make_heading_id_fn())
+    # Order matters here, not just for readability: before_render_hooks run
+    # in registration order (mistune.Markdown.parse), and that order — not
+    # document order — decides who wins a contested id. add_toc_hook (and
+    # therefore heading ids) is registered first on purpose, so blockref's
+    # hook (registered after) only ever claims a bare slug that headings
+    # didn't already take — see _make_heading_id_fn's docstring.
+    add_toc_hook(md, heading_id=_make_heading_id_fn(used_ids))
+    blockref(used_ids)(md)
     return md
 
 

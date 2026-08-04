@@ -101,3 +101,34 @@ def resolve_target_path(target: str, known_paths: list[str]) -> str | None:
     filename = target if target.endswith(".md") else f"{target}.md"
     candidates = [p for p in known_paths if p == filename or p.rsplit("/", 1)[-1] == filename]
     return min(candidates) if candidates else None
+
+
+def unique_id(candidate: str, used_ids: set[str]) -> str:
+    """Returns `candidate`, or `candidate` suffixed `_1`, `_2`, ... until the
+    result isn't already in `used_ids` — then adds that result to the set.
+
+    Shared by render.py's heading-id generator and blockref.py's block-id
+    assignment (both mint `id` attributes into the same HTML document, via
+    a `used_ids` set threaded through both — see render.py's `build_markdown`
+    for how). This mirrors `mistune.toc._unique_id` (an underscore-prefixed,
+    so not-meant-to-be-imported, internal of the mistune package we already
+    depend on the *public* behavior of via `add_toc_hook`) rather than a
+    naive "count how many times this exact base string has been seen"
+    counter: a per-base counter cannot detect that an *explicit* literal id
+    (e.g. a block reference someone wrote as `^step_1`) collides with a
+    *generated* one (e.g. a second `## Step` heading's auto-suffixed
+    `step_1`) — those are different counter keys ("step_1" vs "step") that
+    the counter approach never cross-checks, so it can itself mint a
+    genuine duplicate id. Checking the literal candidate string against the
+    full set of ids already used, unconditionally, closes that gap.
+    """
+    if candidate not in used_ids:
+        used_ids.add(candidate)
+        return candidate
+    i = 1
+    while True:
+        attempt = f"{candidate}_{i}"
+        if attempt not in used_ids:
+            used_ids.add(attempt)
+            return attempt
+        i += 1

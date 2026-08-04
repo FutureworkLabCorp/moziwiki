@@ -52,8 +52,32 @@ textarea.wiki-editor {
 """
 
 
-def page_shell(title: str, body: str) -> str:
-    """`title` is escaped here; `body` is trusted HTML from the caller."""
+# Pinned exact version + Subresource Integrity hashes (fetched from
+# https://katex.org/docs/browser, KaTeX 0.18.1) so a compromised CDN can't
+# silently swap in malicious JS/CSS -- the browser refuses to run/apply
+# anything that doesn't hash-match. This is the one place this project
+# reaches out to an external service at *render* time (not from the
+# server -- from the viewer's own browser) — a deliberate, documented
+# exception to the "no external services" principle (see docs/POC_SPEC.md
+# §5.3.2's Tier 3 math note): rendering LaTeX server-side without a heavy
+# dependency isn't practical, and injecting these tags is genuinely a
+# single `<script>`/`<link>` pair, not a JS framework or build step.
+# Only included on pages that actually use math (see routers/views.py) —
+# most pages pay nothing for this.
+KATEX_HEAD = """
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.18.1/dist/katex.min.css"
+      integrity="sha384-1vdNCNel6Tx/NQa8IR1mGOGKsbGreCkOPfbtPPnUURJ5Tu2PRVfQ/7KLZC+Pi1p1" crossorigin="anonymous">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.18.1/dist/katex.min.js"
+        integrity="sha384-ycJ6GAwiS15LoUPipwJOrWTvkUHl/YqELValBwI5I4awP1EeEQJYarj+w85ntcz7"
+        crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.18.1/dist/contrib/auto-render.min.js"
+        integrity="sha384-bjyGPfbij8/NDKJhSGZNP/khQVgtHUE5exjm4Ydllo42FwIgYsdLO2lXGmRBf5Mz" crossorigin="anonymous"
+        onload="renderMathInElement(document.body);"></script>
+"""
+
+
+def page_shell(title: str, body: str, *, extra_head: str = "") -> str:
+    """`title` is escaped here; `body`/`extra_head` are trusted HTML from the caller."""
     return f"""<!doctype html>
 <html>
 <head>
@@ -61,6 +85,7 @@ def page_shell(title: str, body: str) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{escape(title)}</title>
 <style>{_CSS}</style>
+{extra_head}
 </head>
 <body>
 <nav>

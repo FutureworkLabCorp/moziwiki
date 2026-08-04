@@ -119,9 +119,11 @@ GET /recent-changes?limit=50   # 위키 전역, 최신순
 - 접기(`[!note]+`)는 JS 없이 HTML `<details>`/`<summary>`로 처리 (공짜)
 - 타입별 최소 CSS, 파싱 유닛 테스트(제목 없음/중첩 마크다운/여러 콜아웃) 포함
 
-**Tier 3 — 여전히 보류**
-- 블록 참조 `^block-id`, `[[Page#^block-id]]` — 블록 단위 ID 부여/파싱 필요, 구현 복잡도 높음
-- 수식(LaTeX, `$...$`) — 서버사이드로 제대로 렌더하려는 순간 무거워짐. 필요해지면 KaTeX CDN `<script>` 한 줄로 타협 가능하나 지금은 범위 밖
+**Tier 3 — 결정: 포함 (구현 완료)**
+- **블록 참조** `^block-id`, `[[Page#^block-id]]` — `mistune.toc.add_toc_hook`가 헤딩 id에 쓰는 것과 동일한 `before_render_hook` 확장점을 문단(paragraph) 블록에도 적용 (`wiki_api/blockref.py`). **범위는 문단만**: tight list(빈 줄 없는 리스트)의 아이템은 `<p>` 래핑이 아예 없는 `block_text` 토큰이 되어 id 붙일 자리가 없음 — 별도 후속 작업으로 명시적으로 뺌 (테스트로 핀 고정). 헤딩 id와 블록 id는 문서 전체에서 하나의 id 네임스페이스를 공유하므로 `markup.unique_id`(리터럴 후보 문자열을 "사용된 id 전체 집합"과 대조 — mistune 자체의 `toc._unique_id`와 동일한 접근)로 중복을 막고, 헤딩이 먼저 훅에 등록되어 충돌 시 항상 헤딩이 원래 슬러그를 가져감(`[[Page#Heading]]`이 실제 헤딩을 가리키도록). 개발 중 실제로 두 차례(단순 충돌 → 그 수정이 불완전해서 생긴 리터럴 id와 자동생성 접미사 간 교차 충돌) 버그를 리뷰가 잡아서 고침.
+- **수식(LaTeX)** — mistune 내장 `math`/`math_in_quote`/`math_in_list` 플러그인 사용 (신규 파이썬 의존성 0개, 콘텐츠는 이미 안전하게 escape됨). 서버는 `$...$`/`$$...$$`를 KaTeX 호환 delimiter(`\(...\)`, `$$...$$`)로 감싸기만 하고, 실제 렌더링은 **뷰어 브라우저에서 KaTeX CDN 스크립트**가 담당 — §1의 "외부 서비스 없음" 원칙에 대한 유일한 의도적 예외(서버 프로세스 자체는 외부에 아무것도 요청하지 않음). 버전 고정 + SRI 해시 필수(`wiki_api/templates.py`의 `KATEX_HEAD`). 수식이 없는 페이지는 KaTeX를 아예 안 불러옴(`class="math"` 존재 여부로 조건부 삽입).
+
+**리서치 노트**: 이 두 기능을 시작하기 전 "pymdown-extensions로 갈아타면 콜아웃이 공짜가 되는데, 그럼 최선의 선택 아니었나?"라는 질문이 나와서 확인함 — 실제로 pymdown-extensions 10.20+는 `pymdownx.blocks.quotes`로 옵시디언 콜아웃을 기본 지원하지만, python-markdown은 mistune의 `escape=True`와 달리 **raw HTML을 기본적으로 이스케이프하지 않아서**(공식 문서: "안전하려면 별도 sanitizer를 통과시켜라") 갈아타려면 `nh3` 같은 sanitizer를 새로 추가하고 allowlist를 직접 관리해야 함 — 콜아웃 코드 몇 줄 아끼려다 새 보안 표면을 떠안는 셈이라 mistune 유지로 최종 결정.
 
 ### 5.4 실행 방법 (README 갱신)
 
@@ -134,7 +136,7 @@ WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
 ## 6. 비기능 요구사항
 
 - 의존성 순증가: `mistune` 1개뿐 (§5.3.1). fastapi/uvicorn/pydantic-settings는 이미 GPC-188에서 추가됨. PyYAML은 신규 설치 없음(§5.3.2).
-- 외부 서비스 요구 없음 (DB 서버, 캐시 서버, 오브젝트 스토리지 전부 없음).
+- **서버 프로세스 자체는** 외부 서비스 요구 없음 (DB 서버, 캐시 서버, 오브젝트 스토리지 전부 없음). 유일한 예외는 수식이 있는 페이지를 볼 때 **뷰어의 브라우저가** KaTeX CDN에서 스크립트를 받아오는 것(§5.3.2 Tier 3) — 서버는 관여하지 않고, 수식 없는 페이지는 아예 요청 자체가 안 나감.
 - 단일 프로세스, 단일 워커 가정 유지 (GPC-189 크로스 프로세스 락 문제는 여전히 범위 밖).
 
 ## 7. 작업 순서 (한 번에 진행)
