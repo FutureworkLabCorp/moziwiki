@@ -49,6 +49,7 @@ import uuid
 from pathlib import Path
 
 from simple_rcs.simple_rcs import SimpleRCS
+from wiki_api import markup
 from wiki_api.storage.base import HistoryEntry, PageContent, PageInfo, WikiStorage
 from wiki_api.storage.exceptions import (
     InvalidPagePathError,
@@ -92,15 +93,19 @@ class LocalFileStorage(WikiStorage):
 
     # -- path handling --------------------------------------------------
 
-    def _normalize_rel_path(self, path: str) -> str:
-        """Validates and normalizes a client-supplied page path.
+    def _normalize_rel_path(self, path: str, *, require_md_suffix: bool = True) -> str:
+        """Validates and normalizes a client-supplied path under `root`.
 
-        Rejects anything that isn't a plain, relative `*.md` path: control
+        Rejects anything that isn't a plain, relative path: control
         characters, empty segments, `.`/`..` (traversal), leading-dot
         segments (reserved for `history_dirname`), and segments/paths long
         enough to trip OS-level filename limits. The final `resolve()` +
         `is_relative_to()` check is defense-in-depth against symlink
         escapes on top of the explicit segment checks above.
+
+        `require_md_suffix=False` is used only by `resolve_readable_path()`
+        for serving static assets (images, etc.) — everything else about
+        the validation is identical (and identically strict) either way.
         """
         if not path:
             raise InvalidPagePathError(path, "path is empty")
@@ -115,7 +120,7 @@ class LocalFileStorage(WikiStorage):
             raise InvalidPagePathError(path, "path must not contain control characters")
         if len(path) > _MAX_PATH_CHARS:
             raise InvalidPagePathError(path, f"path is longer than {_MAX_PATH_CHARS} characters")
-        if not path.endswith(".md"):
+        if require_md_suffix and not path.endswith(".md"):
             raise InvalidPagePathError(path, "page paths must end with .md")
 
         parts = path.split("/")
@@ -145,6 +150,18 @@ class LocalFileStorage(WikiStorage):
     def _lock_for(self, rel_path: str) -> threading.Lock:
         with self._locks_guard:
             return self._locks.setdefault(rel_path, threading.Lock())
+
+    def resolve_readable_path(self, path: str) -> Path:
+        """Resolves any path under `root` (not just `.md` pages) to a real
+        filesystem path — used for serving static assets (images, etc.)
+        referenced by `![[embeds]]`. Deliberately `LocalFileStorage`-specific
+        rather than part of `WikiStorage`: "serve this as a raw file" isn't a
+        coherent operation for every possible storage backend (e.g. an
+        S3-backed implementation would want to redirect to a signed URL, not
+        stream bytes through this process) — see wiki_api/routers/assets.py.
+        """
+        rel_path = self._normalize_rel_path(path, require_md_suffix=False)
+        return self._page_fs_path(rel_path)
 
     # -- SimpleRCS helpers ------------------------------------------------
 
@@ -177,14 +194,20 @@ class LocalFileStorage(WikiStorage):
 
     # -- WikiStorage ------------------------------------------------------
 
-    def list_pages(self) -> list[PageInfo]:
+    def list_page_paths(self) -> list[str]:
         if not self.root.exists():
             return []
-        pages = []
+        paths = []
         for md_path in sorted(self.root.rglob("*.md")):
             rel_path = md_path.relative_to(self.root).as_posix()
             if self.history_dirname in rel_path.split("/"):
                 continue  # defensive; history lives under a name .md pages can't use anyway
+            paths.append(rel_path)
+        return paths
+
+    def list_pages(self) -> list[PageInfo]:
+        pages = []
+        for rel_path in self.list_page_paths():
             with self._lock_for(rel_path):
                 meta = self._head_meta(self._history_fs_path(rel_path))
             pages.append(
@@ -193,6 +216,7 @@ class LocalFileStorage(WikiStorage):
                     version=meta.get("ver", ""),
                     author=meta.get("author", ""),
                     date=meta.get("date", ""),
+                    message=meta.get("log", ""),
                 ),
             )
         return pages
@@ -393,3 +417,58 @@ class LocalFileStorage(WikiStorage):
                 return rcs.diff(version_a, version_b)
             finally:
                 self._close(rcs)
+
+    def get_backlinks(self, path: str) -> list[str]:
+        rel_path = self._normalize_rel_path(path)
+        all_paths = self.list_page_paths()
+
+        backlinks = []
+        for other in all_paths:
+            if other == rel_path:
+                continue
+            # Locked for the same reason read_page() is: consistency with
+            # the rest of this file's convention, not because a torn read
+            # of the .md file itself is possible (it's replaced atomically
+            # — see _atomic_write). Contention is spread across whichever
+            # *other* page is being scanned, not the page backlinks were
+            # requested for.
+            with self._lock_for(other):
+                try:
+                    content = self._page_fs_path(other).read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    # OSError: page vanished between list_page_paths() and
+                    # here. UnicodeDecodeError: some non-.md-editor-written
+                    # file matched the *.md glob but isn't valid UTF-8 text
+                    # (get_backlinks scans *every* page's content on *every*
+                    # call, so leaving this uncaught would break backlinks
+                    # for the whole wiki over one bad file, not just skip
+                    # that file). Either way: skip it.
+                    continue
+
+            for link in markup.extract_wikilinks(content):
+                # resolve_target_path() only matches against pages that
+                # actually exist. Resolve against the real page set first —
+                # if that finds a match, it's authoritative (a real page
+                # always wins over a hypothetical one, and correctly
+                # reproduces resolve_target_path's own ambiguity handling
+                # for name collisions between real pages). Only if nothing
+                # real matches do we ask "would rel_path itself, if it
+                # existed, be what this resolves to?" — this is what lets a
+                # not-yet-created page still show correct backlinks (a link
+                # to a name nothing real matches) without an earlier bug
+                # where injecting rel_path into the *whole* candidate pool
+                # could flip an unrelated real ambiguous match (e.g. two
+                # existing pages sharing a basename) onto rel_path instead.
+                resolved = markup.resolve_target_path(
+                    link.target,
+                    all_paths,
+                ) or markup.resolve_target_path(link.target, [rel_path])
+                if resolved == rel_path:
+                    backlinks.append(other)
+                    break
+
+        return sorted(backlinks)
+
+    def get_recent_changes(self, limit: int | None = None) -> list[PageInfo]:
+        changes = sorted(self.list_pages(), key=lambda page: page.date, reverse=True)
+        return changes[:limit] if limit is not None else changes

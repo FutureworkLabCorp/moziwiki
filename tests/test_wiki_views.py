@@ -1,0 +1,166 @@
+"""HTTP-level tests for the new wiki-completion surface: /recent-changes,
+/pages/{path}/backlinks, PageRead.links, and the server-rendered /wiki, /tags,
+/assets views (docs/POC_SPEC.md)."""
+
+
+def test_page_read_includes_resolved_links(client):
+    client.put("/pages/notes/hello.md", json={"content": "hi\n"})
+    resp = client.put("/pages/world.md", json={"content": "See [[hello]] and [[missing]].\n"})
+    assert resp.status_code == 201
+    assert resp.json()["links"] == ["notes/hello.md"]  # unresolved "missing" is omitted
+
+
+def test_backlinks_endpoint(client):
+    client.put("/pages/notes/hello.md", json={"content": "hi\n"})
+    client.put("/pages/world.md", json={"content": "See [[hello]].\n"})
+
+    resp = client.get("/pages/notes/hello.md/backlinks")
+    assert resp.status_code == 200
+    assert resp.json() == ["world.md"]
+
+
+def test_backlinks_endpoint_works_for_missing_page(client):
+    # No PageNotFoundError expected -- see pages.py's get_backlinks comment.
+    resp = client.get("/pages/never-created.md/backlinks")
+    assert resp.status_code == 200
+    assert resp.json() == []
+
+
+def test_recent_changes_endpoint(client):
+    client.put("/pages/a.md", json={"content": "a\n"})
+    client.put("/pages/b.md", json={"content": "b\n"})
+
+    resp = client.get("/recent-changes")
+    assert resp.status_code == 200
+    paths = [c["path"] for c in resp.json()]
+    assert paths == ["b.md", "a.md"]
+
+
+def test_recent_changes_respects_limit(client):
+    for name in ("a", "b", "c"):
+        client.put(f"/pages/{name}.md", json={"content": name})
+    resp = client.get("/recent-changes", params={"limit": 2})
+    assert len(resp.json()) == 2
+
+
+# -- HTML views ---------------------------------------------------------------
+
+
+def test_wiki_list_view(client):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/wiki")
+    assert resp.status_code == 200
+    assert "hello.md" in resp.text
+
+
+def test_wiki_page_view_renders_markdown(client):
+    client.put("/pages/hello.md", json={"content": "# Title\n\nSome **bold** text.\n"})
+    resp = client.get("/wiki/hello.md")
+    assert resp.status_code == 200
+    assert "<h1" in resp.text
+    assert "<strong>bold</strong>" in resp.text
+
+
+def test_wiki_page_view_missing_page_is_friendly_404(client):
+    resp = client.get("/wiki/nope.md")
+    assert resp.status_code == 404
+    assert "Create it" in resp.text
+
+
+def test_wiki_page_view_strips_frontmatter_from_render(client):
+    client.put("/pages/hello.md", json={"content": "---\ntitle: Hi\n---\n# Body\n"})
+    resp = client.get("/wiki/hello.md")
+    assert "title: Hi" not in resp.text
+    assert "<h1" in resp.text
+
+
+def test_wiki_edit_view_prefills_existing_content(client):
+    client.put("/pages/hello.md", json={"content": "existing content\n"})
+    resp = client.get("/wiki/hello.md/edit")
+    assert resp.status_code == 200
+    assert "existing content" in resp.text
+
+
+def test_wiki_edit_view_works_for_new_page(client):
+    resp = client.get("/wiki/brand-new.md/edit")
+    assert resp.status_code == 200
+
+
+def test_wiki_history_view_and_diff(client):
+    client.put("/pages/hello.md", json={"content": "v1\n"})
+    client.put("/pages/hello.md", json={"content": "v1\nv2\n"})
+    resp = client.get("/wiki/hello.md/history", params={"a": "1.0", "b": "1.1"})
+    assert resp.status_code == 200
+    assert "v2" in resp.text
+
+
+def test_wiki_version_view(client):
+    client.put("/pages/hello.md", json={"content": "v1\n"})
+    client.put("/pages/hello.md", json={"content": "v2\n"})
+    resp = client.get("/wiki/hello.md/versions/1.0")
+    assert resp.status_code == 200
+    assert "v1" in resp.text
+
+
+def test_tag_index_view(client):
+    client.put("/pages/hello.md", json={"content": "#greeting hi\n"})
+    client.put("/pages/other.md", json={"content": "no tags here\n"})
+    resp = client.get("/tags/greeting")
+    assert resp.status_code == 200
+    assert "hello.md" in resp.text
+    assert "other.md" not in resp.text
+
+
+def test_recent_changes_page_view(client):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/recent-changes-page")
+    assert resp.status_code == 200
+    assert "hello.md" in resp.text
+
+
+def test_asset_not_found_is_404(client):
+    resp = client.get("/assets/missing.png")
+    assert resp.status_code == 404
+
+
+def test_asset_serves_existing_file(client, tmp_path):
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "photo.png").write_bytes(b"fake png bytes")
+
+    resp = client.get("/assets/photo.png")
+    assert resp.status_code == 200
+    assert resp.content == b"fake png bytes"
+
+
+def test_asset_traversal_is_rejected(client):
+    resp = client.get("/assets/..%2Fsecret.txt")
+    assert resp.status_code == 400
+
+
+def test_asset_cannot_reach_history_dir(client):
+    client.put("/pages/photo.md", json={"content": "not an image, just checking .srcs exists\n"})
+    resp = client.get("/assets/.srcs/photo.md.srcs")
+    assert resp.status_code == 400
+
+
+# -- routing-collision regressions for the HTML router (same bug class as the
+#    GPC-188 review's /versions/{version} finding, now checked for /wiki too) --
+
+
+def test_wiki_view_not_hijacked_by_versions_suffix_route(client):
+    client.put("/pages/docs/versions/1.0.md", json={"content": "real page\n"})
+    resp = client.get("/wiki/docs/versions/1.0.md")
+    assert resp.status_code == 200
+    assert "real page" in resp.text
+
+
+def test_wiki_view_not_hijacked_by_edit_or_history_suffix_routes(client):
+    client.put("/pages/notes/edit/plan.md", json={"content": "plan content\n"})
+    resp = client.get("/wiki/notes/edit/plan.md")
+    assert resp.status_code == 200
+    assert "plan content" in resp.text
+
+    client.put("/pages/notes/history/log.md", json={"content": "log content\n"})
+    resp = client.get("/wiki/notes/history/log.md")
+    assert resp.status_code == 200
+    assert "log content" in resp.text

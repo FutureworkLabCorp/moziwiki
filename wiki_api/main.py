@@ -10,7 +10,10 @@ Point it at a specific storage root (defaults to ./wiki_data):
 from fastapi import FastAPI
 
 from wiki_api.errors import register_exception_handlers
+from wiki_api.routers.assets import router as assets_router
 from wiki_api.routers.pages import router as pages_router
+from wiki_api.routers.views import router as views_router
+from wiki_api.routers.wiki import router as wiki_router
 
 app = FastAPI(
     title="SimpleRCS Wiki API",
@@ -20,6 +23,9 @@ app = FastAPI(
 
 register_exception_handlers(app)
 app.include_router(pages_router)
+app.include_router(wiki_router)
+app.include_router(assets_router)
+app.include_router(views_router)
 
 
 @app.get("/health", tags=["meta"])

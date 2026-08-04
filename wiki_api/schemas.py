@@ -4,12 +4,15 @@ from pydantic import BaseModel, Field
 
 
 class PageSummary(BaseModel):
-    """One row of the `GET /pages` listing."""
+    """One row of the `GET /pages` listing, or of `GET /recent-changes`
+    (same shape — recent-changes is just this sorted by date, see
+    docs/POC_SPEC.md §4.3)."""
 
     path: str
     version: str
     author: str
     date: str
+    message: str = ""
 
 
 class PageRead(BaseModel):
@@ -19,6 +22,10 @@ class PageRead(BaseModel):
     author: str
     date: str
     message: str = ""
+    links: list[str] = Field(
+        default_factory=list,
+        description="Page paths this page's content links to via [[wikilinks]] (unresolved targets omitted).",
+    )
 
 
 #: Placeholder POC-scope cap (~20MB of text) so a single PUT can't force the

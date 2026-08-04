@@ -30,28 +30,36 @@ from dataclasses import asdict
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Response
-from starlette.convertors import StringConvertor, register_url_convertor
 
+from wiki_api import (
+    converters,  # noqa: F401 -- imported for its registration side-effect, not used by name
+    markup,
+)
 from wiki_api.dependencies import get_author, get_storage
 from wiki_api.schemas import DiffRead, HistoryEntryRead, PageRead, PageSummary, PageWriteRequest
-from wiki_api.storage.base import WikiStorage
-
-
-class _VersionConvertor(StringConvertor):
-    """Restricts a `{version}` path segment to SimpleRCS's `N.N` format.
-
-    SimpleRCS version strings are always `int.int` (see `SimpleRCS.commit()`'s
-    version-increment logic — it only ever bumps the last `.`-separated
-    component), so this can never accidentally match a real page path, which
-    always ends in `.md`.
-    """
-
-    regex = r"\d+\.\d+"
-
-
-register_url_convertor("version", _VersionConvertor())
+from wiki_api.storage.base import PageContent, WikiStorage
 
 router = APIRouter(prefix="/pages", tags=["pages"])
+
+
+def _page_read(storage: WikiStorage, page: PageContent) -> PageRead:
+    """Builds the API response for a page, adding the `links` field.
+
+    `links` is derived from raw content via `markup.extract_wikilinks` +
+    `resolve_target_path` (see markup.py) rather than from the rendered
+    HTML — this is the JSON API, not the HTML view (wiki_api/routers/wiki.py
+    does the actual markdown rendering), so there's no HTML to derive it
+    from here.
+    """
+    known_paths = storage.list_page_paths()
+    links = sorted(
+        {
+            resolved
+            for link in markup.extract_wikilinks(page.content)
+            if (resolved := markup.resolve_target_path(link.target, known_paths)) is not None
+        },
+    )
+    return PageRead(**asdict(page), links=links)
 
 
 @router.get("")
@@ -77,7 +85,7 @@ def get_version(
     version: str,
     storage: Annotated[WikiStorage, Depends(get_storage)],
 ) -> PageRead:
-    return PageRead(**asdict(storage.get_version(path, version)))
+    return _page_read(storage, storage.get_version(path, version))
 
 
 @router.get("/{path:path}/diff")
@@ -91,6 +99,18 @@ def diff_versions(
     return DiffRead(path=path, version_a=a, version_b=b, diff=diff_text)
 
 
+@router.get("/{path:path}/backlinks")
+def get_backlinks(
+    path: str,
+    storage: Annotated[WikiStorage, Depends(get_storage)],
+) -> list[str]:
+    # Unlike the other suffixed routes, this doesn't require the page to
+    # already exist -- a not-yet-created page can still legitimately have
+    # backlinks (other pages linking to it, styled as "new" links; see
+    # render.py's wikilink-new class), so no PageNotFoundError here.
+    return storage.get_backlinks(path)
+
+
 # -- bare page routes -------------------------------------------------------
 
 
@@ -102,7 +122,7 @@ def read_page(
 ) -> PageRead:
     page = storage.read_page(path)
     response.headers["ETag"] = f'"{page.version}"'  # RFC 7232 entity-tag = quoted-string
-    return PageRead(**asdict(page))
+    return _page_read(storage, page)
 
 
 @router.put("/{path:path}")
@@ -129,7 +149,7 @@ def write_page(
     )
     response.status_code = 200 if existed else 201
     response.headers["ETag"] = f'"{page.version}"'  # RFC 7232 entity-tag = quoted-string
-    return PageRead(**asdict(page))
+    return _page_read(storage, page)
 
 
 @router.delete("/{path:path}", status_code=204)

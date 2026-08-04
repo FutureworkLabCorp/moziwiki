@@ -28,12 +28,15 @@ class PageContent:
 
 @dataclass(frozen=True)
 class PageInfo:
-    """A page's identity, without content — used for tree/listing views."""
+    """A page's identity, without content — used for tree/listing and
+    recent-changes views (§4.3: recent-changes is just this, sorted by
+    `date` and truncated — no separate storage)."""
 
     path: str
     version: str
     author: str
     date: str
+    message: str = ""
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,17 @@ class WikiStorage(ABC):
 
     @abstractmethod
     def list_pages(self) -> list[PageInfo]: ...
+
+    @abstractmethod
+    def list_page_paths(self) -> list[str]:
+        """Just the paths, no per-page history lookups.
+
+        Cheaper than `list_pages()` for callers (wikilink resolution,
+        backlinks) that only need to know what pages exist, not their
+        metadata — avoids opening every page's `.srcs` file just to
+        enumerate paths.
+        """
+        ...
 
     @abstractmethod
     def page_exists(self, path: str) -> bool: ...
@@ -96,3 +110,16 @@ class WikiStorage(ABC):
 
     @abstractmethod
     def diff_versions(self, path: str, version_a: str, version_b: str) -> str: ...
+
+    @abstractmethod
+    def get_backlinks(self, path: str) -> list[str]:
+        """Paths of every page whose content links to `path` (§4.1: computed
+        on the fly by scanning every page's raw content, no persisted
+        index — see storage/local.py for the cost/simplicity trade-off)."""
+        ...
+
+    @abstractmethod
+    def get_recent_changes(self, limit: int | None = None) -> list[PageInfo]:
+        """Wiki-wide activity feed, newest first (§4.3: `list_pages()`
+        sorted by date, not a separate log store)."""
+        ...
