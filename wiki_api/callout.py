@@ -28,6 +28,8 @@ from html import escape
 from re import Match
 from typing import TYPE_CHECKING
 
+from mistune import list_parser
+
 if TYPE_CHECKING:
     from mistune.block_parser import BlockParser
     from mistune.core import BlockState
@@ -126,6 +128,56 @@ def render_callout(renderer: "HTMLRenderer", text: str, callout_type: str, fold:
     return f'<div class="callout callout-{css_type}"><div class="callout-title">{label}</div>{body_html}</div>'
 
 
+def _patch_list_break_rules() -> None:
+    """Makes a callout able to interrupt/follow a list, the same way a plain
+    blockquote already can.
+
+    Registering "callout" into `block.rules`/`block_quote_rules`/`list_rules`
+    (below) is *not* sufficient on its own: whether a following line ends a
+    list item's lazy continuation is decided by a separate, private mistune
+    function, `list_parser._get_list_break_rules()`, which returns a
+    hardcoded name list (`thematic_break`, `fenced_code`, `atx_heading`,
+    `block_quote`, `block_html`, `list`) — not derived from `block.rules` at
+    all, and with no plugin hook to extend it. Since a callout's first line
+    (`> [!note] ...`) also matches mistune's own `block_quote` pattern (it's
+    just "starts with `>`"), that hardcoded list matched it as a *plain*
+    block_quote and dispatched straight to mistune's built-in blockquote
+    parser — bypassing the "callout" rule (and its `before="block_quote"`
+    priority) entirely. Concretely, this made every callout placed directly
+    after a list (even across a blank line) silently render as a bare
+    `<blockquote>` with a literal `[!type]` line, instead of a styled
+    callout — caught while auditing this project's own wiki content, not by
+    a test, which is exactly the kind of silent-degradation bug a plugin
+    author would otherwise never notice (see test_render.py's regression
+    test for the repro).
+
+    Monkeypatching this private function is exactly the kind of thing to
+    avoid in normal code, but there's no supported extension point for it —
+    forking mistune's list parser for one rule would be far more invasive.
+    The patch is applied once at module import (not per `callout(md)` call)
+    and only touches behavior for `Markdown` instances that actually
+    registered "callout" (checked per-call via `block.specification`), so it
+    is a no-op for any other mistune user in the same process.
+    """
+    if getattr(list_parser._get_list_break_rules, "_callout_patched", False):
+        return  # already patched (import is cached, but be defensive)
+
+    original = list_parser._get_list_break_rules
+
+    def _patched(block: "BlockParser") -> list[str]:
+        rules = original(block)
+        if "callout" in block.specification and "callout" not in rules:
+            # Must come *before* "block_quote" in the list: the compiled
+            # break-scan regex ORs every rule's pattern together in list
+            # order, and a callout's marker line matches both patterns, so
+            # whichever name appears first in the alternation wins the match.
+            rules.insert(rules.index("block_quote"), "callout")
+        return rules
+
+    _patched._callout_patched = True  # type: ignore[attr-defined]
+    list_parser._get_list_break_rules = _patched
+
+
 def callout(md: "Markdown") -> None:
     md.block.register("callout", CALLOUT_MARKER, parse_callout, before="block_quote")
     # Also enable callouts *inside* a blockquote/list item/another callout —
@@ -135,5 +187,6 @@ def callout(md: "Markdown") -> None:
     # plugins extend table support the same way.
     md.block.insert_rule(md.block.block_quote_rules, "callout", before="block_quote")
     md.block.insert_rule(md.block.list_rules, "callout", before="block_quote")
+    _patch_list_break_rules()
     if md.renderer and md.renderer.NAME == "html":
         md.renderer.register("callout", render_callout)

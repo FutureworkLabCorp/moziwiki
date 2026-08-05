@@ -118,6 +118,21 @@ def test_callout_inside_a_list_item():
     assert "callout" in html
 
 
+def test_callout_directly_after_a_list_is_not_swallowed_as_plain_blockquote():
+    # Regression test: mistune's list parser decides whether a following
+    # line can interrupt list-item lazy-continuation via a private,
+    # hardcoded rule-name list (list_parser._get_list_break_rules) that
+    # isn't derived from block.rules and has no plugin extension point.
+    # "callout" wasn't in it, so a callout's marker line -- which also
+    # matches mistune's own bare block_quote pattern -- got dispatched
+    # straight to the built-in blockquote parser instead of ours, even
+    # across a blank line separating it from the list. See callout.py's
+    # _patch_list_break_rules() docstring for the full mechanism.
+    html = render("- item one\n- item two\n\n> [!warning] Careful\n> body\n")
+    assert 'class="callout callout-warning"' in html
+    assert "[!warning]" not in html  # literal marker text leaking = the bug
+
+
 def test_callout_marker_with_tab_after_blockquote_marker_does_not_crash():
     # Regression test: mistune's own extract_block_quote() reconstructs the
     # marker line through tab-expansion + a single-space trim, which for a
