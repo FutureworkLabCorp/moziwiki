@@ -2,7 +2,7 @@
 
 - 배경: [Slack 스레드](https://futureworklab-work.slack.com/archives/C0BEFJD6U11/p1785722486468169) (wkpark, 2026-08-03)
 - Linear 프로젝트: 파일시스템 기반 위키 POC (SimpleRCS) — 팀 POC (`GPC-*`)
-- 상태: 초안. 이 브랜치(`poc/gpc-188-wiki-api`)에서 한 번에 구현까지 진행.
+- 상태: POC 완료, 독립 프로젝트로 분리됨. 원래 `FutureworkLabCorp/SimpleRCS`의 `poc/gpc-188-wiki-api` 브랜치에서 한 번에 구현까지 진행했고, 이 저장소는 그 결과물 — 커밋 히스토리는 그대로 옮겨왔다(`git log` 참고).
 
 ## 1. 목표
 

@@ -1,0 +1,83 @@
+[project]
+name = "simplercs-wiki"
+version = "0.1.0"
+description = "File-system-backed wiki, version-controlled per page with SimpleRCS (was GPC-188 POC in FutureworkLabCorp/SimpleRCS; split out once the POC proved out)."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    # Pinned to a specific commit, not a branch, for reproducible installs —
+    # SimpleRCS doesn't tag releases yet. Bump this by hand when picking up
+    # upstream fixes; move to a tagged ref once SimpleRCS starts cutting them.
+    "simple_rcs @ git+https://github.com/FutureworkLabCorp/SimpleRCS.git@9a1990f1886de656ea74f4bb2a1c245b1a483b77",
+    "fastapi>=0.115",
+    "mistune>=3.0",
+    "pydantic-settings>=2.6",
+    "pyyaml>=6.0",
+    "uvicorn[standard]>=0.32",
+    # Explicit floor, not just what fastapi pulls in transitively: fastapi's
+    # own declared range (starlette>=0.46.0) is well below two real fixed
+    # CVEs -- GHSA-86qp-5c8j-p5mr "BadHost" (fixed 1.0.1) and
+    # GHSA-82w8-qh3p-5jfq, a request.form() DoS (fixed 1.3.1). uv.lock
+    # already pins the exact patched version for `uv sync`, but this floor
+    # keeps a bare `pip install .` (no lockfile) from being able to
+    # silently resolve a vulnerable starlette.
+    "starlette>=1.3.1",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.11.8",
+    "pytest>=8.4.2",
+    "pytest-asyncio>=1.2.0",
+    "httpx>=0.27",
+]
+
+[tool.uv]
+# This is an application (a FastAPI service), not a library meant to be
+# imported by anyone else -- there's nothing to build/install as a wheel.
+# `uv sync` should just resolve and install the dependencies above.
+package = false
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+exclude = [
+    ".git",
+    ".ruff_cache",
+    "__pycache__",
+    ".venv",
+    "venv",
+]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle error
+    "F",   # pyflakes
+    "B",   # flake8-bugbear
+    "I",   # isort
+    "W",   # pycodestyle warnings
+    "C90", # mccabe linter
+    "N",   # pep8-naming
+    "UP",  # pyupgrade
+    "ANN", # flake8-annotations
+    "S",   # flake8-bandit
+    "A",   # flake8-builtins
+    "COM", # flake8-commas
+    "T20", # flake8-print
+]
+
+ignore = [
+    "ANN",    # type annotations
+    "COM812", # trailing comma — conflicts with ruff formatter
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = [
+    "S101", # assert — required in pytest
+    "T201", # print — fine in tests
+]
+
+[tool.pytest.ini_options]
+# Lets `import wiki_api...` resolve without installing it as a package.
+pythonpath = ["."]

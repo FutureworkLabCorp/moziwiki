@@ -49,6 +49,7 @@ import uuid
 from pathlib import Path
 
 from simple_rcs.simple_rcs import SimpleRCS
+
 from wiki_api import markup
 from wiki_api.storage.base import GraphEdge, HistoryEntry, LinkGraph, PageContent, PageInfo, WikiStorage
 from wiki_api.storage.exceptions import (
