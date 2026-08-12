@@ -1,8 +1,17 @@
 """HTTP-level tests for the new wiki-completion surface: /recent-changes,
 /pages/{path}/backlinks, PageRead.links, and the server-rendered /wiki, /tags,
-/assets views (docs/POC_SPEC.md)."""
+/assets views (docs/SPEC.md)."""
 
+import os
+import re
+import unicodedata
+from pathlib import Path
 from urllib.parse import quote
+
+import pytest
+
+from wiki_api.storage.exceptions import PageNotFoundError, StorageAccessError, StorageMisconfiguredError
+from wiki_api.storage.local import LocalFileStorage
 
 
 def test_page_read_includes_resolved_links(client):
@@ -45,6 +54,44 @@ def test_recent_changes_respects_limit(client):
     assert len(resp.json()) == 2
 
 
+@pytest.mark.parametrize("bad_limit", [0, -1, -100])
+def test_recent_changes_limit_zero_or_negative_is_422(client, bad_limit):
+    # Regression test for a round-4 audit finding: unlike the sibling
+    # /pages/{path}/history endpoint (see test_pages.py's
+    # test_history_limit_zero_or_negative_is_422), this `limit` had no
+    # `ge=1` validation, so it passed straight through to
+    # get_recent_changes()'s plain Python `changes[:limit]` slice --
+    # limit=0 silently means "empty list" and a negative limit silently
+    # means "all but the last |limit| entries" (`[:-1]` drops the oldest),
+    # neither of which a caller could sensibly mean.
+    for name in ("a", "b", "c"):
+        client.put(f"/pages/{name}.md", json={"content": name})
+    resp = client.get("/recent-changes", params={"limit": bad_limit})
+    assert resp.status_code == 422
+
+
+def test_recent_changes_limit_openapi_schema_does_not_falsely_declare_null_reachable(client):
+    # Regression test for a confirmed LOW round-44 audit finding:
+    # `limit: Annotated[int | None, Query(ge=1)] = 50` made the generated
+    # OpenAPI schema declare `limit` as `anyOf: [{type: integer, minimum:
+    # 1}, {type: null}]` -- but `None` is NEVER actually reachable at
+    # runtime here (the default is `50`, not `None`; omitting the param
+    # uses that default, and explicitly sending an empty/null value is
+    # REJECTED with a 422 by `Query(ge=1)`, unlike the sibling
+    # `/pages/{path}/history` endpoint where `limit=None`, reached via
+    # omission, is a real, meaningful "unlimited" value) -- a codegen
+    # consumer following the spec could reasonably construct a
+    # `limit=null` request expecting success and get an unexpected 422.
+    schema = client.app.openapi()
+    limit_param = next(p for p in schema["paths"]["/recent-changes"]["get"]["parameters"] if p["name"] == "limit")
+    assert limit_param["schema"] == {"type": "integer", "minimum": 1, "default": 50, "title": "Limit"}
+
+    # And the runtime behavior the schema now accurately reflects: an
+    # explicit null/empty value is a 422, not a successful "unlimited" request.
+    resp = client.get("/recent-changes?limit=")
+    assert resp.status_code == 422
+
+
 def test_graph_endpoint(client):
     client.put("/pages/hello.md", json={"content": "hi\n"})
     client.put("/pages/world.md", json={"content": "See [[hello]] and [[missing]].\n"})
@@ -53,9 +100,18 @@ def test_graph_endpoint(client):
     assert resp.status_code == 200
     body = resp.json()
     assert sorted(body["nodes"]) == ["hello.md", "world.md"]
-    assert body["unresolved"] == ["missing"]
+    assert body["unresolved"] == ["missing.md"]  # ".md"-normalized, see test_link_graph.py
     assert {"source": "world.md", "target": "hello.md"} in body["edges"]
-    assert {"source": "world.md", "target": "missing"} in body["edges"]
+    assert {"source": "world.md", "target": "missing.md"} in body["edges"]
+
+
+def test_graph_endpoint_includes_page_tags(client):
+    client.put("/pages/hello.md", json={"content": "---\ntags: [greeting]\n---\n#demo hi\n"})
+    client.put("/pages/world.md", json={"content": "no tags\n"})
+
+    resp = client.get("/graph")
+    body = resp.json()
+    assert body["page_tags"] == {"hello.md": ["demo", "greeting"]}
 
 
 # -- HTML views ---------------------------------------------------------------
@@ -65,7 +121,36 @@ def test_wiki_list_view(client):
     client.put("/pages/hello.md", json={"content": "hi\n"})
     resp = client.get("/wiki")
     assert resp.status_code == 200
-    assert "hello.md" in resp.text
+    # Scoped to the page-list body, not the whole response: every screen
+    # now has a sidebar (see _page_list_html's docstring below) that also
+    # lists "hello.md", so an unscoped "in resp.text" check would still
+    # pass even if list_pages_view's own <ul class="page-list"> rendering
+    # were completely broken.
+    assert "hello.md" in _page_list_html(resp.text)
+
+
+def test_wiki_list_view_new_page_button_links_to_an_unused_path(client):
+    resp = client.get("/wiki")
+    assert 'href="/wiki/untitled.md/edit"' in resp.text
+
+
+def test_wiki_list_view_new_page_button_avoids_a_real_untitled_page(client):
+    # Regression test for a confirmed round-8 audit finding: the "New
+    # page" button used to link to a hardcoded "/wiki/untitled.md/edit"
+    # unconditionally -- if a page genuinely existed at that exact path,
+    # clicking it silently opened that page's real content for editing
+    # instead of a blank editor.
+    client.put("/pages/untitled.md", json={"content": "Someone's real page, not a placeholder.\n"})
+    resp = client.get("/wiki")
+    assert 'href="/wiki/untitled-2.md/edit"' in resp.text
+    assert 'href="/wiki/untitled.md/edit"' not in resp.text
+
+
+def test_wiki_list_view_new_page_button_skips_multiple_taken_names(client):
+    client.put("/pages/untitled.md", json={"content": "taken\n"})
+    client.put("/pages/untitled-2.md", json={"content": "also taken\n"})
+    resp = client.get("/wiki")
+    assert 'href="/wiki/untitled-3.md/edit"' in resp.text
 
 
 def test_wiki_page_view_renders_markdown(client):
@@ -80,6 +165,115 @@ def test_wiki_page_view_missing_page_is_friendly_404(client):
     resp = client.get("/wiki/nope.md")
     assert resp.status_code == 404
     assert "Create this page" in resp.text
+
+
+# -- InvalidPagePathError must render as HTML here, not leak the app-wide
+# JSON handler's raw application/json into the wiki UI shell (found
+# auditing this -- "notes/readme.txt" doesn't end in .md, so storage
+# rejects it with InvalidPagePathError, same as it would for control
+# characters/traversal/etc; this is just the one HTTP actually lets through
+# unmangled, see test_local_storage.py's module docstring on why).
+
+
+def test_wiki_page_view_invalid_path_is_html_not_json(client):
+    resp = client.get("/wiki/notes/readme.txt")
+    assert resp.status_code == 400
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+
+
+def test_wiki_edit_view_invalid_path_is_html_not_json(client):
+    resp = client.get("/wiki/notes/readme.txt/edit")
+    assert resp.status_code == 400
+    assert resp.headers["content-type"].startswith("text/html")
+
+
+# -- PageEncodingError (a page's .md file isn't valid UTF-8) must also
+# render as HTML here, not leak the app-wide JSON handler -- same
+# "InvalidPagePathError above" reasoning, different exception. Regression
+# tests for a round-4 audit finding: read_page() didn't used to catch
+# UnicodeDecodeError at all, so these all 500'd instead of degrading
+# cleanly (tag_view especially -- it scans every page, so one bad file used
+# to break the whole tag index, not just the page it belongs to).
+
+
+def test_wiki_page_view_non_utf8_page_is_html_422(client, tmp_path):
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "bad.md").write_bytes(b"\xff\xfe binary junk, not valid utf-8")
+
+    resp = client.get("/wiki/bad.md")
+    assert resp.status_code == 422
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+
+
+def test_wiki_page_view_of_a_directly_placed_page_shows_explicit_empty_history_text(client, tmp_path):
+    # Regression test for a confirmed LOW round-43 audit finding: a page
+    # whose .md file was placed directly on disk, bypassing write_page()
+    # entirely (storage/local.py's own module docstring treats this as a
+    # first-class, documented scenario, not a contrived one) has
+    # version=author=date="" (SimpleRCS's own "live file present, no
+    # history yet" shape) -- _meta_text()/version_badge() used to render
+    # this as a bare, confusing `<span class="meta"> · </span>` and
+    # `<span class="version-badge">v</span>` (a lone middle-dot and a
+    # stray "v" with nothing after it) instead of explaining what's
+    # actually going on.
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "direct.md").write_text("directly placed content\n")
+
+    resp = client.get("/wiki/direct.md")
+    assert resp.status_code == 200
+    assert "no history recorded yet" in resp.text
+    assert "unversioned" in resp.text
+    assert '<span class="meta"> ·' not in resp.text
+    assert 'class="version-badge">v<' not in resp.text
+
+
+def test_list_pages_view_of_a_directly_placed_page_shows_explicit_empty_history_text(client, tmp_path):
+    # Companion to the test above: the SAME empty-metadata state must
+    # also render clearly on the wiki-wide page-list screen, not just the
+    # page's own header.
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "direct.md").write_text("directly placed content\n")
+
+    resp = client.get("/wiki")
+    assert resp.status_code == 200
+    assert "no history recorded yet" in resp.text
+    assert "unversioned" in resp.text
+
+
+def test_wiki_edit_view_non_utf8_page_is_html_422(client, tmp_path):
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "bad.md").write_bytes(b"\xff\xfe binary junk, not valid utf-8")
+
+    resp = client.get("/wiki/bad.md/edit")
+    assert resp.status_code == 422
+    assert resp.headers["content-type"].startswith("text/html")
+
+
+def test_tag_index_view_skips_a_non_utf8_page_instead_of_crashing(client, tmp_path):
+    client.put("/pages/hello.md", json={"content": "#greeting hi\n"})
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "bad.md").write_bytes(b"\xff\xfe binary junk #greeting")
+
+    resp = client.get("/tags/greeting")
+
+    assert resp.status_code == 200  # not 500 -- whole-wiki tag index survives one bad file
+    list_html = _page_list_html(resp.text)
+    assert "hello.md" in list_html
+    assert "bad.md" not in list_html
+
+
+def test_wiki_history_view_invalid_path_is_html_not_json(client):
+    resp = client.get("/wiki/notes/readme.txt/history")
+    assert resp.status_code == 400
+    assert resp.headers["content-type"].startswith("text/html")
+
+
+def test_wiki_version_view_invalid_path_is_html_not_json(client):
+    resp = client.get("/wiki/notes/readme.txt/versions/1.0")
+    assert resp.status_code == 400
+    assert resp.headers["content-type"].startswith("text/html")
 
 
 def test_wiki_page_view_strips_frontmatter_from_render(client):
@@ -113,6 +307,38 @@ def test_wiki_page_view_katex_detection_is_not_spoofable_by_literal_text(client)
     assert "katex.min.js" not in resp.text
 
 
+def test_katex_auto_render_is_scoped_to_page_content_not_the_whole_document(client):
+    # Regression test for a confirmed major round-28 audit finding: KaTeX's
+    # auto-render extension was wired up with `onload="renderMathInElement
+    # (document.body);"` -- no element scope -- so ONCE loaded on a page
+    # that legitimately contains math, it walked the ENTIRE document.body,
+    # not just the <article> that actually contains the math. This app has
+    # no auth and page-path validation places essentially no character
+    # restriction on segments -- $, \, (, ), [, ] (KaTeX's default
+    # delimiters) are all legal in a page path -- so any anonymous client
+    # could create a page literally named e.g. "$$oops$$.md", and that
+    # literal (HTML-escaped but NOT KaTeX-delimiter-escaped) text sitting
+    # in the sidebar nav of EVERY other math-containing page would get
+    # misinterpreted by KaTeX as a LaTeX formula, visually corrupting that
+    # page's nav entry for every visitor. Fixed by scoping
+    # renderMathInElement() to #page-content (the <article> wrapping this
+    # page's own rendered markdown) instead of document.body.
+    client.put("/pages/$$oops$$.md", json={"content": "not math, just an unfortunate page name\n"})
+    client.put("/pages/docs/math.md", json={"content": "Some text with math $x^2$ here.\n"})
+
+    resp = client.get("/wiki/docs/math.md")
+    assert resp.status_code == 200
+    # The unfortunate page name is indeed present in the sidebar, literal
+    # and unescaped for KaTeX's own delimiter syntax -- confirming this
+    # test actually exercises the hazard, not a scenario that can't occur.
+    assert "$$oops$$.md" in resp.text
+    # The fix itself: renderMathInElement must be scoped to #page-content,
+    # never called against the unscoped document.body.
+    assert "renderMathInElement(document.body)" not in resp.text
+    assert "document.getElementById('page-content')" in resp.text
+    assert '<article id="page-content">' in resp.text
+
+
 def test_wiki_page_view_renders_block_reference_id_and_link(client):
     client.put("/pages/target.md", json={"content": "Important note. ^myblock\n"})
     client.put("/pages/source.md", json={"content": "See [[target#^myblock]].\n"})
@@ -136,12 +362,150 @@ def test_wiki_edit_view_works_for_new_page(client):
     assert resp.status_code == 200
 
 
+def _textarea_source_text(html: str) -> str:
+    # Everything between the opening `<textarea ...>` tag and `</textarea>`,
+    # exactly as served -- i.e. what a real browser's HTML parser would
+    # feed to its own leading-LF-stripping rule before exposing `.value`.
+    start = html.index('<textarea id="wiki-editor" class="wiki-editor">') + len(
+        '<textarea id="wiki-editor" class="wiki-editor">'
+    )
+    end = html.index("</textarea>", start)
+    return html[start:end]
+
+
+def test_wiki_edit_view_preserves_a_leading_blank_line_in_page_content(client):
+    # Regression test for a confirmed MEDIUM round-44 audit finding: per
+    # the HTML spec, a LINE FEED that is the very first character of a
+    # <textarea>'s content is silently discarded by the browser's parser
+    # and never reaches `.value` -- confirmed live via Playwright before
+    # this fix: a page saved with content `"\n\nSecond line after
+    # blank\n"` (i.e. starting with a real blank line) read back through
+    # `document.getElementById('wiki-editor').value` as
+    # `"\nSecond line after blank\n"`, one blank line already silently
+    # gone before the user typed anything. Hitting Save at that point --
+    # the common case for someone opening the editor just to fix
+    # something further down the page -- would silently write the
+    # corrupted, one-line-shorter content back over the real page.
+    #
+    # The fix is a single deliberate `\n` inserted right after the
+    # opening `<textarea>` tag, before the page's own (escaped) content:
+    # the browser's stripping rule consumes THAT newline instead (it's
+    # now the first character), so the page's own content -- including
+    # its own leading blank line(s) -- survives into `.value` untouched.
+    # This asserts the raw served HTML carries exactly that shape: one
+    # deliberate leading `\n`, followed by the real content unchanged.
+    content = "\n\nSecond line after blank\n"
+    client.put("/pages/leading-blank.md", json={"content": content})
+
+    resp = client.get("/wiki/leading-blank.md/edit")
+
+    assert _textarea_source_text(resp.text) == "\n" + content
+
+
+def test_wiki_edit_view_does_not_add_a_spurious_leading_blank_line_for_ordinary_content(client):
+    # Companion to the fix above: the one deliberate padding `\n` must be
+    # consumed entirely by the browser's own stripping rule for ordinary
+    # content that does NOT start with a blank line -- i.e. `.value` must
+    # come back as exactly the original content, with no visible extra
+    # blank line at the top of the editor. The raw served HTML still
+    # carries the padding `\n` (that's the point -- it's stripped by the
+    # browser, not by this server), so this asserts the source shape
+    # directly: exactly one leading `\n` (the padding), then the real
+    # content verbatim.
+    content = "First line\nSecond line\n"
+    client.put("/pages/no-leading-blank.md", json={"content": content})
+
+    resp = client.get("/wiki/no-leading-blank.md/edit")
+
+    assert _textarea_source_text(resp.text) == "\n" + content
+
+
+def test_wiki_edit_view_embeds_the_pages_current_version_for_if_match(client):
+    # Regression test for a confirmed major round-31 audit finding: the
+    # edit view never captured or sent the page's version at all --
+    # saveWikiPage()'s fetch() PUT carried no If-Match header, so
+    # storage.write_page() performed an unconditional overwrite
+    # regardless of concurrent edits, silently defeating this API's own
+    # carefully-built RFC 7232 conditional-write protection for the one
+    # editing surface most real users actually use. WIKI_PAGE_VERSION is
+    # now embedded and sent back as If-Match.
+    client.put("/pages/hello.md", json={"content": "v1\n"})
+    resp = client.get("/wiki/hello.md/edit")
+    assert 'const WIKI_PAGE_VERSION = "1.0";' in resp.text
+    assert "headers['If-Match'] = JSON.stringify(WIKI_PAGE_VERSION);" in resp.text
+
+
+def test_wiki_edit_view_of_a_new_page_embeds_null_version_for_if_none_match(client):
+    # Regression guard for the fix above: a page that doesn't exist yet
+    # has no version to echo back as If-Match -- WIKI_PAGE_VERSION must be
+    # `null` (not "", not omitted), and saveWikiPage() must send
+    # If-None-Match: "*" (create-only) instead, so a page someone else
+    # creates at this exact path before Save still can't be silently
+    # overwritten either.
+    resp = client.get("/wiki/brand-new.md/edit")
+    assert "const WIKI_PAGE_VERSION = null;" in resp.text
+    assert "headers['If-None-Match'] = '*';" in resp.text
+
+
+def test_wiki_edit_view_shows_a_conflict_message_on_412(client):
+    # Regression guard for the fix above: a stale Save must surface a
+    # clear, actionable message distinguishing "someone else changed this
+    # page" from a generic/transient failure -- not just "Save failed:
+    # 412", which would leave a user thinking a bare retry (silently
+    # clobbering the other edit anyway) was the right fix.
+    client.put("/pages/hello.md", json={"content": "v1\n"})
+    resp = client.get("/wiki/hello.md/edit")
+    assert "resp.status === 412" in resp.text
+    assert "changed by someone else since you started editing" in resp.text
+
+
+def test_wiki_edit_view_save_handles_a_network_level_fetch_failure(client):
+    # Regression test for a confirmed MEDIUM round-36 audit finding:
+    # `fetch()` itself REJECTS (never resolves to a Response) on a
+    # network-level failure -- a dropped connection, an ad blocker,
+    # a corporate proxy, a transient DNS blip -- distinct from every
+    # HTTP-status branch this function already handled (200/412/other).
+    # Before this fix, that rejection propagated as an uncaught
+    # TypeError with no alert() and no indication anything went wrong --
+    # verified live end-to-end via Playwright (aborted the PUT at the
+    # network layer via page.route(), clicked Save, confirmed an
+    # alert() now fires instead of a silent uncaught exception).
+    resp = client.get("/wiki/hello.md/edit")
+    save_fn_body = resp.text.split("async function saveWikiPage()", 1)[1].split("\n}\n", 1)[0]
+    assert "try {" in save_fn_body
+    assert "} catch (e) {" in save_fn_body
+    assert "alert('Save failed: ' + e.message" in save_fn_body
+
+
 def test_wiki_history_view_and_diff(client):
     client.put("/pages/hello.md", json={"content": "v1\n"})
     client.put("/pages/hello.md", json={"content": "v1\nv2\n"})
     resp = client.get("/wiki/hello.md/history", params={"a": "1.0", "b": "1.1"})
     assert resp.status_code == 200
     assert "v2" in resp.text
+
+
+def test_wiki_history_view_colors_a_removed_first_hunk_line_using_real_diff_output(client):
+    # Regression test for a confirmed HIGH round-34 audit finding: the
+    # raw diff text from storage.diff_versions() used to glue each hunk's
+    # "@@ ... @@" header directly onto its own first body line with no
+    # separating newline (a real simple_rcs quirk, fixed at the storage
+    # layer in _fix_missing_hunk_header_newline()) -- _render_diff_lines()
+    # then merged the header and that first line into ONE uncolored gray
+    # span, so a REMOVED first line displayed with zero diff-del red
+    # styling. Uses REAL diff_versions() output through the actual HTTP
+    # view (not a hand-constructed well-formed diff string, which
+    # test_diff_view_colors_a_removed_line_starting_with_minusminus below
+    # uses and which never exercised this bug).
+    client.put("/pages/hello.md", json={"content": "# Hello\n\nbody\n"})
+    client.put("/pages/hello.md", json={"content": "# Hello v2\n\nbody\n"})
+
+    resp = client.get("/wiki/hello.md/history", params={"a": "1.0", "b": "1.1"})
+    assert resp.status_code == 200
+    # The removed heading line must be its own, separately-colored red
+    # (diff-del) span -- not merged into the gray diff-hunk span.
+    assert '<span class="diff-hunk">@@ -1,3 +1,3 @@</span>' in resp.text
+    assert '<span class="diff-del">-# Hello</span>' in resp.text
 
 
 def test_wiki_version_view(client):
@@ -152,20 +516,327 @@ def test_wiki_version_view(client):
     assert "v1" in resp.text
 
 
+def test_wiki_version_view_preserves_a_leading_blank_line_in_page_content(client):
+    # Regression test for a confirmed LOW round-44 audit finding: the same
+    # root cause and fix as the edit view's own identical bug (see
+    # test_wiki_edit_view_preserves_a_leading_blank_line_in_page_content
+    # above) -- a LINE FEED that is the very first character of a `<pre>`
+    # element's content is, per the HTML spec, silently discarded by the
+    # browser's parser, exactly as it is for `<textarea>`. Confirmed live
+    # via Playwright before this fix: a historical version whose content
+    # was `"\n\nSecond line\n"` rendered with
+    # `document.querySelector('pre').textContent` reading back as
+    # `"\nSecond line\n"` -- one blank line silently missing from the
+    # DISPLAYED content of a version this route claims to show verbatim.
+    # Lower severity than the editor's own version of this bug (nothing
+    # gets written back -- this route is read-only), but still a wrong,
+    # silently-lossy rendering. The fix is the same deliberate leading
+    # `\n` right after the opening `<pre>` tag, consumed by the browser's
+    # own stripping rule instead of the page's real content.
+    content = "\n\nSecond line\n"
+    client.put("/pages/version-leading-blank.md", json={"content": content})
+
+    resp = client.get("/wiki/version-leading-blank.md/versions/1.0")
+
+    # `</p>\n<pre>`, not a bare `<pre>` -- this page's inline <style> block
+    # (templates.py) has its own literal `<pre>` mentioned inside a CSS
+    # comment (documentation text, not a tag), which a bare search would
+    # match first; anchoring on the real template shape right before the
+    # page's own content immediately after the version's meta-info <p>
+    # avoids that false match.
+    start = resp.text.index("</p>\n<pre>") + len("</p>\n<pre>")
+    end = resp.text.index("</pre>", start)
+    assert resp.text[start:end] == "\n" + content
+
+
+def test_wiki_version_view_does_not_add_a_spurious_leading_blank_line_for_ordinary_content(client):
+    # Companion to the fix above: for content that does NOT start with a
+    # blank line, the one deliberate padding `\n` must be fully consumed
+    # by the browser's own stripping rule, so nothing extra is visible in
+    # the rendered <pre>. The raw served HTML still carries the padding
+    # `\n` (it's stripped by the browser, not by this server) -- asserted
+    # directly here as exactly one leading `\n`, then the real content.
+    content = "First line\nSecond line\n"
+    client.put("/pages/version-no-leading-blank.md", json={"content": content})
+
+    resp = client.get("/wiki/version-no-leading-blank.md/versions/1.0")
+
+    # See the sibling test above for why this anchors on `</p>\n<pre>`
+    # rather than a bare `<pre>`.
+    start = resp.text.index("</p>\n<pre>") + len("</p>\n<pre>")
+    end = resp.text.index("</pre>", start)
+    assert resp.text[start:end] == "\n" + content
+
+
+def test_wiki_malformed_version_gets_a_clear_error_not_a_confusing_md_suffix_message(client):
+    # Regression test for a confirmed MEDIUM round-36 audit finding: the
+    # identical malformed-version confusion the JSON API had (see
+    # test_malformed_version_gets_a_clear_error_not_a_confusing_md_suffix_message
+    # in test_pages.py) reproduces on this HTML view's own
+    # /wiki/{path:path}/versions/{version:version} route, since it falls
+    # through to the same bare /wiki/{path:path} route on a non-match.
+    client.put("/pages/foo.md", json={"content": "v1\n"})
+    resp = client.get("/wiki/foo.md/versions/1.2.3")
+    assert resp.status_code == 400
+    assert "not a valid version string" in resp.text
+
+
+def _corrupt_history_file(tmp_path, path="a.md"):
+    """Shared setup for the two StorageCorruptionError-in-an-HTML-view
+    tests below: hand-corrupts an intermediate delta the same way
+    tests/test_local_storage.py::test_get_version_of_corrupted_delta_raises_storage_corruption
+    does, so storage.get_version()/diff_versions() raise StorageCorruptionError."""
+    history_path = tmp_path / "wiki" / ".srcs" / f"{path}.srcs"
+    content = history_path.read_text()
+    corrupted = content.replace("delta @d3 1@;", "delta @d3 abc@;")
+    assert corrupted != content, "corruption target string not found -- SimpleRCS's on-disk format changed"
+    history_path.write_text(corrupted)
+
+
+def test_wiki_version_view_of_corrupted_history_is_html_500(client, tmp_path):
+    # Regression test for a confirmed round-8 audit finding: version_view()
+    # didn't catch StorageCorruptionError, so a corrupted .srcs file leaked
+    # a raw application/json 500 into this HTML-only view -- exactly the
+    # failure mode this route's other except blocks (InvalidPagePathError,
+    # PageNotFoundError) already exist to prevent, round 7's storage-layer
+    # fix just wasn't threaded through to every HTML view calling into it.
+    client.put("/pages/a.md", json={"content": "v1\n"})
+    client.put("/pages/a.md", json={"content": "v1\nv2\n"})
+    client.put("/pages/a.md", json={"content": "v1\nv2\nv3\n"})
+    _corrupt_history_file(tmp_path)
+
+    resp = client.get("/wiki/a.md/versions/1.0")
+
+    assert resp.status_code == 500
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+
+
+def test_wiki_history_view_diff_of_corrupted_history_degrades_in_place(client, tmp_path):
+    # Same finding as test_wiki_version_view_of_corrupted_history_is_html_500,
+    # for history_view()'s diff sub-section (diff_versions()). Unlike
+    # version_view, a full error_page here would be wrong -- the rest of
+    # the history page (the delta spine) is still valid -- so this
+    # degrades the same way VersionNotFoundError already does: an inline
+    # message in place of the diff, not a 500.
+    client.put("/pages/a.md", json={"content": "v1\n"})
+    client.put("/pages/a.md", json={"content": "v1\nv2\n"})
+    client.put("/pages/a.md", json={"content": "v1\nv2\nv3\n"})
+    _corrupt_history_file(tmp_path)
+
+    resp = client.get("/wiki/a.md/history", params={"a": "1.0", "b": "1.2"})
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+    assert "appears corrupted" in resp.text
+    assert "History" in resp.text  # rest of the page still rendered
+
+
+# -- error branches in history_view/version_view that were uncovered before
+# the round-4 audit (found via `pytest --cov`): a never-created page's
+# history/version pages, and an inline diff request naming an unknown
+# version. All three must render the wiki UI shell (styled error_page), the
+# same "no raw JSON leaking into an HTML view" contract the
+# InvalidPagePathError tests above already pin for the *400* case -- these
+# pin it for the *404* case.
+
+
+def test_wiki_history_view_of_never_created_page_is_404_html(client):
+    resp = client.get("/wiki/never-created.md/history")
+    assert resp.status_code == 404
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+
+
+def test_wiki_history_view_diff_with_unknown_version_renders_inline_error(client):
+    # Distinct from the 404 case above: the page itself exists and its
+    # history renders fine, only the requested diff version doesn't exist
+    # -- history_view's own inline except VersionNotFoundError branch
+    # (renders a <p class="meta"> note in place, not a full error_page,
+    # since the rest of the history page is still valid).
+    client.put("/pages/hello.md", json={"content": "v1\n"})
+    resp = client.get("/wiki/hello.md/history", params={"a": "1.0", "b": "9.9"})
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+    assert "9.9" in resp.text  # the VersionNotFoundError message names the bad version
+    assert "History" in resp.text  # rest of the page still rendered
+
+
+def test_wiki_version_view_of_never_created_page_is_404_html(client):
+    resp = client.get("/wiki/never-created.md/versions/1.0")
+    assert resp.status_code == 404
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+
+
+def _body_html(html):
+    # Strips the <style> block: CSS selector text (e.g. ".shell-layout
+    # has-toc", "graph-focus-banner") makes a bare "X not in html" check
+    # false-positive on the stylesheet even when the element itself is
+    # correctly absent from the actual markup.
+    return html.split("</style>", 1)[1]
+
+
+def _page_list_html(resp_text):
+    # The sidebar nav (every screen now has one, see views.py's
+    # _sidebar_html) lists *every* page regardless of the current view, so
+    # a plain "X not in resp.text" check would false-positive on a page
+    # that's correctly excluded from this screen's own filtered listing
+    # but still shows up in the sidebar. Scope the assertion to just the
+    # <ul class="page-list"> block these list-style views render.
+    return resp_text.split('<ul class="page-list">', 1)[1].split("</ul>", 1)[0]
+
+
 def test_tag_index_view(client):
     client.put("/pages/hello.md", json={"content": "#greeting hi\n"})
     client.put("/pages/other.md", json={"content": "no tags here\n"})
     resp = client.get("/tags/greeting")
     assert resp.status_code == 200
-    assert "hello.md" in resp.text
-    assert "other.md" not in resp.text
+    list_html = _page_list_html(resp.text)
+    assert "hello.md" in list_html
+    assert "other.md" not in list_html
+
+
+def test_tag_index_view_includes_frontmatter_tags(client):
+    client.put("/pages/hello.md", json={"content": "---\ntags: [greeting]\n---\nhi\n"})
+    client.put("/pages/other.md", json={"content": "no tags here\n"})
+    resp = client.get("/tags/greeting")
+    assert resp.status_code == 200
+    list_html = _page_list_html(resp.text)
+    assert "hello.md" in list_html
+    assert "other.md" not in list_html
+
+
+def test_tag_index_view_ignores_a_tag_hidden_inside_a_comment(client):
+    # Regression test for a confirmed major round-27 audit finding: the
+    # tag-index view is built on markup.extract_tags(), which used to scan
+    # raw content for #tags without first stripping %%comment%% spans --
+    # a #secrettag hidden inside a comment (rendered as nothing at all,
+    # docs/SPEC.md Section 5.3.2) was still listed as a real tag here, with
+    # no visible occurrence of it anywhere on the page that supposedly has it.
+    client.put("/pages/hello.md", json={"content": "%% #secrettag %% no real tags in this page\n"})
+    resp = client.get("/tags/secrettag")
+    assert resp.status_code == 200
+    list_html = _page_list_html(resp.text)
+    assert "hello.md" not in list_html
+
+
+def test_tag_index_view_works_for_nested_tag(client):
+    # Regression test for a round-5 audit finding: #parent/child tags are
+    # deliberately supported (the tag regex allows "/", see
+    # test_markup.py::test_extract_tags), but the /tags/{tag} route only
+    # ever matched a single path segment, so the link render_tag() itself
+    # produced (/tags/project/sub) 404'd -- the tag rendered as a clickable
+    # link to a page that could never exist. Route is now /tags/{tag:path}.
+    client.put("/pages/hello.md", json={"content": "#project/sub hi\n"})
+    resp = client.get("/tags/project/sub")
+    assert resp.status_code == 200
+    list_html = _page_list_html(resp.text)
+    assert "hello.md" in list_html
+
+
+def test_tag_index_view_rejects_an_empty_tag_segment(client):
+    # Regression test for a confirmed minor round-29 audit finding: every
+    # other {path}-shaped route in this app (/wiki/{path}, /pages/{path},
+    # /assets/{path}) rejects an empty segment with 400 via a storage-
+    # layer validation helper -- but tag_view() never validates its own
+    # `tag` parameter at all (it's only ever used for an extract_tags()
+    # set-membership test and an escaped href, never a filesystem path,
+    # so nothing naturally raises for it). GET /tags (307-redirects to
+    # /tags/) and GET /tags// used to silently 200 with a nonsensical
+    # "<h1>#</h1>" page instead of the 400 every sibling route produces
+    # for the identical shape of input.
+    resp = client.get("/tags/")
+    assert resp.status_code == 400
+    assert resp.headers["content-type"].startswith("text/html")  # HTML shell, not raw JSON
+    assert "tag must not be empty" in resp.text
+
+    # The redirect-then-empty-path case (GET /tags with no trailing slash)
+    # must reach the identical 400, not a stray 200 along the way.
+    redirected = client.get("/tags", follow_redirects=True)
+    assert redirected.status_code == 400
+
+
+def test_tag_index_view_rejects_a_trailing_slash_on_an_otherwise_real_tag(client):
+    # Regression test for a confirmed round-37 audit finding: the round-29
+    # fix right above only ever catches a WHOLLY empty tag -- a trailing
+    # slash appended to a real, populated tag's own URL silently rendered
+    # the exact same "No pages tagged." a genuinely empty tag gets, since
+    # `{tag:path}` captures "realtag/" (not "realtag") as literal tag text,
+    # which then matches nothing in extract_tags(). Verified live before
+    # this fix: /tags/realtag (no slash) correctly listed the page while
+    # /tags/realtag/ (one extra slash) silently claimed zero results for
+    # the identical, real tag.
+    client.put("/pages/hello.md", json={"content": "#realtag hi\n"})
+    ok = client.get("/tags/realtag")
+    assert ok.status_code == 200
+    assert "hello.md" in _page_list_html(ok.text)
+
+    resp = client.get("/tags/realtag/")
+    assert resp.status_code == 400
+    assert resp.headers["content-type"].startswith("text/html")
+    assert "empty" in resp.text
+
+
+def test_tag_index_view_rejects_an_embedded_double_slash(client):
+    # Companion to the trailing-slash case above -- "/tags/real//tag"
+    # ({tag:path} -> "real//tag") is the same empty-segment shape, just in
+    # the middle instead of at the end, and used to silently 200 with an
+    # empty result the same way.
+    resp = client.get("/tags/real//tag")
+    assert resp.status_code == 400
+    assert "empty" in resp.text
+
+
+def test_tag_index_view_rejects_a_bare_double_slash(client):
+    # /tags// -> tag == "/" -- non-empty (so the plain `not tag` check
+    # doesn't catch it) but still a single empty '/'-segment on each side.
+    # Explicitly named in the round-29 comment as a case that "used to
+    # silently 200" but never actually covered by a test until now (found
+    # auditing this in round 37).
+    resp = client.get("/tags//")
+    assert resp.status_code == 400
+    assert "empty" in resp.text
+
+
+def test_tag_index_view_skips_a_page_deleted_mid_scan(client, monkeypatch: pytest.MonkeyPatch):
+    """Regression test for the confirmed GPC-188 round-3 audit finding:
+    tag_view() iterates storage.list_page_paths() and then calls
+    read_page() on each one, with no lock spanning the two calls -- a page
+    deleted by a concurrent request in that window used to raise an
+    uncaught PageNotFoundError, which fell through to the app-wide JSON
+    handler and broke out of the wiki UI shell for the *whole* tag index,
+    not just the vanished page. Simulates the race directly (no real
+    concurrency needed) by monkeypatching read_page to raise for one
+    specific path."""
+    client.put("/pages/hello.md", json={"content": "#greeting hi\n"})
+    client.put("/pages/vanishes.md", json={"content": "#greeting also tagged\n"})
+
+    original_read_page = LocalFileStorage.read_page
+
+    def flaky_read_page(self, path):
+        if path == "vanishes.md":
+            raise PageNotFoundError(path)
+        return original_read_page(self, path)
+
+    monkeypatch.setattr(LocalFileStorage, "read_page", flaky_read_page)
+
+    resp = client.get("/tags/greeting")
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+    list_html = _page_list_html(resp.text)
+    assert "hello.md" in list_html
+    assert "vanishes.md" not in list_html
 
 
 def test_recent_changes_page_view(client):
     client.put("/pages/hello.md", json={"content": "hi\n"})
     resp = client.get("/recent-changes-page")
     assert resp.status_code == 200
-    assert "hello.md" in resp.text
+    # Scoped for the same reason test_wiki_list_view is -- see
+    # _page_list_html's docstring.
+    assert "hello.md" in _page_list_html(resp.text)
 
 
 def test_graph_page_view_embeds_node_and_edge_data(client):
@@ -174,15 +845,75 @@ def test_graph_page_view_embeds_node_and_edge_data(client):
 
     resp = client.get("/graph-page")
     assert resp.status_code == 200
-    assert '<svg id="graph-svg"' in resp.text
-    assert "hello.md" in resp.text
-    assert "missing" in resp.text
+    assert '<div id="graph-cy"' in resp.text
+    # Scoped to the GRAPH_DATA script, not the whole response: "hello.md"
+    # also appears in the sidebar nav (every screen has one now) regardless
+    # of whether GRAPH_DATA embedding itself works, so an unscoped check
+    # wouldn't actually verify this route's own node/edge embedding.
+    graph_data = resp.text.split("const GRAPH_DATA = ", 1)[1].split(";\n", 1)[0]
+    assert "hello.md" in graph_data
+    assert "missing" in graph_data
 
 
 def test_graph_page_view_empty_wiki_does_not_error(client):
     resp = client.get("/graph-page")
     assert resp.status_code == 200
-    assert '<svg id="graph-svg"' in resp.text
+    assert '<div id="graph-cy"' in resp.text
+
+
+def test_graph_script_hreffor_md_suffix_check_is_case_insensitive():
+    # Regression test for a confirmed major round-17 audit finding:
+    # _GRAPH_SCRIPT's hrefFor() re-derives an unresolved node's href via a
+    # bare JS `.endsWith(".md")`, unlike the server-side
+    # markup.normalize_wikilink_target() that produced the `path` value
+    # it's checking, which does the identical check case-INsensitively
+    # (`target.lower().endswith(".md")`) specifically so a target like
+    # "Weird.MD" is left unchanged rather than doubled into "Weird.MD.md".
+    # For path="Weird.MD", the bare .endsWith(".md") is false (case
+    # mismatch), so it appended a second suffix -- a different, wrong URL
+    # from what the rendered page's own wikilink and this same graph
+    # page's own fallback list produce for the identical node. This is a
+    # source-content assertion (the JS itself only runs in a browser, not
+    # under pytest) -- verified live via Playwright against a running
+    # instance during development; see this fix's own comment in views.py
+    # for the full reasoning.
+    from wiki_api.routers.views import _GRAPH_SCRIPT
+
+    href_for_body = _GRAPH_SCRIPT.split("function hrefFor(node) {", 1)[1].split("\n  }\n", 1)[0]
+    assert "path.toLowerCase().endsWith(" in href_for_body
+    assert "!path.endsWith(" not in href_for_body
+
+
+def test_graph_script_hide_orphans_exempts_the_focus_node():
+    # Regression test for a confirmed LOW round-42 audit finding:
+    # refreshVisibility()'s orphan check (`hideOrphansCheckbox.checked &&
+    # n.data("linkDegree") === 0`) used to apply unconditionally, with no
+    # awareness that the FOCUS/root node of a local graph
+    # (`/graph-page?focus=<path>`) should never be treated as an ordinary
+    # orphan -- viewing the local graph around a page that itself has
+    # zero link-degree (no incoming/outgoing wikilinks -- only tags, or a
+    # genuinely isolated page) and toggling "Hide orphans" hid the FOCUS
+    # node itself, leaving both the Cytoscape canvas and its keyboard-
+    # accessible fallback list (syncFallbackListVisibility() mirrors
+    # canvas display 1:1) completely empty, while the "Local graph around
+    # X" banner and depth control still rendered as if a graph were
+    # present. Fixed by exempting `focusRootId` (the focus node's own
+    # element id, computed once the same way computeFocusSet() derives
+    # it) from the orphan check.
+    #
+    # Source-content assertion (the JS itself only runs in a browser, not
+    # under pytest, matching this file's own established pattern for
+    # _GRAPH_SCRIPT fixes -- see the sibling test above) -- verified live
+    # via Playwright against a running instance during development: an
+    # isolated (zero-degree) page's local graph kept its focus node
+    # visible (both on the canvas and in the fallback list) after
+    # checking "Hide orphans", while the SAME toggle on the whole-graph
+    # (no-focus) view still correctly hid it as a genuine orphan.
+    from wiki_api.routers.views import _GRAPH_SCRIPT
+
+    refresh_visibility_body = _GRAPH_SCRIPT.split("function refreshVisibility() {", 1)[1].split("\n  }\n", 1)[0]
+    assert 'n.id() !== focusRootId && n.data("linkDegree") === 0' in refresh_visibility_body
+    assert "const focusRootId = GRAPH_DATA.focus" in _GRAPH_SCRIPT
 
 
 def test_graph_page_view_escapes_page_path_for_script_embedding(client):
@@ -195,7 +926,169 @@ def test_graph_page_view_escapes_page_path_for_script_embedding(client):
 
     resp = client.get("/graph-page")
     assert resp.status_code == 200
+
+
+# -- graph-page interactive controls (Cytoscape.js toolbar) --------------------
+
+
+def test_graph_page_view_renders_all_toolbar_controls(client):
+    resp = client.get("/graph-page")
+    for control_id in (
+        "graph-search",
+        "graph-show-tags",
+        "graph-hide-orphans",
+        "graph-repel",
+        "graph-link-dist",
+        "graph-depth-control",
+        "graph-depth-down",
+        "graph-depth-value",
+        "graph-depth-up",
+        "graph-fit",
+    ):
+        assert f'id="{control_id}"' in resp.text, control_id
+
+
+def test_graph_page_view_no_focus_hides_depth_control(client):
+    resp = client.get("/graph-page")
+    assert 'id="graph-depth-control" style="display: none"' in resp.text
+    # Checks the opening tag, not the bare class name: "graph-focus-banner"
+    # also appears in the page's own <style> block (as a CSS selector) and
+    # would always be "found" by an unscoped substring check.
+    assert '<p class="graph-focus-banner">' not in resp.text
+
+
+def test_graph_page_view_focus_shows_banner_and_reveals_depth_control(client):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/graph-page", params={"focus": "hello.md"})
+    assert 'class="graph-focus-banner"' in resp.text
+    assert "hello.md" in resp.text.split('class="graph-focus-banner"', 1)[1].split("</p>", 1)[0]
+    # focus is valid, so unlike the no-focus case the depth stepper isn't
+    # hidden -- see graph_view()'s `style="display: none"` only appearing
+    # in the static shell, not the (empty at this point) JS-populated state.
+    graph_data = resp.text.split("const GRAPH_DATA = ", 1)[1].split(";\n", 1)[0]
+    assert '"focus":"hello.md"' in graph_data.replace(" ", "")
+
+
+def test_graph_page_view_focus_on_nonexistent_page_falls_back_to_full_graph(client):
+    # graph_view()'s `focus if focus and (focus in graph.nodes or focus in
+    # graph.unresolved) else None` fallback -- a focus target that matches
+    # no real or unresolved-linked page shouldn't silently pass through.
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/graph-page", params={"focus": "does-not-exist.md"})
+    # Checks the opening tag, not the bare class name: "graph-focus-banner"
+    # also appears in the page's own <style> block (as a CSS selector) and
+    # would always be "found" by an unscoped substring check.
+    assert '<p class="graph-focus-banner">' not in resp.text
+    graph_data = resp.text.split("const GRAPH_DATA = ", 1)[1].split(";\n", 1)[0]
+    assert '"focus":null' in graph_data.replace(" ", "")
+
+
+def test_graph_page_view_focus_on_unresolved_target_is_accepted(client):
+    # An unresolved wikilink target (a page that doesn't exist yet, but is
+    # linked to) is a valid focus node too -- it's still a node in the
+    # graph (see storage.get_link_graph's `unresolved`), just a dashed one.
+    client.put("/pages/hello.md", json={"content": "See [[missing]].\n"})
+    # "missing.md", not "missing" -- get_link_graph normalizes an
+    # unresolved target's ".md" suffix (round-7 audit fix), so that's what
+    # actually appears in graph.unresolved and what `?focus=` has to match.
+    resp = client.get("/graph-page", params={"focus": "missing.md"})
+    assert 'class="graph-focus-banner"' in resp.text
+
+
+def test_graph_page_view_depth_is_clamped_to_1_through_6(client):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    for requested, expected in ((0, 1), (-5, 1), (2, 2), (6, 6), (99, 6)):
+        resp = client.get("/graph-page", params={"focus": "hello.md", "depth": requested})
+        graph_data = resp.text.split("const GRAPH_DATA = ", 1)[1].split(";\n", 1)[0]
+        assert f'"depth":{expected}' in graph_data.replace(" ", ""), requested
     assert "</script><img" not in resp.text
+
+
+def test_graph_page_view_non_integer_depth_renders_html_not_raw_422_json(client):
+    # Regression test for a confirmed minor round-18 audit finding: `depth`
+    # used to be typed `int`, the ONLY query param in this router that
+    # wasn't a plain `str` -- FastAPI/Pydantic validates a declared `int`
+    # param BEFORE the route body ever runs, entirely bypassing this
+    # file's own try/except machinery, so `?depth=abc` 422'd with a bare
+    # `{"detail": ...}` JSON body (wiki_api/errors.py's app-wide
+    # RequestValidationError handler) -- no page_shell/nav/styling at
+    # all, unlike every other error path in this file. Now parsed
+    # manually with the same lenient "fall back to the default" (not a
+    # hard error) philosophy the existing out-of-range-depth clamping
+    # already uses.
+    for bad_depth in ("abc", "3.5", "", "NaN"):
+        resp = client.get("/graph-page", params={"depth": bad_depth})
+        assert resp.status_code == 200, bad_depth
+        assert resp.headers["content-type"].startswith("text/html"), bad_depth
+        assert '<div id="graph-cy"' in resp.text, bad_depth
+
+
+def _graph_meta_text(html: str) -> str:
+    return html.split('<p class="meta">', 1)[1].split("</p>", 1)[0]
+
+
+def test_graph_page_view_meta_line_is_scoped_to_the_local_focus_graph(client):
+    # Regression test for a confirmed LOW round-38 audit finding: the
+    # "N pages · M links" summary line always rendered from the FULL,
+    # unscoped graph, regardless of whether ?focus=/&depth= narrowed the
+    # canvas/fallback list to a local N-hop neighborhood -- every other
+    # piece of this screen (the canvas, the accessible fallback list, the
+    # "Local graph around X" banner) was already scoped, just not this
+    # one line, so a user following a "Local graph" link saw a
+    # handful-of-nodes canvas with whole-wiki totals printed directly
+    # above it.
+    client.put("/pages/hello.md", json={"content": "See [[a]] and [[b]].\n"})
+    client.put("/pages/a.md", json={"content": "nothing here\n"})
+    client.put("/pages/b.md", json={"content": "nothing here either\n"})
+    client.put("/pages/unrelated.md", json={"content": "lonely, no links to/from hello.md\n"})
+
+    full = client.get("/graph-page")
+    assert _graph_meta_text(full.text) == "4 pages · 2 links"
+
+    local = client.get("/graph-page", params={"focus": "hello.md", "depth": 1})
+    # hello.md + its two 1-hop neighbors (a.md, b.md) -- "unrelated.md" is
+    # correctly excluded, and both edges stay in scope since both of
+    # their endpoints (hello.md<->a.md, hello.md<->b.md) are.
+    assert _graph_meta_text(local.text) == "3 pages · 2 links"
+
+
+def test_graph_page_view_meta_line_excludes_a_neighbor_beyond_the_local_depth(client):
+    # Companion to the test above: a page reachable only through a node
+    # OUTSIDE the current depth radius must not be counted either -- not
+    # just simple "is it linked at all" membership.
+    client.put("/pages/hello.md", json={"content": "See [[mid]].\n"})
+    client.put("/pages/mid.md", json={"content": "See [[far]].\n"})
+    client.put("/pages/far.md", json={"content": "nothing here\n"})
+
+    depth1 = client.get("/graph-page", params={"focus": "hello.md", "depth": 1})
+    assert _graph_meta_text(depth1.text) == "2 pages · 1 links"  # hello.md, mid.md -- far.md is 2 hops away
+
+    depth2 = client.get("/graph-page", params={"focus": "hello.md", "depth": 2})
+    assert _graph_meta_text(depth2.text) == "3 pages · 2 links"
+
+
+def test_graph_page_view_meta_line_unresolved_count_is_also_scoped(client):
+    # The "· K not created yet" note is part of the same summary line and
+    # built from the same local_node_set -- must scope identically, not
+    # stay a separate whole-wiki count while pages/links get fixed.
+    client.put("/pages/hello.md", json={"content": "See [[missing1]].\n"})
+    client.put("/pages/other.md", json={"content": "See [[missing2]].\n"})
+
+    full = client.get("/graph-page")
+    assert _graph_meta_text(full.text) == "2 pages · 2 links · 2 not created yet"
+
+    local = client.get("/graph-page", params={"focus": "hello.md", "depth": 1})
+    assert _graph_meta_text(local.text) == "1 pages · 1 links · 1 not created yet"
+
+
+def test_graph_page_view_meta_line_shows_whole_wiki_totals_without_focus(client):
+    # Regression guard: the fix above must not affect the un-scoped,
+    # no-focus case -- still the full wiki's real totals.
+    client.put("/pages/a.md", json={"content": "See [[b]].\n"})
+    client.put("/pages/b.md", json={"content": "nothing here\n"})
+
+    resp = client.get("/graph-page")
+    assert _graph_meta_text(resp.text) == "2 pages · 1 links"
 
 
 def test_asset_not_found_is_404(client):
@@ -223,6 +1116,232 @@ def test_asset_cannot_reach_history_dir(client):
     assert resp.status_code == 400
 
 
+# -- regression tests for a round-5 audit finding: /assets/{path} served
+# ANY file under WIKI_ROOT with a browser-guessed Content-Type and no
+# Content-Disposition/nosniff, despite its own docstring claiming this is
+# "static file serving for wiki-embedded images" -- a same-origin
+# stored-XSS primitive for any .html/.svg/etc. file landing under
+# WIKI_ROOT by the exact same "drop it in with Finder/Dropbox" workflow
+# the module docstring describes as the normal way assets get there.
+
+
+def test_asset_html_file_is_rejected_not_served(client, tmp_path):
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "evil.html").write_bytes(b"<script>alert(document.domain)</script>")
+
+    resp = client.get("/assets/evil.html")
+
+    assert resp.status_code == 404  # not served -- extension isn't in the image allowlist
+
+
+def test_asset_svg_is_served_but_with_defense_in_depth_headers(client, tmp_path):
+    # SVG stays servable (it's a real, documented, tested embed format --
+    # see render.py's IMAGE_EXTENSIONS and the note-embed tests in
+    # test_render.py), unlike .html above -- but SVG is XML and can itself
+    # carry a <script>, which browsers execute if the URL is opened as a
+    # top-level navigation or <iframe>/<object> (NOT via the <img> tag this
+    # app actually uses to embed it). The defense here is response headers,
+    # not content filtering: nosniff + a sandboxing CSP.
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+    (tmp_path / "wiki" / "picture.svg").write_bytes(svg)
+
+    resp = client.get("/assets/picture.svg")
+
+    assert resp.status_code == 200
+    assert resp.content == svg  # still served -- this is a headers fix, not a content filter
+    assert resp.headers["x-content-type-options"] == "nosniff"
+    assert resp.headers["content-security-policy"] == "sandbox"
+
+
+def test_asset_png_is_still_served_normally(client, tmp_path):
+    # Regression guard: the allowlist/headers fix above must not break the
+    # actual, intended use case.
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "photo.png").write_bytes(b"fake png bytes")
+
+    resp = client.get("/assets/photo.png")
+
+    assert resp.status_code == 200
+    assert resp.content == b"fake png bytes"
+    assert resp.headers["x-content-type-options"] == "nosniff"
+
+
+def test_asset_conditional_get_returns_304_when_if_none_match_matches(client, tmp_path):
+    # Regression test for a confirmed MEDIUM round-44 audit finding:
+    # GET /assets/{path} advertised ETag/Last-Modified via Starlette's own
+    # FileResponse.set_stat_headers(), but never actually checked the
+    # request's own If-None-Match/If-Modified-Since -- confirmed directly
+    # reading FileResponse.__call__() (starlette/responses.py) that it
+    # only ever understands Range/If-Range, never conditional-GET at all
+    # -- so every request re-transferred the whole file with 200, even
+    # when the client already had the current version cached.
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "photo.png").write_bytes(b"fake png bytes")
+
+    first = client.get("/assets/photo.png")
+    assert first.status_code == 200
+    etag = first.headers["etag"]
+
+    resp = client.get("/assets/photo.png", headers={"If-None-Match": etag})
+    assert resp.status_code == 304
+    assert resp.content == b""  # RFC 7232 §4.1: a 304 MUST NOT carry a body
+    # The validators must still be repeated on a 304 (RFC 7232 §4.1).
+    assert resp.headers["etag"] == etag
+    assert "last-modified" in resp.headers
+
+
+def test_asset_conditional_get_returns_200_when_if_none_match_does_not_match(client, tmp_path):
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "photo.png").write_bytes(b"fake png bytes")
+
+    resp = client.get("/assets/photo.png", headers={"If-None-Match": '"totally-different-etag"'})
+    assert resp.status_code == 200
+    assert resp.content == b"fake png bytes"
+
+
+def test_asset_conditional_get_wildcard_if_none_match_returns_304(client, tmp_path):
+    # RFC 7232 §3.2: the literal wildcard "*" matches any current
+    # representation.
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "photo.png").write_bytes(b"fake png bytes")
+
+    resp = client.get("/assets/photo.png", headers={"If-None-Match": "*"})
+    assert resp.status_code == 304
+
+
+def test_asset_conditional_get_returns_304_when_if_modified_since_matches(client, tmp_path):
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "photo.png").write_bytes(b"fake png bytes")
+
+    first = client.get("/assets/photo.png")
+    last_modified = first.headers["last-modified"]
+
+    resp = client.get("/assets/photo.png", headers={"If-Modified-Since": last_modified})
+    assert resp.status_code == 304
+    assert resp.content == b""
+
+
+def test_asset_conditional_get_returns_200_when_if_modified_since_is_in_the_past(client, tmp_path):
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "photo.png").write_bytes(b"fake png bytes")
+
+    resp = client.get("/assets/photo.png", headers={"If-Modified-Since": "Mon, 01 Jan 1990 00:00:00 GMT"})
+    assert resp.status_code == 200
+    assert resp.content == b"fake png bytes"
+
+
+def test_asset_conditional_get_if_none_match_takes_precedence_over_if_modified_since(client, tmp_path):
+    # RFC 7232 §6: a recipient MUST ignore If-Modified-Since when
+    # If-None-Match is present in the same request. A non-matching
+    # If-None-Match must force a normal 200 even when If-Modified-Since
+    # alone would have been satisfied.
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "photo.png").write_bytes(b"fake png bytes")
+
+    first = client.get("/assets/photo.png")
+    last_modified = first.headers["last-modified"]
+
+    resp = client.get(
+        "/assets/photo.png",
+        headers={"If-None-Match": '"totally-different-etag"', "If-Modified-Since": last_modified},
+    )
+    assert resp.status_code == 200
+    assert resp.content == b"fake png bytes"
+
+
+def test_asset_conditional_get_malformed_if_modified_since_falls_back_to_200(client, tmp_path):
+    # A client sending a garbage If-Modified-Since is its own problem --
+    # the safe fallback (serve normally) must never turn into a 500.
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "photo.png").write_bytes(b"fake png bytes")
+
+    resp = client.get("/assets/photo.png", headers={"If-Modified-Since": "not a valid http-date"})
+    assert resp.status_code == 200
+    assert resp.content == b"fake png bytes"
+
+
+def test_asset_in_permission_denied_directory_is_404_not_500(client, tmp_path):
+    # Regression test for a confirmed round-9 audit finding: Path.is_file()
+    # only swallows OSErrors shaped like "doesn't exist" (ENOENT/ENOTDIR/
+    # EBADF/ELOOP) and re-raises everything else, including EACCES/
+    # PermissionError -- e.g. a containing directory with restrictive
+    # permissions, a realistic scenario for a Dropbox/JuiceFS-synced or
+    # admin-locked-down subtree. Left uncaught, this crashed to a bare,
+    # unmapped 500 instead of this route's usual 404 (same "don't hand out
+    # an existence oracle" treatment a disallowed extension already gets).
+    restricted = tmp_path / "wiki" / "restricted"
+    restricted.mkdir(parents=True, exist_ok=True)
+    (restricted / "photo.png").write_bytes(b"fake png bytes")
+    os.chmod(restricted, 0o000)
+    try:
+        resp = client.get("/assets/restricted/photo.png")
+    finally:
+        # Restore permissions before pytest's own tmp_path cleanup tries to
+        # remove this directory -- an inaccessible dir left behind would
+        # break teardown, not just this test. ruff's S103 (permissive-mode)
+        # check is aimed at production code writing files real users can
+        # reach; this is test-only cleanup on a pytest tmp_path directory.
+        os.chmod(restricted, 0o755)  # noqa: S103
+
+    assert resp.status_code == 404
+    assert isinstance(resp.json()["detail"], str)
+
+
+# -- regression tests for a confirmed round-37 audit finding: the route used
+# to only call Path.is_file() and then hand FileResponse a bare path.
+# FileResponse left to take its own stat_result takes it much later, at
+# ASGI-send time -- well after this request's whole response-building/
+# dependency/middleware pipeline has already run -- so a file deleted
+# in that window (a concurrent delete_page(), a sync tool removing it,
+# etc.) surfaced as an uncaught RuntimeError deep inside Starlette instead
+# of this API's usual {"detail": ...} JSON shape (a bare "Internal Server
+# Error" text/plain 500). The route now takes its own stat() once and hands
+# the result straight to FileResponse, which skips its own separate,
+# later stat entirely.
+
+
+def test_get_asset_hands_file_response_its_own_stat_result(tmp_path):
+    # Whitebox check on the route function itself (rather than an HTTP
+    # round-trip): the returned FileResponse must carry a non-None
+    # stat_result, which is what makes FileResponse.__call__() skip its own
+    # (much later, wider-window) os.stat() call.
+    from starlette.requests import Request
+
+    from wiki_api.routers.assets import get_asset
+
+    wiki_root = tmp_path / "wiki"
+    wiki_root.mkdir()
+    (wiki_root / "photo.png").write_bytes(b"fake png bytes")
+    storage = LocalFileStorage(root=wiki_root)
+    # A bare, header-less request -- round 44's own conditional-GET fix
+    # (If-None-Match/If-Modified-Since) added a `request` parameter to
+    # this route; no conditional header here means the ordinary,
+    # non-304 FileResponse path this test is actually checking.
+    request = Request(scope={"type": "http", "method": "GET", "headers": []})
+
+    response = get_asset("photo.png", request, storage)
+
+    assert response.stat_result is not None
+    assert response.stat_result.st_size == len(b"fake png bytes")
+
+
+def test_asset_route_serves_normally_when_file_response_gets_a_stat_result(client, tmp_path):
+    # End-to-end companion to the whitebox test above: confirms the fix
+    # doesn't just look right in isolation but produces a normal,
+    # unaffected 200 through the full HTTP stack -- FileResponse consuming
+    # the stat_result we hand it rather than silently falling back to
+    # taking (and needing) its own.
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "photo.png").write_bytes(b"fake png bytes")
+
+    resp = client.get("/assets/photo.png")
+
+    assert resp.status_code == 200
+    assert resp.content == b"fake png bytes"
+    assert resp.headers["content-length"] == str(len(b"fake png bytes"))
+
+
 # -- routing-collision regressions for the HTML router (same bug class as the
 #    GPC-188 review's /versions/{version} finding, now checked for /wiki too) --
 
@@ -244,3 +1363,1321 @@ def test_wiki_view_not_hijacked_by_edit_or_history_suffix_routes(client):
     resp = client.get("/wiki/notes/history/log.md")
     assert resp.status_code == 200
     assert "log content" in resp.text
+
+
+# -- shell chrome: left page-tree sidebar + right "on this page" TOC ----------
+# (AxFlow/Nextra docs-site structure -- see templates.py's page_shell and
+# routers/views.py's _sidebar_html/_toc_html)
+
+
+def test_sidebar_lists_every_page_on_every_screen(client):
+    # Every _sidebar_html(...) call site in views.py, not just a sample --
+    # this used to cover 4 of the 8 routes that actually render a sidebar,
+    # which the name implied but didn't deliver.
+    client.put("/pages/hello.md", json={"content": "#demo hi\n"})
+    client.put("/pages/world.md", json={"content": "hi\n"})
+    for url in (
+        "/wiki",
+        "/wiki/hello.md",
+        "/wiki/hello.md/edit",
+        "/wiki/hello.md/history",
+        "/wiki/hello.md/versions/1.0",
+        "/tags/demo",
+        "/recent-changes-page",
+        "/graph-page",
+    ):
+        resp = client.get(url)
+        assert 'class="sidebar"' in resp.text, url
+        assert "hello.md" in resp.text, url
+        assert "world.md" in resp.text, url
+
+
+def test_sidebar_highlights_current_page_only(client):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    client.put("/pages/world.md", json={"content": "hi\n"})
+    resp = client.get("/wiki/hello.md")
+    sidebar = resp.text.split('class="sidebar" aria-label="Pages">', 1)[1].split("</nav>", 1)[0]
+    assert '<a class="active" aria-current="page" href="/wiki/hello.md">hello.md</a>' in sidebar
+    assert '<a href="/wiki/world.md">world.md</a>' in sidebar  # no active class
+
+
+def test_sidebar_current_page_link_has_aria_current_for_screen_readers(client):
+    # Regression test for a confirmed LOW round-44 audit finding: the
+    # sidebar's `active` class (templates.py) is CSS-only -- its visual
+    # highlight means nothing to assistive tech -- so a screen-reader user
+    # browsing the sidebar had no way to tell which link, if any,
+    # represented the page they were already on, unlike a sighted user
+    # glancing at the highlighted row. `aria-current="page"` is the
+    # standard WAI-ARIA way to expose that same "you are here" state; it
+    # must appear on the current page's own link and nowhere else.
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    client.put("/pages/world.md", json={"content": "hi\n"})
+    resp = client.get("/wiki/hello.md")
+    sidebar = resp.text.split('class="sidebar" aria-label="Pages">', 1)[1].split("</nav>", 1)[0]
+    assert 'aria-current="page"' in sidebar
+    assert sidebar.count('aria-current="page"') == 1
+    assert '<a class="active" aria-current="page" href="/wiki/hello.md">hello.md</a>' in sidebar
+    assert '<a href="/wiki/world.md">world.md</a>' in sidebar  # no aria-current
+
+
+def test_sidebar_groups_nested_pages_under_collapsible_folder(client):
+    client.put("/pages/notes/hello.md", json={"content": "hi\n"})
+    resp = client.get("/wiki")
+    sidebar = resp.text.split('class="sidebar" aria-label="Pages">', 1)[1].split("</nav>", 1)[0]
+    assert "<details open><summary>notes</summary>" in sidebar
+    assert '<a href="/wiki/notes/hello.md">hello.md</a>' in sidebar  # leaf shows filename, not full path
+
+
+def test_sidebar_escapes_page_path_for_html_embedding(client):
+    path = "weird</script><img src=x onerror=alert(1)>.md"
+    client.put(f"/pages/{quote(path)}", json={"content": "hi\n"})
+    resp = client.get("/wiki")
+    assert "</script><img" not in resp.text
+    assert "&lt;/script&gt;" in resp.text
+
+
+def test_sidebar_empty_wiki_shows_placeholder_not_error(client):
+    resp = client.get("/wiki")
+    assert resp.status_code == 200
+    assert "No pages yet" in resp.text
+
+
+def test_page_toc_lists_h2_and_h3_but_not_h1(client):
+    client.put(
+        "/pages/hello.md",
+        json={"content": "# Title\n\n## Section One\n\n### Sub A\n\nbody\n\n## Section Two\n"},
+    )
+    resp = client.get("/wiki/hello.md")
+    assert '<div class="page-toc">' in resp.text
+    toc = resp.text.split('<div class="page-toc">', 1)[1].split("</div>", 1)[0]
+    assert '<a href="#section-one">Section One</a>' in toc
+    assert '<li class="toc-h3"><a href="#sub-a">Sub A</a></li>' in toc
+    assert '<a href="#section-two">Section Two</a>' in toc
+    assert "Title" not in toc  # h1 is the article's own heading, not repeated in the TOC
+
+
+def test_page_toc_absent_when_page_has_no_headings(client):
+    client.put("/pages/hello.md", json={"content": "just a paragraph, no headings\n"})
+    resp = client.get("/wiki/hello.md")
+    assert '<div class="page-toc">' not in resp.text
+
+
+def test_page_toc_strips_inline_markup_from_heading_text(client):
+    # The heading itself contains a wikilink; the TOC must not nest that
+    # link's own <a> inside its own <a href="#...">, which is invalid HTML.
+    client.put("/pages/hello.md", json={"content": "## See [[missing]] here\n"})
+    resp = client.get("/wiki/hello.md")
+    toc = resp.text.split('<div class="page-toc">', 1)[1].split("</div>", 1)[0]
+    assert '<a href="#see-missing-here">See missing here</a>' in toc
+    assert toc.count("<a ") == 1  # just the TOC's own anchor, not a nested wikilink anchor too
+
+
+def test_page_toc_falls_back_to_alt_text_for_image_only_heading(client):
+    # Regression test for a confirmed round-6 audit finding: a heading
+    # whose only content is an image/embed stripped down to empty text and
+    # got silently dropped from the TOC entirely -- even though the
+    # heading itself renders fine and has a real, reachable `id`. Falling
+    # back to the image's own `alt` text keeps the entry.
+    client.put("/pages/hello.md", json={"content": "## ![[pic.png]]\n\nBody\n"})
+    resp = client.get("/wiki/hello.md")
+    assert '<div class="page-toc">' in resp.text
+    toc = resp.text.split('<div class="page-toc">', 1)[1].split("</div>", 1)[0]
+    assert '<a href="#picpng">pic.png</a>' in toc
+
+
+def test_page_toc_falls_back_to_a_later_images_alt_text_when_the_first_images_alt_is_empty(client):
+    # Regression test for a confirmed LOW round-39 audit finding: the
+    # round-6 fix above only ever looked at the FIRST alt="..." match in
+    # an image-only heading's raw inner HTML (_ALT_TEXT_RE.search()) -- a
+    # heading with MORE than one image, where the first has an empty alt
+    # (a legitimate, common choice for a purely decorative image) but a
+    # LATER one has real, usable alt text, got dropped from the TOC
+    # entirely even though the heading itself still renders fine with a
+    # real, reachable id.
+    client.put("/pages/hello.md", json={"content": "## ![](empty.png)![alt text](b.png)\n\nBody\n"})
+    resp = client.get("/wiki/hello.md")
+    assert '<div class="page-toc">' in resp.text
+    toc = resp.text.split('<div class="page-toc">', 1)[1].split("</div>", 1)[0]
+    assert ">alt text</a>" in toc
+
+
+# -- shell layout class wiring (templates.page_shell's has-sidebar/has-toc) ---
+# This exact wiring (which screens get which CSS layout classes, and how
+# .content-group nests page-wrap/page-aside) has broken in practice twice
+# already during development -- see templates.py's _CSS comment on
+# .shell-layout -- so it's pinned down explicitly here, not just implied
+# by the sidebar-content/TOC-content tests above.
+
+
+def test_shell_layout_class_has_sidebar_but_not_toc_on_list_style_screens(client):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    for url in ("/wiki", "/recent-changes-page", "/graph-page", "/tags/demo"):
+        resp = client.get(url)
+        assert '<div class="shell-layout has-sidebar">' in resp.text, url
+        assert "has-toc" not in _body_html(resp.text), url
+
+
+def test_shell_layout_class_has_both_sidebar_and_toc_on_page_view(client):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/wiki/hello.md")
+    assert '<div class="shell-layout has-sidebar has-toc">' in resp.text
+
+
+def test_shell_layout_content_group_wraps_page_wrap_and_page_aside(client):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/wiki/hello.md")
+    # .content-group must contain both .page-wrap (the article) and
+    # .page-aside (TOC + backlinks) -- not have toc nested inside .page-wrap
+    # (the original layout) or sitting outside .content-group entirely (an
+    # earlier version of *this* layout, before the centered-pair redesign).
+    # It's a <main>, not a <div>, since the round-6 audit's accessibility
+    # fix (a real <main> landmark) -- split on the class attribute alone so
+    # this test doesn't care which element it's on.
+    content_group = resp.text.split('class="content-group"', 1)[1]
+    page_wrap_pos = content_group.index('<div class="page-wrap">')
+    page_aside_pos = content_group.index('<aside class="page-aside">')
+    assert page_wrap_pos < page_aside_pos
+    # Both must close before some unrelated later </div> makes this a
+    # vacuous ordering check.
+    # id="page-content" (round 28) -- see that fix's own regression tests
+    # for why: templates.KATEX_HEAD's renderMathInElement() call is now
+    # scoped to this specific id, not the whole document.
+    assert '<article id="page-content">' in content_group[page_wrap_pos:page_aside_pos]
+
+
+def test_shell_layout_has_no_sidebar_class_on_error_page_without_storage_context(client):
+    # error_page() itself supports omitting `sidebar` (see its signature),
+    # even though every current views.py call site does pass one -- pin
+    # the no-sidebar degrade path directly at the templates layer so a
+    # future call site that legitimately has no storage in scope doesn't
+    # silently need to fake one.
+    from wiki_api.templates import error_page
+
+    html = error_page(404, "not found")
+    body = _body_html(html)
+    assert '<div class="shell-layout">' in body
+    assert "has-sidebar" not in body
+    assert "has-toc" not in body
+
+
+# -- StorageMisconfiguredError must render as HTML in every view (round-10 audit) --
+# Regression tests for a confirmed round-10 audit finding: unlike
+# InvalidPagePathError/PageEncodingError/StorageCorruptionError, none of
+# this file's 8 HTML routes caught StorageMisconfiguredError, so a
+# misconfigured WIKI_ROOT (e.g. pointed at a regular file) leaked raw
+# application/json into every one of them instead of the styled
+# error_page() shell.
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/wiki",
+        "/wiki/x.md/edit",
+        "/wiki/x.md/history",
+        "/wiki/x.md/versions/1.0",
+        "/wiki/x.md",
+        "/tags/foo",
+        "/recent-changes-page",
+        "/graph-page",
+    ],
+)
+def test_storage_misconfigured_renders_html_not_json_in_every_view(client, tmp_path, url):
+    (tmp_path / "wiki").write_text("I'm a file, not a directory")
+
+    resp = client.get(url)
+
+    assert resp.status_code == 500, url
+    assert resp.headers["content-type"].startswith("text/html"), url
+    assert '<div class="shell-layout' in resp.text, url
+
+
+# -- StorageAccessError must render as HTML in every view (round-12 audit) --
+# Regression tests for a confirmed round-12 audit finding: StorageAccessError
+# (raised by _safe_exists() on a PermissionError -- since round 10) was never
+# imported into views.py at all, so a permission-denied page leaked raw
+# application/json into every one of this file's HTML routes that reads a
+# page/its history, instead of the styled error_page() shell every sibling
+# storage exception (StorageMisconfiguredError, StorageCorruptionError)
+# already gets. Two separate parametrized cases because read_page() checks
+# the *live page's* containing directory while get_history/get_version/
+# diff_versions check the *history* (.srcs) directory instead -- a
+# permission error in one doesn't necessarily reproduce it via the other.
+
+
+@pytest.mark.parametrize("url", ["/wiki/locked/secret.md", "/wiki/locked/secret.md/edit"])
+def test_storage_access_error_on_live_page_renders_html_not_json(client, tmp_path, url):
+    client.put("/pages/locked/secret.md", json={"content": "secret\n"})
+    locked_dir = tmp_path / "wiki" / "locked"
+    os.chmod(locked_dir, 0o000)
+    try:
+        resp = client.get(url)
+        assert resp.status_code == 500, url
+        assert resp.headers["content-type"].startswith("text/html"), url
+        assert '<div class="shell-layout' in resp.text, url
+    finally:
+        os.chmod(locked_dir, 0o755)  # noqa: S103 -- test-only cleanup, not production file permissions
+
+
+@pytest.mark.parametrize("url", ["/wiki/locked/secret.md/history", "/wiki/locked/secret.md/versions/1.0"])
+def test_storage_access_error_on_history_renders_html_not_json(client, tmp_path, url):
+    client.put("/pages/locked/secret.md", json={"content": "secret\n"})
+    locked_history_dir = tmp_path / "wiki" / ".srcs" / "locked"
+    os.chmod(locked_history_dir, 0o000)
+    try:
+        resp = client.get(url)
+        assert resp.status_code == 500, url
+        assert resp.headers["content-type"].startswith("text/html"), url
+        assert '<div class="shell-layout' in resp.text, url
+    finally:
+        os.chmod(locked_history_dir, 0o755)  # noqa: S103
+
+
+def test_storage_access_error_in_tag_view_scan_skips_the_bad_page_not_the_whole_index(client, tmp_path):
+    """Unlike the single-page routes above, tag_view() scans every page in
+    the wiki -- a page whose OWN content becomes unreadable AFTER
+    list_page_paths() already discovered it (a page-level permission
+    change, not a whole-directory one -- see the round-40-specific test
+    below for that DIFFERENT, whole-subtree scenario) must be silently
+    skipped by tag_view()'s own read_page() loop (same as a page that
+    vanished mid-scan already is), not take down the ENTIRE tag index for
+    the whole wiki with an uncaught exception.
+
+    Chmod's the FILE itself, not its containing directory -- found
+    auditing this in round 40: this test used to chmod the DIRECTORY,
+    which (with 0o000) denies listing it at all, a DIFFERENT failure now
+    correctly caught earlier, inside list_page_paths() itself (round 40's
+    own fix -- see that test), never reaching this loop's own
+    StorageAccessError handling at all. Restricting the FILE's own
+    permissions instead lets list_page_paths() succeed completely
+    (listing/stat-ing a directory entry never needs READ permission on
+    the entry's own content) while storage.read_page() -- which actually
+    opens and reads that content -- fails, verified directly against the
+    real LocalFileStorage that this exact combination reproduces "listed
+    successfully, then fails when read" precisely."""
+    client.put("/pages/locked/secret.md", json={"content": "#tagged\n"})
+    client.put("/pages/open.md", json={"content": "#tagged\n"})
+    secret_file = tmp_path / "wiki" / "locked" / "secret.md"
+    os.chmod(secret_file, 0o000)
+    try:
+        resp = client.get("/tags/tagged")
+        assert resp.status_code == 200
+        assert "open.md" in resp.text
+    finally:
+        os.chmod(secret_file, 0o644)  # noqa: S103
+
+
+def test_list_page_paths_raises_storage_access_error_for_an_entirely_unlistable_subtree(client, tmp_path):
+    """Regression test for a confirmed MEDIUM round-40 audit finding:
+    list_page_paths() used to walk the tree via `self.root.rglob("*.md")`,
+    whose underlying directory walk SILENTLY swallows any OSError
+    encountered while `os.scandir()`-ing a directory -- an entire
+    subdirectory losing READ permission (not just execute -- see the test
+    above for that narrower, already-handled case) made every page under
+    it silently vanish from every listing-based route (GET /pages, the
+    sidebar on every HTML page, GET /recent-changes, backlinks, the graph
+    view) with ZERO indication anything was wrong, even though the page
+    stayed fully readable/writable by direct path the whole time. Fixed
+    by switching to Path.walk(on_error=...), which surfaces the SAME
+    OSError scandir() itself raises instead of swallowing it, mapped to
+    the same StorageAccessError (500) every other permission failure on
+    this class already produces."""
+    client.put("/pages/locked/secret.md", json={"content": "#tagged\n"})
+    client.put("/pages/open.md", json={"content": "#tagged\n"})
+    locked_dir = tmp_path / "wiki" / "locked"
+    os.chmod(locked_dir, 0o000)  # neither listable nor traversable
+    try:
+        resp = client.get("/tags/tagged")
+        assert resp.status_code == 500
+        assert resp.headers["content-type"].startswith("text/html")
+    finally:
+        os.chmod(locked_dir, 0o755)  # noqa: S103
+
+
+# -- StorageMisconfiguredError leaking from post-initial-try calls (round-13 audit) --
+# Regression tests for a confirmed round-13 audit finding: every route's
+# *first* storage call was already guarded against StorageMisconfiguredError
+# (rounds 10/11), but several routes make FURTHER storage calls afterward --
+# most commonly the final `sidebar=_sidebar_html(...)` in each route's own
+# success-path return, since _sidebar_html() itself calls
+# list_page_paths() -- that were left unguarded. A WIKI_ROOT that becomes
+# unusable strictly AFTER the first call already succeeded (not a
+# persistently-broken root present from the start, which every route's
+# first-call guard already covers) used to leak the app-wide raw-JSON 500
+# instead of the styled error_page()/page_shell() HTML shell.
+
+
+def test_sidebar_html_degrades_gracefully_when_storage_becomes_misconfigured(client, monkeypatch):
+    """_sidebar_html() is called from literally every route in this file --
+    making it degrade instead of propagating StorageMisconfiguredError
+    closes this gap at the one call site nearly every route shares."""
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+
+    def _raise(self):
+        raise StorageMisconfiguredError
+
+    monkeypatch.setattr(LocalFileStorage, "list_page_paths", _raise)
+
+    resp = client.get("/wiki/hello.md/edit")  # edit_page_view's success path calls _sidebar_html
+    assert resp.status_code == 200
+    assert "Unable to load the page list." in resp.text
+
+
+def test_view_page_storage_misconfigured_after_initial_read_renders_html_not_json(client, monkeypatch):
+    """view_page()'s own list_page_paths()/get_backlinks() calls, made
+    AFTER its initial storage.read_page(path) already succeeded, were the
+    other gap: read_page() itself never calls list_page_paths(), so
+    monkeypatching just that method in isolation cleanly simulates
+    "WIKI_ROOT went bad strictly after the first call succeeded" without
+    needing to break the read_page() call this route depends on first."""
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+
+    def _raise(self):
+        raise StorageMisconfiguredError
+
+    monkeypatch.setattr(LocalFileStorage, "list_page_paths", _raise)
+
+    resp = client.get("/wiki/hello.md")
+    assert resp.status_code == 500
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+
+
+def test_tag_view_storage_misconfigured_mid_scan_renders_html_not_json(client, monkeypatch):
+    """Regression test for a confirmed major round-14 audit finding (found
+    independently by two dimensions): tag_view()'s per-page scan loop
+    caught StorageMisconfiguredError nowhere -- it fell through the loop's
+    (PageNotFoundError, InvalidPagePathError, PageEncodingError,
+    StorageAccessError) tuple straight to the app-wide raw-JSON handler,
+    breaking the 'HTML shell, not raw JSON' invariant every other
+    StorageMisconfiguredError case in this file already honors. Simulates
+    WIKI_ROOT going bad strictly mid-scan (after list_page_paths()
+    already succeeded and the first page in the loop was already read)."""
+    client.put("/pages/a.md", json={"content": "#tagged\n"})
+    client.put("/pages/b.md", json={"content": "#tagged\n"})
+
+    call_count = 0
+    real_read_page = LocalFileStorage.read_page
+
+    def _raise_on_second_call(self, path):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            raise StorageMisconfiguredError
+        return real_read_page(self, path)
+
+    monkeypatch.setattr(LocalFileStorage, "read_page", _raise_on_second_call)
+
+    resp = client.get("/tags/tagged")
+    assert resp.status_code == 500
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+
+
+# -- StorageAccessError extended to every call site StorageMisconfiguredError
+# already covers above (round-19 audit) ------------------------------------
+# Regression tests for a confirmed major round-19 audit finding: several call
+# sites in this file caught StorageMisconfiguredError (rounds 10/13/14) but
+# were never extended to also catch StorageAccessError once list_page_paths()
+# itself started raising it (round 18) for a single page's permission/OS
+# error mid-scan, not just from a fully-broken root -- _sidebar_html (called
+# from nearly every route), list_pages_view, view_page's post-read block,
+# tag_view's initial scan, recent_changes_view, and graph_view all leaked the
+# app-wide raw-JSON 500 instead of the styled error_page()/degraded-sidebar
+# HTML every sibling StorageMisconfiguredError case here already gets.
+
+
+def test_sidebar_html_degrades_gracefully_when_storage_raises_access_error(client, monkeypatch):
+    """Same fix and reasoning as this file's identical StorageMisconfiguredError
+    test above, extended to StorageAccessError."""
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+
+    def _raise(self):
+        raise StorageAccessError("hello.md")
+
+    monkeypatch.setattr(LocalFileStorage, "list_page_paths", _raise)
+
+    resp = client.get("/wiki/hello.md/edit")  # edit_page_view's success path calls _sidebar_html
+    assert resp.status_code == 200
+    assert "Unable to load the page list." in resp.text
+
+
+def test_list_pages_view_storage_access_error_renders_html_not_json(client, monkeypatch):
+    """list_pages_view()'s own storage.list_pages() call -- the first, and
+    only, storage call in that route -- never caught StorageAccessError."""
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+
+    def _raise(self):
+        raise StorageAccessError("hello.md")
+
+    monkeypatch.setattr(LocalFileStorage, "list_pages", _raise)
+
+    resp = client.get("/wiki")
+    assert resp.status_code == 500
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+
+
+def test_view_page_storage_access_error_after_initial_read_renders_html_not_json(client, monkeypatch):
+    """Same fix and reasoning as this file's identical StorageMisconfiguredError
+    test above (view_page()'s list_page_paths()/get_backlinks() calls, made
+    AFTER its initial storage.read_page(path) already succeeded), extended
+    to StorageAccessError."""
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+
+    def _raise(self):
+        raise StorageAccessError("hello.md")
+
+    monkeypatch.setattr(LocalFileStorage, "list_page_paths", _raise)
+
+    resp = client.get("/wiki/hello.md")
+    assert resp.status_code == 500
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+
+
+def test_tag_view_storage_access_error_on_initial_scan_renders_html_not_json(client, monkeypatch):
+    """tag_view()'s own initial storage.list_page_paths() call -- distinct
+    from the per-page except tuple in its scan loop below, which already
+    caught StorageAccessError since round 12 -- never caught it either."""
+    client.put("/pages/hello.md", json={"content": "#tagged\n"})
+
+    def _raise(self):
+        raise StorageAccessError("hello.md")
+
+    monkeypatch.setattr(LocalFileStorage, "list_page_paths", _raise)
+
+    resp = client.get("/tags/tagged")
+    assert resp.status_code == 500
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+
+
+def test_recent_changes_view_storage_access_error_renders_html_not_json(client, monkeypatch):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+
+    def _raise(self, limit=None):
+        raise StorageAccessError("hello.md")
+
+    monkeypatch.setattr(LocalFileStorage, "get_recent_changes", _raise)
+
+    resp = client.get("/recent-changes-page")
+    assert resp.status_code == 500
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+
+
+def test_graph_view_storage_access_error_renders_html_not_json(client, monkeypatch):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+
+    def _raise(self):
+        raise StorageAccessError("hello.md")
+
+    monkeypatch.setattr(LocalFileStorage, "get_link_graph", _raise)
+
+    resp = client.get("/graph-page")
+    assert resp.status_code == 500
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+
+
+# -- regression tests for round-20 audit findings -------------------------
+
+
+def test_tag_view_nfc_normalizes_the_incoming_url_tag_before_matching(client):
+    """Regression test for a confirmed minor round-20 audit finding:
+    tag_view() compared the raw URL `tag` path parameter against
+    markup.extract_tags()'s output with no Unicode normalization -- once
+    extract_tags() itself started NFC-normalizing every tag it returns
+    (this round's own sibling fix), a URL built from one page's tag in a
+    DIFFERENT Unicode composition (e.g. an NFD-decomposed href copied out
+    of a differently-composed page) would otherwise never match."""
+    nfc = unicodedata.normalize("NFC", "카페")
+    nfd = unicodedata.normalize("NFD", "카페")
+    assert nfc != nfd  # sanity
+
+    client.put("/pages/hello.md", json={"content": f"#{nfc} body\n"})
+
+    resp = client.get(f"/tags/{quote(nfd)}")
+    assert resp.status_code == 200
+    assert "hello.md" in resp.text
+
+
+def test_history_view_diff_page_not_found_race_renders_html_not_json(client, monkeypatch, tmp_path):
+    """Regression test for a confirmed major round-20 audit finding:
+    history_view() calls storage.get_history(path) first (caught by the
+    route's own top-level try/except), then -- when ?a=/?b= are both
+    given -- a SECOND, separate storage.diff_versions(path, a, b) call,
+    with no lock held across the two. diff_versions() independently
+    re-checks the page's .srcs history and raises PageNotFoundError if
+    it's gone by then -- previously missing from this sub-section's own
+    except tuple (unlike version_view()'s near-identical, already-fixed
+    case), so it fell through to the app-wide JSON handler instead of
+    degrading in place like every sibling failure mode here already does.
+    Forced deterministically (not timing-dependent): get_history() is
+    monkeypatched to delete the underlying .srcs file itself, right after
+    computing its own real result, immediately before diff_versions() (a
+    few lines later in the same request) ever runs."""
+    client.put("/pages/race2.md", json={"content": "v1\n"})
+    client.put("/pages/race2.md", json={"content": "v2\n"})
+
+    real_get_history = LocalFileStorage.get_history
+
+    def get_history_then_remove_history_file(self, path, limit=None):
+        entries = real_get_history(self, path, limit=limit)
+        (tmp_path / "wiki" / ".srcs" / "race2.md.srcs").unlink()
+        return entries
+
+    monkeypatch.setattr(LocalFileStorage, "get_history", get_history_then_remove_history_file)
+
+    resp = client.get("/wiki/race2.md/history", params={"a": "1.0", "b": "1.1"})
+
+    assert resp.status_code == 200  # the history page itself is still valid; only the diff sub-section fails
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+    assert "Page not found" in resp.text
+
+
+# -- regression tests for round-21 audit findings -------------------------
+
+
+def test_graph_view_focus_param_nfc_normalizes_before_matching(client):
+    """Regression test for a confirmed major round-21 audit finding:
+    graph_view() compared the raw `?focus=` query value against
+    graph.nodes/graph.unresolved with plain string equality -- a
+    different (but visually identical) Unicode composition than what's
+    actually stored/returned silently failed to match, resetting `focus`
+    to None and falling back to the full-wiki graph instead of the
+    requested local one, with no error and `focus=` still visibly present
+    in the URL."""
+    nfc = unicodedata.normalize("NFC", "café.md")
+    nfd = unicodedata.normalize("NFD", "café.md")
+    assert nfc != nfd  # sanity
+
+    client.put(f"/pages/{nfc}", json={"content": "hi\n"})
+
+    resp = client.get(f"/graph-page?focus={quote(nfd)}")
+    assert resp.status_code == 200
+    assert "graph-focus-banner" in resp.text
+
+
+def test_sidebar_active_highlight_nfc_normalizes_current_path(client):
+    """Regression test for a confirmed minor round-21 audit finding:
+    _render_sidebar_tree()'s `active` class used a raw `==` between the
+    canonical, as-stored page path and the raw route parameter straight
+    from the incoming request URL -- on a normalization-folding
+    filesystem (this project's own macOS/APFS dev target), read_page()
+    can succeed via the filesystem's own folding lookup for a
+    differently-composed URL, but the sidebar's active-page highlight
+    silently failed to attach to that same page's own nav entry."""
+    nfc = unicodedata.normalize("NFC", "café.md")
+    nfd = unicodedata.normalize("NFD", "café.md")
+    assert nfc != nfd  # sanity
+
+    client.put(f"/pages/{nfc}", json={"content": "hi\n"})
+
+    resp = client.get(f"/wiki/{quote(nfd)}")
+    assert resp.status_code == 200
+    assert 'class="active"' in resp.text
+
+
+# -- regression tests for round-22 audit findings -------------------------
+
+
+def test_view_page_via_symlink_alias_uses_canonical_path_for_local_graph_and_active_highlight(
+    client,
+    tmp_path: Path,
+):
+    """Regression test for a confirmed major round-22 audit finding:
+    view_page() built its "Local graph" link and the sidebar's
+    `current_path` from the raw, un-canonicalized URL `path` parameter,
+    not `page.path` (the RESOLVED/canonical path storage.read_page()
+    already returns per round 21's symlink-canonicalization fix). Viewing
+    a page through an ordinary, non-escaping internal symlink alias (e.g.
+    root/mirror.md -> root/notes/foo.md) rendered successfully, but the
+    "Local graph" link used the alias name -- which graph_view()'s
+    `focus` can never match (list_page_paths() never lists an internal
+    alias, only its canonical target, per round 21's own companion fix)
+    -- silently falling back to the full, unscoped wiki graph. The
+    sidebar's active-highlight failed for the identical reason."""
+    client.put("/pages/notes/foo.md", json={"content": "# Foo\n\nHello [[Bar]]\n"})
+    client.put("/pages/bar.md", json={"content": "bar page\n"})
+
+    root = tmp_path / "wiki"
+    (root / "mirror.md").symlink_to(root / "notes" / "foo.md")
+
+    resp = client.get("/wiki/mirror.md")
+    assert resp.status_code == 200
+    assert 'class="active"' in resp.text
+
+    m = re.search(r'href="(/graph-page\?focus=[^"]*)"', resp.text)
+    assert m is not None, "no 'Local graph' link found"
+    assert m.group(1) == "/graph-page?focus=notes/foo.md"
+
+    graph_resp = client.get(m.group(1))
+    assert graph_resp.status_code == 200
+    assert "graph-focus-banner" in graph_resp.text
+
+
+def test_edit_history_and_version_views_via_symlink_alias_also_show_active_highlight(
+    client,
+    tmp_path: Path,
+):
+    """Regression test for a confirmed major round-23 audit finding:
+    round 22's `path = page.path` canonicalization fix (see
+    test_view_page_via_symlink_alias_uses_canonical_path_for_local_graph_and_active_highlight
+    above) was scoped to view_page() only -- edit_page_view(), history_view(),
+    and version_view() all take the identical `{path:path}` URL parameter,
+    can be reached through the identical symlink alias, and each still
+    built `_sidebar_html(storage, path)` from the raw, un-canonicalized
+    alias, so the sidebar's active-highlight silently failed on all three
+    screens while correctly showing on view_page() for the very same
+    page."""
+    client.put("/pages/notes/foo.md", json={"content": "# Foo\n\nHello\n"})
+
+    root = tmp_path / "wiki"
+    (root / "mirror.md").symlink_to(root / "notes" / "foo.md")
+
+    for suffix in ("/edit", "/history", "/versions/1.0"):
+        resp = client.get(f"/wiki/mirror.md{suffix}")
+        assert resp.status_code == 200, suffix
+        assert 'class="active"' in resp.text, f"{suffix}: sidebar active-highlight missing"
+
+
+def test_version_view_has_a_document_heading(client):
+    """Regression test for a confirmed major round-24 audit finding:
+    version_view()'s body was built from _doc_header() (a <div>/<span>,
+    not a heading), a <p class="meta">, and a raw, NEVER-markdown-rendered
+    <pre> showing the historical content verbatim -- so even a version
+    whose content starts with "# Title" stayed literal, escaped text, not
+    an <h1>. No <hN> was emitted anywhere, unlike every other route in
+    this file -- a screen-reader user navigating by heading (the standard
+    SR page-orientation technique) found nothing identifying the page,
+    deterministically, regardless of the version's actual content."""
+    client.put("/pages/hello.md", json={"content": "# Title\n\nbody v1\n"})
+    client.put("/pages/hello.md", json={"content": "# Title\n\nbody v2\n"})
+
+    resp = client.get("/wiki/hello.md/versions/1.0")
+    assert resp.status_code == 200
+    assert "<h1" in resp.text
+
+
+def test_view_page_gets_a_fallback_heading_when_the_page_has_none_of_its_own(client):
+    """Regression test for a confirmed minor round-24 audit finding:
+    view_page()'s success-path body was just _doc_header() (a <div>/
+    <span>, not a heading) followed by the page's own rendered markdown --
+    so the document had an <h1> only if the page's own content happened to
+    start with a "# Heading" line. An ordinary, unremarkable page that's
+    just paragraphs/lists left the ENTIRE rendered document, chrome
+    included, with zero heading elements at all."""
+    client.put("/pages/hello.md", json={"content": "Just a plain paragraph with no heading at all.\n\nAnother one.\n"})
+
+    resp = client.get("/wiki/hello.md")
+    assert resp.status_code == 200
+    assert "<h1" in resp.text
+
+
+def test_view_page_does_not_double_up_the_heading_when_the_page_has_its_own(client):
+    """Regression guard for the fix above: a page whose markdown DOES
+    start with a real "# Title" heading must still get exactly ONE <h1>
+    -- the fallback must not stack a second, redundant heading on top of
+    the page's own real one (which would itself be a fresh accessibility
+    regression: more than one <h1> per document defeats the "one
+    top-level landmark" convention screen readers rely on)."""
+    client.put("/pages/hello.md", json={"content": "# Real Title\n\nbody\n"})
+
+    resp = client.get("/wiki/hello.md")
+    assert resp.status_code == 200
+    assert resp.text.count("<h1") == 1
+
+
+def test_view_page_still_gets_a_fallback_heading_when_the_only_h1_is_nested_in_a_blockquote(client):
+    # Regression test for a confirmed MEDIUM round-38 audit finding: the
+    # round-24 fallback above used to check for a literal "<h1" substring
+    # anywhere in the rendered article -- but a level-1 heading nested
+    # inside a blockquote (e.g. "> # Nested Title") ALSO renders as a real
+    # <h1 id="...">, via render.py's own heading-id hook, even though it
+    # isn't the page's own title. A page with no top-level heading of its
+    # own, but containing such a nested one, ended up with the fallback
+    # wrongly suppressed -- reintroducing the exact "no heading identifies
+    # this page" accessibility failure the round-24 fix was written to
+    # close, just for this one content shape.
+    content = "Some intro with no heading of its own.\n\n> # Nested Title Inside A Blockquote\n> more quoted text\n"
+    client.put("/pages/noh1.md", json={"content": content})
+
+    resp = client.get("/wiki/noh1.md")
+    assert resp.status_code == 200
+    article_start = resp.text.index('<article id="page-content">')
+    before_article = resp.text[: resp.text.index("<h1")]
+    assert "<h1>noh1.md</h1>" in resp.text[len(before_article) : article_start]
+    # And the nested heading itself must still render normally, untouched.
+    assert '<h1 id="nested-title-inside-a-blockquote">' in resp.text
+
+
+def test_view_page_still_gets_a_fallback_heading_when_the_only_h1_is_nested_in_a_callout(client):
+    # Companion to the test above: the identical failure for a heading
+    # nested inside a callout body (callout.py's own blockquote-based
+    # feature -- see _ContainerAwareH1Finder's own docstring for why this
+    # needs a real element stack, not just blockquote-awareness, since a
+    # callout renders as <div class="callout ...">, not <blockquote>).
+    content = "intro with no heading of its own\n\n> [!note]\n> # Heading inside a callout\n"
+    client.put("/pages/callout_h1.md", json={"content": content})
+
+    resp = client.get("/wiki/callout_h1.md")
+    assert resp.status_code == 200
+    article_start = resp.text.index('<article id="page-content">')
+    before_article = resp.text[: resp.text.index("<h1")]
+    assert "<h1>callout_h1.md</h1>" in resp.text[len(before_article) : article_start]
+
+
+def test_view_page_a_top_level_h1_after_a_closed_blockquote_still_suppresses_the_fallback(client):
+    # Regression guard for _ContainerAwareH1Finder's own "real stack, not
+    # a flat flag" design point: a blockquote that closes BEFORE a later,
+    # genuinely top-level "# Title" must not make that later heading look
+    # like it's still "inside" the earlier, already-closed blockquote.
+    content = "> a quote with no heading in it\n\n# A Real Top-Level Title\n\nbody\n"
+    client.put("/pages/quote_then_h1.md", json={"content": content})
+
+    resp = client.get("/wiki/quote_then_h1.md")
+    assert resp.status_code == 200
+    assert "quote_then_h1.md</h1>" not in resp.text  # fallback correctly suppressed
+    assert resp.text.count("<h1") == 1
+
+
+def test_view_page_a_math_div_inside_a_callout_does_not_desync_the_container_stack(client):
+    # Regression guard for _ContainerAwareH1Finder's own "push/pop every
+    # tag, not just blockquote/div/details" design point: render.py emits
+    # <div class="math">...</div> for a math block, which is NOT a
+    # container this scanner cares about -- if closing it were naively
+    # treated as "any </div> decrements container depth", a math div
+    # closing while STILL genuinely inside a real callout would
+    # prematurely pop the callout's own container state, letting content
+    # still inside the callout wrongly look "top-level".
+    content = "intro with no heading of its own\n\n> [!note]\n> $$x^2$$\n> # Heading still inside the callout\n"
+    client.put("/pages/math_in_callout.md", json={"content": content})
+
+    resp = client.get("/wiki/math_in_callout.md")
+    assert resp.status_code == 200
+    article_start = resp.text.index('<article id="page-content">')
+    before_article = resp.text[: resp.text.index("<h1")]
+    assert "<h1>math_in_callout.md</h1>" in resp.text[len(before_article) : article_start]
+
+
+def test_view_page_still_gets_a_fallback_heading_when_the_only_h1_is_nested_in_a_bullet_list_item(client):
+    # Regression test for a confirmed MEDIUM round-40 audit finding:
+    # _ContainerAwareH1Finder._is_container() only classified blockquote/
+    # callout wrappers as containers (rounds 24/38's fix scope) -- but
+    # mistune legally renders an ATX heading as the first block of a
+    # bullet list item ("- # Title" -> "<li><h1 id=...>Title</h1></li>"),
+    # a fairly natural way to draft a quick note or accidental
+    # un-intended markdown from a mis-indented "- # foo" line. A page
+    # whose only heading is written this way ended up with NO real
+    # top-level, page-identifying heading anywhere in the rendered
+    # document, reintroducing the exact round-24 accessibility failure
+    # for list-nested headings specifically.
+    client.put("/pages/listheading.md", json={"content": "- # Nested Heading\n\nSome text after.\n"})
+
+    resp = client.get("/wiki/listheading.md")
+    assert resp.status_code == 200
+    article_start = resp.text.index('<article id="page-content">')
+    before_article = resp.text[: resp.text.index("<h1")]
+    assert "<h1>listheading.md</h1>" in resp.text[len(before_article) : article_start]
+    # And the list-nested heading itself must still render normally.
+    assert '<h1 id="nested-heading">Nested Heading</h1>' in resp.text
+
+
+def test_view_page_still_gets_a_fallback_heading_when_the_only_h1_is_nested_in_an_ordered_list_item(client):
+    # Companion to the test above: the identical failure for an ORDERED
+    # list item, not just a bullet one.
+    client.put("/pages/orderedlistheading.md", json={"content": "1. # Ordered nested heading\n\nbody\n"})
+
+    resp = client.get("/wiki/orderedlistheading.md")
+    assert resp.status_code == 200
+    article_start = resp.text.index('<article id="page-content">')
+    before_article = resp.text[: resp.text.index("<h1")]
+    assert "<h1>orderedlistheading.md</h1>" in resp.text[len(before_article) : article_start]
+
+
+# -- accessibility fixes (round-6 audit) --------------------------------------
+
+
+def test_page_shell_has_lang_attribute(client):
+    resp = client.get("/wiki")
+    assert '<html lang="en">' in resp.text
+
+
+def test_page_shell_has_skip_link_and_main_landmark(client):
+    resp = client.get("/wiki")
+    assert '<a class="skip-link" href="#main-content">Skip to content</a>' in resp.text
+    assert '<main id="main-content" class="content-group" tabindex="-1">' in resp.text
+
+
+def test_page_shell_nav_landmarks_have_distinct_aria_labels(client):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/wiki")
+    assert '<nav class="site-nav" aria-label="Site">' in resp.text
+    assert '<nav class="sidebar" aria-label="Pages">' in resp.text
+
+
+def test_edit_page_textarea_and_message_input_have_labels(client):
+    resp = client.get("/wiki/hello.md/edit")
+    assert '<label class="sr-only" for="wiki-editor">Page content</label>' in resp.text
+    assert '<label class="sr-only" for="wiki-message">Edit summary</label>' in resp.text
+
+
+def test_graph_page_search_input_has_label(client):
+    resp = client.get("/graph-page")
+    assert '<label class="sr-only" for="graph-search">Filter graph nodes by name</label>' in resp.text
+
+
+def test_graph_page_depth_control_has_aria_live_region(client):
+    resp = client.get("/graph-page")
+    assert 'role="status" aria-live="polite" aria-labelledby="graph-depth-label"' in resp.text
+
+
+def test_history_diff_form_to_field_has_descriptive_label(client):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/wiki/hello.md/history")
+    assert "<label>&rarr; To <input" in resp.text
+
+
+def test_diff_view_colors_an_added_line_starting_with_plusplus(client):
+    # Regression test for a confirmed round-13 audit finding:
+    # _render_diff_lines classified a line by checking whether it
+    # startswith ("+++", "---") -- but a unified diff's real file headers
+    # ("--- Version X"/"+++ Version Y") aren't the only lines that can
+    # start with those three characters: an ADDED line whose own content
+    # happens to start with "++" (e.g. a C-style `++i`) becomes
+    # "+++<rest>" once prefixed with its own single "+" diff marker --
+    # indistinguishable from a real header under a prefix check, so it
+    # rendered unstyled instead of green. Fixed by classifying the first
+    # two lines by POSITION (always the real headers for a non-empty
+    # diff) instead of by content prefix.
+    client.put("/pages/test.md", json={"content": "hello\nworld\n"})
+    client.put("/pages/test.md", json={"content": "hello\n++plusplus content\nworld\n"})
+    resp = client.get("/wiki/test.md/history?a=1.0&b=1.1")
+    assert '<span class="diff-add">+++plusplus content</span>' in resp.text
+    # The real headers must still render unstyled, not as diff-add/diff-del.
+    assert "<span" not in resp.text.split("--- Version 1.0", 1)[1].split("\n", 1)[0]
+
+
+def test_diff_view_colors_a_removed_line_starting_with_minusminus(client):
+    # Same fix, the symmetric REMOVED-line case ("--" content -> "---<rest>").
+    client.put("/pages/test2.md", json={"content": "hello\n--minusminus content\nworld\n"})
+    client.put("/pages/test2.md", json={"content": "hello\nworld\n"})
+    resp = client.get("/wiki/test2.md/history?a=1.0&b=1.1")
+    assert '<span class="diff-del">---minusminus content</span>' in resp.text
+
+
+def test_diff_view_has_no_spurious_blank_line_after_colored_spans():
+    # Regression test for a confirmed round-15 audit finding:
+    # _render_diff_lines() built the diff body as "\n".join(rendered),
+    # where colored lines are `display: block` <span>s -- a block-level
+    # element already starts its own new line on both sides with no
+    # whitespace needed, so the literal "\n" the join() ALSO inserted
+    # right after such a span's closing tag was a second, additional line
+    # break inside the <pre> (white-space: pre), rendering as its own
+    # visible blank row directly under every hunk header and every
+    # added/removed line -- i.e. under essentially every line that
+    # matters in a diff.
+    from wiki_api.routers.views import _render_diff_lines
+
+    diff = "--- Version 1.0\n+++ Version 1.1\n@@ -1,3 +1,3 @@\n unchanged\n-old\n+new\n more\n"
+    html = _render_diff_lines(diff)
+    # No line of output may be empty -- a blank "\n\n" run means a
+    # spurious blank row snuck back in. A block-level <span> (the colored
+    # lines) needs no surrounding "\n" at all -- its own CSS `display:
+    # block` already supplies the line break on both sides (confirmed
+    # live in a real browser via DOM row-position measurements) -- so an
+    # explicit "\n" is only expected between two PLAIN, non-span lines
+    # (here: the two header lines).
+    assert "\n\n" not in html, f"spurious blank line(s) in diff output: {html!r}"
+    assert html.count("\n") == 1, f"expected exactly one '\\n' (between the two plain headers): {html!r}"
+
+
+def _wcag_contrast(hex_a: str, hex_b: str) -> float:
+    def to_rgb(h):
+        h = h.lstrip("#")
+        return tuple(int(h[i : i + 2], 16) for i in (0, 2, 4))
+
+    def rel_luminance(rgb):
+        def chan(c):
+            c = c / 255
+            return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+        r, g, b = rgb
+        return 0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b)
+
+    l_a = rel_luminance(to_rgb(hex_a)) + 0.05
+    l_b = rel_luminance(to_rgb(hex_b)) + 0.05
+    return max(l_a, l_b) / min(l_a, l_b)
+
+
+def test_diff_hunk_text_clears_wcag_aa_contrast_against_its_real_backdrop():
+    # Regression test for a confirmed major round-14 audit finding:
+    # .diff-hunk rendered var(--ink-dim) directly -- the SAME composited-
+    # background bug the --diff-add-text/--diff-del-text tokens (rounds
+    # 11/12) already document fixing for .diff-add/.diff-del, just never
+    # applied here too. .diff-hunk sits on the identical --bg-raised
+    # backdrop (<pre class="diff-view">) -- --ink-dim (#6B7280) vs
+    # --bg-raised (#F5F5F5) measures 4.434:1, just under WCAG AA's 4.5:1
+    # floor for normal text. Computed against the actual shipped CSS
+    # values (extracted from templates._CSS via regex), not hardcoded
+    # duplicates that could silently drift from the real tokens.
+    from wiki_api.templates import _CSS
+
+    m_light = re.search(r"--diff-hunk-text:\s*(#[0-9A-Fa-f]{6})", _CSS)
+    m_bg_raised_light = re.search(r"--bg-raised:\s*(#[0-9A-Fa-f]{6})", _CSS)
+    assert m_light and m_bg_raised_light
+    contrast = _wcag_contrast(m_light.group(1), m_bg_raised_light.group(1))
+    assert contrast >= 4.5, f"--diff-hunk-text vs --bg-raised (light) is only {contrast:.2f}:1"
+
+
+def test_wikitag_and_wiki_embed_note_clear_wcag_aa_contrast_against_their_real_backdrop():
+    # Regression test for a confirmed minor round-21 audit finding:
+    # a.wikitag / .wiki-embed-note rendered var(--ink-dim) directly -- the
+    # SAME --ink-dim-vs---bg-raised contrast bug --diff-hunk-text's own
+    # fix (round 14, see the test right above) already documents for
+    # .diff-hunk, just never applied to these two selectors. A GFM table
+    # header cell (`th { background: var(--bg-raised); }`, standard
+    # markdown, no plugin needed) or a .callout body (also --bg-raised)
+    # containing a #tag or an embed of a missing page puts either class
+    # directly on that backdrop, at the same failing 4.434:1 ratio.
+    from wiki_api.templates import _CSS
+
+    assert "a.wikitag {" in _CSS
+    assert "var(--diff-hunk-text)" in _CSS.split("a.wikitag {", 1)[1].split("}}", 1)[0]
+    assert ".wiki-embed-note {" in _CSS
+    assert "var(--diff-hunk-text)" in _CSS.split(".wiki-embed-note {", 1)[1].split("}}", 1)[0]
+
+    m_diff_hunk_text = re.search(r"--diff-hunk-text:\s*(#[0-9A-Fa-f]{6})", _CSS)
+    m_bg_raised_light = re.search(r"--bg-raised:\s*(#[0-9A-Fa-f]{6})", _CSS)
+    assert m_diff_hunk_text and m_bg_raised_light
+    contrast = _wcag_contrast(m_diff_hunk_text.group(1), m_bg_raised_light.group(1))
+    assert contrast >= 4.5, f"--diff-hunk-text vs --bg-raised (light) is only {contrast:.2f}:1"
+
+
+def test_wikilink_new_clears_wcag_aa_contrast_against_its_real_backdrop():
+    # Regression test for a confirmed minor round-22 audit finding:
+    # a.wikilink-new (an unresolved wikilink's actual link TEXT, not just
+    # an icon/border) rendered var(--del) directly -- --del (#D73A49,
+    # light mode) against --bg-raised (#F5F5F5) measures 4.196:1, below
+    # WCAG AA's 4.5:1 floor for normal text, whenever an unresolved
+    # [[Missing Page]]-style link renders inside a .callout body or a
+    # `<th>` (both `background: var(--bg-raised)`). --del's OTHER use on
+    # this backdrop (.callout-danger/-failure/-bug's icon+border) is fine
+    # -- that's non-text UI, only needing the 3:1 floor, already
+    # documented passing at this same ratio in round 16.
+    from wiki_api.templates import _CSS
+
+    assert "a.wikilink-new {" in _CSS
+    assert "var(--diff-del-text)" in _CSS.split("a.wikilink-new {", 1)[1].split("}}", 1)[0]
+
+    m_diff_del_text = re.search(r"--diff-del-text:\s*(#[0-9A-Fa-f]{6})", _CSS)
+    m_bg_raised_light = re.search(r"--bg-raised:\s*(#[0-9A-Fa-f]{6})", _CSS)
+    assert m_diff_del_text and m_bg_raised_light
+    contrast = _wcag_contrast(m_diff_del_text.group(1), m_bg_raised_light.group(1))
+    assert contrast >= 4.5, f"--diff-del-text vs --bg-raised (light) is only {contrast:.2f}:1"
+
+
+def test_callout_tip_success_icon_and_border_clear_wcag_non_text_contrast():
+    # Regression test for a confirmed major round-16 audit finding: the
+    # .callout-tip/.callout-success icon glyph and left border colored
+    # directly with var(--add) -- but .callout's own background is
+    # --bg-raised, not the plain page background an earlier version of
+    # this file's own :root comment incorrectly claimed every callout
+    # icon/border use of --add/--del sits on. --add (#28A745) measures
+    # only 2.87:1 against --bg-raised (#F5F5F5) in light mode, below
+    # WCAG 1.4.11's 3:1 floor for non-text UI/graphical content -- fixed
+    # by reusing --diff-add-text (already darkened for the identical
+    # --bg-raised backdrop requirement, for .diff-add's own use) for
+    # these two selectors instead. --del's identical callout use passes
+    # by coincidence (4.20:1) and was intentionally left untouched.
+    from wiki_api.templates import _CSS
+
+    assert ".callout-tip .callout-title::before" in _CSS
+    assert "var(--diff-add-text)" in _CSS.split(".callout-tip .callout-title::before", 1)[1].split("}}", 1)[0]
+
+    m_diff_add_text = re.search(r"--diff-add-text:\s*(#[0-9A-Fa-f]{6})", _CSS)
+    m_bg_raised_light = re.search(r"--bg-raised:\s*(#[0-9A-Fa-f]{6})", _CSS)
+    assert m_diff_add_text and m_bg_raised_light
+    contrast = _wcag_contrast(m_diff_add_text.group(1), m_bg_raised_light.group(1))
+    assert contrast >= 3.0, f"--diff-add-text vs --bg-raised (light) is only {contrast:.2f}:1"
+
+
+def test_form_control_borders_clear_wcag_non_text_contrast_in_both_themes():
+    # Regression test for a confirmed major round-27 audit finding: every
+    # plain (non-solid-accent) form control's border -- textarea.wiki-editor,
+    # .wiki-toolbar/.diff-form/.graph-toolbar's input/button elements --
+    # used var(--rule) (#E5E7EB light / #27272A dark), a token meant for
+    # barely-visible DECORATIVE dividers (table borders, the sidebar/TOC
+    # rule) elsewhere in this file. Measured against --bg/--bg-raised (the
+    # only backdrops these controls actually sit on), --rule scored only
+    # 1.14:1-1.33:1 in both color schemes -- far below WCAG 2.1 SC 1.4.11's
+    # 3:1 non-text-contrast minimum for a UI component's own visual
+    # boundary, and for the input fields specifically (background:
+    # var(--bg), identical to the page) this low-contrast border was the
+    # ONLY cue distinguishing "this is a text field" from "empty page".
+    # Fixed by introducing --control-border (aliased to the already-
+    # sufficiently-contrasted --ink-dim) and applying it to exactly those
+    # form-control selectors, leaving --rule's other, genuinely-decorative
+    # use sites untouched. Computed against the actual shipped CSS values
+    # (extracted from templates._CSS via regex), not hardcoded duplicates.
+    from wiki_api.templates import _CSS
+
+    for selector in (
+        ".diff-form input",
+        ".diff-form button",
+        "textarea.wiki-editor",
+        '.wiki-toolbar input[type="text"]',
+        '.graph-toolbar input[type="text"]',
+        ".graph-toolbar button",
+    ):
+        assert f"{selector} {{" in _CSS, f"selector {selector!r} not found in _CSS"
+        rule_body = _CSS.split(f"{selector} {{", 1)[1].split("}}", 1)[0]
+        assert "var(--control-border)" in rule_body, f"{selector} does not use var(--control-border): {rule_body!r}"
+
+    light_css, dark_css = _CSS.split("@media (prefers-color-scheme: dark)", 1)
+
+    def _hex(pattern: str, css: str) -> str:
+        m = re.search(pattern, css)
+        assert m, f"pattern {pattern!r} not found"
+        return m.group(1)
+
+    ink_dim_light = _hex(r"--ink-dim:\s*(#[0-9A-Fa-f]{6})", light_css)
+    ink_dim_dark = _hex(r"--ink-dim:\s*(#[0-9A-Fa-f]{6})", dark_css)
+    bg_light = _hex(r"--bg:\s*(#[0-9A-Fa-f]{6})", light_css)
+    bg_dark = _hex(r"--bg:\s*(#[0-9A-Fa-f]{6})", dark_css)
+    bg_raised_light = _hex(r"--bg-raised:\s*(#[0-9A-Fa-f]{6})", light_css)
+    bg_raised_dark = _hex(r"--bg-raised:\s*(#[0-9A-Fa-f]{6})", dark_css)
+
+    assert "--control-border: var(--ink-dim);" in light_css
+    assert "--control-border: var(--ink-dim);" in dark_css
+
+    for label, fg, bg in (
+        ("light vs --bg", ink_dim_light, bg_light),
+        ("light vs --bg-raised", ink_dim_light, bg_raised_light),
+        ("dark vs --bg", ink_dim_dark, bg_dark),
+        ("dark vs --bg-raised", ink_dim_dark, bg_raised_dark),
+    ):
+        contrast = _wcag_contrast(fg, bg)
+        assert contrast >= 3.0, f"--control-border ({label}) is only {contrast:.2f}:1"
+
+
+def test_unresolved_wikilink_has_non_color_marker(client):
+    # Regression test for a confirmed round-6 audit finding: an unresolved
+    # ("red-link") wikilink used to be distinguished from a resolved one
+    # purely by CSS color, with no icon/glyph/text alternative -- a
+    # colorblind/low-vision sighted user had nothing but color to go on.
+    #
+    # Fixed in round 8: the two assertions below on their own only checked
+    # that the CSS rule's *text* appears somewhere in the response -- true
+    # unconditionally, since page_shell embeds the same global <style>
+    # block on every page regardless of content (it's a module-level
+    # constant, see templates.py's _CSS), so this would have kept passing
+    # even if the wikilink itself never actually got the wikilink-new
+    # class at all. Scoping the class check to the real rendered <article>
+    # closes that gap.
+    client.put("/pages/hello.md", json={"content": "[[Missing Page]]\n"})
+    resp = client.get("/wiki/hello.md")
+    # id="page-content" (round 28) -- see that fix's own regression tests.
+    article = resp.text.split('<article id="page-content">', 1)[1].split("</article>", 1)[0]
+    assert 'class="wikilink wikilink-new"' in article
+    assert "a.wikilink-new::after" in resp.text
+    assert 'content: "+"' in resp.text
+
+
+def test_graph_page_has_keyboard_accessible_fallback_list(client):
+    # Regression test for a confirmed round-6 audit finding: the graph
+    # canvas only responds to a mouse/touch tap gesture (Cytoscape's own
+    # cy.on("tap", "node", ...)), with no tabindex on any node and no
+    # keyboard equivalent anywhere -- a keyboard-only or screen-reader user
+    # could not reach a single page/tag from this view at all.
+    client.put("/pages/hello.md", json={"content": "#greeting [[missing]]\n"})
+    resp = client.get("/graph-page")
+    assert '<details class="graph-fallback-list">' in resp.text
+    fallback = resp.text.split('<details class="graph-fallback-list">', 1)[1].split("</details>", 1)[0]
+    assert '<a href="/wiki/hello.md">hello.md</a>' in fallback
+    assert 'href="/tags/greeting"' in fallback
+    assert 'class="wikilink wikilink-new"' in fallback  # the unresolved [[missing]] target
+
+
+def test_graph_page_fallback_list_absent_for_empty_wiki(client):
+    resp = client.get("/graph-page")
+    assert '<details class="graph-fallback-list">' not in resp.text
+
+
+def test_graph_page_fallback_list_respects_focus_and_depth(client):
+    # Regression test for a confirmed round-10 audit finding: the fallback
+    # list ignored `?focus=`/`?depth=` entirely and always listed the whole
+    # wiki, even when the canvas itself was scoped to a small N-hop local
+    # neighborhood -- defeating the point of both the local-graph declutter
+    # feature and the "keyboard-accessible equivalent" claim for any
+    # keyboard/screen-reader user landing on a focused URL.
+    #
+    # As of round 25, out-of-scope items are present in the DOM but marked
+    # `hidden` (not absent entirely) -- see
+    # test_graph_page_fallback_list_items_carry_a_data_node_id_for_js_resync
+    # below for why (so the client-side Depth +/- buttons have something
+    # to un-hide without a page reload) -- so this checks each item's
+    # `hidden` state via its own `data-node` marker, not bare substring
+    # presence/absence.
+    client.put("/pages/hello.md", json={"content": "[[a]]\n"})
+    client.put("/pages/a.md", json={"content": "[[b]] #midtag\n"})
+    client.put("/pages/b.md", json={"content": "[[c]]\n"})
+    client.put("/pages/c.md", json={"content": "leaf\n"})
+
+    resp = client.get("/graph-page", params={"focus": "hello.md", "depth": 1})
+
+    assert resp.status_code == 200
+    fallback = resp.text.split('<details class="graph-fallback-list">', 1)[1].split("</details>", 1)[0]
+    assert 'data-node="page:hello.md">' in fallback  # visible, no `hidden` attribute
+    assert 'data-node="page:a.md">' in fallback  # 1 hop away from hello.md -- visible
+    assert 'data-node="page:b.md" hidden>' in fallback  # 2 hops away -- out of the depth=1 radius
+    assert 'data-node="page:c.md" hidden>' in fallback  # 3 hops away
+    assert 'data-node="tag:midtag">' in fallback  # a.md (in radius) carries it -- visible
+
+
+def test_graph_page_fallback_list_items_carry_a_data_node_id_for_js_resync(client):
+    # Regression test for a confirmed round-25 audit finding: the fallback
+    # list's `hidden` state was computed ONCE, server-side, at initial
+    # page-render time from the `?focus=`/`?depth=` query params -- but the
+    # Depth +/- and "Hide orphans"/"Show tags" controls all mutate
+    # visibility client-side, in JS, without a page reload (see
+    # _GRAPH_SCRIPT's refreshVisibility()). Before this fix, none of those
+    # controls touched the fallback list at all, so a keyboard/screen-reader
+    # user who pressed Depth+ saw the CANVAS reveal more nodes while the
+    # fallback list silently kept showing the stale, original scope --
+    # the "keyboard-accessible equivalent" claim from
+    # test_graph_page_has_keyboard_accessible_fallback_list went stale the
+    # moment any control was used.
+    #
+    # Each `<li>` now carries a `data-node="<kind>:<id>"` attribute matching
+    # the id scheme _GRAPH_SCRIPT's own cytoscape elements use
+    # (`page:<path>` / `unresolved:<target>` / `tag:<name>`), and a new JS
+    # function, syncFallbackListVisibility(), re-derives each item's
+    # `hidden` state from that same-id cytoscape element's live
+    # `.style("display")` -- called at the end of refreshVisibility(), so it
+    # re-runs on every depth change and every toggle. This test checks the
+    # server-rendered markup and script wiring that function depends on;
+    # the actual live re-sync is covered by manual Playwright verification
+    # (not automatable here without a JS runtime), not by this test.
+    client.put("/pages/hello.md", json={"content": "#greeting [[missing]]\n"})
+    resp = client.get("/graph-page")
+
+    assert "function syncFallbackListVisibility()" in resp.text
+    refresh_visibility_body = resp.text.split("function refreshVisibility(")[1].split(
+        "function syncFallbackListVisibility(",
+    )[0]
+    assert "syncFallbackListVisibility();" in refresh_visibility_body
+
+    fallback = resp.text.split('<details class="graph-fallback-list">', 1)[1].split("</details>", 1)[0]
+    assert 'data-node="page:hello.md"' in fallback
+    assert 'data-node="tag:greeting"' in fallback
+    assert 'data-node="unresolved:missing.md"' in fallback  # graph.unresolved stores the .md-suffixed target
+
+
+def test_graph_page_search_box_is_wired_into_the_fallback_list(client):
+    # Regression test for a confirmed major round-26 audit finding: typing
+    # in #graph-search only ever toggled the CSS class `graph-dim`
+    # (opacity) on canvas nodes/edges -- it never touched any element's
+    # `display` style, which is the ONLY signal syncFallbackListVisibility()
+    # (round 25's own fix, see the test above) read to decide each `<li>`'s
+    # `hidden` state. Depth/Hide-orphans/Show-tags all correctly narrow the
+    # accessible fallback list; search -- the one feature this file's own
+    # docstring explicitly calls out as a first-class graph feature -- had
+    # ZERO effect on it, leaving a keyboard-only/screen-reader user (who
+    # can't perceive the canvas at all) with a fully labeled, focusable,
+    # operable search input that visibly did nothing for the one content
+    # channel they can actually use. syncFallbackListVisibility() now also
+    # hides an `<li>` whose own text doesn't match the current search
+    # query, independent of (in addition to) the canvas-display-based
+    # hiding it already did -- verified live end-to-end via Playwright
+    # (typed a query matching only one of three pages, confirmed the other
+    # two `<li>`s gained `hidden` while the match stayed visible), not
+    # just via this static script-content check.
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/graph-page")
+
+    sync_fn_body = resp.text.split("function syncFallbackListVisibility()", 1)[1].split("\n  }\n", 1)[0]
+    assert "searchInput.value" in sync_fn_body
+    assert "hiddenBySearch" in sync_fn_body
+    assert "li.hidden = hiddenByCanvas || hiddenBySearch;" in sync_fn_body
+
+
+def test_graph_page_fallback_list_shows_everything_without_focus(client):
+    # Regression guard for the fix above: the "no focus" (full-wiki) case
+    # must be completely unaffected.
+    client.put("/pages/hello.md", json={"content": "[[a]]\n"})
+    client.put("/pages/a.md", json={"content": "[[b]]\n"})
+    client.put("/pages/b.md", json={"content": "[[c]]\n"})
+    client.put("/pages/c.md", json={"content": "leaf\n"})
+
+    resp = client.get("/graph-page")
+
+    fallback = resp.text.split('<details class="graph-fallback-list">', 1)[1].split("</details>", 1)[0]
+    for path in ("hello.md", "a.md", "b.md", "c.md"):
+        assert path in fallback
+
+
+# -- regression tests for round-32 audit findings -------------------------
+
+
+def test_graph_page_fallback_list_search_matches_the_same_text_as_the_canvas(client):
+    # Regression test for a confirmed medium round-32 audit finding: the
+    # canvas search-dim check (refreshVisibility()) compares the query
+    # against each PAGE node's cytoscape `label` data, which has its
+    # ".md" suffix stripped (`label: id.replace(/\.md$/, "")`) -- but
+    # syncFallbackListVisibility()'s own `hiddenBySearch` check used to
+    # compare against `li.textContent`, which is the FULL path INCLUDING
+    # ".md" (via _page_link()). Searching "hello.md" -- the name shown
+    # everywhere else in this app (sidebar, page list, backlinks) --
+    # dimmed a page on the canvas while the fallback list wrongly kept it
+    # visible, for the identical node on the identical page load. Fixed
+    # by reusing the canvas element's own `label` data field instead of
+    # a second, independently-computed string -- verified live end-to-end
+    # via Playwright (see this test's own docstring in the session log:
+    # typed "hello.md" with only hello.md/world.md/foo.md present,
+    # confirmed the canvas dims hello.md's node AND the fallback list
+    # hides hello.md's <li>, in agreement).
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/graph-page")
+
+    sync_fn_body = resp.text.split("function syncFallbackListVisibility()", 1)[1].split("\n  }\n", 1)[0]
+    assert 'const label = el.empty() ? "" : String(el.data("label"));' in sync_fn_body
+    assert "!label.toLowerCase().includes(query)" in sync_fn_body
+    # The OLD, buggy comparison must be gone from the actual code (it may
+    # still be mentioned in this function's own explanatory comments).
+    assert "!li.textContent.toLowerCase().includes(query)" not in sync_fn_body
+
+
+def test_graph_page_fallback_sections_can_be_hidden_as_a_whole_when_empty(client):
+    # Regression test for a confirmed round-33 audit finding: the
+    # "Pages"/"Not created yet"/"Tags" <h3> section headings were only
+    # ever decided once, server-side, based on whether each category was
+    # non-empty overall -- syncFallbackListVisibility() only ever toggled
+    # individual <li>s, with nothing re-checking whether a whole
+    # section's <ul> just became empty (e.g. from a non-matching search
+    # query) and hiding the now-orphaned heading. Unlike every other list
+    # surface in this app (page list, tag view, backlinks all show an
+    # explicit empty-state <li>), a screen-reader user landed on a
+    # heading followed by silence. Fixed by wrapping each section in a
+    # `<section class="graph-fallback-section">` syncFallbackListVisibility()
+    # can hide as a whole once every <li> inside it is hidden -- verified
+    # live end-to-end via Playwright (typed a non-matching query with one
+    # real page and no tags shown, confirmed the "Pages" section's whole
+    # `hidden` attribute got set, and confirmed it reappears once the
+    # query is cleared).
+    client.put("/pages/hello.md", json={"content": "hi #tag1\n"})
+    resp = client.get("/graph-page")
+
+    assert '<section class="graph-fallback-section">' in resp.text
+    # Both the heading and its <ul> must live inside the SAME section
+    # wrapper the client-side fix hides as one unit.
+    section = resp.text.split('<section class="graph-fallback-section">', 1)[1].split("</section>", 1)[0]
+    assert "<h3>Pages</h3>" in section
+    assert "hello.md" in section
+
+    sync_fn_body = resp.text.split("function syncFallbackListVisibility()", 1)[1].split("\n  }\n", 1)[0]
+    assert "graph-fallback-section" in sync_fn_body
+    assert "section.hidden = " in sync_fn_body

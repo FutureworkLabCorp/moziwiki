@@ -5,34 +5,512 @@ keeps `wiki_api.storage` importable/testable without any FastAPI dependency
 (see `storage/exceptions.py`).
 """
 
+import logging
+
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler as _default_http_exception_handler
+from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import Response
+from starlette.routing import BaseRoute, Match
 
 from wiki_api.storage.exceptions import (
     InvalidPagePathError,
     PageConflictError,
+    PageEncodingError,
     PageNotFoundError,
+    StorageAccessError,
+    StorageCorruptionError,
+    StorageMisconfiguredError,
     VersionNotFoundError,
 )
 
+logger = logging.getLogger(__name__)
+
+# (exception type, status code) for every handler that's just
+# `JSONResponse(status_code=..., content={"detail": str(exc)})` -- no
+# custom logic, no extra response fields. Registered in a loop below
+# rather than as N nearly-identical handler functions: it's the same
+# behavior, just without register_exception_handlers() itself growing one
+# more near-duplicate nested function (and one more branch ruff's mccabe
+# check counts) per exception type this app adds a mapped 500/4xx for.
+# Handlers with real custom logic (ResponseValidationError/
+# RequestValidationError's message-shape normalization, PageConflictError's
+# extra expected_version/current_version fields) stay as their own
+# explicit functions below, where that logic is easier to read.
+_SIMPLE_DETAIL_HANDLERS: tuple[tuple[type[Exception], int], ...] = (
+    (PageNotFoundError, 404),
+    (VersionNotFoundError, 404),
+    (InvalidPagePathError, 400),
+    # 422: a real resource, but its current on-disk representation can't be processed.
+    (PageEncodingError, 422),
+    # 500s: never the client's fault -- str(exc) is safe to expose for all
+    # three, see their own docstrings in storage/exceptions.py on why.
+    (StorageMisconfiguredError, 500),
+    (StorageAccessError, 500),
+    (StorageCorruptionError, 500),
+)
+
+# Every `loc` kind pydantic/FastAPI can report for a RequestValidationError,
+# used by _handle_validation_error below to strip the containing location
+# uniformly instead of just "body" -- see that function's own comment.
+_VALIDATION_LOC_KINDS = {"body", "query", "path", "header", "cookie"}
+
+# Pydantic v2's own auto-injected prefix on a `ValueError`'s message raised
+# from inside a bare `raise ValueError(...)` in a custom `@field_validator`
+# (confirmed directly against the installed pydantic-core: every one of
+# PageWriteRequest's content/message field_validators in schemas.py raises
+# exactly this way) -- used by `_handle_validation_error` below to strip it
+# before building the client-facing `detail` string. Found auditing this in
+# round 43: this handler's own docstring already documents its goal as a
+# clean `"<field>: <message>"` shape with the CONTAINING LOCATION stripped
+# (`_VALIDATION_LOC_KINDS` above), but never accounted for pydantic-core
+# ALSO prepending this literal boilerplate to the message half specifically
+# -- confirmed live: a control-character rejection on `content` returned
+# `"content: Value error, content must not contain control characters..."`,
+# not the intended `"content: content must not contain control
+# characters..."`. This is pydantic-internal wording a client has no
+# principled reason to see (it says nothing about WHAT was wrong, only
+# HOW the validator happened to be written -- a bare `raise ValueError`
+# inside a `@field_validator`, as opposed to pydantic's own built-in
+# constraint violations, e.g. a `Field(max_length=...)` breach, whose
+# `msg` never carries this prefix at all), and it duplicates the field
+# name already supplied by the `"<field>: "` half this handler builds
+# separately.
+_VALUE_ERROR_PREFIX = "Value error, "
+
+# Every standard HTTP method this app's own routes could conceivably be
+# registered under -- used by `_allowed_methods_for_request()` below to
+# probe, one at a time, whether a GIVEN request's exact path accepts it.
+# TRACE/CONNECT excluded: neither is (or reasonably could be) a method any
+# route in this app -- or any typical FastAPI app -- is ever registered
+# under, and both are handled specially (if at all) well below the ASGI
+# routing layer this probes.
+#
+# "HEAD" is included for future-proofing/completeness, but never actually
+# contributes a match today: `HeadAsGetMiddleware` (routing.py) rewrites a
+# genuine HEAD request to GET before it ever reaches the router this
+# probes, so no route in this app is ever registered with (or matched
+# against) a literal "HEAD" method at this layer -- confirmed directly
+# (`route.methods` for every one of this app's own GET routes is `{"GET"}`,
+# not `{"GET", "HEAD"}`), and consistent with this app's own PRE-EXISTING
+# `Allow` header convention: even before this round-41 fix, a 405 from a
+# GET-registered route already never listed "HEAD" explicitly either.
+_PROBE_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+
+#: A placeholder that is deliberately NOT a real HTTP method (RFC 7231/
+#: RFC 5789/etc. define none like it) -- used by
+#: `_route_matches_regardless_of_method()` below purely as a probe value.
+#: Any route whose `.matches()` still returns `Match.FULL` for THIS
+#: clearly-bogus method is, definitionally, not discriminating by method
+#: at all for this path -- see that function's own docstring for why that
+#: matters.
+_BOGUS_PROBE_METHOD = "X-ROUND42-NOT-A-REAL-METHOD"
+
+
+def _route_matches_regardless_of_method(route: BaseRoute, probe_scope: dict) -> bool:
+    """True if `route.matches()` returns `Match.FULL` for `probe_scope`
+    EVEN WITH a deliberately bogus, never-real method substituted in --
+    meaning this route's own path-matching logic never actually consults
+    `scope["method"]` at all (`starlette.routing.Mount` is exactly this
+    shape: it delegates ALL method handling to whatever ASGI app it
+    wraps, invisible to the generic `BaseRoute.matches()` interface).
+
+    Found auditing this in round 42, layered on top of that SAME round's
+    `root_path`-reset fix (see `_allowed_methods_for_request()`'s own
+    docstring for the full story of both fixes together): once probing
+    correctly reaches a `Mount` at all, treating its own `Match.FULL` the
+    same way as an ordinary `Route`'s -- "this method is allowed" -- is
+    WRONG, not just imprecise: a `Mount` matches EVERY method
+    indiscriminately at this layer, so naively trusting that would report
+    every one of `_PROBE_METHODS` as allowed for `/static/...`, when
+    `StaticFiles` (the actual wrapped app) only accepts `GET`/`HEAD` --
+    an actively MISLEADING `Allow` header is worse than a merely absent
+    one. Mutates `probe_scope["method"]` as a side effect (the same
+    scratch scope `_allowed_methods_for_request()` reuses across every
+    route/method combination) -- callers must set the METHOD they
+    actually care about again afterward, same as after any other probe.
+    """
+    probe_scope["method"] = _BOGUS_PROBE_METHOD
+    match, _ = route.matches(probe_scope)
+    return match == Match.FULL
+
+
+def _allowed_methods_for_request(request: Request) -> set[str]:
+    """Every HTTP method that would resolve to a REAL route (a
+    `Match.FULL`, not just `Match.PARTIAL`) for this exact request's path
+    -- see `_handle_http_exception()`'s own docstring for the round-41
+    finding this exists to fix.
+
+    Deliberately does NOT inspect any route object's own `.methods`
+    attribute directly (an earlier version of this fix tried exactly that,
+    unioning `route.methods` across every route whose path matched) --
+    found auditing THAT version in round 41, before it ever landed: this
+    FastAPI version's own `include_router()` no longer flattens a
+    sub-router's routes directly into `app.routes` the way older versions
+    did. Each `include_router()` call instead adds ONE opaque
+    `fastapi.routing._IncludedRouter` wrapper object (confirmed directly:
+    `type(app.routes[...])` for every route this app's own `pages_router`/
+    `wiki_router`/`assets_router`/`views_router` contributes), which has NO
+    `.methods` attribute of its own at all -- `getattr(route, "methods",
+    None)` on it silently returned `None` for every route registered via
+    `include_router()`, i.e. nearly this entire app's real API surface,
+    so that earlier version's fix looked correct in isolation but measured
+    exactly nothing for the actual `/pages/{path}` routes it was written
+    to fix (caught before landing by re-testing live against a running
+    request, not just trusting the code read correctly -- see this
+    project's own established practice of verifying every fix against
+    real behavior, not assumption).
+
+    `_IncludedRouter` DOES correctly implement the standard `BaseRoute.
+    matches(scope) -> (Match, Scope)` interface every route type (bare
+    `Route`, `Mount`, `APIRoute`, this wrapper) shares -- it delegates to
+    its own wrapped sub-router's `matches()` internally, so probing THAT
+    (once per candidate HTTP method, substituting it into a scratch copy
+    of `scope["method"]`) is robust to whatever internal representation
+    this or any future FastAPI version wraps routes in, since it relies
+    only on that one stable, public-contract method every route object
+    must implement -- never on a specific route CLASS's own private
+    attributes.
+
+    Probes against a COPY of `request.scope` with `root_path` explicitly
+    reset -- found auditing this in round 42, a genuine (if narrow: this
+    app has exactly one Mount, `/static`, main.py) gap in the round-41
+    version of this fix, which probed the LIVE `request.scope` directly.
+    `Mount.matches()` (routing.py) -- unlike a plain `Route`'s own
+    `matches()` -- MUTATES its child scope's `root_path` on every REAL
+    match (`child_scope["root_path"] = root_path + matched_path`), and
+    `Router.app()`'s own dispatch applies that via `scope.update(
+    child_scope)` -- an IN-PLACE mutation of the SAME dict `request.scope`
+    wraps, not a copy. So by the time a 405 raised from WITHIN a
+    Mount-routed sub-app (`StaticFiles.__call__`, which raises
+    `HTTPException(status_code=405)` with no `headers` at all whenever
+    `scope["method"] not in ("GET", "HEAD")`) reaches this handler,
+    `request.scope["root_path"]` has ALREADY been rewritten to the
+    mount's own prefix (confirmed directly: `"/static"`, not the
+    original `""`) -- while `request.scope["path"]` stays the full,
+    unmutated original path (confirmed: `"/static/cytoscape.min.js"`).
+    `get_route_path()` (starlette/_utils.py, used internally by every
+    route's own `.matches()`) computes the path RELATIVE to `root_path`
+    (`path[len(root_path):]`) -- with the mutated `root_path`, this
+    yields `"/cytoscape.min.js"`, missing the `/static` prefix the
+    Mount's own `path_regex` (built for `"/static/{path:path}"`) needs to
+    match against at all -- so EVERY route, including the Mount itself,
+    failed to match anything, `allowed` came back completely empty, and
+    this handler's own `if allowed_methods:` guard (below) correctly fell
+    back to `_default_http_exception_handler` -- which, given
+    `StaticFiles` never set an `Allow` header on its own 405 in the first
+    place, produced NO `Allow` header at all. (Not actually a REGRESSION
+    from round 41 specifically -- `/static`'s 405 had no `Allow` header
+    either way, before or after that fix, since this exact scope-mutation
+    problem meant the round-41 version's probe ALSO always found nothing
+    here -- but a real, independently worth fixing RFC 7231 §6.5.5 gap
+    all the same, now that this handler exists specifically to supply
+    this header.)
+
+    Fixed by resetting the probe copy's `root_path` to `scope.get(
+    "app_root_path", scope.get("root_path", ""))` before probing --
+    `app_root_path` is set ONCE, by whichever Mount is entered FIRST
+    (`Mount.matches()`: `"app_root_path": scope.get("app_root_path",
+    root_path)`), to whatever `root_path` already held at that point --
+    the TOP-LEVEL app's own original value, confirmed directly to survive
+    unmutated (`""` in this app's own case) even after `root_path` itself
+    gets rewritten. For a request that never passed through ANY Mount
+    (`/pages/{path}` and every other in-process FastAPI route), `Route.
+    matches()`'s own child scope never sets `root_path`/`app_root_path`
+    at all -- confirmed directly reading its source -- so `app_root_path`
+    stays absent and this falls back to the CURRENT `root_path`
+    unchanged, identical to round 41's own (already-correct, already-
+    tested) behavior for that case.
+
+    A SECOND, independent fix layered on top of the `root_path` one --
+    caught before EITHER version of this fix ever landed, by re-testing
+    live rather than trusting the `root_path` fix alone was sufficient:
+    once probing correctly reaches the `Mount` route at all, `Mount.
+    matches()` (confirmed reading its source) never even LOOKS at
+    `scope["method"]` for path-based matching -- a `Mount` delegates
+    ALL method handling to whatever ASGI app it wraps (here,
+    `StaticFiles`, whose OWN internal check --
+    `if scope["method"] not in ("GET", "HEAD"): raise ...` -- is
+    completely invisible to the generic `BaseRoute.matches()` interface
+    this function relies on). So the `root_path` fix ALONE, probed
+    method-by-method the same way as every other route, made `Mount`
+    return `Match.FULL` for EVERY probed method indiscriminately --
+    reporting `Allow: DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT` for
+    `/static/...`, when only `GET`/`HEAD` genuinely work. That's WORSE
+    than the missing-header gap it fixed: an absent `Allow` header is an
+    RFC 7231 §6.5.5 violation, but a WRONG one actively misleads a client
+    into believing methods that will 405 are safe to use.
+    `_route_matches_regardless_of_method()` below detects this shape (by
+    probing a deliberately bogus, never-real method string and checking
+    for `Match.FULL` -- the same "ask the object itself, don't assume
+    based on type" philosophy the `root_path`/`_IncludedRouter` fixes
+    above already use) and excludes any such route from contributing to
+    `allowed` at all, rather than trusting information it cannot actually
+    provide -- restoring the honest "no `Allow` header" outcome for
+    `/static` specifically (same as before either fix, an accepted,
+    still-RFC-noncompliant-but-at-least-not-MISLEADING gap this app has
+    no generic way to close: discovering `StaticFiles`'s own true
+    accepted-method set would require hardcoding knowledge of that one
+    specific ASGI app's internals, not a general `BaseRoute`-interface
+    fact), while leaving every genuinely method-discriminating route
+    (`/pages/{path}` and everything else in this app) completely
+    unaffected -- confirmed directly that `Route`/`_IncludedRouter`
+    objects correctly return `Match.PARTIAL`, never `Match.FULL`, for a
+    bogus method, so they're never wrongly excluded by this check.
+    """
+    allowed: set[str] = set()
+    probe_scope = dict(request.scope)
+    probe_scope["root_path"] = request.scope.get("app_root_path", request.scope.get("root_path", ""))
+    for route in request.app.routes:
+        if _route_matches_regardless_of_method(route, probe_scope):
+            continue
+        for method in _PROBE_METHODS:
+            probe_scope["method"] = method
+            match, _ = route.matches(probe_scope)
+            if match == Match.FULL:
+                allowed.add(method)
+    return allowed
+
+
+async def _handle_http_exception(request: Request, exc: StarletteHTTPException) -> Response:
+    """Overrides FastAPI's own default `HTTPException` handler -- registered
+    under the SAME key (`starlette.exceptions.HTTPException`, the base class
+    `fastapi.HTTPException` itself subclasses, and the exact key FastAPI's
+    own `FastAPI.__init__` uses for its default `setdefault(HTTPException,
+    http_exception_handler)` registration) -- so this replaces it for every
+    status code, not just 405. Every OTHER status code (`get_author()`'s
+    422s, and any other plain `HTTPException` this app or FastAPI itself
+    raises) is delegated straight through to FastAPI's own unmodified
+    `http_exception_handler` below, byte-identical to this app's pre-
+    existing behavior.
+
+    A MODULE-LEVEL function, not nested inside `register_exception_handlers()`
+    like every other handler in this file -- found auditing this in round
+    41: this handler's own branch count, once written out in full (see
+    below), pushed `register_exception_handlers()`'s own mccabe complexity
+    over this project's lint budget the same way every OTHER nested handler
+    in this file already contributes its own branches to that SAME count
+    (ruff's C901 walks branches inside nested function bodies too, not just
+    the enclosing function's own top-level statements). Registered via
+    `app.add_exception_handler(...)` below instead of an `@app.
+    exception_handler(...)`-decorated nested `def`, the same effect with no
+    extra branches charged to `register_exception_handlers()` itself.
+
+    Found auditing this in round 41: a 405 Method Not Allowed response MUST
+    list every method the resource genuinely accepts in its `Allow` header
+    (RFC 7231 §6.5.5: "the origin server MUST generate an Allow header
+    field"; the header's own definition, §7.4.1, is a list of ALL methods
+    supported by the target resource, not just one). But Starlette's own
+    `Router.app()` (routing.py) only ever remembers the FIRST route that
+    PARTIALLY matches a request (same path, wrong method) while walking
+    `self.routes` in registration order -- `elif match == Match.PARTIAL and
+    partial is None: partial = route` -- and that one route's
+    `Route.handle()` builds the `Allow` header from ONLY its own
+    `self.methods`, with zero awareness that other routes registered for
+    the identical path (this app registers `GET`, `PUT`, and `DELETE` on
+    `/pages/{path:path}` as three SEPARATE `@router.get`/`@router.put`/
+    `@router.delete` decorators, each its own `Route` object, not one route
+    with a combined method set) exist at all. Confirmed directly:
+    `POST /pages/foo.md` returned `Allow: GET` only -- the `GET` route
+    happens to be registered first in routers/pages.py -- silently omitting
+    `PUT`/`DELETE`, even though both are genuinely valid methods for that
+    exact resource. A spec-compliant client (or an `OPTIONS`-less API
+    explorer/proxy that leans on a 405's `Allow` header to learn what IS
+    supported, the header's whole documented purpose) would wrongly
+    conclude this resource only supports reads.
+
+    Fixed by ignoring the single `Route` Starlette's own dispatch happened
+    to pick and instead re-deriving the full method set directly via
+    `_allowed_methods_for_request()` (see that function's own docstring for
+    exactly how, and for a SECOND, real bug this fix's own first draft had
+    that a live-behavior re-check caught before it ever landed).
+    """
+    if exc.status_code == 405:
+        allowed_methods = _allowed_methods_for_request(request)
+        if allowed_methods:
+            headers = dict(exc.headers or {})
+            headers["Allow"] = ", ".join(sorted(allowed_methods))
+            return JSONResponse(status_code=405, content={"detail": exc.detail}, headers=headers)
+    return await _default_http_exception_handler(request, exc)
+
 
 def register_exception_handlers(app: FastAPI) -> None:
-    @app.exception_handler(PageNotFoundError)
-    async def _handle_not_found(request: Request, exc: PageNotFoundError) -> JSONResponse:
-        return JSONResponse(status_code=404, content={"detail": str(exc)})
+    for exc_type, status_code in _SIMPLE_DETAIL_HANDLERS:
 
-    @app.exception_handler(VersionNotFoundError)
-    async def _handle_version_not_found(request: Request, exc: VersionNotFoundError) -> JSONResponse:
-        return JSONResponse(status_code=404, content={"detail": str(exc)})
+        def _handle_simple(request: Request, exc: Exception, status_code: int = status_code) -> JSONResponse:
+            # `status_code: int = status_code` is a default-argument
+            # capture, not an unused parameter -- without it every closure
+            # created in this loop would share the SAME late-bound
+            # `status_code` variable (the loop's final value) instead of
+            # the one it was registered with, a classic Python closure-in-
+            # a-loop bug.
+            return JSONResponse(status_code=status_code, content={"detail": str(exc)})
 
-    @app.exception_handler(InvalidPagePathError)
-    async def _handle_invalid_path(request: Request, exc: InvalidPagePathError) -> JSONResponse:
-        return JSONResponse(status_code=400, content={"detail": str(exc)})
+        app.add_exception_handler(exc_type, _handle_simple)
+
+    @app.exception_handler(ResponseValidationError)
+    async def _handle_response_validation_error(request: Request, exc: ResponseValidationError) -> JSONResponse:
+        # ResponseValidationError is a *sibling* of RequestValidationError
+        # (both extend fastapi.exceptions.ValidationException directly --
+        # this one is NOT a subclass of the other), so the
+        # RequestValidationError handler below does not also catch it.
+        # FastAPI itself registers no default handler for it either (only
+        # HTTPException/RequestValidationError/WebSocketRequestValidationError
+        # get a setdefault entry in FastAPI.__init__), so without this it
+        # falls through to Starlette's generic ServerErrorMiddleware -- a
+        # bare text/plain "Internal Server Error", breaking the
+        # {"detail": ...} shape every other error in this app guarantees
+        # (found auditing this in round 9: not triggered by any route
+        # today, but a real coverage gap -- a route promising a response
+        # shape it doesn't actually deliver is a genuine server bug, not
+        # bad client input, so 500 + a server-side log entry, unlike a
+        # request-validation failure which is the client's mistake).
+        logger.error("Response failed validation for %s %s: %s", request.method, request.url.path, exc)
+        return JSONResponse(status_code=500, content={"detail": "Internal server error: response failed validation"})
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # Normalizes to the same {"detail": <string>} shape every other
+        # error in this app already uses (PageNotFoundError/
+        # InvalidPagePathError/PageEncodingError/PageConflictError below).
+        # FastAPI's own default handler for this exception instead returns
+        # {"detail": [{"type":..., "loc":..., "msg":..., "input":...}, ...]}
+        # -- a shape unique to this one failure mode that nothing else in
+        # this API produces (found auditing this: this app's own edit-page
+        # JS, see routers/views.py's saveWikiPage(), already assumes
+        # `detail` is a plain string it can concatenate straight into an
+        # alert() -- `errBody.detail || resp.status`). Only the first
+        # error is surfaced (not the full list FastAPI collected) to keep
+        # the shape a single string, same trade-off every other handler
+        # here already makes.
+        first = exc.errors()[0] if exc.errors() else {}
+        # `type == "json_invalid"` -- the request body isn't parseable as
+        # JSON AT ALL -- gets its own branch, checked first: found
+        # auditing this in round 40. Every other error type's `loc` is a
+        # tuple of STRING (or, for a list item, int-index) path
+        # components that build a real, meaningful field name -- but for
+        # THIS one specific error type, pydantic's own `loc` is
+        # `("body", <byte offset into the raw body where the parser gave
+        # up>)`, not a field path at all. That integer isn't one of the
+        # five known location kinds `_VALIDATION_LOC_KINDS` filters below,
+        # so it survived untouched and became the "field" half of the
+        # message verbatim -- a nonsensical `"1: JSON decode error"` or
+        # `"5: JSON decode error"` that reads as if `1`/`5` were a real
+        # field/header name, exactly the confusing, non-field-shaped
+        # output this handler otherwise exists to eliminate. Deliberately
+        # NOT a general "drop any non-string loc part" rule instead --
+        # a list-item index (e.g. `loc = ("body", "items", 3, "name")`
+        # for a list's 4th element) is genuinely useful positional
+        # information for every OTHER error type, so broadening the fix
+        # that far would throw away real information to fix a problem
+        # that's actually specific to this one error type.
+        if first.get("type") == "json_invalid":
+            # `ctx["error"]` carries the ACTUAL underlying parser message
+            # (e.g. "Expecting property name enclosed in double quotes")
+            # -- more useful to a client than the generic "JSON decode
+            # error" `msg` alone, and unambiguous about what's wrong
+            # (the body's own syntax, not a field within it).
+            parser_detail = first.get("ctx", {}).get("error") or first.get("msg", "invalid request")
+            detail = f"request body is not valid JSON: {parser_detail}"
+            return JSONResponse(status_code=422, content={"detail": detail})
+        # `loc`'s first element is which part of the request the failing
+        # field came from -- "body" for a JSON field, but just as often
+        # "query"/"path"/"header"/"cookie" for a parameter (e.g.
+        # GET /pages/{path}/history?limit=0, see test_pages.py's
+        # test_history_limit_zero_or_negative_is_422). Filtering out only
+        # "body" (found auditing this in round 37) meant a body field's
+        # detail read as the clean "content: ..." this codebase intends,
+        # while a query field's read as the redundant "query.limit: ..." --
+        # the same kind of information (the containing location) shown for
+        # one location and silently kept for the others, for no principled
+        # reason. Dropping all five location kinds gives every field the
+        # same clean "<field>: <message>" shape regardless of where it
+        # came from.
+        field = ".".join(str(part) for part in first.get("loc", ()) if part not in _VALIDATION_LOC_KINDS) or "request"
+        # `.removeprefix(_VALUE_ERROR_PREFIX)`, not `first.get("msg", ...)`
+        # used directly -- see that constant's own docstring (round 43)
+        # for the full reasoning: pydantic-core auto-injects this literal
+        # "Value error, " boilerplate onto a bare `raise ValueError(...)`
+        # from inside a custom `@field_validator` (every one of
+        # PageWriteRequest's content/message checks in schemas.py), which
+        # this handler's own "<field>: <message>" shape never accounted
+        # for stripping -- a no-op for every OTHER message shape (pydantic's
+        # own built-in constraint messages never carry this prefix, so
+        # `.removeprefix()` leaves them completely unchanged).
+        msg = first.get("msg", "invalid request").removeprefix(_VALUE_ERROR_PREFIX)
+        detail = f"{field}: {msg}"
+        return JSONResponse(status_code=422, content={"detail": detail})
+
+    # PageNotFoundError/VersionNotFoundError (404), InvalidPagePathError
+    # (400), PageEncodingError (422 -- the path resolved to a real
+    # resource, but its current on-disk representation can't be
+    # processed), StorageMisconfiguredError/StorageAccessError/
+    # StorageCorruptionError (500 -- never the client's fault; str(exc) is
+    # safe to expose for all three, see their own docstrings on why) are
+    # all registered via the _SIMPLE_DETAIL_HANDLERS loop above.
+
+    app.add_exception_handler(StarletteHTTPException, _handle_http_exception)
+
+    @app.exception_handler(Exception)
+    async def _handle_unmapped_exception(request: Request, exc: Exception) -> JSONResponse:
+        # A genuine catch-all -- found auditing this in round 40. Every
+        # OTHER exception type this app can raise gets its own mapped
+        # handler above, all producing the same {"detail": ...} JSON
+        # shape -- but anything NOT registered here (a bug in this app's
+        # own code, or a third-party dependency raising something this
+        # app never anticipated -- e.g. assets.py's own documented
+        # FileResponse TOCTOU RuntimeError, a concurrently-deleted asset
+        # file making Starlette's FileResponse.__call__() raise) fell all
+        # the way through to Starlette's generic ServerErrorMiddleware
+        # instead, whose fallback is a bare `text/plain`
+        # "Internal Server Error" -- breaking the one guarantee every
+        # other response in this app makes, the same class of gap the
+        # `ResponseValidationError` handler above was already added to
+        # close for a different, narrower trigger.
+        #
+        # This ALSO closes a real, if currently masked, HEAD-request
+        # contract violation: `ServerErrorMiddleware` sits ABOVE
+        # `HeadAsGetMiddleware` (routing.py) in the middleware stack and
+        # uses its own original, un-wrapped `send` for that fallback
+        # response -- completely bypassing `HeadAsGetMiddleware`'s
+        # body-stripping, so a `HEAD` request that triggered an unhandled
+        # exception used to get a real, non-empty body back at the ASGI
+        # level (currently masked in practice by uvicorn's own,
+        # independent HEAD-body suppression at the transport layer -- see
+        # wiki_api/routing.py's own docstring -- but a genuine app-level
+        # contract violation regardless). Registering a handler here
+        # means `ExceptionMiddleware` (which sits BELOW
+        # `HeadAsGetMiddleware`) now catches the exception first, so the
+        # resulting response flows back up through
+        # `HeadAsGetMiddleware`'s wrapped `send` normally, same as every
+        # other mapped exception already does.
+        #
+        # The exception's own message is logged (for an operator to
+        # actually diagnose), never put in the client-facing `detail` --
+        # unlike every OTHER handler in this file, this one's exception
+        # type was never anticipated, so its message could contain
+        # anything (an internal file path, a stack-trace-shaped string,
+        # etc.) that this app's own established discipline elsewhere
+        # (e.g. write_page()'s OSError handling) already treats as
+        # unsafe to hand back to a client.
+        logger.error("Unhandled %s for %s %s: %s", type(exc).__name__, request.method, request.url.path, exc)
+        return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
     @app.exception_handler(PageConflictError)
     async def _handle_conflict(request: Request, exc: PageConflictError) -> JSONResponse:
+        # 412 Precondition Failed, not 409 Conflict: this is always raised
+        # from a failed If-Match/If-None-Match precondition (see
+        # storage/local.py's write_page), and RFC 7232 §4.2 is explicit
+        # that a false precondition on a non-GET/HEAD request "MUST" get
+        # 412 -- 409 is for a conflict the server discovers on its own
+        # (e.g. two writes racing), which isn't this app's situation: the
+        # *client* stated an expectation (via the header) that turned out
+        # to be false. Found auditing this: this response used the wrong
+        # status code since the precondition feature was first added.
         return JSONResponse(
-            status_code=409,
+            status_code=412,
             content={
                 "detail": str(exc),
                 "expected_version": exc.expected_version,

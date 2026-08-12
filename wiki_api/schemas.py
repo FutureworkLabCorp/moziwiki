@@ -1,12 +1,90 @@
 """Pydantic request/response models for the `/pages` API."""
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from wiki_api.config import _is_unsafe_control_or_bidi_codepoint
+
+
+def _has_dangerous_control_character(value: str) -> bool:
+    """True if `value` contains a character `_is_unsafe_control_or_bidi_codepoint()`
+    (config.py) flags OTHER than `\\n`/`\\r`/`\\t` -- a deliberately
+    NARROWER check than `wiki_api.config._has_control_character()` (which
+    `Settings` applies to `root`/`history_dirname`, and
+    `dependencies.get_author()` applies to the `X-Wiki-Author` header):
+    those two are short, single-line identifiers with no legitimate
+    reason to contain ANY control character, but `content`/`message`
+    below are genuinely multi-line free text (markdown page bodies;
+    commit messages that can reasonably span more than one line) --
+    rejecting `\\n` itself would break ordinary, legitimate use rather
+    than fix anything. `\\t` is allowed for the same "ordinary content
+    shape" reason (markdown indentation). `\\r` is allowed for the same
+    reason again -- see the round-43 addition below for why it was
+    missing until now.
+
+    Found auditing this in round 41: `content`/`message` get committed
+    into the exact same `.srcs` history entry (`rcs.commit(content,
+    author=author, log=message)`, storage/local.py's write_page()) that
+    `author` does, and the underlying SimpleRCS codec only ever escapes
+    the block-quoting `@` character -- nothing about control bytes --
+    but until this fix, NEITHER field's validator checked for anything
+    beyond UTF-8 byte length (`_content_must_not_exceed_byte_cap`/
+    `_message_must_not_exceed_byte_cap` below). An unauthenticated client
+    (no auth exists in this POC) could embed a raw ANSI/C0 terminal
+    escape sequence (ESC 0x1B and friends) in either field via a
+    completely ordinary JSON body (`"\\u001b..."` is valid, unremarkable
+    JSON, no header-grammar trick needed the way `author`'s HTTP-header
+    delivery path requires) -- durably persisted into `.srcs` forever (no
+    "amend a past commit" operation exists) and reachable by any admin
+    who directly inspects that file (`storage/local.py`'s own module
+    docstring repeatedly frames `.srcs` as "friendly to being opened
+    directly in an editor") or any CLI client that renders this API's
+    JSON `content`/`message` fields in a terminal.
+
+    Widened in round 42 to import, and reuse, `config.py`'s shared
+    `_is_unsafe_control_or_bidi_codepoint()` predicate instead of this
+    module's own independent `(ord(ch) < 0x20 and ...) or ord(ch) == 0x7F`
+    copy -- that duplication is exactly why this check (and the two
+    OTHER, separately-duplicated copies `config._has_control_character()`/
+    `storage/local.py`'s own former inline check had) stayed narrower than
+    it should have been: Unicode NEL/LINE SEPARATOR/PARAGRAPH SEPARATOR
+    (U+0085/U+2028/U+2029) and bidi-override/isolate control characters
+    (U+202A-U+202E, U+2066-U+2069 -- see `config.py`'s own
+    `_BIDI_CONTROL_CODEPOINTS`/`_UNICODE_LINE_BREAK_CODEPOINTS` docstrings
+    for the full reasoning on each, including the "Trojan Source"/
+    CVE-2021-42574 filename/text-spoofing angle) all sailed through
+    unfiltered into `content`/`message` -- durably committed into `.srcs`
+    history and echoed back verbatim in every `PageRead` JSON response --
+    exactly like the page-path and author gaps round 42 also fixed.
+
+    `\\r` (0x0D) added to the allow-list in round 43: this check's own
+    `\\n`/`\\t` exceptions were carved out specifically because `content`/
+    `message` are "genuinely multi-line free text" where those two
+    characters are ordinary, not dangerous -- but `\\r` (Windows-style
+    CRLF line endings) is EQUALLY ordinary for the same reason, and had
+    no comment anywhere explaining its omission, an oversight rather than
+    a deliberate decision. Before this fix, any content/message
+    containing a bare `\\r` -- Windows Notepad, many Windows markdown
+    editors, browsers/tools with `core.autocrlf`-style normalization,
+    copy-paste from a Windows app, all completely ordinary non-malicious
+    authoring workflows -- was unconditionally rejected with a 422 whose
+    own message ("must not contain control characters (other than
+    newlines/tabs)") is actively misleading about which specific
+    character is the problem (a client reasonably reads "newlines" as
+    covering the CRLF convention they used). This also directly
+    contradicted `markup.py`'s own `_FRONTMATTER_RE = re.compile(r"\\A---
+    \\r?\\n(?P<yaml>.*?)\\r?\\n(?:---|\\.\\.\\.)[ \\t]*\\r?\\n?", re.DOTALL)`,
+    which explicitly anticipates and matches `\\r?\\n` -- that renderer
+    code was written assuming CRLF-delimited frontmatter is a legitimate,
+    reachable input shape, but with this schema-level rejection in place
+    it could never actually be reached via the public write API at all.
+    """
+    return any(_is_unsafe_control_or_bidi_codepoint(ch) and ch not in ("\n", "\r", "\t") for ch in value)
 
 
 class PageSummary(BaseModel):
     """One row of the `GET /pages` listing, or of `GET /recent-changes`
     (same shape — recent-changes is just this sorted by date, see
-    docs/POC_SPEC.md §4.3)."""
+    docs/SPEC.md §4.3)."""
 
     path: str
     version: str
@@ -28,17 +106,108 @@ class PageRead(BaseModel):
     )
 
 
-#: Placeholder POC-scope cap (~20MB of text) so a single PUT can't force the
-#: server to buffer an unbounded body in memory before anything gets to
-#: reject it. A real deployment likely also wants an ASGI/reverse-proxy-level
-#: body-size limit in front of this (Pydantic only sees the body after
-#: Starlette has already read and decoded it), which is out of scope here.
-_MAX_CONTENT_CHARS = 20_000_000
+#: Placeholder POC-scope cap (~20MB) so a single PUT can't force the server
+#: to buffer an unbounded body in memory before anything gets to reject it.
+#: A real deployment likely also wants an ASGI/reverse-proxy-level body-size
+#: limit in front of this (Pydantic only sees the body after Starlette has
+#: already read and decoded it), which is out of scope here.
+#:
+#: Measured in UTF-8 BYTES, not Python string length -- found auditing this
+#: in round 26: this used to be enforced via a bare `Field(max_length=...)`,
+#: but Pydantic's `max_length` on a `str` field counts Unicode CODE POINTS,
+#: not the UTF-8 byte size that actually determines in-memory footprint (the
+#: same docstring here even already acknowledged Pydantic only sees the body
+#: "after Starlette has already read and decoded it"). For 1-byte-per-char
+#: ASCII content the two are equivalent, but for this deployment's real
+#: content -- a Korean team, per the futureworklab.co.kr domain, the same
+#: real (not hypothetical) concern `dependencies.py`'s `get_author()` and
+#: `storage/local.py`'s `_MAX_SEGMENT_BYTES` check are both already built
+#: around -- every character costs 3 bytes in UTF-8: a 20,000,000-character
+#: Korean-text PUT body is ~60,000,000 actual bytes, 3x this cap's own
+#: documented bound, and used to sail through `max_length` untouched.
+#: Enforced via `_content_must_not_exceed_byte_cap` below instead, which
+#: measures `len(content.encode("utf-8"))` directly.
+#:
+#: `content`'s own `Field(...)` never got a `description=` documenting this
+#: cap the way the sibling `message` field did in round 31 -- found
+#: auditing this in round 32: `app.openapi()` showed `message` with a full
+#: description of its byte cap, while `content` was a bare, undocumented
+#: `{"type": "string", "title": "Content"}`, leaving a codegen consumer
+#: with no way to discover the ~20MB limit from the spec itself (the exact
+#: gap `get_author()`'s `X-Wiki-Author` header docstring already describes
+#: fixing the same way, round 28). Added below, mirroring `message`'s own.
+_MAX_CONTENT_BYTES = 20_000_000
+
+#: Same UTF-8-bytes-not-code-points reasoning as `_MAX_CONTENT_BYTES` above,
+#: found auditing this in round 31: this field used to be enforced via a
+#: bare `Field(max_length=2000)`, which -- exactly like the pre-round-26
+#: `content` field -- counts Unicode CODE POINTS, not UTF-8 bytes. For this
+#: deployment's real (Korean) commit messages every character costs 3
+#: bytes, so a 2000-character Korean `message` is ~6000 actual bytes, 3x
+#: what the "2000" in the cap implies, and used to sail through
+#: `max_length` untouched (confirmed reproducible:
+#: `PageWriteRequest(content="x", message="김" * 2000)` used to succeed).
+#: Enforced via `_message_must_not_exceed_byte_cap` below instead, which
+#: measures `len(message.encode("utf-8"))` directly -- same pattern as
+#: `_content_must_not_exceed_byte_cap`.
+_MAX_MESSAGE_BYTES = 2000
 
 
 class PageWriteRequest(BaseModel):
-    content: str = Field(max_length=_MAX_CONTENT_CHARS)
-    message: str = Field(default="", max_length=2000, description="Optional commit message describing the edit.")
+    content: str = Field(
+        description=(
+            f"The page's full new content (markdown). Capped at {_MAX_CONTENT_BYTES} UTF-8 bytes. "
+            "Must not contain control characters other than newlines/carriage returns/tabs."
+        ),
+    )
+    message: str = Field(
+        default="",
+        description=(
+            f"Optional commit message describing the edit. Capped at {_MAX_MESSAGE_BYTES} UTF-8 bytes. "
+            "Must not contain control characters other than newlines/carriage returns/tabs."
+        ),
+    )
+
+    @field_validator("content")
+    @classmethod
+    def _content_must_not_exceed_byte_cap(cls, value: str) -> str:
+        size = len(value.encode("utf-8"))
+        if size > _MAX_CONTENT_BYTES:
+            raise ValueError(
+                f"content is too large ({size} UTF-8 bytes) -- the cap is {_MAX_CONTENT_BYTES} bytes",
+            )
+        return value
+
+    @field_validator("content")
+    @classmethod
+    def _content_must_not_contain_dangerous_control_characters(cls, value: str) -> str:
+        # See `_has_dangerous_control_character()`'s own docstring (round
+        # 41, widened in round 43) for the full reasoning -- `\n`/`\r`/`\t`
+        # are allowed (ordinary markdown, including Windows-style CRLF),
+        # everything else in the control-character range isn't.
+        if _has_dangerous_control_character(value):
+            raise ValueError("content must not contain control characters (other than newlines/carriage returns/tabs)")
+        return value
+
+    @field_validator("message")
+    @classmethod
+    def _message_must_not_exceed_byte_cap(cls, value: str) -> str:
+        size = len(value.encode("utf-8"))
+        if size > _MAX_MESSAGE_BYTES:
+            raise ValueError(
+                f"message is too large ({size} UTF-8 bytes) -- the cap is {_MAX_MESSAGE_BYTES} bytes",
+            )
+        return value
+
+    @field_validator("message")
+    @classmethod
+    def _message_must_not_contain_dangerous_control_characters(cls, value: str) -> str:
+        # Same reasoning and exact check as `content`'s identical
+        # validator above -- see `_has_dangerous_control_character()`'s
+        # own docstring.
+        if _has_dangerous_control_character(value):
+            raise ValueError("message must not contain control characters (other than newlines/carriage returns/tabs)")
+        return value
 
 
 class HistoryEntryRead(BaseModel):
@@ -66,3 +235,47 @@ class GraphRead(BaseModel):
     nodes: list[str]
     unresolved: list[str]
     edges: list[GraphEdgeRead]
+    page_tags: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class ErrorDetail(BaseModel):
+    """The actual shape of EVERY error response this API returns --
+    `{"detail": "<message>"}` -- used only to correct the generated OpenAPI
+    schema, never imported/used at runtime (wiki_api/errors.py builds these
+    responses directly as dicts, not via this model).
+
+    Found auditing this in round 23: wiki_api/errors.py's own
+    RequestValidationError handler deliberately normalizes every 422 body
+    to this exact shape (see that handler's docstring: "the same
+    {"detail": <string>} shape every other error in this app already
+    uses"), but FastAPI's automatic OpenAPI generation still declares the
+    422 response for every parameterized route using its own DEFAULT
+    `HTTPValidationError` component -- which requires `detail` to be an
+    ARRAY of `{loc, msg, type, ...}` objects, not a string. The documented
+    schema was actively WRONG (not just incomplete) for every route with
+    any validated parameter or body -- effectively this API's entire
+    surface -- and any client generated from the spec (openapi-generator,
+    orval, etc.) would build a `detail: object[]` type that fails to parse
+    the real string value returned at runtime. Wired in via each router's
+    own `responses={422: {"model": ErrorDetail}}` (see routers/pages.py,
+    routers/assets.py, and routers/wiki.py -- the last one added in round
+    24, having been missed when the other two got this fix in round 23),
+    which overrides FastAPI's per-status-code default for exactly this one
+    code, for exactly the routes that need it.
+    """
+
+    detail: str
+
+
+class ConflictErrorDetail(ErrorDetail):
+    """The actual shape of a 412 Precondition Failed response --
+    `wiki_api/errors.py`'s `PageConflictError` handler adds two fields no
+    other error response in this API has, on top of the usual `detail`
+    string (see that handler's own docstring on why 412, not 409). Used
+    only to correct the OpenAPI schema for `PUT`/`DELETE /pages/{path}` --
+    see those routes' own `responses=` in routers/pages.py -- the two
+    routes actually built around RFC 7232 conditional-request semantics,
+    and therefore the only ones that can ever return this shape."""
+
+    expected_version: str | None
+    current_version: str | None

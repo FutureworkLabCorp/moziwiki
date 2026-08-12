@@ -6,15 +6,25 @@ prove `_normalize_rel_path` itself rejects a raw ".." segment is to call
 the storage layer directly, bypassing the HTTP client entirely.
 """
 
+import os
+import shutil
+import stat
 import threading
+import unicodedata
 from pathlib import Path
 
 import pytest
+from simple_rcs.simple_rcs import SimpleRCS
 
+from wiki_api.storage.base import PageInfo
 from wiki_api.storage.exceptions import (
     InvalidPagePathError,
     PageConflictError,
+    PageEncodingError,
     PageNotFoundError,
+    StorageAccessError,
+    StorageCorruptionError,
+    StorageMisconfiguredError,
     VersionNotFoundError,
 )
 from wiki_api.storage.local import LocalFileStorage
@@ -37,12 +47,64 @@ def storage(tmp_path: Path) -> LocalFileStorage:
         "notes/evil\x00.md",  # embedded NUL: pathlib.resolve() raises a bare ValueError otherwise
         "notes/weird\ntitle.md",  # embedded LF: SimpleRCS treats any '\n'-containing string as
         # raw content rather than a path (see SimpleRCS.__init__), silently skipping history creation
-        "a" * 500 + ".md",  # single segment past the 200-byte headroom under typical NAME_MAX
+        "a" * 500 + ".md",  # over the 400-char *whole-path* limit (see test_segment_length_limit_is_
+        # actually_reached below for why this alone doesn't exercise the 200-byte *segment* limit)
     ],
 )
 def test_rejects_invalid_paths(storage: LocalFileStorage, bad_path: str) -> None:
     with pytest.raises(InvalidPagePathError):
         storage.page_exists(bad_path)
+
+
+def test_segment_length_limit_is_actually_reached(storage: LocalFileStorage) -> None:
+    """Regression test for the confirmed GPC-188 round-4 audit finding: the
+    per-segment 200-byte guard (_MAX_SEGMENT_BYTES in local.py) had zero
+    real coverage. The parametrized "a" * 500 + ".md" case above (and
+    test_pages.py's HTTP-level equivalent) is a *single* 503-char segment,
+    which trips the earlier, unconditional 400-byte *whole-path* check
+    (_MAX_PATH_BYTES, renamed from _MAX_PATH_CHARS in round 42 -- see that
+    constant's own docstring) first -- _normalize_rel_path never reaches
+    the segment-length check at all for that input. This uses a
+    multi-segment path that stays under the 400-byte whole-path limit
+    while one segment alone is still past 200 bytes, so it actually
+    exercises (and pins the error message of) the segment check."""
+    long_segment = "b" * 250 + ".md"
+    path = f"notes/{long_segment}"
+    assert len(path.encode("utf-8")) < 400  # whole-path check must NOT be what trips this
+    assert len(long_segment.encode("utf-8")) > 200  # the segment check must be what trips this
+
+    with pytest.raises(InvalidPagePathError, match="segment exceeds"):
+        storage.page_exists(path)
+
+
+def test_whole_path_length_limit_is_measured_in_utf8_bytes_not_characters(storage: LocalFileStorage) -> None:
+    """Regression test for a confirmed MEDIUM round-42 audit finding:
+    _MAX_PATH_BYTES (renamed from _MAX_PATH_CHARS) used to be checked via
+    a bare `len(path)`, which counts Unicode CODE POINTS, not the UTF-8
+    BYTES its own comment already justified the cap in terms of (POSIX
+    NAME_MAX/macOS PATH_MAX are both byte limits) -- the same class of bug
+    rounds 26/31/32 already fixed for content/message/author. A path built
+    of many small Korean path segments, each individually well under the
+    200-byte per-segment cap, could still total well past 400 real UTF-8
+    bytes while its CHARACTER count stayed under 400 -- sailing through
+    the old check untouched, right up until a real OS-level ENAMETOOLONG
+    this check exists specifically to turn into a clean 400 instead."""
+    # 139 repetitions of a single-character, 3-byte-in-UTF-8 Korean
+    # segment ("길"), slash-separated: 282 characters total (under the
+    # OLD, buggy 400-CHARACTER limit) but 560 UTF-8 bytes (over the FIXED
+    # 400-BYTE limit) -- see the two asserts below, which pin exactly this
+    # distinction rather than trusting the arithmetic in this comment.
+    # Built as many small segments, not one long one, specifically so the
+    # PER-SEGMENT 200-byte check (_MAX_SEGMENT_BYTES, already correctly
+    # byte-based even before this fix) can never be what trips this --
+    # isolating the whole-path check this test is actually for.
+    segment = "길"
+    path = "/".join([segment] * 139) + "/x.md"
+    assert len(path) < 400  # the OLD (buggy) char-based check would have accepted this
+    assert len(path.encode("utf-8")) > 400  # the FIXED byte-based check must reject it
+
+    with pytest.raises(InvalidPagePathError, match="longer than 400 bytes"):
+        storage.page_exists(path)
 
 
 def test_write_creates_md_file_and_srcs_history_side_by_side(storage: LocalFileStorage, tmp_path: Path) -> None:
@@ -57,6 +119,26 @@ def test_read_after_write_round_trips(storage: LocalFileStorage) -> None:
     read = storage.read_page("hello.md")
     assert read.content == written.content == "content\n"
     assert read.version == "1.0"
+
+
+def test_read_page_of_non_utf8_file_raises_page_encoding_error(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Regression test for a confirmed round-4 audit finding: read_page()
+    didn't catch UnicodeDecodeError, unlike get_backlinks()/get_link_graph()
+    in this same file (both already have their own non-UTF-8 regression
+    tests -- test_backlinks_skips_non_utf8_md_file_without_crashing et al.).
+    A page whose .md file isn't valid UTF-8 (a real scenario, not just a
+    hypothetical -- see this module's own docstring on being "friendly to
+    being opened directly in an editor, synced via Dropbox/JuiceFS")
+    used to crash read_page() -- and every route built on it -- with an
+    unhandled UnicodeDecodeError/500 instead of a clean, mapped error."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "bad.md").write_bytes(b"\xff\xfe binary junk, not valid utf-8")
+
+    with pytest.raises(PageEncodingError):
+        storage.read_page("bad.md")
 
 
 def test_read_missing_page_raises(storage: LocalFileStorage) -> None:
@@ -76,6 +158,53 @@ def test_delete_leaves_tombstone_in_history(storage: LocalFileStorage) -> None:
     assert history[0].author == "bob"
 
 
+def test_delete_page_placed_directly_on_disk_still_gets_a_tombstone(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Regression test for a confirmed round-9 audit finding: a page whose
+    .md file was placed directly under WIKI_ROOT -- never went through
+    write_page, e.g. synced in via Dropbox/JuiceFS, a workflow this
+    class's own module docstring explicitly supports -- has no .srcs
+    history at all. Deleting it used to leave NO history trail whatsoever
+    (delete_page only committed a tombstone `if history_path.exists()`),
+    contradicting delete_page's own documented "nothing is silently
+    destroyed" guarantee. Now seeds one real version with the page's
+    current content before the tombstone, so get_history() shows both the
+    captured content and the deletion, same as any other page."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "note.md").write_text("directly placed content\n")
+    assert storage.page_exists("note.md")
+
+    storage.delete_page("note.md", author="alice")
+
+    history = storage.get_history("note.md")
+    assert len(history) == 2
+    assert history[0].message == "[deleted]"
+    assert history[0].author == "alice"
+    oldest = storage.get_version("note.md", history[-1].version)
+    assert oldest.content == "directly placed content\n"
+
+
+def test_delete_page_placed_directly_on_disk_with_non_utf8_content_still_deletes(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Regression guard for the fix above: content that can't be captured
+    as a text version (non-UTF-8 bytes) must not block the deletion
+    outright -- falls back to a tombstone-only history, still strictly
+    better than no history trail at all."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "bad.md").write_bytes(b"\xff\xfe binary junk, not valid utf-8")
+
+    storage.delete_page("bad.md", author="alice")
+
+    assert not storage.page_exists("bad.md")
+    history = storage.get_history("bad.md")
+    assert len(history) == 1
+    assert history[0].message == "[deleted]"
+
+
 def test_if_match_conflict_reports_current_version(storage: LocalFileStorage) -> None:
     storage.write_page("hello.md", "v1\n", author="alice")
     with pytest.raises(PageConflictError) as exc_info:
@@ -87,6 +216,103 @@ def test_get_version_unknown_raises(storage: LocalFileStorage) -> None:
     storage.write_page("hello.md", "v1\n", author="alice")
     with pytest.raises(VersionNotFoundError):
         storage.get_version("hello.md", "9.9")
+
+
+def test_get_version_of_never_created_page_raises_not_found(storage: LocalFileStorage) -> None:
+    """Regression test for a round-4 audit finding: get_version()'s
+    `if not history_path.exists(): raise PageNotFoundError` branch (for a
+    page that was never created at all, as opposed to an unknown *version*
+    of a real page -- test_get_version_unknown_raises above) had zero test
+    coverage at either the storage or HTTP layer."""
+    with pytest.raises(PageNotFoundError):
+        storage.get_version("never-created.md", "1.0")
+
+
+def test_diff_versions_of_never_created_page_raises_not_found(storage: LocalFileStorage) -> None:
+    """Same gap as test_get_version_of_never_created_page_raises_not_found,
+    for diff_versions()'s equivalent branch."""
+    with pytest.raises(PageNotFoundError):
+        storage.diff_versions("never-created.md", "1.0", "1.1")
+
+
+def test_diff_versions_hunk_header_has_a_newline_before_the_first_body_line(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed HIGH round-34 audit finding: the
+    pinned simple_rcs dependency's SimpleRCS.diff() calls
+    difflib.unified_diff(..., lineterm=""), which does not append a
+    trailing newline to the "@@ -N,M +N,M @@" hunk-header line -- so the
+    raw output used to glue the header directly onto its own first body
+    line with zero separating newline, e.g. "@@ -1,3 +1,3 @@-# Hello"
+    instead of "@@ -1,3 +1,3 @@\\n-# Hello". _fix_missing_hunk_header_newline()
+    normalizes this at the storage layer, fixing both the HTML diff view
+    and the raw JSON diff API in one place."""
+    storage.write_page("hello.md", "# Hello\n\nSome body.\n", author="alice")
+    storage.write_page("hello.md", "# Hello v2\n\nUpdated body.\n", author="alice")
+
+    diff = storage.diff_versions("hello.md", "1.0", "1.1").diff
+    assert "@@ -1,3 +1,3 @@\n" in diff
+    assert "@@ -1,3 +1,3 @@-" not in diff
+    assert "-# Hello" in diff.splitlines()
+
+
+def test_diff_versions_single_line_hunk_header_also_has_a_newline(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the 1-line-hunk form
+    ("@@ -N +N @@", no comma-separated line count) must be fixed
+    identically to the multi-line form."""
+    storage.write_page("abc.md", "abc\n", author="alice")
+    storage.write_page("abc.md", "abcd\n", author="alice")
+
+    diff = storage.diff_versions("abc.md", "1.0", "1.1").diff
+    assert "@@ -1 +1 @@\n" in diff
+    assert "-abc" in diff.splitlines()
+
+
+def test_diff_versions_of_a_multi_hunk_diff_gets_a_newline_after_every_hunk_header(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the bug reproduces on EVERY
+    hunk of a multi-hunk diff, not just the first -- the fix must apply
+    to each one independently."""
+    original = "\n".join(f"line{i}" for i in range(1, 17)) + "\n"
+    changed = original.replace("line3", "line3-changed").replace("line13", "line13-changed")
+    storage.write_page("multi.md", original, author="alice")
+    storage.write_page("multi.md", changed, author="alice")
+
+    diff = storage.diff_versions("multi.md", "1.0", "1.1").diff
+    hunk_headers = [line for line in diff.splitlines() if line.startswith("@@")]
+    assert len(hunk_headers) == 2
+    for header in hunk_headers:
+        assert diff.count(header + "\n") >= 1  # each header is its own, complete line
+
+
+def test_diff_versions_content_line_shaped_like_a_hunk_header_is_not_corrupted(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed MEDIUM round-35 audit finding:
+    round 34's _HUNK_HEADER_WITHOUT_NEWLINE_RE had no line-start anchor,
+    so it also matched the identical "@@ -N,M +N,M @@" text shape
+    wherever it happened to appear in the MIDDLE of an ordinary added/
+    removed/context line -- entirely plausible for a wiki page whose own
+    content discusses SimpleRCS/diff syntax. That injected a SPURIOUS
+    newline mid-line, splitting one real diff line into two and
+    reintroducing the exact "which lines belong together" corruption
+    round 34's own fix was written to eliminate, just for legitimate
+    content instead of a genuine hunk header."""
+    storage.write_page("t2.md", "a\nRefer to @@ -5,2 +5,2 @@ syntax\nb\n", author="x")
+    storage.write_page("t2.md", "a\nb\n", author="x")
+
+    history = storage.get_history("t2.md")
+    versions = [e.version for e in history]
+    diff = storage.diff_versions("t2.md", versions[1], versions[0]).diff
+
+    # The whole removed line must survive as ONE line, not be split into
+    # two by a spurious mid-line newline.
+    assert "-Refer to @@ -5,2 +5,2 @@ syntax" in diff.splitlines()
+    # And the diff's own real hunk header must still get its newline fix.
+    assert "@@ -1,3 +1,2 @@\n" in diff
 
 
 def test_list_pages_excludes_history_dir(storage: LocalFileStorage) -> None:
@@ -117,13 +343,172 @@ def test_if_match_accepts_quoted_etag(storage: LocalFileStorage) -> None:
     assert written.version == "1.1"
 
 
+def test_if_match_rejects_a_weak_etag_even_when_its_unwrapped_value_matches(storage: LocalFileStorage) -> None:
+    """Regression test for a confirmed minor round-27 audit finding:
+    _if_match_satisfied() used to reuse _unquote_etag() (which strips the
+    RFC 7232 `W/` weak-validator prefix, correct for If-None-Match's own
+    WEAK comparison) for its own comparison too -- but RFC 7232 SS3.1
+    mandates If-Match use the STRONG comparison function (SS2.3.2), under
+    which a weak-tagged value must NEVER satisfy the precondition,
+    regardless of whether its unwrapped value equals the current version.
+    This app only emits strong ETags itself, but nothing stops a client
+    from sending `If-Match: W/"<version>"`."""
+    storage.write_page("hello.md", "v1\n", author="alice")  # version 1.0
+
+    with pytest.raises(PageConflictError) as exc_info:
+        storage.write_page("hello.md", "v2\n", author="alice", if_match='W/"1.0"')
+
+    # Untouched -- the weak If-Match must not have let the write through.
+    assert storage.read_page("hello.md").content == "v1\n"
+    # The reported expected_version must preserve the W/ marker (round
+    # 35) -- this assertion was missing here, which is exactly why the
+    # round-35 regression went unnoticed by this test for two rounds.
+    assert exc_info.value.expected_version == 'W/"1.0"'
+
+
+def test_if_match_weak_etag_in_a_comma_separated_list_is_excluded_not_just_the_bare_case(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: a weak-tagged candidate must be
+    excluded from EVERY entry of a comma-separated If-Match list, not just
+    a single bare value -- a real strong match elsewhere in the SAME list
+    must still succeed."""
+    storage.write_page("hello.md", "v1\n", author="alice")  # version 1.0
+    written = storage.write_page("hello.md", "v2\n", author="alice", if_match='W/"1.0", "1.0"')
+    assert written.version == "1.1"
+
+
+def test_if_none_match_weak_etag_comparison_is_unaffected_by_the_if_match_fix(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: If-None-Match must KEEP using
+    weak comparison (RFC 7232 SS3.2, the opposite requirement from
+    If-Match) -- a weak-tagged If-None-Match candidate whose unwrapped
+    value matches the current version must still correctly fail the
+    precondition (i.e. still correctly reject a create-only PUT), exactly
+    as before this fix."""
+    storage.write_page("hello.md", "v1\n", author="alice")  # version 1.0
+
+    with pytest.raises(PageConflictError):
+        storage.write_page("hello.md", "v2\n", author="alice", if_none_match='W/"1.0"')
+
+
+def test_if_match_wildcard_succeeds_against_an_existing_page(storage: LocalFileStorage) -> None:
+    """Regression test for a confirmed round-8 audit finding: `If-Match: *`
+    used to be compared as one literal string against the real version
+    (`_unquote_etag(if_match) != current_version`), so it was rejected
+    with a 409/412 -- but RFC 7232 §3.1 defines `*` as matching "if the
+    resource currently has any representation" at all, which an existing
+    page always does. Distinct from If-None-Match's own `*` handling
+    (create-only, unrelated semantics)."""
+    storage.write_page("hello.md", "v1\n", author="alice")
+    written = storage.write_page("hello.md", "v2\n", author="alice", if_match="*")
+    assert written.version == "1.1"
+
+
+def test_if_match_wildcard_fails_against_a_never_created_page(storage: LocalFileStorage) -> None:
+    # The RFC 7232 "any representation" condition genuinely isn't met
+    # here -- there's no representation at all -- so this must still 409,
+    # unlike the existing-page case above.
+    with pytest.raises(PageConflictError):
+        storage.write_page("never-created.md", "v1\n", author="alice", if_match="*")
+
+
+def test_if_match_wildcard_fails_against_a_soft_deleted_page(storage: LocalFileStorage) -> None:
+    """Regression test for a confirmed round-10 audit finding: `If-Match: *`
+    incorrectly SUCCEEDED against a soft-deleted page (no live .md file),
+    silently recreating/overwriting it -- because current_version was
+    derived purely from SimpleRCS history HEAD, which delete_page()'s
+    tombstone commit keeps non-None even after the live file is gone. The
+    sibling If-None-Match:* check (three lines away in write_page) already
+    keyed off page_path.exists() instead of history presence for exactly
+    this reason -- see test_if_none_match_star_allows_recreate_after_soft_delete
+    below -- but the If-Match branch was never given the same treatment
+    until this fix. RFC 7232 §3.1's "*" means "the resource currently has
+    ANY representation", which a soft-deleted page does not."""
+    storage.write_page("hello.md", "v1\n", author="alice")
+    storage.delete_page("hello.md", author="alice")
+
+    with pytest.raises(PageConflictError):
+        storage.write_page("hello.md", "resurrected!\n", author="alice", if_match="*")
+
+
+def test_if_match_comma_separated_list_matches_if_any_entry_matches(storage: LocalFileStorage) -> None:
+    """Regression test for a confirmed round-8 audit finding: RFC 7232
+    §3.1's If-Match grammar is `"*" / 1#entity-tag` -- a comma-separated
+    list of one or more entity tags, not just a single value. A real
+    client sends this shape after racing concurrent edits and being
+    willing to overwrite any of several versions it's seen."""
+    storage.write_page("hello.md", "v1\n", author="alice")  # version 1.0
+    written = storage.write_page("hello.md", "v2\n", author="alice", if_match='"0.9", "1.0", "9.9"')
+    assert written.version == "1.1"
+
+
+def test_if_match_comma_separated_list_fails_if_none_match(storage: LocalFileStorage) -> None:
+    storage.write_page("hello.md", "v1\n", author="alice")  # version 1.0
+    with pytest.raises(PageConflictError):
+        storage.write_page("hello.md", "v2\n", author="alice", if_match='"0.8", "0.9"')
+
+
+def test_rejected_write_to_never_created_page_leaves_no_history_file(storage: LocalFileStorage) -> None:
+    """A stale/wrong If-Match against a page that was never created must be
+    rejected without any filesystem side effect -- SimpleRCS's own
+    constructor creates the .srcs file as a side effect of merely opening
+    it, so checking the precondition *after* unconditionally constructing
+    one (the original bug here) left a permanent empty history file behind
+    on every rejected write. That file then made get_history() treat a
+    genuinely never-created page as having history (200 [] instead of
+    404) -- see the paired test below."""
+    with pytest.raises(PageConflictError) as exc_info:
+        storage.write_page("never-created.md", "v1\n", author="alice", if_match="1.0")
+    assert exc_info.value.current_version is None
+
+    history_path = storage.root / storage.history_dirname / "never-created.md.srcs"
+    assert not history_path.exists()
+
+
+def test_rejected_write_to_never_created_page_keeps_get_history_404(storage: LocalFileStorage) -> None:
+    with pytest.raises(PageConflictError):
+        storage.write_page("never-created.md", "v1\n", author="alice", if_match="1.0")
+
+    with pytest.raises(PageNotFoundError):
+        storage.get_history("never-created.md")
+
+
 def test_page_path_directory_collision_raises_invalid_path_not_oserror(storage: LocalFileStorage) -> None:
     """'foo.md' as a file, then as a directory prefix for another page, must
     surface as InvalidPagePathError (400 at the API layer), not an unhandled
-    OSError from Path.mkdir()."""
+    OSError from Path.mkdir().
+
+    This specific collision trips write_page's SECOND `except OSError`
+    branch (the live .md file write, page_path.parent.mkdir() -- the
+    history commit for 'foo.md/bar.md' already succeeded by the time this
+    fails, since 'foo.md/bar.md's history path '.srcs/foo.md/bar.md.srcs'
+    doesn't collide with anything). See
+    test_write_page_history_file_collision_raises_invalid_path_not_oserror
+    below for the FIRST branch (the .srcs history file itself failing),
+    which this test does not exercise despite looking like it might."""
     storage.write_page("foo.md", "x", author="alice")
     with pytest.raises(InvalidPagePathError):
         storage.write_page("foo.md/bar.md", "y", author="alice")
+
+
+def test_write_page_history_file_collision_raises_invalid_path_not_oserror(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a round-4 audit finding: write_page's FIRST
+    `except OSError` branch -- creating/opening the `.srcs` history file
+    itself (`SimpleRCS(str(history_path))`) -- had zero real test coverage.
+    The sibling test above (same InvalidPagePathError-not-OSError intent)
+    actually hits the SECOND branch instead (verified by tracing which
+    `logger.error` message fires); this constructs a collision at the
+    `.srcs` history-tree level specifically: writing 'foo.md' creates a
+    history file at '.srcs/foo.md.srcs'. Writing 'foo.md.srcs/bar.md' then
+    needs '.srcs/foo.md.srcs/' to exist as a *directory* (to hold its own
+    'bar.md.srcs'), which collides with the file already sitting there."""
+    storage.write_page("foo.md", "x", author="alice")
+    with pytest.raises(InvalidPagePathError):
+        storage.write_page("foo.md.srcs/bar.md", "y", author="alice")
 
 
 def test_concurrent_read_is_serialized_against_in_flight_write(
@@ -143,10 +528,10 @@ def test_concurrent_read_is_serialized_against_in_flight_write(
     release_write = threading.Event()
     original_atomic_write = LocalFileStorage._atomic_write  # unbound: staticmethod already unwraps to a plain function
 
-    def slow_atomic_write(path, content):
+    def slow_atomic_write(path, content, rel_path):
         write_reached_critical_section.set()
         assert release_write.wait(timeout=5), "test deadlocked waiting to release the writer"
-        original_atomic_write(path, content)
+        original_atomic_write(path, content, rel_path)
 
     monkeypatch.setattr(LocalFileStorage, "_atomic_write", staticmethod(slow_atomic_write))
 
@@ -177,3 +562,3884 @@ def test_concurrent_read_is_serialized_against_in_flight_write(
 
     assert read_results[0].content == "v2\n"
     assert read_results[0].version == "1.1"
+
+
+def test_lock_table_does_not_grow_unboundedly_for_nonexistent_pages(storage: LocalFileStorage) -> None:
+    """Regression test for a round-5 audit finding: _lock_for() used to
+    unconditionally insert a new threading.Lock into a plain dict
+    (self._locks) for every distinct path string ever requested, including
+    ones that turned out not to exist -- so the table's size was driven by
+    "how many distinct paths have ever been looked up", not "how many real
+    pages exist". Verified directly before the fix: 500 read_page() calls
+    against 500 distinct nonexistent paths grew a plain dict to 500
+    entries nothing would ever remove. self._locks is now a
+    weakref.WeakValueDictionary, so a lock with no active `with` block
+    holding it is reclaimed automatically."""
+    for i in range(500):
+        with pytest.raises(PageNotFoundError):
+            storage.read_page(f"nonexistent-{i}.md")
+
+    assert len(storage._locks) == 0
+
+
+def test_lock_table_keeps_a_lock_alive_while_its_with_block_is_open(storage: LocalFileStorage) -> None:
+    """Companion to the test above: the weakref-based table must not evict
+    a lock a thread is actively inside a `with self._lock_for(path):` block
+    for -- only unused locks should be reclaimed, not in-use ones."""
+    storage.write_page("hello.md", "v1\n", author="alice")
+    with storage._lock_for("hello.md"):
+        assert len(storage._locks) == 1
+    assert len(storage._locks) == 0
+
+
+# -- regression tests for round-6 audit findings ------------------------
+
+
+def test_root_that_is_a_regular_file_raises_storage_misconfigured_not_silently_empty(
+    tmp_path: Path,
+) -> None:
+    """Before this fix, list_page_paths() silently returned [] when WIKI_ROOT
+    pointed at a regular file (Path.rglob() on a non-directory just yields
+    nothing, no error) -- a real wiki looked indistinguishable from "no
+    pages yet" instead of "misconfigured". write_page() failed too, but
+    with an InvalidPagePathError that wrongly blamed the (perfectly valid)
+    client-supplied page path."""
+    fake_root = tmp_path / "not_a_dir"
+    fake_root.write_text("I'm a file, not a directory")
+    storage = LocalFileStorage(root=fake_root)
+
+    with pytest.raises(StorageMisconfiguredError):
+        storage.list_page_paths()
+    with pytest.raises(StorageMisconfiguredError):
+        storage.write_page("foo.md", "x", author="alice")
+
+
+def test_root_that_does_not_exist_yet_is_fine(tmp_path: Path) -> None:
+    """Regression guard for the fix above: a WIKI_ROOT that simply doesn't
+    exist *yet* is the normal, supported first-run state (every write path
+    creates it via mkdir(parents=True)) -- must NOT raise
+    StorageMisconfiguredError."""
+    storage = LocalFileStorage(root=tmp_path / "brand_new_root")
+    assert storage.list_page_paths() == []
+    written = storage.write_page("foo.md", "x", author="alice")
+    assert written.content.strip() == "x"
+
+
+def test_root_as_a_dangling_symlink_raises_storage_misconfigured_not_silently_empty(
+    tmp_path: Path,
+) -> None:
+    """Regression test for a confirmed HIGH round-34 audit finding: both
+    `Path.exists()` and `Path.is_dir()` follow symlinks, so when
+    WIKI_ROOT is a symlink whose TARGET has become unavailable (an
+    unmounted network share, or a JuiceFS/Dropbox sync mount point
+    that's momentarily gone -- this module's own docstring explicitly
+    treats these as first-class scenarios), `root.exists()` returns
+    False -- indistinguishable, using `exists()` alone, from the
+    legitimate "root doesn't exist yet" first-run state. A page that was
+    previously listed silently vanished from every listing (GET /pages,
+    sidebar, tags, recent-changes, graph) with a normal 200 and zero
+    indication anything was wrong, instead of the StorageMisconfiguredError
+    this check exists to produce for exactly this class of failure."""
+    root = tmp_path / "wiki"
+    target = tmp_path / "real_wiki_data"
+    target.mkdir()
+    (target / "important-page.md").write_text("secret content")
+    root.symlink_to(target)
+
+    storage = LocalFileStorage(root=root, history_dirname=".srcs")
+    # Sanity: the symlinked root works normally before the target
+    # disappears.
+    assert storage.list_page_paths() == ["important-page.md"]
+
+    shutil.rmtree(target)
+
+    with pytest.raises(StorageMisconfiguredError):
+        storage._check_root_is_usable()
+    with pytest.raises(StorageMisconfiguredError):
+        storage.list_page_paths()
+
+
+def test_check_root_is_usable_raises_storage_misconfigured_on_permission_denied(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for a confirmed round-11 audit finding:
+    `_check_root_is_usable()`'s `self.root.exists()`/`.is_dir()` calls were
+    the one root-level check that hadn't been given the same OSError-safety
+    treatment every page/history-level `.exists()` call in this class
+    already has (round 10) -- an ancestor directory losing traverse
+    permission (a real, already-documented scenario, not contrived) raised
+    a bare, uncaught `PermissionError` instead of the graceful
+    `StorageMisconfiguredError` every other root-level failure produces.
+    Monkeypatched rather than a real `os.chmod` on an ancestor of
+    `tmp_path`, since actually locking out an ancestor directory would also
+    block pytest's own tmp_path cleanup."""
+
+    def _raise(self: Path) -> bool:
+        raise PermissionError("[Errno 13] Permission denied")
+
+    monkeypatch.setattr(Path, "exists", _raise)
+
+    with pytest.raises(StorageMisconfiguredError):
+        storage.list_page_paths()
+
+
+def test_check_usable_raises_for_a_file_shaped_root(tmp_path: Path) -> None:
+    """Regression test for a confirmed MEDIUM round-39 audit finding:
+    check_usable() (main.py's new eager-startup entry point) must
+    actually surface the same StorageMisconfiguredError
+    _check_root_is_usable() alone already raises lazily -- verified
+    directly here rather than only through main.py's own subprocess-based
+    test (tests/test_main.py), since a call-site wiring mistake there
+    could otherwise mask a genuine failure in this method itself."""
+    bad_root = tmp_path / "file_not_dir"
+    bad_root.write_text("not a directory\n")
+    storage = LocalFileStorage(root=bad_root, history_dirname=".srcs")
+
+    with pytest.raises(StorageMisconfiguredError):
+        storage.check_usable()
+
+
+def test_check_usable_raises_for_a_file_shaped_history_dir(tmp_path: Path) -> None:
+    """Companion to the test above: the history_dirname half of
+    check_usable(), not just root."""
+    root = tmp_path / "wiki"
+    root.mkdir()
+    (root / ".srcs").write_text("not a directory\n")
+    storage = LocalFileStorage(root=root, history_dirname=".srcs")
+
+    with pytest.raises(StorageMisconfiguredError):
+        storage.check_usable()
+
+
+def test_check_usable_does_not_raise_for_a_root_that_does_not_exist_yet(tmp_path: Path) -> None:
+    """Regression guard: a brand-new root that doesn't exist yet is the
+    normal, supported first-run state -- check_usable() must not treat
+    that the same as "exists but is the wrong kind of thing"."""
+    storage = LocalFileStorage(root=tmp_path / "brand-new", history_dirname=".srcs")
+    storage.check_usable()  # must not raise
+
+
+def test_check_usable_does_not_raise_for_an_ordinary_already_used_root(storage: LocalFileStorage) -> None:
+    """Regression guard: a normal, already-in-use wiki root must pass
+    cleanly."""
+    storage.write_page("hello.md", "hi\n", author="alice")
+    storage.check_usable()  # must not raise
+
+
+def test_check_usable_raises_for_a_read_only_root(tmp_path: Path) -> None:
+    """Regression test for a confirmed LOW round-43 audit finding:
+    check_usable() (and the lazy per-request equivalents in
+    _normalize_rel_path()/list_page_paths()) only ever verified that
+    WIKI_ROOT/history_dirname EXIST and are directories -- never that
+    they're WRITABLE. A read-only-mounted volume or wrong-ownership
+    directory passed every check cleanly (this app's own /health still
+    reported 200, and every GET succeeded), while every single write
+    then failed with a misleading, page-specific error instead of a
+    clear deployment-level one at startup, exactly the class of
+    misleading-failure-shape check_usable() otherwise already exists to
+    eliminate (round 39) for every OTHER filesystem misconfiguration."""
+    root = tmp_path / "readonly_root"
+    root.mkdir()
+    root.chmod(0o500)  # r-x for owner, no write bit
+    try:
+        storage = LocalFileStorage(root=root, history_dirname=".srcs")
+        with pytest.raises(StorageMisconfiguredError):
+            storage.check_usable()
+    finally:
+        root.chmod(0o700)  # restore so pytest's own tmp_path cleanup can remove it
+
+
+def test_check_usable_raises_for_a_read_only_history_dir(tmp_path: Path) -> None:
+    """Companion to the test above: the history_dirname half of
+    check_usable(), not just root -- mirrors
+    test_check_usable_raises_for_a_file_shaped_history_dir's own
+    root-vs-history_dirname pairing."""
+    root = tmp_path / "wiki"
+    root.mkdir()
+    history_dir = root / ".srcs"
+    history_dir.mkdir()
+    history_dir.chmod(0o500)
+    try:
+        storage = LocalFileStorage(root=root, history_dirname=".srcs")
+        with pytest.raises(StorageMisconfiguredError):
+            storage.check_usable()
+    finally:
+        history_dir.chmod(0o700)
+
+
+def test_check_usable_raises_for_a_non_traversable_root(tmp_path: Path) -> None:
+    """Regression test for a confirmed MEDIUM round-44 audit finding:
+    the round-43 fix above only checked `os.W_OK`, not `os.X_OK` --
+    POSIX requires BOTH write AND execute/traverse permission on a
+    directory to create, remove, or rename an entry inside it, and
+    `os.W_OK` alone does not imply `os.X_OK`. A directory with the
+    write bit but not the traverse bit (mode 0o600 -- an unusual but
+    real misconfiguration) passed check_usable() completely cleanly
+    before this fix, right up until the first real write tried to
+    actually create a file under it and failed with a misleading,
+    page-specific OSError instead of a clear deployment-level one at
+    startup -- the exact failure shape the round-43 fix exists to
+    eliminate, just one permission bit short of catching it."""
+    root = tmp_path / "nontraversable_root"
+    root.mkdir()
+    root.chmod(0o600)  # rw- for owner, no execute/traverse bit
+    try:
+        storage = LocalFileStorage(root=root, history_dirname=".srcs")
+        with pytest.raises(StorageMisconfiguredError):
+            storage.check_usable()
+    finally:
+        root.chmod(0o700)  # restore so pytest's own tmp_path cleanup can remove it
+
+
+def test_check_usable_raises_for_a_non_traversable_history_dir(tmp_path: Path) -> None:
+    """Companion to the test above: the history_dirname half of
+    check_usable(), not just root -- mirrors
+    test_check_usable_raises_for_a_read_only_history_dir's own
+    root-vs-history_dirname pairing."""
+    root = tmp_path / "wiki"
+    root.mkdir()
+    history_dir = root / ".srcs"
+    history_dir.mkdir()
+    history_dir.chmod(0o600)
+    try:
+        storage = LocalFileStorage(root=root, history_dirname=".srcs")
+        with pytest.raises(StorageMisconfiguredError):
+            storage.check_usable()
+    finally:
+        history_dir.chmod(0o700)
+
+
+def test_list_page_paths_second_root_exists_check_also_raises_storage_misconfigured(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for a confirmed round-11 audit finding:
+    `list_page_paths()` calls `self.root.exists()` a *second* time (after
+    `_check_root_is_usable()`'s own, separately-fixed call) to decide
+    whether to short-circuit to `[]` for a not-yet-created root -- this
+    second call was still unguarded, so a permission error landing in the
+    narrow window between the two calls (or a symlink loop that only
+    manifests non-deterministically) could still crash the request with a
+    raw, uncaught OSError. Simulated here by making only the *second* call
+    to `Path.exists()` on `self.root` raise -- the first (inside
+    `_check_root_is_usable()`) succeeds normally, isolating this specific
+    call site from the one covered by the test above."""
+    call_count = 0
+    real_exists = Path.exists
+
+    def _raise_on_second_call(self: Path) -> bool:
+        nonlocal call_count
+        if self == storage.root:
+            call_count += 1
+            if call_count == 2:
+                raise PermissionError("[Errno 13] Permission denied")
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", _raise_on_second_call)
+
+    with pytest.raises(StorageMisconfiguredError):
+        storage.list_page_paths()
+    assert call_count == 2, "test setup didn't isolate the second self.root.exists() call as intended"
+
+
+# -- regression tests for round-12 audit findings ------------------------
+
+
+def test_write_page_seeds_pre_existing_content_before_first_edit(storage: LocalFileStorage) -> None:
+    """Regression test for a confirmed CRITICAL round-12 audit finding:
+    write_page() used to silently destroy the pre-existing content of a
+    page placed directly on disk (never went through write_page, so it has
+    no .srcs history yet -- e.g. synced in via Dropbox/JuiceFS, a workflow
+    this module's own docstring explicitly supports). The built-in Edit-and-
+    Save UI sends no If-Match/If-None-Match headers at all, so this was the
+    normal, first-time-editing-an-imported-page path, not a corner case:
+    with no prior history to compare against, write_page() fell straight
+    into SimpleRCS's "First Commit Case" and committed only the NEW content,
+    permanently losing whatever was on disk with zero trace. delete_page()
+    already had the identical seed-before-write handling for this exact
+    precondition shape (no history_exists, but a live .md file with real
+    content) -- this mirrors it for the edit path too."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "imported.md").write_text("# Original imported content\n\nThis took hours to write.\n")
+    # confirm: no .srcs history yet -- get_history() correctly returns an
+    # empty list for this exact "live file, no history yet" state as of
+    # round 20 (previously, and incorrectly, PageNotFoundError; see
+    # test_get_history_of_a_live_page_with_no_srcs_history_yet_is_empty_not_404
+    # for that fix's own dedicated regression test), not the page actually
+    # being missing -- read_page("imported.md") a few lines below already
+    # proves the page itself is very much there.
+    assert storage.get_history("imported.md") == []
+
+    storage.write_page("imported.md", "accidentally typo-fixed one word\n", author="alice", message="typo fix")
+
+    history = storage.get_history("imported.md")
+    assert len(history) == 2, "the pre-existing content must be seeded as a real version, not discarded"
+    original = storage.get_version("imported.md", history[-1].version)
+    assert "This took hours to write." in original.content
+    head = storage.read_page("imported.md")
+    assert head.content.strip() == "accidentally typo-fixed one word"
+
+
+def test_write_page_with_no_pre_existing_live_file_is_unaffected_by_seeding_fix(storage: LocalFileStorage) -> None:
+    """Regression guard for the fix above: an ordinary brand-new page (no
+    live .md file on disk at all yet) must still get exactly one history
+    entry -- the seeding logic must only fire when a live file with real
+    content already exists, not on every no-history write."""
+    written = storage.write_page("brand-new.md", "hello\n", author="alice")
+    history = storage.get_history("brand-new.md")
+    assert len(history) == 1
+    assert written.content.strip() == "hello"
+
+
+def test_delete_page_unlink_failure_raises_invalid_page_path_not_a_bare_oserror(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Regression test for a confirmed round-12 audit finding: delete_page()'s
+    final page_path.unlink() call was the one filesystem touchpoint in this
+    class left unwrapped by try/except OSError -- every other one (the
+    _safe_exists() calls, write_page's own mkdir+_atomic_write) already
+    degrades to a clean, typed error. The '[deleted]' tombstone is already
+    durably committed to history by the time unlink() runs, so a permission
+    error there (the containing directory losing write/execute permission,
+    or an external sync tool removing it concurrently) used to propagate as
+    a raw, unmapped exception -- this app has no generic OSError handler --
+    while history already claimed the page was deleted even though the live
+    file was never actually removed."""
+    storage.write_page("locked/secret.md", "content\n", author="alice")
+    locked_dir = tmp_path / "wiki" / "locked"
+    os.chmod(locked_dir, 0o555)  # noqa: S103 -- read+execute only, deliberately no write (test setup, not prod)
+    try:
+        with pytest.raises(InvalidPagePathError):
+            storage.delete_page("locked/secret.md", author="alice")
+    finally:
+        os.chmod(locked_dir, 0o755)  # noqa: S103 -- test-only cleanup, not production file permissions
+
+
+def test_list_page_paths_excludes_dot_prefixed_hidden_files(storage: LocalFileStorage) -> None:
+    """Regression test for a confirmed round-12 audit finding:
+    list_page_paths() only filtered out the exact `history_dirname` segment
+    -- unlike _normalize_rel_path(), it never rejected *any* dot-prefixed
+    segment. Path.rglob(), unlike shell globbing, DOES match dotfiles under
+    a bare "*" pattern, so a hidden .md file dropped directly under
+    WIKI_ROOT (a common POSIX "private"/"draft" convention, and this
+    module's own docstring explicitly supports pages placed on disk outside
+    the API) used to be listed everywhere (GET /pages, the sidebar on every
+    HTML page, tag/backlink/graph views) while every single-page operation
+    (read/write/delete/history) 400s on it via _normalize_rel_path's own
+    dot-segment rejection -- permanently visible, yet a dead link
+    everywhere else."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / ".draft.md").write_text("secret draft\n")
+    (storage.root / "normal.md").write_text("normal page\n")
+
+    paths = storage.list_page_paths()
+
+    assert paths == ["normal.md"]
+    with pytest.raises(InvalidPagePathError):
+        storage.read_page(".draft.md")
+
+
+# -- regression tests for round-13 audit findings ------------------------
+
+
+def test_directory_named_like_a_page_is_excluded_and_does_not_crash(storage: LocalFileStorage) -> None:
+    """Regression test for a confirmed round-13 audit finding: writing a
+    nested page like "foo.md/bar.md" creates a real directory literally
+    named "foo.md" (via mkdir(parents=True)). Before this fix,
+    list_page_paths()'s rglob("*.md") had no is_file() filter (Path.rglob
+    matches directories too), so that directory was listed as a real page
+    everywhere -- and _safe_exists() only called .exists() (true for
+    directories too), so read_page()/write_page()'s seed-read/
+    delete_page()'s seed-read all crashed with an unhandled
+    IsADirectoryError once .read_text() was called on it. _safe_exists()
+    now checks is_file(), and list_page_paths() also filters non-files at
+    the source."""
+    storage.write_page("foo.md/bar.md", "hello", author="alice")
+
+    paths = storage.list_page_paths()
+    assert paths == ["foo.md/bar.md"]
+    assert storage.page_exists("foo.md") is False
+
+    with pytest.raises(PageNotFoundError):
+        storage.read_page("foo.md")
+    with pytest.raises(InvalidPagePathError):
+        storage.write_page("foo.md", "x", author="alice")  # _atomic_write's existing OSError handling
+    with pytest.raises(PageNotFoundError):
+        storage.delete_page("foo.md", author="alice")
+
+    # Must not crash even though "foo.md" (a directory) is on-disk within
+    # the same tree get_backlinks()/get_link_graph() scan.
+    assert storage.get_backlinks("foo.md/bar.md") == []
+
+
+def test_write_page_if_match_wildcard_succeeds_against_a_live_no_history_page(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed CRITICAL/major round-13 audit finding
+    (found independently by two dimensions): write_page()'s If-Match check
+    unconditionally rejected every If-Match value -- including the RFC-
+    correct wildcard "*" -- for a page with no .srcs history yet but a
+    real live .md file (the "directly placed on disk" scenario this
+    module's docstring documents). RFC 7232 §3.1 says "*" MUST succeed
+    whenever the resource has ANY current representation -- and this page
+    demonstrably does (read_page() succeeds and reports version "")."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "imported.md").write_text("hello\n")
+    assert storage.read_page("imported.md").version == ""
+
+    written = storage.write_page("imported.md", "edited\n", author="alice", if_match="*")
+    assert written.content.strip() == "edited"
+
+
+def test_write_page_if_match_exact_empty_etag_succeeds_against_a_live_no_history_page(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: a client faithfully echoing back
+    the exact `""` version GET just returned for a live-but-history-less
+    page must also succeed, not just the wildcard form."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "imported.md").write_text("hello\n")
+
+    written = storage.write_page("imported.md", "edited\n", author="alice", if_match="")
+    assert written.content.strip() == "edited"
+
+
+def test_write_page_if_match_trailing_comma_does_not_bypass_the_precondition(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed HIGH round-37 audit finding:
+    _if_match_satisfied() split on "," and OR'd the comparison across
+    every part with no filtering -- a trailing comma (a real, non-exotic
+    client artifact, e.g. `",".join(tags + [""])`) left a blank segment
+    in the list, and _unquote_etag("") returns "" unchanged -- a value
+    this app deliberately treats as the LEGITIMATE current version of a
+    live page with no .srcs history yet (round 13). That blank segment
+    silently injected an always-matching "" candidate alongside the
+    client's real (non-matching) tag, satisfying the WHOLE precondition
+    regardless of what the real tag said."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "direct.md").write_text("original content\n")
+
+    with pytest.raises(PageConflictError):
+        storage.write_page("direct.md", "overwritten!\n", author="alice", if_match='"9.9",')
+
+    assert storage.read_page("direct.md").content == "original content\n"
+
+
+def test_delete_page_if_match_trailing_comma_does_not_bypass_the_precondition(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the identical bypass reproduces
+    on delete_page()'s own If-Match check."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "direct2.md").write_text("original content\n")
+
+    with pytest.raises(PageConflictError):
+        storage.delete_page("direct2.md", author="alice", if_match='"9.9",')
+
+    assert storage.page_exists("direct2.md")
+
+
+def test_write_page_if_match_leading_comma_does_not_bypass_the_precondition(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: a LEADING comma (blank segment
+    first) must be filtered the same way a trailing one is."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "direct3.md").write_text("original content\n")
+
+    with pytest.raises(PageConflictError):
+        storage.write_page("direct3.md", "overwritten!\n", author="alice", if_match=',"9.9"')
+
+
+def test_if_none_match_trailing_comma_does_not_bypass_the_precondition(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the identical bypass class
+    reproduces for If-None-Match too -- a trailing comma must not let a
+    blank segment silently satisfy the create-only-style precondition
+    for a live-no-history page whose real version genuinely is ""."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "direct4.md").write_text("original content\n")
+
+    with pytest.raises(PageConflictError):
+        storage.write_page("direct4.md", "overwritten!\n", author="alice", if_none_match='"",')
+
+
+def test_write_page_if_match_still_fails_for_a_page_that_truly_does_not_exist(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard: the fix above must not accidentally start
+    accepting If-Match on a page with NEITHER history NOR a live file --
+    that page genuinely has no representation, so any If-Match, including
+    "*", must still fail."""
+    with pytest.raises(PageConflictError):
+        storage.write_page("brand-new.md", "x", author="alice", if_match="*")
+
+
+def test_write_page_if_none_match_specific_etag_rejects_matching_write(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed minor round-13 audit finding:
+    If-None-Match was only ever compared against the literal wildcard "*"
+    -- a specific-etag If-None-Match value (valid per RFC 7232 §3.2's
+    1#entity-tag grammar) was silently ignored, the write proceeding
+    unconditionally as if the header were absent."""
+    written = storage.write_page("a.md", "v1\n", author="alice", if_none_match="*")
+    assert written.version == "1.0"
+
+    with pytest.raises(PageConflictError):
+        storage.write_page("a.md", "v2\n", author="alice", if_none_match="1.0")
+
+    # A non-matching specific etag must NOT block the write.
+    written2 = storage.write_page("a.md", "v3\n", author="alice", if_none_match="9.9")
+    assert written2.content.strip() == "v3"
+
+
+def test_write_page_conflict_error_reports_a_normalized_expected_version(storage: LocalFileStorage) -> None:
+    """Regression test for a confirmed minor round-13/14 audit finding:
+    PageConflictError's `expected_version` field used to echo back the
+    raw, still-quoted If-Match header value verbatim (quotes and all),
+    while `current_version` is always a clean unquoted version string --
+    the two fields meant to be directly comparable ended up in different
+    formats depending purely on how the client formatted its own
+    header."""
+    storage.write_page("a.md", "v1\n", author="alice")  # version 1.0
+
+    with pytest.raises(PageConflictError) as exc_info:
+        storage.write_page("a.md", "v2\n", author="alice", if_match='"9.9"')
+    assert exc_info.value.expected_version == "9.9"  # not '"9.9"'
+
+
+def test_write_page_conflict_error_preserves_the_weak_tag_marker_in_expected_version(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed round-35 audit finding: a WEAK-
+    tagged If-Match candidate used to have its `W/` prefix silently
+    stripped from the displayed `expected_version` the same way a
+    strong candidate's quotes are -- but round 27 already established
+    that a weak validator can NEVER satisfy If-Match's STRONG comparison,
+    regardless of its unwrapped value, so stripping the one marker that
+    explains the rejection made `expected_version` come out IDENTICAL to
+    `current_version` whenever the weak candidate's unwrapped value
+    happened to match -- a self-contradicting 412 response (no `X != Y`
+    at all) that discarded the real rejection reason."""
+    storage.write_page("a.md", "v1\n", author="alice")  # version 1.0
+
+    with pytest.raises(PageConflictError) as exc_info:
+        storage.write_page("a.md", "v2\n", author="alice", if_match='W/"1.0"')
+    # The real current version IS "1.0" -- a weak candidate whose
+    # unwrapped value exactly matches it still correctly 412s (round 27),
+    # and expected_version must now stay visibly distinct from
+    # current_version instead of silently collapsing to the same value.
+    assert exc_info.value.expected_version == 'W/"1.0"'
+    assert exc_info.value.current_version == "1.0"
+    assert exc_info.value.expected_version != exc_info.value.current_version
+
+
+def test_write_page_conflict_error_wildcard_expected_version_is_unaffected(storage: LocalFileStorage) -> None:
+    """Regression guard: the fix above must not touch the wildcard case --
+    "*" IS itself the literal expected value, not something to unquote."""
+    with pytest.raises(PageConflictError) as exc_info:
+        storage.write_page("brand-new.md", "x", author="alice", if_match="*")
+    assert exc_info.value.expected_version == "*"
+
+
+# -- regression tests for round-14 audit findings ------------------------
+
+
+def test_get_backlinks_ignores_a_symlink_that_escapes_the_wiki_root(storage: LocalFileStorage, tmp_path: Path) -> None:
+    """Regression test for a confirmed major/security round-14 audit
+    finding: get_backlinks()/get_link_graph() never applied the same
+    symlink-escape check _normalize_rel_path() enforces for every single-
+    page operation -- a symlink placed under WIKI_ROOT pointing OUTSIDE
+    root was listed by list_page_paths() as a normal page and its content
+    silently scanned for #tags/[[wikilinks]], even though reading it
+    directly is correctly refused with 'path escapes the wiki root'."""
+    outside = tmp_path / "outside_secret.md"
+    outside.write_text("#confidential secret info [[somepage]]\n")
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "innocuous.md").symlink_to(outside)
+    storage.write_page("somepage.md", "hello [[innocuous]]\n", author="alice")
+
+    assert "innocuous.md" not in storage.list_page_paths()
+    assert storage.get_backlinks("somepage.md") == []
+    graph = storage.get_link_graph()
+    assert "innocuous.md" not in graph.nodes
+    assert "innocuous.md" not in graph.page_tags
+
+    with pytest.raises(InvalidPagePathError):
+        storage.read_page("innocuous.md")
+
+
+def test_get_backlinks_still_works_for_a_normal_symlink_free_page(storage: LocalFileStorage) -> None:
+    """Regression guard: the fix above must not break ordinary backlinks
+    between two real, non-symlinked pages."""
+    storage.write_page("target.md", "hello\n", author="alice")
+    storage.write_page("source.md", "See [[target]].\n", author="alice")
+    assert storage.get_backlinks("target.md") == ["source.md"]
+
+
+def test_head_meta_handles_a_directory_at_the_history_path_without_crashing(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed CRITICAL round-14 audit finding:
+    _head_meta() checked history_path.exists() (true for a directory too)
+    instead of the is_file()-based check every sibling call site already
+    uses, so when the .srcs history path collides with a directory (a
+    nested page like "foo.md.srcs/something.md" creates
+    root/.srcs/foo.md.srcs/ as a real directory) it fell through to an
+    unguarded SimpleRCS(str(history_path)) construction that crashed with
+    an uncaught IsADirectoryError -- taking down not just one page's read
+    but the entire site-wide page listing (list_pages(), which calls
+    _head_meta() for every page).
+
+    Round 40 made writing "foo.md.srcs/something.md" through the API
+    itself impossible (see _check_no_history_directory_collision's own
+    preventive check) -- but the underlying round-14 defense-in-depth
+    this test guards still matters for the SAME collision shape arriving
+    another way (a directory placed directly on disk, e.g. by an external
+    sync tool or content that predates round 40's fix -- this module's
+    own docstring already treats "content placed directly on disk" as a
+    first-class scenario), so the collision is constructed directly on
+    the filesystem here instead of via storage.write_page()."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    nested_history = storage.root / storage.history_dirname / "foo.md.srcs" / "something.md.srcs"
+    nested_history.parent.mkdir(parents=True, exist_ok=True)
+    # A real SimpleRCS-committed file, not hand-crafted content -- same
+    # "simulate something other than write_page() having placed this"
+    # pattern used elsewhere in this file (see
+    # test_get_version_refuses_to_trust_a_head_that_looks_corrupted's own
+    # comment) for content this class's own precondition/corruption
+    # guards would otherwise refuse to build on top of via the API.
+    rcs = SimpleRCS(str(nested_history))
+    try:
+        rcs.commit("nested\n", author="alice", log="")
+    finally:
+        LocalFileStorage._close(rcs, "foo.md.srcs/something.md")
+    (storage.root / "foo.md.srcs").mkdir(parents=True, exist_ok=True)
+    (storage.root / "foo.md.srcs" / "something.md").write_text("nested")
+    (storage.root / "foo.md").write_text("live content placed directly")
+
+    page = storage.read_page("foo.md")
+    assert page.content == "live content placed directly"
+    assert page.version == ""
+
+    pages = storage.list_pages()
+    assert {p.path for p in pages} == {"foo.md", "foo.md.srcs/something.md"}
+
+
+# -- regression tests for round-15 audit findings ------------------------
+
+_SIMPLE_RCS_TRIGGER_CONTENT = "Thanks whoever @admin helped with this driver update.\n"
+
+
+def test_read_page_unreadable_but_stat_able_file_raises_storage_access_error(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Regression test for a confirmed major round-15 audit finding:
+    read_page() only caught UnicodeDecodeError around the live-file read,
+    not the broader OSError _safe_exists() itself is hardened against --
+    a file that is_file()-succeeds (only needs directory search
+    permission) but can't actually be opened (permissions restricted on
+    the file itself, not just its containing directory) crashed
+    unmapped. tag_view()'s per-page loop already had an `except
+    StorageAccessError` specifically for this class of failure (added
+    round 12) -- it was dead code for this trigger until this fix."""
+    storage.write_page("locked.md", "secret\n", author="alice")
+    page_path = tmp_path / "wiki" / "locked.md"
+    os.chmod(page_path, 0o000)
+    try:
+        with pytest.raises(StorageAccessError):
+            storage.read_page("locked.md")
+    finally:
+        os.chmod(page_path, 0o644)  # noqa: S103
+
+
+def test_write_page_seed_read_unreadable_file_raises_storage_access_error_not_data_loss(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Regression test for a confirmed major round-15 audit finding:
+    write_page()'s seed-before-write read of a pre-existing live file
+    (no .srcs history yet) only caught UnicodeDecodeError, not OSError --
+    an unreadable-but-stat-able file crashed the PUT unmapped. Critically,
+    this must ABORT (StorageAccessError), not silently fall back to
+    "proceed without seeding" the way the UnicodeDecodeError case does:
+    unlike that case, the content here genuinely exists and is readable
+    under normal conditions, so silently proceeding would destroy it --
+    exactly the data-loss bug this seeding mechanism exists to prevent."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    page_path = storage.root / "imported.md"
+    page_path.write_text("original content\n")
+    os.chmod(page_path, 0o000)
+    try:
+        with pytest.raises(StorageAccessError):
+            storage.write_page("imported.md", "new content\n", author="alice")
+    finally:
+        os.chmod(page_path, 0o644)  # noqa: S103
+    assert page_path.read_text() == "original content\n"  # untouched, not overwritten
+
+
+def test_delete_page_seed_read_unreadable_file_raises_storage_access_error_not_data_loss(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Regression test for a confirmed major round-15 audit finding: the
+    identical OSError gap as write_page's own seed-read, in delete_page()'s
+    seed-before-tombstone read. Must abort before the tombstone is
+    committed or the live file is unlinked, for the same data-loss reason."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    page_path = storage.root / "imported.md"
+    page_path.write_text("original content\n")
+    os.chmod(page_path, 0o000)
+    try:
+        with pytest.raises(StorageAccessError):
+            storage.delete_page("imported.md", author="alice")
+    finally:
+        os.chmod(page_path, 0o644)  # noqa: S103
+    assert page_path.exists()  # never unlinked
+
+
+def test_write_page_seed_commit_corruption_aborts_without_losing_content(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed CRITICAL round-15 audit finding:
+    write_page()'s pre-existing-content seed commit was never checked for
+    SimpleRCS's known silent HEAD-detection corruption bug (content
+    containing a word ending in "...ver" immediately followed by an
+    "@mention") the way the FINAL content commit already is -- so if the
+    PRE-EXISTING content (not the caller's new edit) triggers it, the
+    seed commit silently corrupts and the original content becomes
+    permanently unrecoverable from history, while the edit itself still
+    "succeeds" and overwrites the live file. Must now abort with
+    StorageCorruptionError before the live file is ever touched."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    page_path = storage.root / "notes.md"
+    page_path.write_text(_SIMPLE_RCS_TRIGGER_CONTENT)
+
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("notes.md", "A perfectly ordinary new revision.\n", author="alice")
+
+    # The live file must be untouched -- the original (trigger) content
+    # must still be there, not overwritten with the new edit.
+    assert page_path.read_text() == _SIMPLE_RCS_TRIGGER_CONTENT
+
+
+def test_delete_page_seed_commit_corruption_aborts_without_losing_content(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed CRITICAL round-15 audit finding: the
+    identical unchecked-seed-commit-corruption gap as write_page's, in
+    delete_page()'s own seed-before-tombstone commit. Left unchecked, a
+    corrupted seed commit collides its version number with the tombstone
+    committed right after it, and since delete_page() also unlinks the
+    live file, the corrupted, unrecoverable seed would be the ONLY copy
+    of the content anywhere -- true, silent, permanent data loss with the
+    DELETE still reporting success. Must now abort before the tombstone
+    is committed or the live file is unlinked."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    page_path = storage.root / "notes.md"
+    page_path.write_text(_SIMPLE_RCS_TRIGGER_CONTENT)
+
+    with pytest.raises(StorageCorruptionError):
+        storage.delete_page("notes.md", author="alice")
+
+    assert page_path.exists()  # never unlinked
+    assert page_path.read_text() == _SIMPLE_RCS_TRIGGER_CONTENT
+
+
+# -- regression tests for round-16 audit findings ------------------------
+
+
+def test_write_page_osr_abort_removes_stray_history_file_so_retry_still_seeds(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for a confirmed CRITICAL round-16 audit finding:
+    round 15's OSError-abort fix for write_page()'s seed-read didn't undo
+    SimpleRCS's own side effect of already having physically created
+    `history_path` (a real, empty-except-for-its-header file) the moment
+    it was constructed, before the seed-read that can raise OSError ever
+    ran. Left behind, that stray file makes `history_exists` report True
+    on the page's NEXT write_page() call -- a natural retry after seeing
+    a transient error -- silently skipping the seed branch entirely and
+    permanently losing the pre-existing content anyway, on the retry."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    page_path = storage.root / "dropped.md"
+    page_path.write_text("Original content here.\n")
+
+    real_read_text = Path.read_text
+    call_count = 0
+
+    def flaky_read_text(self, *args, **kwargs):
+        nonlocal call_count
+        if self == page_path:
+            call_count += 1
+            if call_count == 1:
+                raise PermissionError("simulated transient error")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    with pytest.raises(StorageAccessError):
+        storage.write_page("dropped.md", "New content\n", author="tester")
+    monkeypatch.undo()
+
+    history_path = tmp_path / "wiki" / ".srcs" / "dropped.md.srcs"
+    assert not history_path.exists(), "stray zero-commit history file was not cleaned up"
+
+    # Retry (transient fault now gone) -- must still seed the original content.
+    storage.write_page("dropped.md", "New content\n", author="tester")
+    history = storage.get_history("dropped.md")
+    assert len(history) == 2
+    assert storage.get_version("dropped.md", history[-1].version).content == "Original content here.\n"
+
+
+def test_delete_page_osr_abort_removes_stray_history_file_so_retry_still_seeds(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for the identical CRITICAL round-16 finding, in
+    delete_page()'s own seed-read OSError-abort path."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    page_path = storage.root / "dropped.md"
+    page_path.write_text("Original content here.\n")
+
+    real_read_text = Path.read_text
+    call_count = 0
+
+    def flaky_read_text(self, *args, **kwargs):
+        nonlocal call_count
+        if self == page_path:
+            call_count += 1
+            if call_count == 1:
+                raise PermissionError("simulated transient error")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    with pytest.raises(StorageAccessError):
+        storage.delete_page("dropped.md", author="tester")
+    monkeypatch.undo()
+
+    history_path = tmp_path / "wiki" / ".srcs" / "dropped.md.srcs"
+    assert not history_path.exists(), "stray zero-commit history file was not cleaned up"
+
+    # Retry -- must still seed the original content before the tombstone.
+    storage.delete_page("dropped.md", author="tester")
+    history = storage.get_history("dropped.md")
+    assert len(history) == 2
+    assert storage.get_version("dropped.md", history[-1].version).content == "Original content here.\n"
+
+
+def test_get_version_of_ambiguous_colliding_version_number_raises_storage_corruption(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed CRITICAL round-16 audit finding:
+    get_version()/diff_versions() had no defense against SimpleRCS's
+    known silent HEAD-detection corruption bug, unlike write_page's main
+    and seed commits -- a corrupted historical entry (e.g. left over from
+    before round 15's write_page checks existed, or restored/migrated
+    from elsewhere) could make SimpleRCS generate the SAME "ver" string
+    for two genuinely different entries, and entries_by_version's plain
+    dict comprehension would silently keep only one, serving the wrong
+    entry's content under the requested version number with a normal
+    200 and no error at all."""
+    storage.write_page("a.md", "placeholder\n", author="alice", message="v1")
+
+    # This specific corrupted string is required to reproduce the SILENT
+    # version-number-collision failure mode (verified directly): other
+    # trigger strings can instead make SimpleRCS raise its own loud
+    # SimpleRCSCorruptionError on the very next commit, which is a
+    # different, already-handled code path (see the "except
+    # SimpleRCSCorruptionError" branches) -- not the silent case this
+    # test targets.
+    srcs_path = storage.root / ".srcs" / "a.md.srcs"
+    corrupted = srcs_path.read_text().replace("placeholder", "ask whoever @@admin about this change")
+    srcs_path.write_text(corrupted)
+
+    # The two follow-up commits go straight through SimpleRCS, NOT
+    # storage.write_page() -- round 19 taught write_page() to refuse to
+    # build on top of a corrupted HEAD peek (the exact "history left
+    # behind by something other than this codebase's own write_page(),
+    # e.g. restored from a backup or migrated from elsewhere" scenario
+    # this test's own docstring already describes), so reproducing the
+    # collision now requires simulating that "something else" directly.
+    rcs = SimpleRCS(str(srcs_path))
+    try:
+        rcs.commit("v2, totally unrelated content\n", author="alice", log="v2")
+        rcs.commit("v3, final content\n", author="alice", log="v3")
+    finally:
+        LocalFileStorage._close(rcs, "a.md")
+
+    with pytest.raises(StorageCorruptionError):
+        storage.get_version("a.md", "1.0")
+    with pytest.raises(StorageCorruptionError):
+        storage.diff_versions("a.md", "1.0", "1.1")
+
+
+def test_lock_for_shares_the_same_lock_across_unicode_normalization_forms(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed major round-16 audit finding:
+    _lock_for() keyed its per-page lock table on the raw, non-NFC-
+    normalized rel_path string -- so two Unicode-canonically-equivalent
+    but differently-composed spellings of the same page name (e.g.
+    precomposed "e"+acute vs. "e" + a combining acute accent -- routinely
+    produced by different IME/OS/keyboard layers) got two independent
+    Lock objects, even though they address the identical file on a
+    normalization-folding filesystem (macOS's default APFS, various
+    network/cloud-sync mounts) -- silently defeating the serialization
+    this per-page lock table exists to provide."""
+    nfc = unicodedata.normalize("NFC", "café.md")
+    nfd = unicodedata.normalize("NFD", "café.md")
+    assert nfc != nfd  # sanity: genuinely different code points
+
+    lock_nfc = storage._lock_for(storage._normalize_rel_path(nfc))
+    lock_nfd = storage._lock_for(storage._normalize_rel_path(nfd))
+    assert lock_nfc is lock_nfd
+
+
+def test_get_backlinks_and_get_link_graph_scale_past_a_few_hundred_pages(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed major round-16 audit finding:
+    markup.resolve_target_path() used to re-derive its whole NFC-
+    normalized lookup structure from scratch on every single call -- and
+    it's called once per wikilink, from get_backlinks() (once per link of
+    every OTHER page scanned) and get_link_graph() (same pattern) -- so
+    an already-accepted O(P) per-request cost (docs/SPEC.md's own
+    explicit "tens to hundreds of pages, this is fine" sign-off) became
+    O(P^2 x L) in practice. markup.build_target_index() is now built ONCE
+    per get_backlinks()/get_link_graph() call and reused across every
+    link. A generous ceiling (not a tight bound) at a page count near the
+    top of SPEC's own accepted range, generous enough to not be flaky on
+    slow CI hardware but tight enough to catch a full quadratic
+    regression (which would blow well past it, not just miss narrowly)."""
+    import random
+    import time
+
+    storage.root.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(42)  # noqa: S311 -- test fixture data, not cryptographic use
+    names = [f"Page{i}.md" for i in range(400)]
+    for name in names:
+        others = rng.sample(names, 5)
+        content = "\n".join(f"See [[{o[:-3]}]]" for o in others)
+        (storage.root / name).write_text(content)
+
+    start = time.monotonic()
+    storage.get_backlinks("Page0.md")
+    storage.get_link_graph()
+    elapsed = time.monotonic() - start
+    assert elapsed < 2.0, f"took {elapsed:.2f}s -- looks like the O(P^2) regressed"
+
+
+# -- regression tests for round-17 audit findings ------------------------
+
+
+def test_delete_page_history_path_directory_collision_raises_invalid_page_path(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed major round-17 audit finding:
+    write_page() wraps its history_path.parent.mkdir()/SimpleRCS()
+    construction in try/except OSError, mapping a filesystem rejection
+    (e.g. a directory occupying the expected history-file path) to a
+    clean InvalidPagePathError -- delete_page() performed the identical
+    construction with no guard at all. Reachable without mocking: writing
+    a nested page "foo.md.srcs/something.md" legitimately creates
+    "root/.srcs/foo.md.srcs" as a real directory (to hold
+    "something.md.srcs" underneath it); deleting an unrelated,
+    directly-placed "foo.md" (no history yet) then hits that same
+    directory as its own expected flat history-file path, and opening a
+    directory as a file crashed the whole DELETE request with an
+    uncaught IsADirectoryError -- permanently, since every retry hit the
+    identical crash.
+
+    Round 40 made writing "foo.md.srcs/something.md" through the API
+    itself impossible (see _check_no_history_directory_collision's own
+    preventive check) -- the collision is constructed directly on the
+    filesystem here instead, matching the identical adaptation
+    test_head_meta_handles_a_directory_at_the_history_path_without_crashing
+    needed for the same reason: the underlying defense this test guards
+    still matters for a directory placed directly on disk (e.g. an
+    external sync tool, or content that predates round 40's fix)."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "foo.md").write_text("original content")
+
+    nested_history = storage.root / storage.history_dirname / "foo.md.srcs" / "something.md.srcs"
+    nested_history.parent.mkdir(parents=True, exist_ok=True)
+    rcs = SimpleRCS(str(nested_history))
+    try:
+        rcs.commit("nested page content\n", author="alice", log="")
+    finally:
+        LocalFileStorage._close(rcs, "foo.md.srcs/something.md")
+    (storage.root / "foo.md.srcs").mkdir(parents=True, exist_ok=True)
+    (storage.root / "foo.md.srcs" / "something.md").write_text("nested page content")
+    assert (storage.root / ".srcs" / "foo.md.srcs").is_dir()
+
+    with pytest.raises(InvalidPagePathError):
+        storage.delete_page("foo.md", author="alice")
+
+
+def test_write_page_bare_oserror_from_simplercs_commit_raises_storage_access_error(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for a confirmed major round-17 audit finding:
+    SimpleRCS's own commit()/checkout()/log()/diff() operate on a real
+    open file handle with no internal OSError handling of their own --
+    a disk-full write or a transient I/O error on a synced/network mount
+    (both scenarios this module's own docstring already treats as real)
+    used to raise a bare, unmapped OSError past every call site in this
+    file, none of which caught anything but SimpleRCSCorruptionError."""
+    from simple_rcs.simple_rcs import SimpleRCS
+
+    monkeypatch.setattr(SimpleRCS, "commit", lambda *a, **kw: (_ for _ in ()).throw(OSError(28, "No space left")))
+    with pytest.raises(StorageAccessError):
+        storage.write_page("test.md", "hello world", author="alice")
+
+
+def test_delete_page_bare_oserror_from_simplercs_commit_raises_storage_access_error(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for the identical major round-17 finding, in
+    delete_page()'s own use of SimpleRCS.commit()."""
+    from simple_rcs.simple_rcs import SimpleRCS
+
+    storage.write_page("test.md", "hello world", author="alice")
+    monkeypatch.setattr(SimpleRCS, "commit", lambda *a, **kw: (_ for _ in ()).throw(OSError(28, "No space left")))
+    with pytest.raises(StorageAccessError):
+        storage.delete_page("test.md", author="alice")
+
+
+def test_get_history_bare_oserror_from_simplercs_log_raises_storage_access_error(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for the identical major round-17 finding, in
+    get_history()'s own use of SimpleRCS.log()."""
+    from simple_rcs.simple_rcs import SimpleRCS
+
+    storage.write_page("test.md", "hello world", author="alice")
+    monkeypatch.setattr(SimpleRCS, "log", lambda *a, **kw: (_ for _ in ()).throw(OSError(5, "I/O error")))
+    with pytest.raises(StorageAccessError):
+        storage.get_history("test.md")
+
+
+def test_unique_id_amortized_cost_stays_flat_across_many_collisions() -> None:
+    """Regression test for a confirmed major round-17 audit finding:
+    unique_id() always restarted its collision search at "_1" on every
+    call, re-scanning every previously-generated suffix for the same base
+    string before finding a free one -- n calls sharing one base string
+    did sum(1..n) = O(n^2) total work, not O(n). Reachable from ordinary
+    content: a changelog-style page with many identically-titled
+    headings, or many paragraphs sharing the same block-id marker. This
+    measures wall-clock growth directly rather than asserting a specific
+    complexity class -- doubling n should roughly double the time (linear),
+    not quadruple it (quadratic)."""
+    import time
+
+    from wiki_api.markup import unique_id
+
+    def time_n_collisions(n: int) -> float:
+        used: set[str] = set()
+        counters: dict[str, int] = {}
+        start = time.monotonic()
+        for _ in range(n):
+            unique_id("same", used, counters)
+        return time.monotonic() - start
+
+    # Warm up (first call classes/imports, avoid measuring cold-start cost).
+    time_n_collisions(100)
+
+    small = time_n_collisions(2000)
+    large = time_n_collisions(8000)  # 4x the input
+    # Quadratic growth would be ~16x; a generous 6x ceiling (not a tight
+    # bound) comfortably distinguishes "still O(n)" from "regressed to
+    # O(n^2)" without being flaky on slow CI hardware.
+    assert large < max(small * 6, 0.5), f"small={small:.4f}s large={large:.4f}s -- looks like the O(n^2) regressed"
+
+
+def test_unique_id_still_detects_explicit_literal_id_collision_with_counters() -> None:
+    """Regression guard for the fix above: the `counters` fast-path must
+    NOT weaken the cross-kind collision guarantee unique_id's own
+    docstring documents -- an explicit literal id colliding with the
+    counter's current position must still be detected and skipped past,
+    not silently minted as a duplicate."""
+    from wiki_api.markup import unique_id
+
+    used: set[str] = set()
+    counters: dict[str, int] = {}
+    assert unique_id("foo", used, counters) == "foo"
+    assert unique_id("foo", used, counters) == "foo_1"
+    # An explicit literal "foo_2" sneaks into used_ids directly (as if a
+    # different candidate had already claimed it) before the next
+    # auto-generated collision for "foo" is resolved.
+    used.add("foo_2")
+    assert unique_id("foo", used, counters) == "foo_3"  # not "foo_2" -- already taken
+    assert len({"foo", "foo_1", "foo_2", "foo_3"}) == 4
+
+
+# -- regression tests for round-18 audit findings ------------------------
+
+
+def test_get_history_of_ambiguous_colliding_version_number_raises_storage_corruption(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed major round-18 audit finding:
+    get_history() had no defense against SimpleRCS's silent HEAD-detection
+    corruption bug, unlike every sibling method (write_page, delete_page,
+    get_version, diff_versions) -- so GET /pages/{path}/history could
+    return 200 with fabricated/duplicate history rows, including for a
+    page write_page() itself already rejected (a poisoned commit MESSAGE
+    can trigger this on a write that's otherwise correctly refused, since
+    the corrupted .srcs block is already durably written by the time
+    write_page()'s own round-trip check aborts the request)."""
+    storage.write_page("test.md", "Hello world, benign content.\n", author="alice", message="v1")
+
+    srcs_path = storage.root / ".srcs" / "test.md.srcs"
+    corrupted = srcs_path.read_text().replace("v1", "ask whoever @@admin about this change")
+    srcs_path.write_text(corrupted)
+
+    # Straight through SimpleRCS, NOT storage.write_page() -- round 19
+    # taught write_page() to refuse to build on top of a corrupted HEAD
+    # peek (this is exactly that scenario: the corruption was injected by
+    # something other than this codebase's own write_page(), same as a
+    # restored backup or a page migrated in from elsewhere).
+    rcs = SimpleRCS(str(srcs_path))
+    try:
+        rcs.commit("v2, totally unrelated content\n", author="alice", log="v2")
+    finally:
+        LocalFileStorage._close(rcs, "test.md")
+
+    with pytest.raises(StorageCorruptionError):
+        storage.get_history("test.md")
+
+
+def test_get_history_with_limit_still_catches_corruption_older_than_the_window(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed HIGH round-34 audit finding:
+    get_history() used to call `rcs.log(limit=limit)` and run its
+    corruption checks only over that already-truncated result --
+    `rcs.log(limit=N)` walks the reverse-delta chain newest-first and
+    stops EARLY once it has N entries, so any corruption OLDER than the
+    requested window was never even read into `entries`, let alone
+    checked. get_version()/diff_versions() deliberately always scan the
+    FULL chain regardless of which version was asked for (the
+    established "once any corrupted entry is found anywhere in the log,
+    the entire history is treated as untrustworthy" policy) -- this was
+    the one sibling method whose own `limit` parameter never got the
+    same treatment, so `GET /pages/{path}/history?limit=N` could return
+    a clean 200 with a partial history for a page every OTHER read on
+    already correctly 500s for."""
+    storage.write_page("test.md", "Hello world, benign content.\n", author="alice", message="v1")
+
+    srcs_path = storage.root / ".srcs" / "test.md.srcs"
+    corrupted = srcs_path.read_text().replace("v1", "ask whoever @@admin about this change")
+    srcs_path.write_text(corrupted)
+
+    rcs = SimpleRCS(str(srcs_path))
+    try:
+        rcs.commit("v2, totally unrelated content\n", author="alice", log="v2")
+    finally:
+        LocalFileStorage._close(rcs, "test.md")
+
+    # Several more healthy commits on top -- pushes the corrupted entry
+    # outside a small `limit` window.
+    for i in range(5):
+        rcs = SimpleRCS(str(srcs_path))
+        try:
+            rcs.commit(f"healthy content {i}\n", author="alice", log=f"v{i + 3}")
+        finally:
+            LocalFileStorage._close(rcs, "test.md")
+
+    with pytest.raises(StorageCorruptionError):
+        storage.get_history("test.md")  # unlimited -- already correctly raises
+    with pytest.raises(StorageCorruptionError):
+        storage.get_history("test.md", limit=2)  # must ALSO raise, not silently succeed
+
+
+def test_get_history_of_ordinary_history_is_unaffected_by_the_corruption_check(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard: the fix above must not false-positive on ordinary,
+    uncorrupted history -- including a soft-deleted page's tombstone
+    entry (blank content by design, but real author/date/message)."""
+    storage.write_page("normal.md", "v1\n", author="alice", message="first")
+    storage.write_page("normal.md", "v2\n", author="alice", message="second")
+    storage.delete_page("normal.md", author="alice")
+
+    history = storage.get_history("normal.md")
+    assert len(history) == 3
+    assert history[0].message == "[deleted]"
+    assert history[0].author == "alice"
+
+
+def test_get_history_with_limit_still_returns_the_correct_slice_on_healthy_history(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: `limit` must still behave
+    exactly as before (the N most recent entries, newest-first) on
+    ordinary, uncorrupted history -- the fix only changes WHERE the
+    corruption scan runs, not the returned slice itself."""
+    storage.write_page("normal.md", "v1\n", author="alice", message="first")
+    storage.write_page("normal.md", "v2\n", author="alice", message="second")
+    storage.write_page("normal.md", "v3\n", author="alice", message="third")
+
+    full = storage.get_history("normal.md")
+    limited = storage.get_history("normal.md", limit=2)
+    assert len(limited) == 2
+    assert limited == full[:2]
+
+
+def test_list_page_paths_per_entry_is_file_permission_error_raises_storage_access_error(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for a confirmed minor round-18 audit finding:
+    list_page_paths()'s per-entry directory-collision filter called
+    md_path.is_file() unguarded, unlike every other .is_file()/.exists()
+    call site in this class -- a PermissionError there (a TOCTOU race:
+    a containing directory's access changes between rglob() yielding a
+    path and this line's stat call, the same class of scenario this
+    module's own docstring treats as real) used to crash the WHOLE wiki's
+    listing with an unmapped exception instead of a typed
+    StorageAccessError."""
+    storage.write_page("a.md", "content\n", author="alice")
+
+    real_is_file = Path.is_file
+
+    def flaky_is_file(self):
+        if self.name == "a.md":
+            raise PermissionError("simulated TOCTOU permission error")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", flaky_is_file)
+    with pytest.raises(StorageAccessError):
+        storage.list_page_paths()
+
+
+# -- regression tests for round-19 audit findings ------------------------
+
+
+def test_write_page_does_not_trust_a_corrupted_head_peek_for_if_match(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed major round-19 audit finding:
+    write_page()'s own pre-commit HEAD peek (`rcs.log(limit=1)`) trusted
+    a corrupted phantom history entry left behind by an earlier write
+    that itself correctly aborted (SimpleRCS's HEAD-detection bug can
+    still durably corrupt the .srcs file even when write_page() rejects
+    the request, since checkout()'s corruption is only detected AFTER
+    commit() already wrote it, with no "undo" operation available) --
+    causing a client's entirely accurate If-Match to be wrongly rejected
+    with a 412 reporting the phantom's blank current_version."""
+    storage.write_page("a.md", "hello world\n", author="alice", message="initial")
+
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+
+    # An entirely accurate If-Match (the real "1.0" the live content is
+    # still actually at) must NOT be rejected with a false 412 -- it
+    # must instead surface the real problem (StorageCorruptionError),
+    # not silently trust the phantom entry.
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("a.md", "third\n", author="carol", message="fix", if_match='"1.0"')
+
+
+def test_write_page_does_not_silently_collide_versions_after_a_corrupted_write(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: a PLAIN write (no If-Match)
+    following a corrupted write must also refuse to build on top of the
+    poisoned HEAD, rather than silently committing a new version that
+    collides with an unrelated earlier commit."""
+    storage.write_page("a.md", "hello world\n", author="alice", message="initial")
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("a.md", "third plain\n", author="carol", message="fix2")
+
+    # get_version() must not silently serve WRONG content for the
+    # earlier, seemingly-untouched v1.0 either -- SimpleRCS's own
+    # reverse-delta reconstruction means the corrupted v1.1 commit can
+    # taint checkout() of v1.0 too, even though v1.0's own metadata
+    # looks completely intact (found auditing this while writing this
+    # very regression test -- see _log_has_corrupted_entry's docstring).
+    with pytest.raises(StorageCorruptionError):
+        storage.get_version("a.md", "1.0")
+
+
+def test_diff_versions_of_two_uncorrupted_looking_versions_still_detects_a_tainted_chain(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed major round-19 audit finding
+    (found while writing this test suite, not by the round-19 fan-out
+    itself): get_version()/diff_versions() only inspected the metadata
+    of the SPECIFIC version(s) requested, on the assumption that a
+    corrupted entry elsewhere in a page's history couldn't affect a
+    request for a different, seemingly-untouched version -- but
+    SimpleRCS reconstructs any version via reverse deltas from HEAD, so
+    ONE corrupted delta can silently taint reconstruction of an older
+    version too, even though that older version's own metadata (author,
+    date) looks completely intact. See _log_has_corrupted_entry's
+    docstring in storage/local.py."""
+    storage.write_page("a.md", "hello world\n", author="alice", message="initial")
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+
+    # Neither version_a nor version_b below is the corrupted entry
+    # itself (there is no valid "1.1" to even ask for -- the corrupted
+    # commit's own metadata is blank) -- but the whole chain must still
+    # be refused rather than silently diffing wrong/empty content.
+    with pytest.raises(StorageCorruptionError):
+        storage.diff_versions("a.md", "1.0", "1.0")
+
+
+def test_delete_page_with_stale_if_match_is_rejected(storage: LocalFileStorage) -> None:
+    """Regression test for a confirmed major round-19 audit finding:
+    DELETE had no If-Match precondition support at all, unlike write_page
+    -- any delete unconditionally removed the current live page
+    regardless of what version the caller actually intended to delete,
+    so a second editor's concurrent edit the deleting client never saw
+    could be silently discarded with zero protection."""
+    v1 = storage.write_page("foo.md", "v1\n", author="alice")
+    storage.write_page("foo.md", "v2\n", author="bob", if_match=f'"{v1.version}"')
+
+    with pytest.raises(PageConflictError):
+        storage.delete_page("foo.md", author="carol", if_match=f'"{v1.version}"')
+    assert storage.read_page("foo.md").content == "v2\n"  # untouched
+
+
+def test_delete_page_with_fresh_if_match_succeeds(storage: LocalFileStorage) -> None:
+    """Regression guard for the fix above: a client with an accurate,
+    current If-Match must still be able to delete normally."""
+    written = storage.write_page("foo.md", "v1\n", author="alice")
+    storage.delete_page("foo.md", author="alice", if_match=f'"{written.version}"')
+    assert not storage.page_exists("foo.md")
+
+
+def test_delete_page_if_match_wildcard_still_works(storage: LocalFileStorage) -> None:
+    """Regression guard: `If-Match: *` (matches any current
+    representation) must still succeed for an existing page, the same
+    semantics write_page() already gives it."""
+    storage.write_page("foo.md", "v1\n", author="alice")
+    storage.delete_page("foo.md", author="alice", if_match="*")
+    assert not storage.page_exists("foo.md")
+
+
+def test_delete_page_if_match_against_a_live_no_history_page(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard: a page with a live .md file but no .srcs history
+    yet (directly placed on disk) reports version "" -- If-Match against
+    that exact echoed value (or the wildcard) must still succeed, mirroring
+    write_page()'s own identical "live file, no history" precondition
+    handling."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "dropped.md").write_text("direct content\n")
+    assert storage.read_page("dropped.md").version == ""
+
+    storage.delete_page("dropped.md", author="alice", if_match='""')
+    assert not storage.page_exists("dropped.md")
+
+
+def test_delete_page_without_if_match_is_unconditional_as_before(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard: the fix above must not change behavior for the
+    overwhelmingly common case -- a DELETE with no If-Match header at all
+    (if_match=None) still deletes unconditionally, exactly as before this
+    round."""
+    storage.write_page("foo.md", "v1\n", author="alice")
+    storage.delete_page("foo.md", author="alice")
+    assert not storage.page_exists("foo.md")
+
+
+def test_write_page_content_that_triggers_simplercs_head_detection_bug_raises_storage_corruption(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed round-6 audit finding: SimpleRCS
+    locates its own HEAD block by scanning the raw .srcs bytes for the
+    literal marker "ver @", but '@' is escaped to '@@' in stored content,
+    so ordinary text containing a word ending in "...ver" immediately
+    followed by an "@mention" (e.g. "whoever @admin") makes that scanner
+    false-positive-match *inside the content field itself*. Before this
+    fix, write_page() blindly trusted the resulting checkout()/log()
+    round-trip, silently writing the live .md file empty and returning
+    corrupted metadata (author/date/message as None) instead of the real
+    content -- and the None fields then crashed PageRead's pydantic
+    validation with an unmapped 500 at the HTTP layer. Verified this is a
+    real, non-adversarial phrase, not a contrived one -- 'moreover @alice',
+    'whatever @bob mentioned', and 'changelog: version @2 notes' all
+    trigger it too."""
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page(
+            "oncall.md",
+            "Reach out to whoever @admin is on call this week.\n",
+            author="alice",
+            message="initial",
+        )
+    # The live .md file must NOT have been created with corrupted content --
+    # only the underlying .srcs commit (which this fix can't roll back, see
+    # write_page's own comment) is affected.
+    assert not storage.page_exists("oncall.md")
+
+
+def test_write_page_with_ordinary_at_mention_content_is_unaffected(storage: LocalFileStorage) -> None:
+    """Regression guard for the fix above: content containing an ordinary
+    '@mention' NOT immediately preceded by a "...ver"-ending word must
+    still save correctly -- this fix must not be overly broad."""
+    written = storage.write_page("team.md", "Reach out to @admin for help.\n", author="alice")
+    assert written.content == "Reach out to @admin for help.\n"
+
+
+def test_get_version_of_corrupted_delta_raises_storage_corruption(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Regression test for a confirmed round-6 audit finding: SimpleRCS
+    itself raises SimpleRCSCorruptionError for a genuinely corrupted delta
+    chain (distinct from write_page's own defensive round-trip check above,
+    which catches a *silent* false positive with no exception at all --
+    this is SimpleRCS already telling us something's wrong). This was
+    previously uncaught anywhere in get_version()/get_history()/
+    diff_versions(), surfacing as a raw, unmapped 500 instead of this
+    API's usual {"detail": ...} error shape."""
+    storage.write_page("a.md", "v1\n", author="alice")
+    storage.write_page("a.md", "v1\nv2\n", author="alice")
+    storage.write_page("a.md", "v1\nv2\nv3\n", author="alice")
+
+    history_path = tmp_path / "wiki" / ".srcs" / "a.md.srcs"
+    content = history_path.read_text()
+    corrupted = content.replace("delta @d3 1@;", "delta @d3 abc@;")
+    assert corrupted != content, "corruption target string not found -- SimpleRCS's on-disk format changed"
+    history_path.write_text(corrupted)
+
+    with pytest.raises(StorageCorruptionError):
+        storage.get_version("a.md", "1.0")
+    with pytest.raises(StorageCorruptionError):
+        storage.diff_versions("a.md", "1.0", "1.2")
+
+
+def test_delete_page_of_corrupted_history_raises_storage_corruption(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Regression test for a confirmed round-7 audit finding: delete_page()
+    was the one write path in this file that never caught
+    SimpleRCSCorruptionError -- write_page/get_history/get_version/
+    diff_versions all already guard against it (round 6's fix). A
+    corrupted .srcs history file turned DELETE /pages/{path} into an
+    unmapped 500 instead of this API's usual StorageCorruptionError."""
+    storage.write_page("a.md", "v1\n", author="alice")
+
+    history_path = tmp_path / "wiki" / ".srcs" / "a.md.srcs"
+    content = history_path.read_text()
+    corrupted = content.replace("ver @1.0@;", "ver @X.Y@;")  # malformed version string
+    assert corrupted != content, "corruption target string not found -- SimpleRCS's on-disk format changed"
+    history_path.write_text(corrupted)
+
+    with pytest.raises(StorageCorruptionError):
+        storage.delete_page("a.md", author="alice")
+
+
+def test_list_pages_survives_corrupted_head_metadata_with_none_fields(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for a confirmed round-7 audit finding: list_pages()
+    (and get_recent_changes(), which calls it) read HEAD metadata with the
+    unfixed `meta.get(key, default)` pattern -- unlike every sibling method
+    (read_page/write_page/get_history/get_version), which round 6 already
+    hardened with `meta.get(key) or default` specifically because
+    SimpleRCS's HEAD-detection corruption bug can return a metadata dict
+    with these keys *present but explicitly None*, not just missing --
+    `.get(key, default)` only falls back for a *missing* key, so this
+    crashed PageSummary's non-Optional str validation for the whole
+    listing over one corrupted page. Simulates the exact shape SimpleRCS's
+    log() legitimately returns in that scenario -- this is the documented
+    bug's real output shape, not an exotic hypothetical (see write_page's
+    own comment on it)."""
+    storage.write_page("a.md", "content\n", author="alice")
+    monkeypatch.setattr(
+        LocalFileStorage,
+        "_head_meta",
+        lambda self, history_path: {"ver": None, "author": None, "date": None, "log": None},
+    )
+
+    pages = storage.list_pages()
+
+    assert len(pages) == 1
+    assert pages[0].version == ""
+    assert pages[0].author == ""
+    assert pages[0].date == ""
+    assert pages[0].message == ""
+
+
+def test_page_exists_raises_storage_access_error_on_permission_denied(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Regression test for a confirmed round-10 audit finding: round 9
+    fixed the identical PermissionError-from-.exists() gap in
+    routers/assets.py's asset-serving route, but the core page storage
+    methods (page_exists, read_page, write_page, delete_page, get_history,
+    get_version, diff_versions) still called .exists() unguarded --
+    Path.exists()/is_file() only swallow OSErrors shaped like "doesn't
+    exist" and re-raise everything else, including PermissionError from a
+    containing directory with restrictive permissions (a realistic
+    scenario this module's own docstring calls out: a Dropbox/JuiceFS-
+    synced or admin-locked-down subtree)."""
+    locked = tmp_path / "wiki" / "locked"
+    locked.mkdir(parents=True, exist_ok=True)
+    (locked / "page.md").write_text("secret\n")
+    os.chmod(locked, 0o000)
+    try:
+        with pytest.raises(StorageAccessError):
+            storage.page_exists("locked/page.md")
+        with pytest.raises(StorageAccessError):
+            storage.read_page("locked/page.md")
+    finally:
+        # Restore permissions before pytest's own tmp_path cleanup runs.
+        os.chmod(locked, 0o755)  # noqa: S103 -- test-only cleanup, not production file permissions
+
+
+def test_write_page_raises_storage_access_error_on_permission_denied(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    locked = tmp_path / "wiki" / "locked"
+    locked.mkdir(parents=True, exist_ok=True)
+    os.chmod(locked, 0o000)
+    try:
+        with pytest.raises(StorageAccessError):
+            storage.write_page("locked/page.md", "content\n", author="alice")
+    finally:
+        os.chmod(locked, 0o755)  # noqa: S103
+
+
+# -- regression tests for round-20 audit findings -------------------------
+
+
+def test_list_pages_does_not_return_a_ghost_entry_for_a_concurrently_deleted_page(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for a confirmed major round-20 audit finding:
+    list_pages() takes an unlocked snapshot via list_page_paths(), then
+    for each path acquires a SEPARATE _lock_for(rel_path) only around the
+    _head_meta() call -- which only ever checks the .srcs HISTORY file,
+    never the live .md page. delete_page() is a soft delete: it commits a
+    real "[deleted]" tombstone to that same .srcs history and only
+    afterward unlinks the live file, all under its own single lock
+    acquisition. If that whole delete_page() call runs to completion in
+    the window between list_pages()'s snapshot and its own later lock
+    acquisition for the same path, _head_meta() happily returns the
+    tombstone's real-looking metadata for a page whose live file is
+    already gone -- silently listing a "ghost" entry inconsistent with
+    page_exists()/read_page() for the identical path at the identical
+    moment."""
+    storage.write_page("race.md", "v1\n", author="alice")
+
+    real_list_page_paths = LocalFileStorage.list_page_paths
+
+    def list_page_paths_then_race_a_delete(self):
+        paths = real_list_page_paths(self)
+        # Simulates delete_page() running to completion, through the REAL
+        # per-page lock, in the exact window this finding describes --
+        # forced deterministically rather than timing-dependent.
+        self.delete_page("race.md", author="bob")
+        return paths
+
+    monkeypatch.setattr(LocalFileStorage, "list_page_paths", list_page_paths_then_race_a_delete)
+
+    pages = storage.list_pages()
+
+    assert pages == [], "a page deleted before its own metadata was read must not be listed at all"
+    assert not storage.page_exists("race.md")
+
+
+def test_get_recent_changes_does_not_return_a_ghost_entry_for_a_concurrently_deleted_page(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression guard for the fix above: get_recent_changes() is built
+    directly on top of list_pages(), so it must inherit the same fix."""
+    storage.write_page("race.md", "v1\n", author="alice")
+
+    real_list_page_paths = LocalFileStorage.list_page_paths
+
+    def list_page_paths_then_race_a_delete(self):
+        paths = real_list_page_paths(self)
+        self.delete_page("race.md", author="bob")
+        return paths
+
+    monkeypatch.setattr(LocalFileStorage, "list_page_paths", list_page_paths_then_race_a_delete)
+
+    assert storage.get_recent_changes() == []
+
+
+def test_head_meta_and_related_reads_raise_storage_access_error_not_bare_oserror_on_permission_denied_history(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Regression test for a confirmed CRITICAL round-20 audit finding:
+    `rcs = SimpleRCS(str(history_path))` -- the constructor itself does
+    real file I/O and can raise a bare OSError -- sat OUTSIDE the
+    try/except OSError block in _head_meta()/get_history()/get_version()/
+    diff_versions(), so a permission-denied (or TOCTOU-removed) history
+    file crashed these with an unmapped, non-JSON 500 instead of the
+    typed StorageAccessError every sibling failure mode already gets.
+    _head_meta() backs list_pages()/read_page(), so this could crash the
+    ENTIRE wiki listing over ONE page's history file having a permission
+    problem -- worse than a single-page failure."""
+    storage.write_page("test.md", "hello world\n", author="alice", message="init")
+    history_path = storage._history_fs_path("test.md")
+    os.chmod(history_path, 0o000)
+    try:
+        with pytest.raises(StorageAccessError):
+            storage.get_history("test.md")
+        with pytest.raises(StorageAccessError):
+            storage.get_version("test.md", "1.0")
+        with pytest.raises(StorageAccessError):
+            storage.diff_versions("test.md", "1.0", "1.0")
+        # _head_meta()'s own philosophy is "degrade, don't raise" (it only
+        # ever supplements an otherwise-fine page read/listing) -- these
+        # must NOT raise at all, just come back with unknown metadata.
+        assert storage.list_pages() == [
+            PageInfo(path="test.md", version="", author="", date="", message=""),
+        ]
+        page = storage.read_page("test.md")
+        assert page.content == "hello world\n"
+        assert page.version == ""
+    finally:
+        os.chmod(history_path, 0o755)  # noqa: S103
+
+
+def test_get_history_of_a_live_page_with_no_srcs_history_yet_is_empty_not_404(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed round-20 audit finding: get_history()
+    gated its response purely on whether the .srcs history file exists,
+    404ing "Page not found" whenever it didn't -- with no check of whether
+    the LIVE .md file exists. But a page placed directly on disk (no
+    .srcs yet -- this module's own docstring treats this as a normal,
+    first-class state) correctly 200s from read_page()/GET /pages/{path},
+    and is correctly listed by GET /pages -- so GET /pages/{path}/history
+    404ing for the exact same path at the exact same moment was a genuine
+    cross-endpoint inconsistency. The correct response for "page exists
+    but has no commit history yet" is an EMPTY list, not a 404."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "direct.md").write_text("hello world, placed directly on disk\n")
+
+    assert storage.get_history("direct.md") == []
+    assert storage.page_exists("direct.md")
+
+
+def test_get_history_of_a_truly_missing_page_still_404s(storage: LocalFileStorage) -> None:
+    """Regression guard for the fix above: the fix must not turn EVERY
+    get_history() 404 into an empty list -- a page that doesn't exist at
+    all (no live file, no history) must still raise PageNotFoundError."""
+    with pytest.raises(PageNotFoundError):
+        storage.get_history("truly-missing.md")
+
+
+# -- regression tests for round-21 audit findings -------------------------
+
+
+def test_internal_symlink_alias_is_canonicalized_not_listed_as_a_second_page(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed CRITICAL round-21 audit finding: an
+    ordinary, non-escaping internal symlink (both endpoints inside root --
+    this module's own docstring elsewhere explicitly treats this as a
+    normal, expected scenario, "an ordinary artifact of many sync tools,
+    shared-notes setups, or an admin linking in a shared doc") used to be
+    listed as a SECOND, independent page, and _normalize_rel_path() used
+    to return the literal alias string unchanged -- so _lock_for()'s
+    lock-table key, the .srcs history location, and the live-file location
+    all silently diverged between the two names for the exact same
+    physical file."""
+    storage.write_page("notes/foo.md", "original content\n", author="alice")
+    os.symlink(storage.root / "notes" / "foo.md", storage.root / "mirror.md")
+
+    assert storage.list_page_paths() == ["notes/foo.md"]
+
+    # Writing through the alias must transparently operate on the real,
+    # canonical page -- not silently fork into an independent second page.
+    written = storage.write_page("mirror.md", "written via alias\n", author="bob")
+    assert written.path == "notes/foo.md"
+    assert (storage.root / "notes" / "foo.md").read_text() == "written via alias\n"
+    assert (storage.root / "mirror.md").is_symlink()  # untouched, not replaced by a regular file
+
+
+def test_dangling_internal_symlink_is_rejected_not_silently_redirected(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed HIGH round-36 audit finding:
+    round 21's alias-canonicalization fix (see the test above) only ever
+    considered a symlink whose TARGET ALREADY EXISTS -- Path.resolve()
+    still fully resolves a DANGLING symlink's lexical target even though
+    nothing exists there, so a pre-existing dangling symlink used to
+    silently redirect a brand-new page's write/read/delete to the
+    symlink's own target path -- a path the client never named -- while
+    the literal requested path stayed dangling forever, with zero error
+    or log anywhere."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    os.symlink(storage.root / "missing-target.md", storage.root / "newpage.md")
+
+    with pytest.raises(InvalidPagePathError):
+        storage.write_page("newpage.md", "Hello World\n", author="tester")
+
+    # Nothing should have been silently committed under the symlink's
+    # own (unintended) target path either.
+    assert not (storage.root / "missing-target.md").exists()
+
+
+def test_dangling_internal_symlink_in_an_ancestor_component_is_also_rejected(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the identical redirection
+    hazard applies when the dangling symlink is a MIDDLE path component,
+    not just the leaf -- Path.resolve() follows a dangling symlink's
+    lexical target and appends any remaining segments regardless of
+    where in the path it sits."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    os.symlink(storage.root / "missing-dir", storage.root / "brokenlink")
+
+    with pytest.raises(InvalidPagePathError):
+        storage.write_page("brokenlink/page.md", "hi\n", author="tester")
+
+
+def test_internal_symlink_alias_concurrent_writes_are_serialized_not_corrupted(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for the same round-21 finding's core demonstrated
+    harm: two threads writing concurrently, one via each alias name, used
+    to run under two INDEPENDENT locks (zero mutual exclusion) and both
+    "succeed", each permanently and silently diverging from the other's
+    version of "the same page" with no error, no StorageCorruptionError,
+    no conflict at all."""
+    storage.write_page("notes/foo.md", "original content\n", author="alice")
+    os.symlink(storage.root / "notes" / "foo.md", storage.root / "mirror.md")
+
+    results = {}
+    barrier = threading.Barrier(2)
+
+    def writer(path: str, content: str, key: str) -> None:
+        barrier.wait()
+        results[key] = storage.write_page(path, content, author=key)
+
+    t1 = threading.Thread(target=writer, args=("notes/foo.md", "content-from-notes\n" * 500, "A"))
+    t2 = threading.Thread(target=writer, args=("mirror.md", "content-from-mirror\n" * 500, "B"))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    # Both must resolve to the SAME canonical page/history -- sequential,
+    # non-colliding versions (proving the writes were actually serialized
+    # by a shared lock), not two independent "1.1"s.
+    assert {results["A"].path, results["B"].path} == {"notes/foo.md"}
+    assert {results["A"].version, results["B"].version} == {"1.1", "1.2"}
+
+    live = (storage.root / "notes" / "foo.md").read_text()
+    for key in ("A", "B"):
+        content = storage.get_version("notes/foo.md", results[key].version).content
+        expected_prefix = "content-from-notes" if key == "A" else "content-from-mirror"
+        assert content.startswith(expected_prefix), f"{key}'s own committed version was corrupted/swapped"
+    head_key = "A" if results["A"].version > results["B"].version else "B"
+    assert storage.get_version("notes/foo.md", results[head_key].version).content == live
+
+
+def test_symlink_escaping_root_is_still_rejected_after_the_internal_alias_fix(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Regression guard for the fix above: the pre-existing round-14
+    protection against a symlink resolving OUTSIDE WIKI_ROOT must still
+    work -- the internal-alias canonicalization only applies to symlinks
+    that stay inside root."""
+    outside = tmp_path / "outside.md"
+    outside.write_text("secret\n")
+    storage.root.mkdir(parents=True, exist_ok=True)
+    os.symlink(outside, storage.root / "escape.md")
+
+    with pytest.raises(InvalidPagePathError):
+        storage._normalize_rel_path("escape.md")
+    assert storage.list_page_paths() == []
+
+
+# -- regression tests for round-28 audit findings -------------------------
+
+
+def test_symlink_resolving_into_the_reserved_history_directory_is_rejected(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed CRITICAL round-28 audit finding:
+    round 21's alias-canonicalization fix above (see
+    test_internal_symlink_alias_is_canonicalized_not_listed_as_a_second_page)
+    made _normalize_rel_path() return the RESOLVED identity instead of the
+    literal client-supplied string -- but never re-ran the dot-segment/
+    reserved-namespace check (the one that rejects e.g. "../.srcs/x.md"
+    supplied literally) against that resolved identity. A symlink whose
+    target resolves INTO the reserved history directory -- e.g.
+    `root/shortcut.md -> root/.srcs/other.md.srcs` -- silently returned
+    '.srcs/other.md.srcs' as the "canonical" rel_path: a string that would
+    have been rejected outright had the client supplied it literally.
+    Every single-page operation built on this return value then operated
+    on `other.md`'s REAL, raw SimpleRCS history file: read_page('shortcut.md')
+    disclosed other.md's entire raw delta-log (every historical version's
+    full content, author, date, and commit message) verbatim as if it were
+    shortcut.md's own content, and write_page('shortcut.md', ...) took a
+    completely different lock than other.md's real lock, bypassing this
+    class's own per-page mutual-exclusion guarantee for the victim page."""
+    storage.write_page("other.md", "secret original content v1\n", author="alice", message="init")
+    os.symlink(storage.root / storage.history_dirname / "other.md.srcs", storage.root / "shortcut.md")
+
+    with pytest.raises(InvalidPagePathError):
+        storage._normalize_rel_path("shortcut.md")
+
+    # The actual, demonstrated impact -- read_page() must not leak other.md's
+    # raw history through the alias.
+    with pytest.raises(InvalidPagePathError):
+        storage.read_page("shortcut.md")
+    with pytest.raises(InvalidPagePathError):
+        storage.write_page("shortcut.md", "attacker-controlled content\n", author="mallory")
+
+    # other.md itself must remain completely untouched by the rejected attempt.
+    assert storage.read_page("other.md").content == "secret original content v1\n"
+
+
+def test_symlink_resolving_into_a_nested_reserved_segment_is_also_rejected(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the reserved-namespace check
+    must apply to EVERY segment of the resolved path, not just a leading
+    one -- a symlink landing inside a dot-prefixed segment nested deeper
+    than the top level must be rejected the identical way."""
+    (storage.root / "notes").mkdir(parents=True, exist_ok=True)
+    (storage.root / "notes" / ".hidden").mkdir()
+    (storage.root / "notes" / ".hidden" / "real.md").write_text("nested secret\n")
+    os.symlink(storage.root / "notes" / ".hidden" / "real.md", storage.root / "alias.md")
+
+    with pytest.raises(InvalidPagePathError):
+        storage._normalize_rel_path("alias.md")
+
+
+def test_legitimate_internal_symlink_alias_to_an_ordinary_page_still_works(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the round-21 fix this closes a
+    gap in must remain fully functional for its own original, legitimate
+    case -- a symlink between two ORDINARY pages (neither endpoint inside
+    the reserved history namespace) must still canonicalize correctly, not
+    be swept up by the new, stricter check."""
+    storage.write_page("notes/foo.md", "hello\n", author="alice")
+    os.symlink(storage.root / "notes" / "foo.md", storage.root / "mirror.md")
+
+    assert storage._normalize_rel_path("mirror.md") == "notes/foo.md"
+    assert storage.read_page("mirror.md").content == "hello\n"
+
+
+def test_get_version_and_diff_versions_map_malformed_delta_block_to_storage_corruption(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed major round-21 audit finding:
+    SimpleRCS.checkout()/diff() can raise a bare KeyError('text') (or a
+    sibling ValueError) instead of their own typed SimpleRCSCorruptionError
+    when a NON-HEAD .srcs block's ver/date/author/log header parses
+    cleanly (so it looks completely normal to both this class's own
+    duplicate-version/blank-metadata checks, to _log_has_corrupted_entry's
+    whole-chain scan, AND to get_history(), which never touches content at
+    all) but its delta/text VALUE is malformed. Left uncaught, this bare
+    exception used to bypass the entire {"detail": ...} JSON contract
+    every other failure in this class goes through."""
+    storage.write_page("p.md", "v1 content\n", author="alice")
+    storage.write_page("p.md", "v2 content\n", author="alice")
+    storage.write_page("p.md", "v3 content\n", author="alice")
+
+    srcs_path = storage.root / ".srcs" / "p.md.srcs"
+    raw = srcs_path.read_text()
+    # Corrupts the v1.1 (non-HEAD) block's delta value by removing its
+    # closing unescaped '@' before the next block's marker -- the exact
+    # malformed-block shape simple_rcs.py's own commit() comment
+    # documents guarding against with .get(), but checkout()/diff() don't.
+    marker = "delta @d1 1\na1 1\nv2 content@;"
+    assert marker in raw
+    srcs_path.write_text(raw.replace(marker, "delta @d1 1\na1 1\nv2 contentX;"))
+
+    # get_history() sees nothing wrong -- the corruption is scoped to
+    # content reconstruction, not any metadata get_history() itself reads.
+    history = storage.get_history("p.md")
+    assert len(history) == 3
+    assert all(e.author == "alice" for e in history)
+
+    with pytest.raises(StorageCorruptionError):
+        storage.get_version("p.md", "1.0")
+    with pytest.raises(StorageCorruptionError):
+        storage.get_version("p.md", "1.1")
+    with pytest.raises(StorageCorruptionError):
+        storage.diff_versions("p.md", "1.0", "1.2")
+
+    # The HEAD version (stored as full text, not a delta reconstruction)
+    # is unaffected -- the corruption is scoped to older-version reads.
+    assert storage.get_version("p.md", "1.2").content == "v3 content\n"
+    assert storage.read_page("p.md").content == "v3 content\n"
+
+
+def test_delete_page_with_stale_if_match_against_a_never_existed_page_is_412_not_404(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed major round-21 audit finding:
+    delete_page() raised PageNotFoundError as its very first check, before
+    if_match was ever examined -- so a DELETE with an If-Match header
+    against a page that has never existed always 404'd no matter what the
+    header said, instead of the 412 RFC 7232 requires (write_page()'s own
+    identical precondition gate gets this right: a genuinely nonexistent
+    page's current_version is None, and None can never satisfy any
+    If-Match value, including "*")."""
+    with pytest.raises(PageConflictError):
+        storage.delete_page("ghost.md", author="alice", if_match='"1.0"')
+    with pytest.raises(PageConflictError):
+        storage.delete_page("ghost2.md", author="alice", if_match="*")
+
+
+def test_delete_page_with_if_match_against_a_soft_deleted_page_is_412_not_404(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for the same round-21 finding's soft-deleted-page
+    case: a page whose live .md file is gone (delete_page()'s own
+    tombstone commit still in history) must ALSO 412 on any If-Match, not
+    404 -- matching write_page()'s own already-correct handling of the
+    identical resource state (round 10's `test_if_match_wildcard_
+    rejects_a_soft_deleted_page`)."""
+    storage.write_page("hello.md", "v1\n", author="alice")
+    storage.delete_page("hello.md", author="alice")
+
+    with pytest.raises(PageConflictError):
+        storage.delete_page("hello.md", author="alice", if_match="*")
+
+    # Unconditional (no If-Match at all) must remain unchanged: still 404,
+    # not 412 -- there's genuinely nothing to apply a "condition" to.
+    with pytest.raises(PageNotFoundError):
+        storage.delete_page("hello.md", author="alice")
+
+
+# -- regression tests for round-22 audit findings -------------------------
+
+
+def test_write_page_does_not_leak_a_temp_file_when_the_final_rename_fails(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed major round-22 audit finding:
+    _atomic_write()'s `tmp_path.write_text(...)` durably writes the temp
+    file to disk BEFORE the final `tmp_path.replace(path)` can fail --
+    left uncleaned on that failure, the orphaned `<name>.tmp-<uuid>` file
+    (real content and all) stayed on disk forever: invisible to the app
+    (its name doesn't end in `.md`, so list_page_paths()'s `rglob("*.md")`
+    never surfaces it), and every retry of a write that keeps failing the
+    same way left ANOTHER orphan behind -- unbounded disk growth from
+    ordinary, non-malicious use."""
+    # Makes root/foo.md a real DIRECTORY (mkdir(parents=True) side effect
+    # of writing a nested page) -- so a subsequent bare "foo.md" write's
+    # own _atomic_write() rename collides with it and fails.
+    storage.write_page("foo.md/bar.md", "nested content", author="alice")
+
+    with pytest.raises(InvalidPagePathError):
+        storage.write_page("foo.md", "collision content", author="bob")
+
+    leftovers = [p for p in storage.root.iterdir() if ".tmp-" in p.name]
+    assert leftovers == [], f"orphaned temp file(s) left behind: {leftovers}"
+
+
+# -- regression tests for round-23 audit findings -------------------------
+
+
+def _write_malformed_hash_algo_srcs(storage: LocalFileStorage, rel_path: str) -> None:
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / rel_path).write_text("hello world\n", encoding="utf-8")
+    history_path = storage._history_fs_path(rel_path)
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    history_path.write_bytes(
+        b"# SimpleRCS v2.0; hash_algo=bogus_not_a_real_algo; encoding=utf-8;\n"
+        b"ver @1.0@; date @2024-01-01@; author @alice@; log @init@; text @hello@;\n"
+    )
+
+
+def test_read_page_and_list_pages_degrade_gracefully_on_simplercs_value_error(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed CRITICAL round-23 audit finding:
+    SimpleRCS's own constructor does real v2-header parsing and raises a
+    bare ValueError (not SimpleRCSCorruptionError, not OSError) for a
+    malformed header it can't make sense of -- e.g. an unrecognized
+    `hash_algo=` value. Nothing in this class caught it: _head_meta()
+    (backing BOTH read_page() and list_pages()/get_recent_changes() -- the
+    WHOLE wiki listing) propagated it unmapped, so one page with this
+    malformed header used to crash the entire listing, not just itself."""
+    _write_malformed_hash_algo_srcs(storage, "foo.md")
+
+    # _head_meta()'s own philosophy is "degrade, don't raise" -- must NOT
+    # raise at all, just come back with unknown metadata.
+    page = storage.read_page("foo.md")
+    assert page.content == "hello world\n"
+    assert page.version == ""
+    assert storage.list_pages() == [PageInfo(path="foo.md", version="", author="", date="", message="")]
+
+
+def test_get_history_write_page_delete_page_map_simplercs_value_error_to_storage_corruption(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: unlike _head_meta() (which
+    degrades), get_history()/write_page()/delete_page() have no sensible
+    "unknown" fallback -- the SAME ValueError must raise a mapped
+    StorageCorruptionError for each of them instead of an unmapped 500."""
+    _write_malformed_hash_algo_srcs(storage, "foo.md")
+
+    with pytest.raises(StorageCorruptionError):
+        storage.get_history("foo.md")
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("foo.md", "new content", author="bob")
+    with pytest.raises(StorageCorruptionError):
+        storage.delete_page("foo.md", author="bob")
+
+
+def test_hard_linked_page_is_refused_not_silently_corrupted_on_write(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed major round-23 audit finding: a
+    POSIX hard link (two directory entries sharing one inode, no symlink
+    involved) is completely invisible to `Path.resolve()`, so round 21's
+    entire symlink-alias canonicalization fix doesn't apply to it -- two
+    hard-linked page names would otherwise get two independent locks, two
+    independently-diverging .srcs histories, and _atomic_write()'s
+    rename-based replace would silently BREAK the hard link on the first
+    write through either name. Refusing loudly, before anything is
+    written, turns silent corruption into a safe rejection."""
+    storage.write_page("notes/foo.md", "original\n", author="alice")
+    (storage.root / "twin.md").hardlink_to(storage.root / "notes" / "foo.md")
+
+    assert sorted(storage.list_page_paths()) == ["notes/foo.md", "twin.md"]
+
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("notes/foo.md", "edit via real name\n", author="alice")
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("twin.md", "edit via hard-linked alias\n", author="bob")
+
+    # Untouched -- refused before any write happened.
+    assert (storage.root / "notes" / "foo.md").read_text() == "original\n"
+    assert (storage.root / "notes" / "foo.md").stat().st_ino == (storage.root / "twin.md").stat().st_ino
+
+
+def test_hard_linked_page_is_refused_not_silently_corrupted_on_delete(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: delete_page() must refuse the
+    identical hard-linked page too, not just write_page()."""
+    storage.write_page("notes/foo.md", "original\n", author="alice")
+    (storage.root / "twin.md").hardlink_to(storage.root / "notes" / "foo.md")
+
+    with pytest.raises(StorageCorruptionError):
+        storage.delete_page("twin.md", author="bob")
+
+    assert (storage.root / "notes" / "foo.md").read_text() == "original\n"
+
+
+def test_write_page_of_a_never_hard_linked_page_is_unaffected(storage: LocalFileStorage) -> None:
+    """Regression guard: the fix above must not false-positive on an
+    ordinary page that was never hard-linked at all (st_nlink == 1)."""
+    storage.write_page("plain.md", "v1\n", author="alice")
+    written = storage.write_page("plain.md", "v2\n", author="alice")
+    assert written.content == "v2\n"
+
+
+# -- regression tests for round-24 audit findings -------------------------
+
+
+def test_write_page_catches_a_hard_link_created_immediately_before_the_rename(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed major round-24 audit finding:
+    round 23's _refuse_if_hard_linked() was checked once, at the very top
+    of write_page(), well before the actual _atomic_write() rename -- a
+    full SimpleRCS commit()/checkout()/log() round trip (real file I/O)
+    sat in between, during which a hard link created by something OUTSIDE
+    this class's API (an external `ln`, a backup tool, rsync
+    --link-dest) was completely invisible to the check that already ran
+    and passed. Moving the re-check to immediately before the rename
+    itself (inside _atomic_write()) closes that window down to the
+    absolute minimum this architecture allows."""
+    storage.write_page("foo.md", "original\n", author="alice")
+    page_path = storage._page_fs_path("foo.md")
+    alias_path = storage.root / "alias.md"
+
+    real_atomic_write = LocalFileStorage._atomic_write
+
+    def atomic_write_then_race_a_hardlink(path, content, rel_path):
+        os.link(page_path, alias_path)  # lands as late as this test can inject it
+        real_atomic_write(path, content, rel_path)
+
+    LocalFileStorage._atomic_write = staticmethod(atomic_write_then_race_a_hardlink)
+    try:
+        with pytest.raises(StorageCorruptionError):
+            storage.write_page("foo.md", "EDITED\n", author="bob")
+    finally:
+        LocalFileStorage._atomic_write = staticmethod(real_atomic_write)
+
+    assert page_path.read_text() == "original\n", "write must not have gone through once the race was detected"
+
+
+def test_delete_page_catches_a_hard_link_created_during_the_tombstone_commit(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: delete_page() ALSO has an
+    original, early _refuse_if_hard_linked() check (round 23, at the very
+    top of the method) in addition to its round-24 re-check immediately
+    before the final unlink() -- so a hard link that already existed
+    before delete_page() was even called is already caught by the early
+    check. The genuinely NEW case round 24 closes is a hard link that
+    appears DURING the tombstone commit's own real file I/O, in the
+    window between those two checks -- simulated here by injecting it as
+    a side effect of the SimpleRCS commit call itself."""
+    storage.write_page("foo.md", "secret\n", author="alice")
+    page_path = storage._page_fs_path("foo.md")
+    alias_path = storage.root / "alias.md"
+
+    real_commit = SimpleRCS.commit
+
+    def commit_then_race_a_hardlink(self, *args, **kwargs):
+        if not alias_path.exists():
+            os.link(page_path, alias_path)
+        return real_commit(self, *args, **kwargs)
+
+    SimpleRCS.commit = commit_then_race_a_hardlink
+    try:
+        with pytest.raises(StorageCorruptionError):
+            storage.delete_page("foo.md", author="bob")
+    finally:
+        SimpleRCS.commit = real_commit
+
+    assert page_path.read_text() == "secret\n", "delete must not have gone through once the race was detected"
+
+
+def test_close_failure_raises_storage_access_error_not_a_bare_oserror(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed major round-24 audit finding:
+    _close()'s `rcs.stream.close()` (which internally flushes buffered
+    writes) was never guarded against OSError -- a close-time failure
+    (disk-full, a transient I/O error on a synced/network-mounted
+    directory) bypassed every StorageAccessError mapping this class
+    otherwise has, since it ran inside an unguarded `finally:`, which
+    propagates past every sibling `except` clause of the same
+    try/except/finally statement."""
+    storage.write_page("foo.md", "hello\n", author="alice")
+
+    class FailingCloseStream:
+        def __init__(self, real):
+            self._real = real
+            self._raised_once = False
+
+        def close(self):
+            # Raises only the FIRST time, then no-ops -- otherwise
+            # SimpleRCS's own `__del__` (which also calls `close()` as a
+            # GC-time fallback) hits the identical simulated failure a
+            # second time, producing a noisy but harmless
+            # PytestUnraisableExceptionWarning unrelated to what this test
+            # actually checks.
+            if not self._raised_once:
+                self._raised_once = True
+                raise OSError(28, "No space left on device")
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    real_close = LocalFileStorage._close
+
+    def close_with_failing_stream(rcs, rel_path):
+        rcs.stream = FailingCloseStream(rcs.stream)
+        real_close(rcs, rel_path)
+
+    LocalFileStorage._close = staticmethod(close_with_failing_stream)
+    try:
+        with pytest.raises(StorageAccessError):
+            storage.write_page("foo.md", "world\n", author="alice")
+    finally:
+        LocalFileStorage._close = staticmethod(real_close)
+
+
+def test_read_page_and_list_pages_degrade_gracefully_on_close_failure(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: unlike write_page()/
+    delete_page()/get_history()/get_version()/diff_versions() (which
+    should raise), _head_meta() -- backing read_page()/list_pages() --
+    must keep its established "always degrade to unknown metadata, never
+    block an otherwise-fine read or whole-wiki listing" behavior even
+    when close() itself fails."""
+    storage.write_page("foo.md", "hello\n", author="alice")
+
+    class FailingCloseStream:
+        def __init__(self, real):
+            self._real = real
+            self._raised_once = False
+
+        def close(self):
+            # Raises only the FIRST time, then no-ops -- otherwise
+            # SimpleRCS's own `__del__` (which also calls `close()` as a
+            # GC-time fallback) hits the identical simulated failure a
+            # second time, producing a noisy but harmless
+            # PytestUnraisableExceptionWarning unrelated to what this test
+            # actually checks.
+            if not self._raised_once:
+                self._raised_once = True
+                raise OSError(28, "No space left on device")
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    real_close = LocalFileStorage._close
+
+    def close_with_failing_stream(rcs, rel_path):
+        rcs.stream = FailingCloseStream(rcs.stream)
+        real_close(rcs, rel_path)
+
+    LocalFileStorage._close = staticmethod(close_with_failing_stream)
+    try:
+        page = storage.read_page("foo.md")
+        assert page.content == "hello\n"
+        assert storage.list_pages() == [PageInfo(path="foo.md", version="", author="", date="", message="")]
+    finally:
+        LocalFileStorage._close = staticmethod(real_close)
+
+
+# -- regression tests for round-25 audit findings -------------------------
+
+
+def test_get_version_close_failure_does_not_mask_version_not_found_error(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed round-25 audit finding: round 24's
+    own fix taught `_close()` to raise `StorageAccessError` on a close-time
+    flush failure -- but every call site except `_head_meta()`'s own
+    (which has a DIFFERENT reason to guard its call) invoked it from an
+    unguarded `finally:`. By ordinary Python `finally` semantics, an
+    exception raised THERE replaces whatever exception was already
+    propagating from the `try` body -- so a client requesting a version
+    that genuinely doesn't exist got a raw 500 (`StorageAccessError`)
+    instead of the correct 404 (`VersionNotFoundError`) whenever the
+    storage engine also had a close-time flush hiccup at that exact
+    moment. `_close_in_finally()` closes this by only letting the close
+    failure surface when nothing else was already propagating."""
+    storage.write_page("foo.md", "hello world", author="alice")
+
+    class FailingCloseStream:
+        def __init__(self, real):
+            self._real = real
+            self._raised_once = False
+
+        def close(self):
+            if not self._raised_once:
+                self._raised_once = True
+                raise OSError(28, "No space left on device")
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    real_close = LocalFileStorage._close
+
+    def close_with_failing_stream(rcs, rel_path):
+        rcs.stream = FailingCloseStream(rcs.stream)
+        real_close(rcs, rel_path)
+
+    LocalFileStorage._close = staticmethod(close_with_failing_stream)
+    try:
+        with pytest.raises(VersionNotFoundError):
+            storage.get_version("foo.md", "99.99")
+    finally:
+        LocalFileStorage._close = staticmethod(real_close)
+
+
+def test_write_page_close_failure_does_not_mask_page_conflict_error(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the identical masking hazard
+    applied to write_page()'s own PageConflictError (a stale If-Match) --
+    a client whose optimistic-concurrency PUT correctly failed a
+    precondition could get a bare StorageAccessError instead of the 412
+    PageConflictError (with the expected_version/current_version details
+    a real client's retry logic needs)."""
+    storage.write_page("foo.md", "hello world", author="alice")
+
+    class FailingCloseStream:
+        def __init__(self, real):
+            self._real = real
+            self._raised_once = False
+
+        def close(self):
+            if not self._raised_once:
+                self._raised_once = True
+                raise OSError(28, "No space left on device")
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    real_close = LocalFileStorage._close
+
+    def close_with_failing_stream(rcs, rel_path):
+        rcs.stream = FailingCloseStream(rcs.stream)
+        real_close(rcs, rel_path)
+
+    LocalFileStorage._close = staticmethod(close_with_failing_stream)
+    try:
+        with pytest.raises(PageConflictError):
+            storage.write_page("foo.md", "new content", author="bob", if_match='"0.9"')
+    finally:
+        LocalFileStorage._close = staticmethod(real_close)
+
+
+def test_close_in_finally_still_raises_when_nothing_else_was_propagating(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: `_close_in_finally()` must not
+    become a blanket "always swallow close failures" -- when the try body
+    itself succeeded cleanly (no other exception in flight), a close-time
+    failure is the ONLY problem to report and must still surface as
+    `StorageAccessError`, exactly like round 24's own fix intended."""
+    storage.write_page("foo.md", "hello\n", author="alice")
+
+    class FailingCloseStream:
+        def __init__(self, real):
+            self._real = real
+            self._raised_once = False
+
+        def close(self):
+            if not self._raised_once:
+                self._raised_once = True
+                raise OSError(28, "No space left on device")
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    real_close = LocalFileStorage._close
+
+    def close_with_failing_stream(rcs, rel_path):
+        rcs.stream = FailingCloseStream(rcs.stream)
+        real_close(rcs, rel_path)
+
+    LocalFileStorage._close = staticmethod(close_with_failing_stream)
+    try:
+        with pytest.raises(StorageAccessError):
+            storage.write_page("foo.md", "world\n", author="alice")
+    finally:
+        LocalFileStorage._close = staticmethod(real_close)
+
+
+# -- regression tests for round-26 audit findings -------------------------
+
+
+def test_atomic_write_does_not_leak_a_temp_file_when_write_text_itself_fails(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for a confirmed major round-26 audit finding:
+    round-22's own fix (see `test_write_page_does_not_leak_a_temp_file_when_the_final_rename_fails`
+    above) only cleans up the orphaned `.tmp-<uuid>` file for failures
+    happening AFTER `tmp_path.write_text(...)` already succeeded (the
+    hard-link recheck, `tmp_path.replace(path)`) -- its own comment
+    explicitly assumed `write_text()` itself "already durably wrote
+    `tmp_path` to disk" without ever failing. That's false: ENOSPC
+    (disk-full mid-write), a permission/ACL flap on the containing
+    directory, or a transient I/O error on a synced/network mount can all
+    raise OSError out of `write_text()` after it has partially written
+    `tmp_path` -- and until this fix, that exact failure propagated
+    straight out of `_atomic_write()`, bypassing the round-22 cleanup
+    entirely and leaking the same class of invisible, unbounded-growth
+    orphan the round-22 fix was built to prevent, just via the ONE
+    filesystem call that fix's try block didn't cover.
+
+    Round 38 replaced `_atomic_write()`'s plain `tmp_path.write_text()`
+    with `os.open(tmp_path, ..., 0o600)` + `os.fdopen(fd, "w").write(...)`
+    (closing a *different*, unrelated round-38 finding -- see that
+    method's own comment), so this test's simulated write-time failure
+    moves with it: monkeypatching `os.open`/`os.fdopen` instead of
+    `Path.write_text`, scoped to exactly the `.tmp-<uuid>` file's own fd
+    (not every fd this process opens during the write) via the fd number
+    `os.open` hands back for it."""
+    storage.write_page("foo.md", "hello\n", author="alice")
+
+    real_open = os.open
+    tmp_fds: set[int] = set()
+
+    def tracking_open(path, flags, mode=0o777, *args, **kwargs):
+        fd = real_open(path, flags, mode, *args, **kwargs)
+        if ".tmp-" in os.path.basename(str(path)):
+            tmp_fds.add(fd)
+        return fd
+
+    monkeypatch.setattr(os, "open", tracking_open)
+
+    real_fdopen = os.fdopen
+
+    def failing_fdopen(fd, *args, **kwargs):
+        file_obj = real_fdopen(fd, *args, **kwargs)
+        if fd not in tmp_fds:
+            return file_obj
+        real_write = file_obj.write
+
+        def failing_write(data):
+            # Simulate a real partial write (ENOSPC mid-write): some bytes
+            # really do land on disk before the failure -- exercising the
+            # same "tmp_path may already exist, possibly non-empty" case
+            # `missing_ok=True` in the cleanup handles.
+            real_write(data[:1])
+            file_obj.flush()
+            raise OSError(28, "No space left on device")
+
+        file_obj.write = failing_write
+        return file_obj
+
+    monkeypatch.setattr(os, "fdopen", failing_fdopen)
+
+    with pytest.raises(InvalidPagePathError):
+        storage.write_page("foo.md", "new content\n", author="bob")
+
+    monkeypatch.undo()  # restore Path.write_text before iterating storage.root below
+    leftovers = [p for p in storage.root.iterdir() if ".tmp-" in p.name]
+    assert leftovers == [], f"orphaned temp file(s) left behind: {leftovers}"
+
+    # The original content must remain untouched -- the failed write must
+    # not have corrupted or partially overwritten the live page.
+    assert storage.read_page("foo.md").content == "hello\n"
+
+
+# -- regression tests for round-27 audit findings -------------------------
+
+
+def test_hard_linked_history_file_is_refused_not_silently_corrupted_on_write(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed major round-27 audit finding:
+    _refuse_if_hard_linked() (round 23/24) was only ever called against
+    page_path (the live .md file), never history_path (the .srcs file) --
+    leaving exactly the hazard the hard-link-defense mechanism exists to
+    close, just on the OTHER file this class mutates. SimpleRCS.commit()
+    rewrites .srcs via seek()+write()+truncate() on the SAME inode (in
+    place, not an atomic rename like _atomic_write() uses for the .md
+    file) -- a hard-linked .srcs file is therefore even worse off once
+    mutated than a hard-linked .md file: every other name sharing that
+    inode is silently corrupted (or exposed to a torn intermediate write)
+    in place, with no error anywhere. A realistic, non-contrived trigger:
+    `rsync -a --link-dest=/backup/prev` hard-links everything under
+    WIKI_ROOT, .srcs/ included, as part of an ordinary incremental
+    backup."""
+    storage.write_page("notes.md", "original\n", author="alice")
+    history_path = storage._history_fs_path("notes.md")
+    backup_path = history_path.with_name(history_path.name + ".bak")
+    os.link(history_path, backup_path)
+
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("notes.md", "edit\n", author="alice")
+
+    # Untouched -- refused before any commit happened, so the backup's
+    # .srcs file (and therefore the live page's own history) is intact.
+    assert storage.read_page("notes.md").content == "original\n"
+    assert history_path.stat().st_ino == backup_path.stat().st_ino
+
+
+def test_hard_linked_history_file_is_refused_not_silently_corrupted_on_delete(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: delete_page() must refuse a
+    hard-linked .srcs file too, not just write_page()."""
+    storage.write_page("notes.md", "original\n", author="alice")
+    history_path = storage._history_fs_path("notes.md")
+    backup_path = history_path.with_name(history_path.name + ".bak")
+    os.link(history_path, backup_path)
+
+    with pytest.raises(StorageCorruptionError):
+        storage.delete_page("notes.md", author="alice")
+
+    assert storage.read_page("notes.md").content == "original\n"
+
+
+def test_write_page_of_a_never_hard_linked_history_file_is_unaffected(storage: LocalFileStorage) -> None:
+    """Regression guard: the fix above must not false-positive on an
+    ordinary .srcs file that was never hard-linked at all (st_nlink == 1)."""
+    storage.write_page("plain.md", "v1\n", author="alice")
+    written = storage.write_page("plain.md", "v2\n", author="alice")
+    assert written.content == "v2\n"
+
+
+def test_write_page_catches_a_history_hard_link_created_immediately_before_the_commit(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for the round-27 fix's TOCTOU-minimizing re-check:
+    the early history_path check at the top of write_page() ran well
+    before the actual mutating rcs.commit() -- a real mkdir/SimpleRCS-open/
+    rcs.log()/precondition-check window sat in between, during which a
+    hard link created by something OUTSIDE this class's API was invisible
+    to the check that already ran and passed. The re-check immediately
+    before the commit call closes that window to the same minimum
+    write_page()'s own page_path re-check (round 24) already gets."""
+    storage.write_page("foo.md", "original\n", author="alice")
+    history_path = storage._history_fs_path("foo.md")
+    backup_path = history_path.with_name(history_path.name + ".bak")
+
+    real_log = SimpleRCS.log
+
+    def log_then_race_a_hardlink(self, *args, **kwargs):
+        if not backup_path.exists():
+            os.link(history_path, backup_path)  # lands as late as this test can inject it
+        return real_log(self, *args, **kwargs)
+
+    SimpleRCS.log = log_then_race_a_hardlink
+    try:
+        with pytest.raises(StorageCorruptionError):
+            storage.write_page("foo.md", "EDITED\n", author="bob")
+    finally:
+        SimpleRCS.log = real_log
+
+    assert storage.read_page("foo.md").content == "original\n", (
+        "write must not have gone through once the race was detected"
+    )
+
+
+def test_delete_page_catches_a_history_hard_link_created_immediately_before_the_tombstone(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: delete_page()'s own re-check,
+    immediately before the tombstone commit, must catch the identical
+    late-arriving hard link on the .srcs file. `if_match="*"` is used
+    (rather than an unconditional delete) specifically so the injection
+    point -- `rcs.log()`, which delete_page() only calls at all inside its
+    If-Match handling -- is actually reached in the window this test needs
+    to land the hard link in."""
+    storage.write_page("foo.md", "secret\n", author="alice")
+    history_path = storage._history_fs_path("foo.md")
+    backup_path = history_path.with_name(history_path.name + ".bak")
+
+    real_log = SimpleRCS.log
+
+    def log_then_race_a_hardlink(self, *args, **kwargs):
+        if not backup_path.exists():
+            os.link(history_path, backup_path)
+        return real_log(self, *args, **kwargs)
+
+    SimpleRCS.log = log_then_race_a_hardlink
+    try:
+        with pytest.raises(StorageCorruptionError):
+            storage.delete_page("foo.md", author="bob", if_match="*")
+    finally:
+        SimpleRCS.log = real_log
+
+    assert storage.read_page("foo.md").content == "secret\n", (
+        "delete must not have gone through once the race was detected"
+    )
+
+
+# -- regression tests for round-28 audit findings -------------------------
+
+
+def test_write_page_preserves_existing_file_permission_bits(storage: LocalFileStorage) -> None:
+    """Regression test for a confirmed minor round-28 audit finding:
+    _atomic_write() creates `tmp_path` fresh via `Path.write_text()`
+    (mode derived from the process umask, typically 0o644) and then
+    atomically replaces the destination with `tmp_path.replace(path)` --
+    standard POSIX rename semantics swap the new inode in wholesale, so
+    any non-default permission an admin (or another tool) had
+    deliberately set on an existing page (e.g. `chmod 600 sensitive.md`
+    to restrict it to only the wiki-serving user) used to be silently
+    reset to the default mode on the very next edit made through
+    write_page(), with no warning anywhere."""
+    storage.write_page("secret.md", "v1\n", author="alice")
+    page_path = storage.root / "secret.md"
+    os.chmod(page_path, 0o600)
+    assert (page_path.stat().st_mode & 0o777) == 0o600
+
+    storage.write_page("secret.md", "v2\n", author="alice")
+
+    assert (page_path.stat().st_mode & 0o777) == 0o600, "existing permission bits must survive an edit"
+
+
+def test_write_page_of_a_brand_new_page_gets_the_normal_umask_derived_mode(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: a brand-new page (nothing to
+    preserve permissions FROM) must not be affected -- it should still
+    get the ordinary, umask-derived mode new files always get, not some
+    unrelated fixed value."""
+    storage.write_page("new.md", "v1\n", author="alice")
+    page_path = storage.root / "new.md"
+    # Whatever the umask-derived default is, it must be a normal,
+    # readable-and-writable-by-owner mode -- not 0 or some other
+    # accidental leftover from the fix above.
+    assert page_path.stat().st_mode & 0o600 == 0o600
+
+
+# -- regression tests for round-38 audit findings -------------------------
+
+
+def test_atomic_write_creates_the_temp_file_at_a_restrictive_mode_from_the_start(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for a confirmed round-38 audit finding:
+    `_atomic_write()` used to create `tmp_path` via plain `write_text()`
+    (mode derived from the process umask, typically 0o644 -- world-
+    readable) and only `chmod` it to match an EXISTING destination's real
+    (possibly-restrictive) mode AFTER the new content was already fully
+    written -- so for the exact "admin `chmod 600 sensitive.md`" scenario
+    round 28's fix (test above) targets, the brand-new content sat on disk
+    more permissively than the destination itself for the whole write, up
+    to this app's own 20MB content cap. `tmp_path` is now created directly
+    at 0o600 via `os.open()`, verified here by capturing its mode the
+    instant it's created (before any content is written or it's renamed
+    into place) -- not by racing a poller against the real write, which
+    would be nondeterministic."""
+    storage.write_page("secret.md", "v1\n", author="alice")
+    os.chmod(storage.root / "secret.md", 0o600)
+
+    observed_modes: list[int] = []
+    real_open = os.open
+
+    def observing_open(path, flags, mode=0o777, *args, **kwargs):
+        fd = real_open(path, flags, mode, *args, **kwargs)
+        if ".tmp-" in os.path.basename(str(path)):
+            observed_modes.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        return fd
+
+    monkeypatch.setattr(os, "open", observing_open)
+
+    storage.write_page("secret.md", "v2\n", author="alice")
+
+    assert observed_modes == [0o600], (
+        f"temp file was created at {[oct(m) for m in observed_modes]} instead of restricted to 0o600 from creation"
+    )
+    # And the final, renamed-into-place file still ends up matching the
+    # destination's real mode -- round 28's own guarantee, unaffected.
+    assert (storage.root / "secret.md").stat().st_mode & 0o777 == 0o600
+
+
+def test_write_page_of_a_brand_new_page_is_not_left_locked_at_the_temp_files_0600(
+    storage: LocalFileStorage,
+) -> None:
+    """Companion to the test above: a brand-new page (nothing to inherit a
+    mode from) must end up at the conventional default file mode (0o644),
+    not permanently stuck at the 0o600 its temp file is now created at --
+    that would be a new, unasked-for default-permission regression for
+    every ordinary page this app writes, not just the deliberately-
+    restricted ones round 28/38 care about."""
+    storage.write_page("new.md", "v1\n", author="alice")
+    mode = (storage.root / "new.md").stat().st_mode & 0o777
+    assert mode == 0o644, f"expected the conventional default 0o644, got {oct(mode)}"
+
+
+# -- regression tests for round-29 audit findings -------------------------
+
+
+def test_read_page_does_not_trust_a_corrupted_head_entry(storage: LocalFileStorage) -> None:
+    """Regression test for a confirmed minor round-29 audit finding:
+    every OTHER method that peeks at HEAD metadata (write_page()'s/
+    delete_page()'s own pre-commit peeks, get_history(), get_version(),
+    diff_versions()) checks for SimpleRCS's documented HEAD-detection
+    false-positive corruption signature (blank author AND blank date)
+    and refuses to trust it -- _head_meta() (backing read_page() and
+    list_pages()) was the sole exception, silently returning the
+    corrupted entry's `ver` as a normal, successful GET's version/ETag."""
+    storage.write_page("a.md", "hello world\n", author="alice", message="initial")
+
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+
+    # The corrupted HEAD entry must NOT be surfaced as a normal,
+    # successful read -- degrades to the same "no history yet" shape a
+    # live file with no history at all already reports.
+    page = storage.read_page("a.md")
+    assert page.version == ""
+    assert page.author == ""
+    assert page.date == ""
+
+
+def test_list_pages_does_not_trust_a_corrupted_head_entry(storage: LocalFileStorage) -> None:
+    """Regression guard for the fix above: list_pages() (backing GET
+    /pages, the sidebar on every HTML page, and get_recent_changes())
+    shares the identical _head_meta() call site and must be protected
+    the same way."""
+    storage.write_page("a.md", "hello world\n", author="alice", message="initial")
+
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+
+    pages = storage.list_pages()
+    assert len(pages) == 1
+    assert pages[0].version == ""
+    assert pages[0].author == ""
+
+
+def test_read_page_of_ordinary_history_is_unaffected_by_the_head_corruption_check(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard: the fix above must not false-positive on an
+    ordinary, uncorrupted page's real metadata."""
+    written = storage.write_page("plain.md", "v1\n", author="alice", message="initial")
+    page = storage.read_page("plain.md")
+    assert page.version == written.version == "1.0"
+    assert page.author == "alice"
+
+
+# -- regression tests for round-31 audit findings -------------------------
+
+
+def test_write_page_catches_a_hard_link_created_during_the_seed_commit(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed minor round-31 audit finding: the
+    hard-link recheck immediately before the real content commit used to
+    be gated on the STALE, entry-time `history_exists` flag -- so on a
+    live-but-history-less page (e.g. synced in via Dropbox/JuiceFS,
+    matching this module's own documented first-class scenario), the
+    recheck was skipped entirely, even though the seed commit that runs
+    just before it (to preserve the pre-existing content as a real
+    history entry) already durably creates and writes real content to
+    `history_path` -- a genuine window an external hard link (this
+    module's own docstring cites `rsync -a --link-dest=...` incremental
+    backups as a realistic trigger) could land in before the SECOND,
+    real commit's own in-place seek+write+truncate mutation. Simulated
+    here by injecting the hard link as a side effect of the FIRST
+    SimpleRCS.commit() call (the seed commit) -- landing exactly in the
+    window the round-31 fix closes."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    page_path = storage.root / "notes.md"
+    page_path.write_text("pre-existing content, no .srcs history yet\n")
+    history_path = storage._history_fs_path("notes.md")
+    backup_path = history_path.with_name(history_path.name + ".bak")
+
+    real_commit = SimpleRCS.commit
+    calls = []
+
+    def commit_then_race_a_hardlink_on_first_call(self, *args, **kwargs):
+        calls.append(1)
+        result = real_commit(self, *args, **kwargs)
+        if len(calls) == 1:
+            # Lands right after the SEED commit (the first call) durably
+            # wrote history_path -- before the second, real commit runs.
+            os.link(history_path, backup_path)
+        return result
+
+    SimpleRCS.commit = commit_then_race_a_hardlink_on_first_call
+    try:
+        with pytest.raises(StorageCorruptionError):
+            storage.write_page("notes.md", "a brand new edit\n", author="alice")
+    finally:
+        SimpleRCS.commit = real_commit
+
+    # Untouched -- refused before the real edit's own mutating commit.
+    assert page_path.read_text() == "pre-existing content, no .srcs history yet\n"
+
+
+def test_delete_page_catches_a_hard_link_created_during_the_seed_commit(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: delete_page()'s own tombstone
+    commit (after an identical seed commit) must be protected the same
+    way."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    page_path = storage.root / "notes.md"
+    page_path.write_text("pre-existing content, no .srcs history yet\n")
+    history_path = storage._history_fs_path("notes.md")
+    backup_path = history_path.with_name(history_path.name + ".bak")
+
+    real_commit = SimpleRCS.commit
+    calls = []
+
+    def commit_then_race_a_hardlink_on_first_call(self, *args, **kwargs):
+        calls.append(1)
+        result = real_commit(self, *args, **kwargs)
+        if len(calls) == 1:
+            os.link(history_path, backup_path)
+        return result
+
+    SimpleRCS.commit = commit_then_race_a_hardlink_on_first_call
+    try:
+        with pytest.raises(StorageCorruptionError):
+            storage.delete_page("notes.md", author="alice")
+    finally:
+        SimpleRCS.commit = real_commit
+
+    # Untouched -- refused before the tombstone commit's own mutation,
+    # and before the final unlink (which only runs after a successful commit).
+    assert page_path.read_text() == "pre-existing content, no .srcs history yet\n"
+
+
+# -- regression tests for round-32 audit findings -------------------------
+
+
+def test_delete_page_without_if_match_still_refuses_a_known_corrupted_head(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed HIGH round-32 audit finding:
+    delete_page()'s pre-commit HEAD-corruption peek (the same
+    blank-author+date signature check write_page()/get_history()/
+    get_version()/diff_versions() all unconditionally guard against) used
+    to live entirely inside `if if_match is not None:` -- so a bare
+    `DELETE` with no If-Match (the ordinary, most common way this app's
+    own API exposes deletion; there's no natural If-Match value to send
+    for "just delete this page") never even peeked at the current HEAD
+    before committing the '[deleted]' tombstone, silently discarding a
+    page whose history is already known-corrupted -- exactly what every
+    sibling read/write method correctly refuses to do."""
+    storage.write_page("a.md", "hello world\n", author="alice", message="initial")
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+
+    # Every sibling read/write already correctly refuses to trust the
+    # now-corrupted history:
+    with pytest.raises(StorageCorruptionError):
+        storage.get_history("a.md")
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("a.md", "new content\n", author="carol", message="fix")
+
+    # A plain DELETE (no If-Match) must refuse too, not silently succeed.
+    with pytest.raises(StorageCorruptionError):
+        storage.delete_page("a.md", author="dave")
+
+    # And the page must still be there -- not silently removed.
+    assert storage.page_exists("a.md")
+
+
+def test_delete_page_with_if_match_still_refuses_a_known_corrupted_head(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the pre-existing If-Match path
+    (which already had this guard before round 32) must be completely
+    unaffected by moving the peek out of its conditional block."""
+    storage.write_page("a.md", "hello world\n", author="alice", message="initial")
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+
+    with pytest.raises(StorageCorruptionError):
+        storage.delete_page("a.md", author="dave", if_match='"1.0"')
+    assert storage.page_exists("a.md")
+
+
+# -- regression tests for round-33 audit findings -------------------------
+
+
+def test_delete_page_refuses_when_the_tombstone_commit_itself_is_corrupted(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed CRITICAL round-33 audit finding:
+    delete_page()'s tombstone commit (`rcs.commit("", author=author,
+    log="[deleted]")`) had zero post-commit corruption check, unlike
+    write_page()'s own (round-33-hardened) defense. Since a tombstone's
+    content is unconditionally "", write_page()'s content-round-trip
+    check can never apply here -- but the SAME underlying SimpleRCS
+    HEAD-detection false-positive bug can be triggered by the `author`
+    field alone (an entirely ordinary, realistic display name, e.g.
+    "whoever @admin" -- this codebase's own established non-adversarial
+    trigger example), silently corrupting the tombstone's own metadata
+    with nothing here noticing. Before this fix, an ordinary DELETE with
+    such an author returned a clean 204 while permanently bricking the
+    page's history."""
+    storage.write_page("del-poison.md", "Some real page content here.\n", author="alice")
+
+    with pytest.raises(StorageCorruptionError):
+        storage.delete_page("del-poison.md", author="whoever @admin")
+
+    # Not silently removed -- the live file must still be there, intact.
+    assert storage.page_exists("del-poison.md")
+    assert storage.read_page("del-poison.md").content == "Some real page content here.\n"
+
+
+def test_delete_page_with_an_ordinary_author_is_completely_unaffected(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: an ordinary, non-triggering
+    author must delete cleanly, exactly as before."""
+    storage.write_page("ordinary.md", "hello\n", author="alice")
+    storage.delete_page("ordinary.md", author="bob")
+    assert not storage.page_exists("ordinary.md")
+
+
+def test_write_page_refuses_a_blank_content_write_corrupted_via_the_author_field(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed HIGH round-33 audit finding:
+    write_page()'s only defense against SimpleRCS's HEAD-detection
+    false-positive bug (`if content.strip() and not
+    stored_content.strip():`) is unconditionally skipped whenever the
+    caller's own new content is itself blank/whitespace-only -- even
+    though the SAME bug can be triggered by the `author` (or `message`)
+    field, both written into the identical raw .srcs block as `content`.
+    Before this fix, `write_page("x.md", "", author="whoever @admin")`
+    looked like a clean success but permanently corrupted the page's
+    history metadata."""
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("empty-poison.md", "", author="whoever @admin")
+
+
+def test_write_page_refuses_a_blank_content_write_corrupted_via_the_message_field(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the identical corruption
+    signature reproduces via the `message` field too, not just
+    `author`."""
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("empty-poison2.md", "", author="alice", message="changelog: version @2")
+
+
+def test_write_page_of_legitimately_blank_content_is_still_accepted(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: a genuinely blank page, with
+    ordinary author/message values that don't trigger SimpleRCS's bug,
+    must still write successfully -- this isn't a blanket rejection of
+    blank content."""
+    page = storage.write_page("legit-blank.md", "", author="alice", message="placeholder")
+    assert page.content == ""
+    assert page.version
+
+
+def test_write_page_directory_collision_forward_does_not_phantom_commit_history(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed HIGH round-33 audit finding: writing
+    'foo.md/bar.md' after 'foo.md' already exists used to sail all the way
+    through SimpleRCS open/log/precondition-check/commit -- a real,
+    durable history commit -- and only fail afterward, at the LIVE-file
+    mkdir stage, with a 400 that gave zero indication the write had
+    already been persisted. The 400 must now be raised BEFORE any commit,
+    so no phantom history exists for the losing path afterward."""
+    storage.write_page("foo.md", "content A\n", author="alice")
+
+    with pytest.raises(InvalidPagePathError):
+        storage.write_page("foo.md/bar.md", "content B\n", author="alice")
+
+    # No phantom history was ever committed for the losing path.
+    with pytest.raises(PageNotFoundError):
+        storage.get_history("foo.md/bar.md")
+    assert not storage.page_exists("foo.md/bar.md")
+    # And the original page is completely untouched.
+    assert storage.read_page("foo.md").content == "content A\n"
+
+
+def test_write_page_directory_collision_reverse_does_not_phantom_commit_history(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above, opposite ordering: writing
+    'foo.md' after 'foo.md/bar.md' already exists (making 'foo.md' a real
+    directory, not a writable file) must be refused just as cleanly, with
+    no phantom commit."""
+    storage.write_page("foo.md/bar.md", "content B\n", author="alice")
+
+    with pytest.raises(InvalidPagePathError):
+        storage.write_page("foo.md", "content A\n", author="alice")
+
+    with pytest.raises(PageNotFoundError):
+        storage.get_history("foo.md")
+    assert not storage.page_exists("foo.md")
+    assert storage.read_page("foo.md/bar.md").content == "content B\n"
+
+
+def test_write_page_directory_collision_check_does_not_reject_legitimate_nested_pages(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: ordinary, non-colliding nested
+    pages (a real, common, supported shape -- e.g. a "notes/" folder of
+    pages) must be completely unaffected, including re-editing an
+    already-written nested page."""
+    storage.write_page("notes/foo.md", "a\n", author="alice")
+    storage.write_page("notes/bar.md", "b\n", author="alice")
+    storage.write_page("notes/sub/baz.md", "c\n", author="alice")
+    # Re-editing an existing nested page must still work.
+    page = storage.write_page("notes/foo.md", "a2\n", author="alice")
+    assert page.content == "a2\n"
+
+
+# -- regression tests for round-34 audit findings -------------------------
+
+
+def test_concurrent_writes_to_colliding_directory_paths_do_not_phantom_commit_history(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed HIGH round-34 audit finding: round
+    33's _check_no_directory_collision() closed the SEQUENTIAL version of
+    the "foo.md" vs "foo.md/bar.md" collision bug (checking up front,
+    before SimpleRCS is ever opened) -- but that check had no mutual
+    exclusion against a write to the OTHER, colliding path, since
+    "foo.md" and "foo.md/bar.md" are two different rel_path identities
+    with two independent _lock_for() locks. Two concurrent writers could
+    both pass the collision check before either touched disk, then both
+    durably commit real SimpleRCS history before the live-tree write
+    discovered the collision -- leaving the loser's history permanently
+    orphaned (readable via get_history() with no live page, and no way
+    to ever write that path again). Fixed via _locked_for_write(), which
+    also holds every ancestor prefix's lock, so any two colliding writes
+    now genuinely serialize against each other."""
+    barrier = threading.Barrier(2)
+    results = {}
+
+    def write_a() -> None:
+        barrier.wait()
+        try:
+            storage.write_page("foo.md", "content A\n", author="alice")
+            results["a"] = "ok"
+        except Exception as exc:  # noqa: BLE001 -- deliberately broad, see assertion below
+            results["a"] = exc
+
+    def write_b() -> None:
+        barrier.wait()
+        try:
+            storage.write_page("foo.md/bar.md", "content B\n", author="bob")
+            results["b"] = "ok"
+        except Exception as exc:  # noqa: BLE001
+            results["b"] = exc
+
+    t1 = threading.Thread(target=write_a)
+    t2 = threading.Thread(target=write_b)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    # Exactly one of the two must have won -- the other must have been
+    # cleanly rejected with InvalidPagePathError (the pre-existing
+    # collision-detection error), not silently "succeeded" with a
+    # corrupted outcome.
+    outcomes = {results["a"], results["b"]}
+    assert "ok" in outcomes
+    losers = [v for v in (results["a"], results["b"]) if v != "ok"]
+    assert len(losers) == 1
+    assert isinstance(losers[0], InvalidPagePathError)
+
+    # The critical assertion: the LOSING path must have NO history at
+    # all -- not a permanently orphaned phantom commit.
+    if results["a"] != "ok":
+        with pytest.raises(PageNotFoundError):
+            storage.get_history("foo.md")
+        assert not storage.page_exists("foo.md")
+    if results["b"] != "ok":
+        with pytest.raises(PageNotFoundError):
+            storage.get_history("foo.md/bar.md")
+        assert not storage.page_exists("foo.md/bar.md")
+
+
+def test_concurrent_writes_to_unrelated_sibling_pages_are_unaffected(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the accepted tradeoff (writes
+    to unrelated sibling pages sharing a parent directory now briefly
+    contend on that shared prefix lock) must still let both writes
+    complete successfully with no error -- only genuinely colliding
+    paths should ever be rejected."""
+    barrier = threading.Barrier(2)
+    results = {}
+
+    def write_foo() -> None:
+        barrier.wait()
+        results["foo"] = storage.write_page("notes/foo.md", "a\n", author="alice")
+
+    def write_bar() -> None:
+        barrier.wait()
+        results["bar"] = storage.write_page("notes/bar.md", "b\n", author="bob")
+
+    t1 = threading.Thread(target=write_foo)
+    t2 = threading.Thread(target=write_bar)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert results["foo"].content == "a\n"
+    assert results["bar"].content == "b\n"
+    assert storage.page_exists("notes/foo.md")
+    assert storage.page_exists("notes/bar.md")
+
+
+# -- regression tests for round-35 audit findings -------------------------
+
+
+def test_delete_page_of_never_existed_page_leaves_no_stray_history_file(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed HIGH round-35 audit finding:
+    delete_page() unconditionally opens SimpleRCS (which physically
+    creates a real, zero-commit .srcs file as a side effect the moment
+    it's constructed) BEFORE checking whether the page actually exists.
+    Unlike the seed-commit branch's own OSError/UnicodeDecodeError
+    handlers -- which correctly call _remove_stray_zero_commit_history_file()
+    to undo this side effect before re-raising -- the plain
+    PageNotFoundError path for a genuinely never-existed page never did,
+    leaving a permanent stray .srcs file behind: a page that never
+    existed and still correctly 404s on GET /pages/{path} gets a
+    200-with-empty-list GET /pages/{path}/history forever after."""
+    with pytest.raises(PageNotFoundError):
+        storage.delete_page("ghost.md", author="alice")
+
+    srcs_path = storage.root / ".srcs" / "ghost.md.srcs"
+    assert not srcs_path.exists(), "delete_page() left a stray zero-commit history file behind"
+    with pytest.raises(PageNotFoundError):
+        storage.get_history("ghost.md")
+
+
+def test_delete_page_with_if_match_against_a_never_existed_page_leaves_no_stray_history_file(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the identical stray-file leak
+    reproduces via the existing round-21 If-Match-against-a-never-existed-
+    page codepath (412, not 404) -- that path needs the same cleanup."""
+    with pytest.raises(PageConflictError):
+        storage.delete_page("ghost2.md", author="alice", if_match="*")
+
+    srcs_path = storage.root / ".srcs" / "ghost2.md.srcs"
+    assert not srcs_path.exists(), "delete_page() left a stray zero-commit history file behind"
+    with pytest.raises(PageNotFoundError):
+        storage.get_history("ghost2.md")
+
+
+def test_delete_page_of_a_real_page_is_unaffected_by_the_stray_file_cleanup_fix(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard: the fix must only clean up a file THIS call's own
+    SimpleRCS() constructor just created -- a real, pre-existing page's
+    history must never be touched by it."""
+    storage.write_page("real.md", "hello\n", author="alice")
+    storage.delete_page("real.md", author="alice")
+
+    history = storage.get_history("real.md")
+    assert len(history) == 2
+    assert history[0].message == "[deleted]"
+
+
+def test_history_dirname_as_a_dangling_symlink_raises_storage_misconfigured(
+    tmp_path: Path,
+) -> None:
+    """Regression test for a confirmed HIGH round-35 audit finding:
+    round 34's dangling-symlink fix for _check_root_is_usable() (WIKI_ROOT
+    itself) was never applied to history_dirname (the .srcs tree), even
+    though this module's own docstring already treats .srcs as a
+    first-class, independently-locatable thing -- and it's a realistic
+    separate mount in exactly the deployment shapes this module already
+    documents (Dropbox/JuiceFS sync, a dedicated history volume). Before
+    this fix, a dangling .srcs symlink made get_history() silently return
+    200 [] instead of any indication real history exists but is
+    unreachable, read_page() silently reported blank version/author/date/
+    message for content with genuinely real metadata on disk, and
+    write_page() failed with a 400 InvalidPagePathError blaming the
+    client's specific page path for what is actually a global deployment
+    problem."""
+    root = tmp_path / "wiki"
+    storage = LocalFileStorage(root=root, history_dirname=".srcs")
+    storage.write_page("foo.md", "version one\n", author="alice")
+    storage.write_page("foo.md", "version two\n", author="alice")
+    assert len(storage.get_history("foo.md")) == 2
+
+    # Simulate the .srcs mount going away: move it aside and replace it
+    # with a symlink to a target that doesn't exist.
+    srcs_dir = root / ".srcs"
+    moved = tmp_path / "moved_srcs"
+    shutil.move(str(srcs_dir), str(moved))
+    os.symlink(tmp_path / "nonexistent_mount_point", srcs_dir)
+
+    fresh_storage = LocalFileStorage(root=root, history_dirname=".srcs")
+    with pytest.raises(StorageMisconfiguredError):
+        fresh_storage.get_history("foo.md")
+    with pytest.raises(StorageMisconfiguredError):
+        fresh_storage.read_page("foo.md")
+    with pytest.raises(StorageMisconfiguredError):
+        fresh_storage.write_page("foo.md", "new content\n", author="alice", if_match='""')
+
+
+def test_history_dirname_that_is_a_regular_file_also_raises_storage_misconfigured(
+    tmp_path: Path,
+) -> None:
+    """Regression guard for the fix above: the sibling "exists but isn't a
+    directory" case (an operator/sync-tool accident placing a plain file
+    named ".srcs" under root) must be caught too, mirroring
+    _check_root_is_usable()'s own identical check for root."""
+    root = tmp_path / "wiki"
+    root.mkdir(parents=True)
+    (root / ".srcs").write_text("I'm a file, not a directory")
+
+    storage = LocalFileStorage(root=root, history_dirname=".srcs")
+    with pytest.raises(StorageMisconfiguredError):
+        storage.write_page("foo.md", "x", author="alice")
+
+
+def test_history_dirname_check_does_not_affect_the_normal_first_run_state(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard: a history_dirname that simply doesn't exist yet
+    (the ordinary, supported first-run state) must not raise -- only a
+    dangling symlink or a wrong-kind-of-thing should."""
+    written = storage.write_page("foo.md", "hello\n", author="alice")
+    assert written.content.strip() == "hello"
+
+
+def test_delete_page_removes_the_now_empty_parent_directory_it_created(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed MEDIUM round-35 audit finding:
+    write_page() creates real on-disk directories for a nested page path
+    (page_path.parent.mkdir(parents=True)), but delete_page() never
+    removed the now-possibly-empty parent directory afterward -- leaving
+    it behind FOREVER. A subsequent write_page() at the exact name that
+    used to be a directory prefix (an ordinary top-level page a user has
+    every reason to expect works once the only nested page is gone) was
+    then PERMANENTLY rejected by _check_no_directory_collision()'s
+    reverse-collision check, with a misleading error message claiming a
+    page is nested there when the wiki has none, and no API-level way to
+    recover."""
+    storage.write_page("foo.md/bar.md", "hello nested\n", author="alice")
+    assert (storage.root / "foo.md").is_dir()
+
+    storage.delete_page("foo.md/bar.md", author="alice")
+    assert not (storage.root / "foo.md").exists(), "delete_page() left an orphaned empty parent directory"
+
+    # The whole point: recreating "foo.md" as a flat page now works.
+    page = storage.write_page("foo.md", "new flat content\n", author="alice")
+    assert page.content == "new flat content\n"
+
+
+def test_delete_page_does_not_remove_a_parent_directory_still_shared_by_a_sibling_page(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: deleting one of several sibling
+    nested pages must NOT remove their shared parent directory -- other
+    pages still need it."""
+    storage.write_page("notes/foo.md", "a\n", author="alice")
+    storage.write_page("notes/bar.md", "b\n", author="alice")
+
+    storage.delete_page("notes/foo.md", author="alice")
+
+    assert (storage.root / "notes").is_dir()
+    assert storage.read_page("notes/bar.md").content == "b\n"
+
+
+def test_delete_page_of_a_flat_top_level_page_is_unaffected_by_the_cleanup_fix(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard: deleting an ordinary, non-nested page (whose
+    parent IS root itself) must never attempt to remove root."""
+    storage.write_page("flat.md", "hello\n", author="alice")
+    storage.delete_page("flat.md", author="alice")
+    assert storage.root.is_dir()
+    assert not storage.page_exists("flat.md")
+
+
+def test_delete_page_removes_multiple_levels_of_now_empty_ancestor_directories(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: a deeply-nested page's delete
+    must walk up and remove EVERY now-empty ancestor, not just the
+    immediate parent."""
+    storage.write_page("a.md/b/c.md", "deep\n", author="alice")
+    assert (storage.root / "a.md" / "b").is_dir()
+
+    storage.delete_page("a.md/b/c.md", author="alice")
+
+    assert not (storage.root / "a.md").exists()
+    page = storage.write_page("a.md", "now a flat page\n", author="alice")
+    assert page.content == "now a flat page\n"
+
+
+# -- regression tests for round-36 audit findings -------------------------
+
+
+def test_list_page_paths_checks_history_dir_usability_not_just_root(
+    tmp_path: Path,
+) -> None:
+    """Regression test for a confirmed HIGH round-36 audit finding:
+    _check_history_dir_is_usable()'s own docstring already CLAIMED it was
+    called from list_page_paths() "immediately after"
+    _check_root_is_usable() -- but that was never actually wired in.
+    Every single-page operation (read_page/write_page/delete_page/
+    get_history/get_version/diff_versions, via _normalize_rel_path())
+    already checked both root AND history_dirname -- list_page_paths()
+    was the one path that only checked root, so a dangling/misconfigured
+    .srcs symlink made whole-wiki listings (GET /pages, the sidebar,
+    GET /recent-changes, backlinks, the graph view -- everything built on
+    list_page_paths()) silently return a normal 200 with every page's
+    version/author/date/message blank, instead of the StorageMisconfiguredError
+    a direct single-page GET on the identical broken storage already
+    correctly raised."""
+    root = tmp_path / "wiki"
+    root.mkdir()
+    (root / "foo.md").write_text("hello world")
+    os.symlink(tmp_path / "nonexistent-history-target", root / ".srcs")
+
+    storage = LocalFileStorage(root=root, history_dirname=".srcs")
+    with pytest.raises(StorageMisconfiguredError):
+        storage.list_page_paths()
+    with pytest.raises(StorageMisconfiguredError):
+        storage.list_pages()
+    with pytest.raises(StorageMisconfiguredError):
+        storage.get_recent_changes()
+    with pytest.raises(StorageMisconfiguredError):
+        storage.get_backlinks("foo.md")
+    with pytest.raises(StorageMisconfiguredError):
+        storage.get_link_graph()
+
+
+def test_list_page_paths_is_unaffected_when_history_dir_is_genuinely_fine(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the ordinary, healthy case
+    (history_dirname simply doesn't exist yet, or is a real directory)
+    must be completely unaffected."""
+    storage.write_page("foo.md", "hello\n", author="alice")
+    assert storage.list_page_paths() == ["foo.md"]
+    assert len(storage.list_pages()) == 1
+
+
+def test_concurrent_delete_and_sibling_write_do_not_race_on_directory_cleanup(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed HIGH round-36 audit finding:
+    delete_page() used to hold only _lock_for(rel_path) for the page
+    being deleted -- never the ancestor-prefix locks _locked_for_write()
+    provides (round 34, used only by write_page() until this fix). Its
+    round-35 empty-ancestor-directory cleanup could therefore race with a
+    concurrent write_page() to an unrelated SIBLING page under the same
+    parent directory: if delete_page()'s rmdir() of the now-empty parent
+    landed in the narrow window after a concurrent write's .srcs commit
+    but before that write's own live-file mkdir()/temp-file write, the
+    removed directory corrupted the concurrent write -- a real page's
+    history got durably committed while its live file write failed with
+    a misleading 400, leaving a permanently orphaned phantom commit.
+    Fixed by having delete_page() also acquire the ancestor-prefix locks,
+    mirroring write_page()'s own round-34 protection for the identical
+    directory-prefix relationship. Run in a tight loop (not just once)
+    since this is a genuine race, not a deterministic ordering."""
+
+    def delete_bar(barrier: threading.Barrier, results: dict) -> None:
+        barrier.wait()
+        try:
+            storage.delete_page("foo.md/bar.md", author="alice")
+            results["delete"] = "ok"
+        except Exception as exc:  # noqa: BLE001
+            results["delete"] = exc
+
+    def write_baz(barrier: threading.Barrier, results: dict) -> None:
+        barrier.wait()
+        try:
+            storage.write_page("foo.md/baz.md", "baz content\n", author="bob")
+            results["write"] = "ok"
+        except Exception as exc:  # noqa: BLE001
+            results["write"] = exc
+
+    for _ in range(50):
+        storage.write_page("foo.md/bar.md", "bar content\n", author="alice")
+
+        barrier = threading.Barrier(2)
+        results: dict = {}
+
+        t1 = threading.Thread(target=delete_bar, args=(barrier, results))
+        t2 = threading.Thread(target=write_baz, args=(barrier, results))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        # The critical assertion: whatever the outcome, write_page() must
+        # never report failure while a real history commit for it exists
+        # -- that's the phantom-commit corruption this fix closes.
+        if results.get("write") == "ok":
+            assert storage.page_exists("foo.md/baz.md")
+        else:
+            with pytest.raises(PageNotFoundError):
+                storage.get_history("foo.md/baz.md")
+
+        # Clean up foo.md/baz.md for the next iteration, whichever state
+        # it ended up in.
+        if storage.page_exists("foo.md/baz.md"):
+            storage.delete_page("foo.md/baz.md", author="alice")
+
+
+# -- regression tests for round-37 audit findings -------------------------
+
+
+def test_list_page_paths_skips_a_non_utf8_filename_and_logs_a_warning(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Regression test for a confirmed HIGH round-37 audit finding: on a
+    POSIX filesystem permitting arbitrary bytes in filenames (ext4/xfs --
+    the realistic Linux deployment target, unlike macOS/APFS which
+    refuses to even create such a name), Python decodes a non-UTF-8
+    filename via surrogateescape into a str containing lone surrogate
+    codepoints -- silently, no exception during the scan. That
+    surrogate-laden string used to flow straight into list_page_paths()'s
+    return value, crashing FastAPI's JSON response serialization (GET
+    /pages) AND every HTML page's sidebar rendering (present on every
+    single page) with an unmapped, non-JSON 500 -- one badly-encoded
+    filename anywhere under WIKI_ROOT took down the entire wiki's UI, not
+    just one endpoint. Reproduced via a monkeypatched Path.rglob() (APFS
+    can't create the real trigger filename directly, matching this
+    finding's own verification approach)."""
+    storage.write_page("real.md", "hello\n", author="alice")
+
+    bad_path = storage.root / "bad-\udcff\udcfe.md"
+    real_walk = Path.walk
+
+    def fake_walk(self: Path, *args: object, **kwargs: object):
+        # `Path.walk()`, not `Path.rglob()` -- found auditing this in
+        # round 40: list_page_paths() switched from rglob() to walk() (see
+        # that method's own round-40 comment on why), so a test injecting
+        # a fake non-UTF-8 filename has to inject it into the SAME
+        # mechanism the method under test actually uses now, the same way
+        # every other test in this file that simulates "something odd
+        # showed up in the directory listing" already has to match
+        # whatever real scanning primitive is currently in use.
+        for dirpath, dirnames, filenames in real_walk(self, *args, **kwargs):
+            if dirpath == storage.root:
+                filenames = [*filenames, bad_path.name]
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(Path, "walk", fake_walk)
+
+    with caplog.at_level("WARNING"):
+        paths = storage.list_page_paths()
+
+    assert paths == ["real.md"]
+    assert any("not valid UTF-8" in record.message for record in caplog.records)
+
+
+def test_list_pages_with_a_non_utf8_filename_present_does_not_crash_serialization(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression guard for the fix above: list_pages() (and everything
+    downstream that serializes its output to JSON/HTML) must be
+    completely unaffected by a stray badly-encoded filename -- the fix
+    must filter it out before it ever reaches a caller, not just avoid
+    crashing list_page_paths() itself."""
+    storage.write_page("real.md", "hello\n", author="alice")
+
+    bad_path = storage.root / "bad-\udcff\udcfe.md"
+    real_walk = Path.walk
+
+    def fake_walk(self: Path, *args: object, **kwargs: object):
+        # `Path.walk()`, not `Path.rglob()` -- see the identical round-40
+        # comment on the sibling test right above for why.
+        for dirpath, dirnames, filenames in real_walk(self, *args, **kwargs):
+            if dirpath == storage.root:
+                filenames = [*filenames, bad_path.name]
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(Path, "walk", fake_walk)
+
+    pages = storage.list_pages()
+    assert [p.path for p in pages] == ["real.md"]
+
+
+# -- regression tests for round-39 audit findings -------------------------
+
+
+def _make_zero_commit_history_file(storage: LocalFileStorage, rel_path: str) -> None:
+    """Constructs-and-immediately-closes a real `SimpleRCS` at the exact
+    `.srcs` path a page's history would live at, WITHOUT ever calling
+    `.commit()` -- leaving a real, on-disk `.srcs` file with a valid v2
+    header but zero commits. This is not a contrived state: SimpleRCS's
+    own constructor creates the file as a side effect of merely opening a
+    not-yet-existing path (see `_remove_stray_zero_commit_history_file`'s
+    own docstring), and it can also arrive pre-formed via this module's
+    own "friendly to Dropbox/JuiceFS sync" design goal."""
+    history_path = storage._history_fs_path(rel_path)
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    rcs = SimpleRCS(str(history_path))
+    rcs.stream.close()
+
+
+def test_write_page_if_none_match_star_is_rejected_when_srcs_exists_with_zero_commits(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed HIGH round-39 audit finding:
+    write_page()'s current_version resolution used to check
+    `not history_exists`, not `not existing` (whether `rcs.log(limit=1)`
+    actually returned any commits) -- so a page whose `.srcs` file exists
+    on disk but has zero commits (see `_make_zero_commit_history_file`
+    above) got `current_version=None` instead of `""` (what
+    read_page()/GET actually report for this exact state). A client's
+    create-only `If-None-Match: *` was then trivially "satisfied" against
+    `None` ("no representation exists"), silently overwriting the page's
+    real, live content instead of 412ing."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "foo.md").write_text("original content\n")
+    _make_zero_commit_history_file(storage, "foo.md")
+
+    assert storage.read_page("foo.md").version == ""
+
+    with pytest.raises(PageConflictError):
+        storage.write_page("foo.md", "OVERWRITTEN\n", author="alice", if_none_match="*")
+
+    assert storage.read_page("foo.md").content == "original content\n"
+
+
+def test_write_page_if_match_empty_etag_succeeds_when_srcs_exists_with_zero_commits(
+    storage: LocalFileStorage,
+) -> None:
+    """Companion to the test above: the mirror-image failure -- a client
+    faithfully echoing the page's own real `""` ETag must succeed, not be
+    wrongly rejected with 412 (`_if_match_satisfied` unconditionally
+    returns False whenever `current_version` is `None`, which is exactly
+    what the pre-fix code computed for this state)."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "foo.md").write_text("original content\n")
+    _make_zero_commit_history_file(storage, "foo.md")
+
+    page = storage.read_page("foo.md")
+    assert page.version == ""
+
+    written = storage.write_page("foo.md", "legit update\n", author="alice", if_match=page.version)
+    assert written.content == "legit update\n"
+
+
+def test_delete_page_if_match_empty_etag_succeeds_when_srcs_exists_with_zero_commits(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed MEDIUM round-39 audit finding: the
+    identical structural bug as write_page()'s (see the two tests above),
+    reproduced against delete_page()'s own precondition gate -- a client's
+    legitimate `If-Match: ""` (the page's own real, current ETag) used to
+    be wrongly rejected with 412 for a page whose `.srcs` file exists on
+    disk with zero commits, instead of succeeding."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "foo.md").write_text("original content\n")
+    _make_zero_commit_history_file(storage, "foo.md")
+
+    page = storage.read_page("foo.md")
+    assert page.version == ""
+
+    storage.delete_page("foo.md", author="alice", if_match=page.version)
+
+    assert not storage.page_exists("foo.md")
+
+
+def test_write_page_with_no_preconditions_still_works_when_srcs_exists_with_zero_commits(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard: the fix above must not affect the common,
+    unconditional (no If-Match/If-None-Match) write path for this same
+    zero-commit-history state -- it already worked before this fix (the
+    bug was specific to precondition evaluation), and must keep working
+    afterward."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "foo.md").write_text("original content\n")
+    _make_zero_commit_history_file(storage, "foo.md")
+
+    written = storage.write_page("foo.md", "updated, no preconditions\n", author="alice")
+    assert written.content == "updated, no preconditions\n"
+
+
+def test_write_page_created_flag_is_accurate_and_race_free_for_concurrent_unconditional_writes(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed MEDIUM round-39 audit finding:
+    routers/pages.py's PUT /pages/{path} handler used to derive
+    created-vs-updated via a SEPARATE `storage.page_exists(path)` call
+    made BEFORE `storage.write_page(...)` -- two independent, non-atomic
+    calls -- so two concurrent unconditional writes to the same brand-new
+    path could both observe "doesn't exist yet" and both get told
+    `created=True`, even though the second one, in reality, silently
+    overwrote the first's freshly-created page. `write_page()` now
+    computes and returns this itself (`PageContent.created`), from the
+    SAME atomic, under-the-lock existence check it already needed for its
+    own precondition/version logic -- verified here that exactly ONE of
+    two racing writers gets `created=True`, never both, never zero."""
+    barrier = threading.Barrier(2)
+    results: dict[str, bool] = {}
+
+    def write_racer(name: str) -> None:
+        barrier.wait()
+        page = storage.write_page("race.md", f"content from {name}\n", author=name)
+        results[name] = page.created
+
+    t1 = threading.Thread(target=write_racer, args=("A",))
+    t2 = threading.Thread(target=write_racer, args=("B",))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert sorted(results.values()) == [False, True], results
+
+
+def test_write_page_created_is_true_for_a_genuinely_new_page(storage: LocalFileStorage) -> None:
+    page = storage.write_page("new.md", "hello\n", author="alice")
+    assert page.created is True
+
+
+def test_write_page_created_is_false_for_an_ordinary_update(storage: LocalFileStorage) -> None:
+    storage.write_page("existing.md", "v1\n", author="alice")
+    page = storage.write_page("existing.md", "v2\n", author="alice")
+    assert page.created is False
+
+
+def test_write_page_created_is_true_for_a_page_recreated_after_deletion(storage: LocalFileStorage) -> None:
+    # A page's .srcs history survives its own deletion (a tombstone
+    # commit, not a removed file -- see delete_page's own docstring), so
+    # "created" here deliberately tracks the LIVE file's existence, not
+    # whether this page has ever had ANY history at all -- recreating a
+    # previously-deleted page is still a genuine "create" from the live
+    # resource's point of view, matching what this route's PRE-fix
+    # storage.page_exists(path) check already reported for this exact
+    # case.
+    storage.write_page("gone.md", "v1\n", author="alice")
+    storage.delete_page("gone.md", author="alice")
+
+    page = storage.write_page("gone.md", "v2, recreated\n", author="alice")
+    assert page.created is True
+
+
+# -- regression tests for round-40 audit findings -------------------------
+
+
+def test_write_page_rejects_a_srcs_suffixed_segment_preventively(storage: LocalFileStorage) -> None:
+    """Regression test for a confirmed HIGH round-40 audit finding:
+    _history_fs_path() always appends the literal ".srcs" suffix to a
+    page's full rel_path -- so an ordinary, non-colliding-in-the-LIVE-tree
+    page literally named "X.md.srcs/anything.md" needs
+    ".srcs/X.md.srcs/anything.md.srcs" to exist, meaning ".srcs/X.md.srcs/"
+    itself must be a DIRECTORY -- the EXACT flat file "X.md"'s own history
+    already occupies (or would occupy). With no auth in this POC, any
+    client could squat "X.md.srcs/anything.md" to PERMANENTLY block "X.md"
+    from ever being created, since delete_page() never removes .srcs
+    history (soft-delete/tombstone), so deleting the squatter doesn't free
+    the directory it created. Fixed preventively: a page path with any
+    segment ending in ".srcs" is rejected outright, before it can ever
+    create the hazardous directory in the first place."""
+    with pytest.raises(InvalidPagePathError):
+        storage.write_page("meeting-notes.md.srcs/x.md", "squat", author="alice")
+
+    # The real page must be completely unaffected -- no permanent
+    # denial-of-service, since the squat was never allowed to happen.
+    page = storage.write_page("meeting-notes.md", "hello", author="alice")
+    assert page.content == "hello\n"
+
+
+def test_write_page_rejects_a_srcs_suffixed_segment_even_deeply_nested(storage: LocalFileStorage) -> None:
+    with pytest.raises(InvalidPagePathError):
+        storage.write_page("a/b/c.md.srcs/d.md", "squat", author="alice")
+
+
+def test_delete_page_also_rejects_a_srcs_suffixed_segment_preventively(storage: LocalFileStorage) -> None:
+    # The preventive check applies to delete_page() too (a page that was
+    # never successfully writable via the API can't be deleted either) --
+    # regression guard, not expected to be reachable in practice since
+    # write_page() already refuses to ever create such a page.
+    with pytest.raises((InvalidPagePathError, PageNotFoundError)):
+        storage.delete_page("meeting-notes.md.srcs/x.md", author="alice")
+
+
+def test_write_page_ordinary_srcs_containing_names_are_still_allowed(storage: LocalFileStorage) -> None:
+    # Regression guard: the preventive check is scoped to a segment that
+    # ENDS with the literal ".srcs" suffix -- an ordinary page name that
+    # merely CONTAINS "srcs" as a substring (not as a trailing suffix)
+    # must be completely unaffected.
+    page = storage.write_page("srcstalk.md", "hello\n", author="alice")
+    assert page.content == "hello\n"
+    page2 = storage.write_page("my-srcs-notes.md", "hello\n", author="alice")
+    assert page2.content == "hello\n"
+    page3 = storage.write_page("folder/my.srcs.md", "hello\n", author="alice")
+    assert page3.content == "hello\n"
+
+
+def test_write_page_history_directory_collision_from_an_externally_placed_file_is_a_clean_400(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the REACTIVE half of the round-40 fix: a
+    collision that arrives via a route the preventive check doesn't cover
+    (a directory placed directly on disk, bypassing write_page() entirely
+    -- this module's own docstring already treats this as a first-class
+    scenario) must still be rejected with a clean, clearly-worded
+    InvalidPagePathError, not a confusing generic "filesystem rejected
+    this path" or an uncaught crash."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / storage.history_dirname / "meeting-notes.md.srcs").mkdir(parents=True, exist_ok=True)
+    (storage.root / storage.history_dirname / "meeting-notes.md.srcs" / "x.md.srcs").write_text("externally placed")
+
+    with pytest.raises(InvalidPagePathError, match="history"):
+        storage.write_page("meeting-notes.md", "hello", author="alice")
+
+
+# -- regression tests for a confirmed MEDIUM round-41 audit finding:
+# get_backlinks()/get_link_graph() read EVERY page's full content into
+# memory simultaneously (page_content: dict[str, str | None]), with no
+# aggregate budget -- only schemas.py's PER-WRITE ~20MB cap. Enough
+# distinct near-cap pages (an entirely ordinary sequence of otherwise-valid
+# PUT requests, no exploit needed, and this is a POC with no auth per
+# GPC-188) could force a single request to buffer an unbounded amount of
+# memory. Fixed via `_MAX_AGGREGATE_SCAN_BYTES` (storage/local.py) --
+# _read_page_content_within_aggregate_budget() -- shared by both methods.
+
+
+def test_get_link_graph_respects_the_aggregate_scan_budget(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import wiki_api.storage.local as local_module
+
+    storage.root.mkdir(parents=True, exist_ok=True)
+    # "a.md" is exactly `budget` bytes -- reading it exhausts the budget,
+    # so "b.md"/"c.md" (sorted after it, per list_page_paths()'s own
+    # alphabetical ordering) must be skipped as link SOURCES, but still
+    # appear as graph NODES (the same treatment an unreadable-but-existing
+    # page already gets, for the same reason -- see this method's own
+    # extensive pre-existing comment on `str | None`).
+    a_content = "See [[b]]"
+    (storage.root / "a.md").write_text(a_content)
+    (storage.root / "b.md").write_text("See [[c]]")
+    (storage.root / "c.md").write_text("See [[a]]")
+    monkeypatch.setattr(local_module, "_MAX_AGGREGATE_SCAN_BYTES", len(a_content.encode("utf-8")))
+
+    with caplog.at_level("ERROR"):
+        graph = storage.get_link_graph()
+
+    assert graph.nodes == ["a.md", "b.md", "c.md"]  # all three still valid nodes
+    edge_pairs = {(e.source, e.target) for e in graph.edges}
+    assert ("a.md", "b.md") in edge_pairs  # a.md was within budget -- scanned normally
+    # b.md/c.md were over budget -- their own [[links]] were never scanned,
+    # so neither contributes an outgoing edge.
+    assert not any(source in ("b.md", "c.md") for source, _target in edge_pairs)
+    assert any(
+        "aggregate content-scan budget" in record.message and "2 page(s)" in record.message for record in caplog.records
+    )
+
+
+def test_get_backlinks_respects_the_aggregate_scan_budget(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import wiki_api.storage.local as local_module
+
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "target.md").write_text("the page backlinks are requested for")
+    a_content = "See [[target]]"
+    (storage.root / "a.md").write_text(a_content)  # within budget -- must be scanned
+    (storage.root / "b.md").write_text("See [[target]]")  # over budget -- must be skipped
+    monkeypatch.setattr(local_module, "_MAX_AGGREGATE_SCAN_BYTES", len(a_content.encode("utf-8")))
+
+    with caplog.at_level("ERROR"):
+        backlinks = storage.get_backlinks("target.md")
+
+    assert backlinks == ["a.md"]  # b.md's own [[target]] link was never scanned
+    assert any(
+        "aggregate content-scan budget" in record.message and "1 page(s)" in record.message for record in caplog.records
+    )
+
+
+def test_get_link_graph_and_get_backlinks_never_scan_content_beyond_the_default_budget(
+    storage: LocalFileStorage,
+) -> None:
+    # Sanity check for the DEFAULT (unmodified) `_MAX_AGGREGATE_SCAN_BYTES`
+    # -- an ordinary, small test fixture must be completely unaffected by
+    # this fix; only a corpus specifically inflated well past normal use
+    # (the two tests above, which monkeypatch the constant down to make
+    # that practical to test without actually writing hundreds of
+    # megabytes) should ever trip it.
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a.md").write_text("See [[b]]")
+    (storage.root / "b.md").write_text("See [[a]]")
+
+    graph = storage.get_link_graph()
+    edge_pairs = {(e.source, e.target) for e in graph.edges}
+    assert edge_pairs == {("a.md", "b.md"), ("b.md", "a.md")}
+    assert storage.get_backlinks("a.md") == ["b.md"]
+
+
+def test_aggregate_scan_budget_bounds_a_single_oversized_file_not_just_the_running_total(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for a confirmed MEDIUM round-43 audit finding: the
+    round-41 aggregate-scan-budget check only ever compared the RUNNING
+    TOTAL of previous reads (`total_bytes_read`) against the budget --
+    nothing bounded the size of an individual read itself. A single
+    oversized page file (this module's own docstring already treats a
+    page placed directly on disk, bypassing write_page()'s ~20MB
+    per-write cap entirely, as a first-class scenario) could defeat the
+    WHOLE aggregate budget in one shot: even as the very FIRST page
+    scanned (`total_bytes_read == 0`, comfortably "within budget" by the
+    old check's own math), an arbitrarily large file was still read into
+    memory WHOLE before the budget check ever got a chance to object --
+    the exact unbounded-memory outcome this budget exists to prevent,
+    just triggered by ONE file instead of many near-cap ones. Fixed by
+    checking the file's own SIZE (via stat(), before ever calling
+    read_text()) against the remaining budget."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    huge_content = "x" * 5000
+    (storage.root / "huge.md").write_text(huge_content)
+    (storage.root / "normal.md").write_text("See [[huge]]")
+
+    import wiki_api.storage.local as local_module
+
+    monkeypatch.setattr(local_module, "_MAX_AGGREGATE_SCAN_BYTES", 1000)  # smaller than huge.md alone
+
+    # huge.md is the FIRST page a fresh scan would reach (alphabetically
+    # first) -- total_bytes_read starts at 0, so the OLD (buggy) check
+    # would have let this read proceed in full regardless of the file's
+    # own size.
+    content, total_after, was_budget_drop = storage._read_page_content_within_aggregate_budget("huge.md", 0)
+    assert content is None
+    assert was_budget_drop is True
+    assert total_after == 0  # unchanged -- huge.md's content was never actually read into memory
+
+    # End-to-end: huge.md is skipped as a link SOURCE (its own size alone
+    # exceeds budget), but stays a valid resolution TARGET for other
+    # pages' links to it, matching every other budget-drop case's
+    # existing degrade-gracefully behavior.
+    assert storage.get_backlinks("huge.md") == ["normal.md"]
+
+
+# -- regression tests for a confirmed MEDIUM round-42 audit finding -------
+
+
+@pytest.mark.parametrize(
+    "bad_char",
+    ["‮", "‪", "⁦", " ", " ", "\x85"],
+    ids=["RLO", "LRE", "LRI", "LINE-SEP", "PARA-SEP", "NEL"],
+)
+def test_page_path_rejects_unicode_bidi_and_line_break_codepoints(storage: LocalFileStorage, bad_char: str) -> None:
+    """Regression test for a confirmed MEDIUM round-42 audit finding:
+    _normalize_rel_path()'s own control-character gate used to be an
+    independent inline copy of the exact same (pre-round-42, ASCII-only)
+    check `config._has_control_character()` had -- so it missed Unicode
+    NEL/LINE SEPARATOR/PARAGRAPH SEPARATOR and the bidi-override/isolate
+    control block exactly like that function did, until an auditor
+    widened both. RLO (U+202E) specifically is the "Trojan Source"/
+    CVE-2021-42574 filename-spoofing primitive: it reverses the VISUAL
+    rendering of everything after it with no change to the real bytes,
+    letting an unauthenticated client (no auth in this POC, GPC-188)
+    construct a page path that displays completely differently from its
+    real name in every bidi-aware surface this app renders it in
+    (`html.escape()` alone, used throughout routers/views.py/templates.py,
+    neutralizes markup injection but not bidi reordering) -- durably,
+    since there's no page-rename operation and `.srcs` history is never
+    deleted even by delete_page(). This method now imports and calls
+    `config._has_control_character()` directly instead of keeping its own
+    independently-drifting copy -- see that function's own updated
+    docstring."""
+    with pytest.raises(InvalidPagePathError, match="control character"):
+        storage.write_page("notes/evil" + bad_char + "pwned.md", "hello", author="alice")
+
+
+def test_page_path_with_ordinary_unicode_text_is_still_accepted(storage: LocalFileStorage) -> None:
+    """Regression guard for the fix above: ordinary Korean page names (this
+    deployment's own real-world content, per the futureworklab.co.kr
+    domain cited throughout this codebase) must be completely unaffected."""
+    page = storage.write_page("위키/문서.md", "hello\n", author="alice")
+    assert page.content == "hello\n"

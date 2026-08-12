@@ -1,16 +1,15 @@
 """Local-filesystem `WikiStorage` implementation (GPC-186).
 
-Layout convention (GPC-185 — tentative, see README note below):
+Layout convention (GPC-185 — tentative, see README's "저장소 레이아웃" section):
 
     <root>/foo/bar.md                    <- live page content, plain file
     <root>/<history_dirname>/foo/bar.md.srcs   <- SimpleRCS history for that page
 
 The history tree mirrors the page tree under a single hidden directory
-(default `.srcs`) instead of `tools/srcs_diff.py`'s co-located
-`bar.md.srcs` convention, so `root` stays a clean directory of nothing but
-`.md` files — friendly to being opened directly in an editor, synced via
-Dropbox/JuiceFS, etc. This is a POC-time decision, not yet confirmed with
-the team (GPC-185).
+(default `.srcs`) instead of a co-located `bar.md.srcs` convention, so
+`root` stays a clean directory of nothing but `.md` files — friendly to
+being opened directly in an editor, synced via Dropbox/JuiceFS, etc. This
+is a POC-time decision, not yet confirmed with the team (GPC-185).
 
 Delete semantics: `delete_page()` removes the live `.md` file but leaves its
 `.srcs` history in place, with one last tombstone commit (`log="[deleted]"`)
@@ -29,7 +28,10 @@ page's `.srcs` file now takes the same lock. This buys correctness, not
 throughput — two reads of the *same* page are serialized too — which is an
 acceptable trade for a POC. It is still not a substitute for the proper
 concurrency design tracked in GPC-189 (it does nothing across multiple
-worker processes, since the lock table is in-process memory).
+worker processes, since the lock table is in-process memory). The lock
+table itself (`self._locks`) is a `weakref.WeakValueDictionary`, not a
+plain dict — see `__init__`'s comment — so a burst of requests for
+distinct/nonexistent paths (a 404 scan, say) doesn't grow it forever.
 
 Known, deliberately-not-fixed-here limitations (proportionate to POC scope):
 - Case-insensitive-but-case-preserving filesystems (macOS APFS default,
@@ -43,19 +45,31 @@ Known, deliberately-not-fixed-here limitations (proportionate to POC scope):
   this is O(history length) per request. No caching/indexing yet.
 """
 
+import contextlib
 import logging
+import os
+import re
+import stat
+import sys
 import threading
+import unicodedata
 import uuid
+import weakref
 from pathlib import Path
 
-from simple_rcs.simple_rcs import SimpleRCS
+from simple_rcs.simple_rcs import SimpleRCS, SimpleRCSCorruptionError
 
 from wiki_api import markup
-from wiki_api.storage.base import GraphEdge, HistoryEntry, LinkGraph, PageContent, PageInfo, WikiStorage
+from wiki_api.config import _has_control_character
+from wiki_api.storage.base import Diff, GraphEdge, HistoryEntry, LinkGraph, PageContent, PageInfo, WikiStorage
 from wiki_api.storage.exceptions import (
     InvalidPagePathError,
     PageConflictError,
+    PageEncodingError,
     PageNotFoundError,
+    StorageAccessError,
+    StorageCorruptionError,
+    StorageMisconfiguredError,
     VersionNotFoundError,
 )
 
@@ -66,7 +80,61 @@ logger = logging.getLogger(__name__)
 # and appends its own suffix. Validating up front turns a would-be 500
 # (OSError from the OS itself) into a clean 400.
 _MAX_SEGMENT_BYTES = 200
-_MAX_PATH_CHARS = 400
+#: UTF-8 BYTES, not Python string length -- found auditing this in round
+#: 42. This was `_MAX_PATH_CHARS`, checked via a bare `len(path)`
+#: (Unicode CODE POINTS) -- even though its own comment above justifies
+#: the cap in exactly the same POSIX-NAME_MAX/macOS-PATH_MAX BYTE terms
+#: `_MAX_SEGMENT_BYTES` (right above it) already correctly measures in
+#: bytes, and this exact class of bug (a length cap measured in the wrong
+#: unit for a UTF-8-heavy deployment) is the SAME one rounds 26/31/32
+#: already fixed for `content`/`message`/`author` -- see
+#: `schemas._MAX_CONTENT_BYTES`'s own docstring for the canonical example:
+#: "a Korean team, per the futureworklab.co.kr domain... every character
+#: costs 3 bytes in UTF-8". A 400-character path built mostly of 3-byte
+#: Korean segments is up to ~1200 real bytes -- 3x this cap's own intended
+#: bound, and used to sail through the character-counting check
+#: completely untouched, right up until it hit a REAL OS-level
+#: `ENAMETOOLONG`/`OSError` this check exists specifically to turn into a
+#: clean 400 instead. Renamed from `_MAX_PATH_CHARS` to `_MAX_PATH_BYTES`
+#: to match; the numeric value (400) is UNCHANGED -- for a pure-ASCII path
+#: (1 byte/char) this is a no-op, so every existing pure-ASCII caller/test
+#: is unaffected.
+_MAX_PATH_BYTES = 400
+
+# Aggregate cap, across every page read within ONE get_backlinks()/
+# get_link_graph() call, on how many total UTF-8 bytes of page content this
+# class will hold in `page_content` at once -- found auditing this in round
+# 41. Both methods read EVERY page's full content into memory simultaneously
+# (see each method's own extensive comment on why: a two-pass design,
+# reading everything up front, is what closes a real concurrent-delete race
+# round 20/22 already fixed) -- but until this fix, that had no aggregate
+# budget at all, only `schemas.py`'s PER-WRITE `_MAX_CONTENT_BYTES` (~20MB)
+# cap. An unauthenticated client (no auth exists in this POC, GPC-188) could
+# write enough distinct pages each near that per-write cap -- an entirely
+# ordinary sequence of otherwise-valid PUT requests, no exploit needed -- to
+# force a single `GET /pages/{path}/backlinks` or `GET /graph` request to
+# buffer an unbounded amount of memory (100 pages at ~20MB each is already
+# ~2GB for ONE request), a real, if simple, unauthenticated memory-
+# exhaustion DoS this POC's own per-write cap alone never actually bounded.
+#
+# ~500MB: generous headroom over any REALISTIC wiki corpus at this POC's own
+# documented scale (docs/SPEC.md §6), while still bounding the worst case to
+# a fixed, finite ceiling instead of "however much content a client chooses
+# to write" -- 25x a single page's own 20MB cap, so an ordinary wiki with
+# room for dozens of substantial, genuinely-large pages is never affected;
+# only a corpus specifically inflated well past normal use trips it.
+#
+# Enforced via graceful degradation, not a hard failure -- see
+# `_read_page_content_within_aggregate_budget()`'s own docstring for why: a
+# page whose content couldn't be read due to the budget is treated exactly
+# like a page that's unreadable for any OTHER reason (a non-UTF-8 *.md
+# file, an OSError) -- both methods' own pre-existing `str | None` handling
+# already keeps such a page as a valid resolution TARGET/graph node while
+# simply not scanning it as a link/tag SOURCE, so reusing that exact
+# machinery here means backlinks/the graph degrade to "some `[[links]]`
+# from a still-unread page are missing" rather than a 500 that breaks the
+# feature for the ENTIRE wiki over one oversized corpus.
+_MAX_AGGREGATE_SCAN_BYTES = 500_000_000
 
 
 def _unquote_etag(value: str) -> str:
@@ -76,6 +144,12 @@ def _unquote_etag(value: str) -> str:
     unquoted input (simpler/older clients, this repo's own earlier tests)
     working too — both compare equal to the plain version string SimpleRCS
     hands back.
+
+    Stripping the `W/` prefix here is correct for `_if_none_match_satisfied`
+    (RFC 7232 §3.2 mandates If-None-Match use the WEAK comparison function,
+    under which `W/"v"` and `"v"` ARE equivalent) -- but `_if_match_satisfied`
+    below must NOT rely on this function alone for its own comparison
+    (found auditing this in round 27): see `_is_weak_etag`'s docstring.
     """
     v = value.strip()
     if v.startswith(("W/", "w/")):
@@ -85,16 +159,574 @@ def _unquote_etag(value: str) -> str:
     return v
 
 
+def _is_weak_etag(value: str) -> bool:
+    """True if `value` (one raw, still-quoted If-Match candidate) carries
+    RFC 7232's weak-validator `W/` prefix.
+
+    Exists so `_if_match_satisfied` below can refuse to let a weak-tagged
+    candidate ever satisfy If-Match -- found auditing this in round 27:
+    RFC 7232 §3.1 mandates If-Match use the STRONG comparison function
+    (§2.3.2), under which "two entity-tags are equivalent if ... both are
+    not weak", i.e. a weak validator can NEVER satisfy a strong comparison,
+    full stop, regardless of what its unwrapped value equals. This app
+    only ever emits strong ETags itself (`response.headers["ETag"] =
+    f'"{page.version}"'`, routers/pages.py), but nothing stops a CLIENT
+    from sending `If-Match: W/"1.1"` (a weak entity-tag it derived some
+    other way, or simply echoed back verbatim from another server's weak
+    ETag) -- before this fix, `_if_match_satisfied` reused `_unquote_etag`
+    (which strips the `W/` prefix, correct for If-None-Match's WEAK
+    comparison, but not for this function) for its own comparison too, so
+    a weak-tagged If-Match value was silently treated exactly like a
+    strong one whenever its unwrapped value happened to equal
+    `current_version` -- allowing a write/delete RFC 7232 says must be
+    rejected with 412 to instead silently succeed.
+    """
+    return value.strip().startswith(("W/", "w/"))
+
+
+def _split_precondition_parts(value: str) -> list[str]:
+    """Splits an If-Match/If-None-Match header value on `,` into
+    candidate parts, filtering out blank/whitespace-only FORMATTING
+    segments -- but preserving a single, WHOLLY blank value as one real
+    candidate, not zero. Shared by `_if_match_satisfied()` and
+    `_if_none_match_satisfied()` below.
+
+    Found auditing this in round 37: a blank/whitespace-only segment
+    alongside REAL content (a trailing comma -- `If-Match: "9.9",` -- a
+    leading comma, or an empty repeated header line via
+    `_join_repeated_header`, routers/pages.py) used to survive a bare
+    `.split(",")` unfiltered, and `_unquote_etag("")` returns `""`
+    unchanged -- a value this app deliberately treats as the LEGITIMATE
+    current version of a live page with no `.srcs` history yet (round
+    13's own fix). A stray blank segment therefore injected an
+    ALWAYS-matching `""` candidate alongside the client's real (and
+    possibly non-matching) tag, silently satisfying the WHOLE
+    precondition for that exact, realistic page state ("placed directly
+    under WIKI_ROOT... synced via Dropbox/JuiceFS", this module's own
+    documented first-class case) regardless of what the client's real
+    tag said -- reachable from nothing more exotic than a client library
+    that `",".join(tags + [""])`s, or simply appends a trailing comma.
+
+    Simply filtering EVERY blank part unconditionally would have broken
+    the ALREADY-legitimate round-13 case this exact module already
+    tests for (`test_write_page_if_match_exact_empty_etag_succeeds_against_a_live_no_history_page`):
+    a client faithfully echoing back a live-no-history page's own real
+    `""` ETag sends `If-Match: ""` as a single, deliberate, meaningful
+    candidate -- not a formatting artifact -- and that must still match.
+    The distinction this function draws: a blank segment is a
+    FORMATTING artifact only when at least one OTHER, non-blank part
+    exists alongside it; when EVERY part is blank (a lone `""`, or even
+    a bare `","` with nothing on either side), there's no real content
+    to have been "papering over," so it's preserved as the single
+    legitimate blank candidate instead.
+    """
+    parts = value.split(",")
+    non_blank = [part for part in parts if part.strip()]
+    return non_blank if non_blank else [""]
+
+
+def _if_match_satisfied(if_match: str, current_version: str | None) -> bool:
+    """Implements RFC 7232 §3.1's If-Match grammar -- `"*" / 1#entity-tag`
+    (a bare wildcard, or a comma-separated list of one or more entity
+    tags) -- rather than comparing the entire raw header as one literal
+    value.
+
+    `*` means "the request succeeds if the resource currently has ANY
+    representation": matches whenever `current_version` isn't None,
+    regardless of what it actually is. A comma-separated list matches if
+    `current_version` equals ANY listed STRONG tag (each unquoted the same
+    way a single value already was, via `_unquote_etag` -- a real client
+    legitimately sends this shape after racing concurrent edits and being
+    willing to overwrite any of several versions it's seen). Found
+    auditing this: the code used to treat the whole raw header as one
+    literal string, so `If-Match: *` -- which should succeed against any
+    existing page -- was instead compared byte-for-byte against the real
+    version string and rejected with a 412 it should have passed.
+
+    A weak-tagged (`W/"..."`) candidate is excluded from that comparison
+    entirely (`_is_weak_etag`, checked BEFORE unquoting/comparing) -- found
+    auditing this in round 27: RFC 7232 §3.1 requires If-Match use the
+    STRONG comparison function, under which a weak validator can never
+    satisfy the precondition no matter what its unwrapped value equals.
+    See `_is_weak_etag`'s own docstring for the full reasoning. This is
+    deliberately NOT shared with `_if_none_match_satisfied` below, which
+    correctly keeps using weak comparison (via bare `_unquote_etag`,
+    unchanged) per RFC 7232 §3.2's opposite requirement for If-None-Match.
+    """
+    if current_version is None:
+        return False
+    # Checked as "any comma-split part is a bare '*'", not "the whole raw
+    # string equals '*'" -- found auditing this in round 33. Routers/
+    # pages.py now collects EVERY repeated `If-Match`/`If-None-Match`
+    # header line a client sends (RFC 7230 §3.2.2: repeating a header is
+    # legal and semantically identical to one comma-joined line) and
+    # joins them with "," before calling this function, so two separate
+    # `If-Match: *` lines arrive here as the single string "*,*" -- which
+    # the old whole-string `== "*"` check would wrongly reject as a
+    # non-wildcard entity-tag list. Splitting first and checking each
+    # part keeps this correct regardless of how a semantically-identical
+    # wildcard got here (one line, or several).
+    # `_split_precondition_parts()` -- found auditing this in round 37,
+    # see that function's own docstring for the full reasoning: strips
+    # out a blank segment that's a pure FORMATTING artifact (a trailing/
+    # leading comma alongside real content) while still preserving a
+    # deliberate, single, WHOLLY blank value (round 13's own
+    # legitimate `If-Match: ""` echo of a live-no-history page's real
+    # `""` ETag) as one real candidate to compare.
+    parts = _split_precondition_parts(if_match)
+    if any(part.strip() == "*" for part in parts):
+        return True
+    return any(not _is_weak_etag(part) and _unquote_etag(part) == current_version for part in parts)
+
+
+def _if_none_match_satisfied(if_none_match: str, current_version: str | None) -> bool:
+    """Implements RFC 7232 §3.2's If-None-Match grammar -- the same
+    `"*" / 1#entity-tag` shape `_if_match_satisfied` above implements for
+    If-Match, just with the pass/fail sense of "matches" inverted (this is
+    a precondition for a write, not the GET-returns-304 use §3.2 also
+    covers -- this app has no conditional-GET support, only conditional
+    writes).
+
+    Returns True if the write may proceed (the precondition is satisfied
+    -- the resource's current state does NOT match anything the header
+    listed), False if it should be rejected with a 412 (the current state
+    DOES match).
+
+    `*` fails (returns False) whenever the resource currently has ANY
+    representation (`current_version` isn't None) -- this app's only use
+    of this function until round 13, exclusively for create-only
+    semantics (`If-None-Match: *` on a PUT means "only create, never
+    overwrite"). A comma-separated list of *specific* entity-tags -- valid
+    per the same `1#entity-tag` grammar, and usable on any method, not
+    just GET -- fails if `current_version` matches ANY listed tag: found
+    auditing this in round 13, this shape was never implemented at all.
+    Both `write_page()` call sites only ever compared the raw header
+    against the literal string `"*"`, so `If-None-Match: "<some-etag>"` on
+    a PUT was silently accepted and the write applied unconditionally --
+    as if the header were absent -- instead of being rejected with 412
+    when the resource's current version actually matched the listed tag,
+    the behavior RFC 7232 §3.2 specifies. A narrower gap than the sibling
+    If-Match one (typical wiki clients only ever send the wildcard form
+    for create-only semantics, which already worked), but a real,
+    unimplemented slice of the grammar this code otherwise goes out of
+    its way to implement precisely for If-Match.
+    """
+    if current_version is None:
+        return True
+    # Same "split first, check each part" fix as `_if_match_satisfied`
+    # above, and for the identical reason (round 33) -- see that
+    # function's own comment.
+    # Same `_split_precondition_parts()` fix as `_if_match_satisfied`
+    # above, and for the identical reason (round 37) -- see that shared
+    # function's own docstring. A stray blank FORMATTING segment used to
+    # inject an always-matching `""` candidate here too, silently
+    # satisfying (`not any(...)` -> `True`, write proceeds) an
+    # If-None-Match precondition that should have conflicted for a live,
+    # no-history page whose real current version genuinely is `""`.
+    parts = _split_precondition_parts(if_none_match)
+    if any(part.strip() == "*" for part in parts):
+        return False
+    return not any(_unquote_etag(part) == current_version for part in parts)
+
+
+def _normalized_expected_version(if_match: str) -> str:
+    """Normalizes an `If-Match` header value for display in a
+    `PageConflictError`'s `expected_version` field.
+
+    Every OTHER use of an If-Match value in this module (`_if_match_satisfied`)
+    already goes through `_unquote_etag` for the comparison -- but the
+    `PageConflictError(..., expected_version=if_match, ...)` call sites used
+    to pass the raw, still-quoted header value straight through unchanged.
+    `wiki_api/errors.py`'s conflict handler serializes that raw value
+    verbatim into the 412 JSON response, sitting right next to
+    `current_version`, which is always a clean, unquoted version string
+    like `"1.1"` -- so the two fields meant to be directly comparable
+    ("you expected X, the current version is Y") ended up in different
+    formats purely depending on how the client happened to format its own
+    header (quoted vs. unquoted, a `W/` weak-validator prefix, etc.) --
+    something entirely outside this server's control (found auditing this
+    in round 14: `If-Match: "9.9"` produced `expected_version: '"9.9"'`,
+    literal embedded quote characters and all).
+
+    A bare `*` wildcard is returned as-is: unlike a specific etag, `*` IS
+    itself the literal thing the client expected (any current
+    representation), not a value that needs unquoting. A comma-separated
+    list of more than one candidate etag (RFC 7232's `1#entity-tag` allows
+    this) is also returned as-is, unnormalized: unlike the single-value
+    case, there's no one candidate to reduce it to without arbitrarily
+    picking one and discarding the others -- returning the raw list is the
+    more honest answer, not a remaining gap. Only the common case --
+    exactly one specific entity-tag -- gets unquoted to match
+    `current_version`'s own plain-string format.
+
+    A single WEAK-tagged candidate (`W/"..."`) is the one exception to
+    that unquoting -- found auditing this in round 35. `_unquote_etag`
+    unconditionally strips a `W/`/`w/` prefix (correct for
+    `_if_none_match_satisfied`'s WEAK comparison, but explicitly documented
+    as wrong for `_if_match_satisfied`'s own STRONG comparison -- see
+    `_is_weak_etag`'s own docstring, round 27) -- so reusing it here meant
+    a weak candidate's `W/` marker silently vanished from the DISPLAYED
+    `expected_version` too, even though `_if_match_satisfied` had already
+    rejected the request specifically BECAUSE of that marker (a weak
+    validator can never satisfy If-Match, regardless of its unwrapped
+    value). The round-27 fix corrected the pass/fail decision but never
+    touched this sibling display helper, so the bug survived in a
+    different form: `If-Match: W/"1.0"` against a page genuinely at
+    version `"1.0"` correctly 412s, but the response body used to read
+    `{"expected_version": "1.0", "current_version": "1.0"}` -- an
+    apparent contradiction (no `X != Y` at all) that discarded the one
+    piece of information -- the `W/` prefix -- that actually explains the
+    rejection. Preserving it here keeps `expected_version` visibly
+    distinct from `current_version` (`'W/"1.0"'` vs `'"1.0"'`), so a
+    client (or a human debugging via curl) can see why.
+    """
+    stripped = if_match.strip()
+    if stripped == "*":
+        return stripped
+    parts = stripped.split(",")
+    if len(parts) == 1:
+        if _is_weak_etag(parts[0]):
+            return parts[0].strip()
+        return _unquote_etag(parts[0])
+    return stripped
+
+
+def _log_has_corrupted_entry(entries: list[dict]) -> bool:
+    """True if ANY entry in a `rcs.log()` result carries the blank-
+    author+date corruption signature (see get_history's identical
+    inline check, which this factors out).
+
+    get_version() and diff_versions() used to only inspect the metadata
+    of the SPECIFIC version(s) a caller asked for, on the assumption
+    that an unrelated corrupted entry elsewhere in the history couldn't
+    affect a request for a different, uncorrupted-looking version.
+    Verified live that assumption is wrong (found auditing this in
+    round 19): SimpleRCS reconstructs a given version by applying
+    reverse deltas from HEAD, so ONE corrupted delta anywhere in the
+    chain -- even one entirely unrelated to the version actually asked
+    for -- can silently corrupt `rcs.checkout()`/`rcs.diff()`'s
+    reconstruction of an OLDER, otherwise-untouched version too. A
+    reproducible example: write v1.0 normally, then a v1.1 write that
+    triggers SimpleRCS's own HEAD-detection false-positive bug (see
+    write_page's extensive comment) -- write_page() correctly rejects
+    that second write, but the corrupted delta is already durably
+    persisted (SimpleRCS exposes no "undo last commit"), and a
+    subsequent `get_version(path, "1.0")` then silently returns EMPTY
+    content for a version whose own metadata (author "alice", a real
+    date) looks completely intact. There is no way to tell which
+    *other* versions a given corrupted delta does or doesn't affect
+    without re-deriving SimpleRCS's own reconstruction logic, so once
+    any corrupted entry is found anywhere in the log, the entire
+    history is treated as untrustworthy for both methods -- the same
+    conservative stance get_history() already takes for listing."""
+    return any(not (e.get("author") or e.get("date")) for e in entries)
+
+
+# Matches a unified-diff hunk header (`@@ -N,M +N,M @@` or the 1-line-hunk
+# form `@@ -N +N @@`) NOT already followed by a newline -- used by
+# `_fix_missing_hunk_header_newline()` below.
+#
+# Anchored to the START OF A LINE via `^` + `re.MULTILINE` -- found
+# auditing this in round 35. Without the anchor, this regex also matched
+# the identical text SHAPE wherever it happened to appear in the MIDDLE
+# of an ordinary added/removed/context line -- entirely plausible for a
+# wiki whose own content discusses SimpleRCS/diff/unified-diff syntax
+# (e.g. a page containing the literal text "Refer to @@ -5,2 +5,2 @@
+# syntax"). In that case the unanchored version still matched and
+# injected a SPURIOUS `\n` mid-line, splitting one real diff line into
+# two -- reintroducing the exact "which lines belong together"
+# corruption this whole fix exists to eliminate, just for legitimate
+# content instead of a genuine hunk header. A REAL hunk header from
+# `difflib` always starts a line (it's never embedded inside another
+# line), so anchoring to line-start has zero false-negative cost against
+# the case this fix actually needs to catch.
+_HUNK_HEADER_WITHOUT_NEWLINE_RE = re.compile(r"^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)(?!\n)", re.MULTILINE)
+
+
+def _fix_missing_hunk_header_newline(diff_text: str) -> str:
+    """Works around a real bug in the pinned `simple_rcs` dependency's
+    `SimpleRCS.diff()`: it calls `difflib.unified_diff(..., lineterm="")`
+    and joins the result with `"".join(...)` -- found auditing this in
+    round 34. With `lineterm=""`, `difflib` does NOT append a trailing
+    newline to the `@@ -N,M +N,M @@` hunk-header line the way it does for
+    the `---`/`+++` file headers (those bake their own `\\n` into the
+    `fromfile`/`tofile` strings SimpleRCS passes in) -- so the hunk
+    header ends up glued directly onto the very next diff line with ZERO
+    separating newline, e.g. `"@@ -1,3 +1,3 @@-# Hello\\n"` instead of the
+    well-formed `"@@ -1,3 +1,3 @@\\n-# Hello\\n"`.
+
+    Downstream, `routers/views.py`'s `_render_diff_lines()` calls
+    `diff_text.splitlines()`, which -- with no `\\n` between them --
+    merges the hunk header and the first line of its body into ONE
+    string. That merged line still starts with `@@`, so the WHOLE thing
+    (header text AND the swallowed content line, including its own
+    leading `+`/`-`/` ` marker) gets classified as a single gray,
+    uncolored `<span class="diff-hunk">`, never reaching the `+`/`-`
+    branches that color it `diff-add`/`diff-del`. If that swallowed first
+    line was a REMOVAL, the removed content displays with NO red styling
+    at all and no visual distinction from the inert hunk-range
+    annotation -- misrepresenting one of the most common real edits
+    (changing a page's very first line, e.g. its title) as if nothing
+    were removed there. Reproduces on every hunk of a multi-hunk diff,
+    not just the first.
+
+    Fixed here, in `diff_versions()` -- not in `_render_diff_lines()` --
+    since this project's own established pattern is to work around known
+    SimpleRCS quirks at the STORAGE layer (see this class's own extensive
+    handling of HEAD-detection false positives, corrupted delta blocks,
+    etc.), and doing it here fixes both the HTML diff view AND the raw
+    `GET /pages/{path}/diff` JSON API in one place, rather than patching
+    only whichever caller happens to render it.
+    """
+    return _HUNK_HEADER_WITHOUT_NEWLINE_RE.sub(r"\1\n", diff_text)
+
+
 class LocalFileStorage(WikiStorage):
     def __init__(self, root: Path | str, history_dirname: str = ".srcs") -> None:
         self.root = Path(root)
         self.history_dirname = history_dirname
-        self._locks: dict[str, threading.Lock] = {}
+        # weakref.WeakValueDictionary, not a plain dict: every lock-taking
+        # method below calls `with self._lock_for(rel_path):` -- including
+        # read_page(), get_history(), etc. -- for a path that may not even
+        # exist (a plain dict would then hold that Lock forever; nothing
+        # ever `del`s an entry). A regular dict here means the table's size
+        # is driven by "how many distinct path strings have ever been
+        # requested", not "how many real pages exist" -- unbounded growth
+        # from e.g. a scan of 404s (found auditing this: verified directly,
+        # 500 lookups of distinct nonexistent pages grew a plain dict to
+        # 500 entries that nothing would ever remove). A WeakValueDictionary
+        # entry disappears on its own once nothing holds a strong reference
+        # to the Lock anymore -- and `with self._lock_for(rel_path):`
+        # itself holds exactly that reference for the duration of its
+        # block, so a lock in active use is never evicted out from under a
+        # waiter, while an unused one is reclaimed automatically instead of
+        # accumulating forever. (threading.Lock supports weakref -- checked
+        # directly for this Python version rather than assumed.)
+        self._locks: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
         self._locks_guard = threading.Lock()
 
     # -- path handling --------------------------------------------------
 
-    def _normalize_rel_path(self, path: str, *, require_md_suffix: bool = True) -> str:
+    @staticmethod
+    def _check_dir_is_usable(path: Path, label: str) -> None:
+        """Raises `StorageMisconfiguredError` if `path` exists but isn't
+        usable as a directory root for this class's own storage tree --
+        factored out of `_check_root_is_usable()` in round 35 so the
+        identical check can also cover `root / history_dirname` (the
+        `.srcs` tree) via `_check_history_dir_is_usable()` below, not just
+        `root` itself. See those two callers' own docstrings for the full
+        reasoning (both the "regular file, not a directory" case and the
+        "dangling symlink" case, round 11/34) -- this is purely the shared
+        mechanics, generalized to take any `path`/`label` pair.
+
+        Doesn't require `path` to already exist -- a fresh directory that
+        doesn't exist *yet* is a normal, supported state for both callers
+        (every write path creates `root`/`root / history_dirname` via
+        `mkdir(parents=True)` as needed); this only catches "`path` exists
+        but is the wrong kind of thing."
+
+        `path.exists()`/`.is_dir()`/`.is_symlink()` are wrapped in
+        `try`/`except OSError` here rather than going through
+        `_safe_exists()` (used everywhere else in this class for the
+        identical reason): a `PermissionError` here means the check for
+        whether `path` itself is usable couldn't even complete -- e.g. an
+        ancestor directory losing execute/traverse permission, the same
+        "admin-locked-down subtree" scenario this module's own docstring
+        already treats as real -- so `StorageMisconfiguredError` (this
+        whole deployment is broken) is the right exception, not
+        `StorageAccessError` (which is about a specific PAGE path under an
+        otherwise-fine root).
+        """
+        try:
+            exists = path.exists()
+            is_dangling_symlink = not exists and path.is_symlink()
+            is_usable = not (exists and not path.is_dir()) and not is_dangling_symlink
+        except OSError as exc:
+            logger.error("%s (%s): permission/OS error while checking it: %s", label, path, exc)
+            raise StorageMisconfiguredError from exc
+        if not is_usable:
+            if is_dangling_symlink:
+                logger.error("%s (%s) is a symlink whose target does not exist/is not reachable", label, path)
+            else:
+                logger.error("%s (%s) exists but is not a directory", label, path)
+            raise StorageMisconfiguredError
+        # Writability -- found auditing this in round 43. Every check
+        # above (and every OTHER check this whole method's callers ever
+        # ran, going back to round 11/34/35's own dangling-symlink/
+        # not-a-directory fixes) only ever confirms `path` EXISTS and IS
+        # a directory -- none of them confirm it's actually WRITABLE. A
+        # read-only-mounted volume (a real, unprivileged deployment
+        # shape -- an accidental `ro` mount option, a container run with
+        # a read-only root filesystem and this one path not explicitly
+        # carved out as a writable volume, a backup snapshot mounted for
+        # inspection) or a directory owned by a different user than the
+        # process runs as passes this check (and, before this fix, EVERY
+        # check this method ever ran) completely cleanly: `check_usable()`
+        # -- called eagerly at process startup specifically so a bad
+        # `WIKI_ROOT`/`history_dirname` "fails fast" with a clear
+        # deployment-level error instead of a confusing per-request one
+        # (see that method's own extensive docstring) -- reported nothing
+        # wrong, `/health` returned 200, and every ordinary `GET` request
+        # kept succeeding right up until the first `PUT`/`DELETE`, which
+        # then failed with `_atomic_write()`'s own `OSError` handling --
+        # mapped to a generic `StorageAccessError`/`InvalidPagePathError`
+        # blaming the specific PAGE PATH in that one request, not the
+        # actual root-cause (the whole deployment's storage is
+        # non-writable), exactly the misleading-failure-shape class this
+        # method's own `check_usable()` caller already exists to
+        # eliminate for every OTHER filesystem misconfiguration. Skipped
+        # entirely when `path` doesn't exist yet (the normal, supported
+        # first-run state this method's own docstring already documents
+        # -- every write path creates it via `mkdir(parents=True)`, and
+        # checking WRITABILITY of a path's PARENT instead is a
+        # meaningfully different, narrower question this fix doesn't
+        # attempt to also answer).
+        #
+        # `os.access(path, os.W_OK)`, not an actual write attempt --
+        # cheap, non-destructive, and the standard POSIX way to ask this
+        # question. Documented, accepted limitation: `os.access()` can't
+        # detect every possible reason a REAL write might still fail
+        # later (a disk that fills up between this check and an actual
+        # write, certain network-filesystem/ACL/SELinux edge cases where
+        # the permission bits alone don't tell the whole story) -- it's a
+        # best-effort EARLY WARNING for the overwhelmingly common case
+        # (Unix permission bits denying write access), not an absolute
+        # guarantee, the same class of trade-off `_check_dir_is_usable`'s
+        # OWN OSError-wrapped `exists()`/`is_dir()` checks already accept
+        # (a permission change landing in the narrow window between this
+        # check and a later real operation isn't airtight either).
+        # `os.X_OK`, not just `os.W_OK` -- found auditing this in round 44.
+        # POSIX requires BOTH write AND execute/traverse permission on a
+        # directory to create, remove, or rename an entry inside it --
+        # `os.W_OK` alone is not sufficient and does not imply `os.X_OK`.
+        # A directory missing only the traverse bit (e.g. mode 0600 --
+        # write-but-not-execute, an unusual but real misconfiguration, or
+        # a more typical case: an ancestor directory in the path losing
+        # execute permission after this check's own `path.exists()`/
+        # `.is_dir()` calls above already established `path` itself is
+        # reachable right now) passed the round-43 fix completely
+        # cleanly -- `check_usable()` reported nothing wrong, `/health`
+        # returned 200 -- right up until the first real `PUT`/`DELETE`
+        # tried to actually create a file under it and got an `OSError`,
+        # the exact misleading-failure-shape class the round-43 fix
+        # exists to eliminate, just one permission bit short of catching
+        # it. Checked together, not as two separate `if`s each raising
+        # immediately, so a directory missing BOTH bits gets one clear
+        # log line naming both, not just whichever check happened first.
+        if exists:
+            missing_perms = [
+                perm_name
+                for perm_flag, perm_name in ((os.W_OK, "writable (W_OK)"), (os.X_OK, "traversable (X_OK)"))
+                if not os.access(path, perm_flag)
+            ]
+            if missing_perms:
+                logger.error("%s (%s) exists but is not %s by this process", label, path, " and ".join(missing_perms))
+                raise StorageMisconfiguredError
+
+    def _check_root_is_usable(self) -> None:
+        """Raises `StorageMisconfiguredError` if `root` exists but isn't a
+        directory (`WIKI_ROOT` pointed at a regular file, or a directory
+        that was there at startup got replaced by one later), or is a
+        DANGLING symlink (round 34 -- see `_check_dir_is_usable`'s own
+        docstring for the shared mechanics).
+
+        Doesn't require `root` to already exist -- a fresh `WIKI_ROOT` that
+        doesn't exist *yet* is the normal, supported first-run state (every
+        write path creates it via `mkdir(parents=True)`); this only catches
+        the "root exists but is the wrong kind of thing" case. Found
+        auditing this: without this check, a file-shaped `WIKI_ROOT` made
+        `list_page_paths()`'s `rglob()` silently return `[]` (a real wiki
+        looks "empty" rather than "misconfigured"), and made writes fail
+        with an `InvalidPagePathError` that blamed the client-supplied page
+        path instead of the actual root problem. Called from
+        `_normalize_rel_path()` and `list_page_paths()` -- between the two,
+        every public method on this class goes through at least one of
+        them, so one check here covers the whole surface. Found auditing
+        this in round 11 (the OSError-safety gap) and round 34 (the
+        dangling-symlink gap) -- see `_check_dir_is_usable`'s own docstring
+        for both mechanics, now shared with `_check_history_dir_is_usable`.
+        """
+        self._check_dir_is_usable(self.root, "WIKI_ROOT")
+
+    def _check_history_dir_is_usable(self) -> None:
+        """Raises `StorageMisconfiguredError` if `root / history_dirname`
+        (the `.srcs` tree) exists but isn't usable -- the identical check
+        `_check_root_is_usable()` already applies to `root` itself,
+        extended here in round 35 to its own, independently-locatable
+        `.srcs` sibling.
+
+        Found auditing this: round 34's dangling-symlink fix for `root`
+        was never applied to `history_dirname`, even though this module's
+        own docstring already treats the `.srcs` tree as a first-class,
+        independently-locatable thing ("a hidden directory... mirroring
+        root's layout"), and it's a realistic separate mount in exactly
+        the deployment shapes this module already documents (a dedicated
+        history volume, or a JuiceFS/Dropbox-synced `.srcs` sitting beside
+        an otherwise-fine `root`). Without this, a dangling `.srcs`
+        symlink (the mount going away after startup) made `_safe_exists()`
+        report `False` for every page's history -- `get_history()` silently
+        returned `200 []` instead of any indication real history exists
+        but is unreachable, `read_page()` silently reported blank version/
+        author/date/message for content that genuinely has real metadata
+        on disk, and `write_page()` failed with an `InvalidPagePathError`
+        (400, blaming the CLIENT's specific page path) for what is
+        actually a global deployment problem that would identically break
+        every single page in the wiki -- the exact same class of
+        misleading failure `_check_root_is_usable()` already prevents for
+        `root` itself. Called from the same two entry points
+        (`_normalize_rel_path()`/`list_page_paths()`) as
+        `_check_root_is_usable()`, immediately after it.
+        """
+        self._check_dir_is_usable(self.root / self.history_dirname, "history_dirname directory")
+
+    def check_usable(self) -> None:
+        """Public entry point for `_check_root_is_usable()`/
+        `_check_history_dir_is_usable()` above -- raises
+        `StorageMisconfiguredError` if either `root` or `root /
+        history_dirname` exists but isn't usable (not a directory, or a
+        dangling symlink).
+
+        Intended for EAGER, at-process-startup validation (see
+        `main.py`'s own call to this, right after `get_settings()`) --
+        found auditing this in round 39: `main.py` already calls
+        `get_settings()` eagerly specifically so a bad `WIKI_*` env var
+        fails the process at startup instead of letting `/health` report
+        200 while the first real page route later 500s with an unhelpful
+        traceback (see that call's own extensive comment, and
+        `tests/test_main.py`'s regression test for it) -- but
+        `get_settings()` only ever validates the STRING form of `root`/
+        `history_dirname` (empty, control characters, the SimpleRCS
+        path-vs-content heuristic collision, etc.); it never touches the
+        filesystem at all. The actual usability checks below were only
+        ever invoked LAZILY, from `_normalize_rel_path()`/
+        `list_page_paths()` -- i.e. on the FIRST real page-related
+        request -- so `WIKI_ROOT` pointing at a plain file instead of a
+        directory, or at a dangling symlink (an unmounted backing volume
+        going away, a realistic operational event for this module's own
+        documented Dropbox/JuiceFS-style mounts -- not a contrived one),
+        left the process starting up cleanly and `/health` reporting 200
+        the whole time, with every real route failing only once actually
+        hit: exactly the failure shape `get_settings()`'s own eager call
+        claims to already eliminate, just for a different, filesystem-
+        shaped class of misconfiguration it never actually covered.
+
+        Every OTHER public method on this class already goes through
+        `_normalize_rel_path()` and/or `list_page_paths()` at least once
+        (see those two checks' own docstrings), so calling both here
+        covers the exact same surface those lazy call sites do -- this
+        isn't a new check, just the existing one moved earlier for
+        callers (like `main.py`) that want it to run before the first
+        request instead of during it.
+        """
+        self._check_root_is_usable()
+        self._check_history_dir_is_usable()
+
+    def _normalize_rel_path(  # noqa: C901 -- round-36 dangling-symlink guard added a branch
+        self,
+        path: str,
+        *,
+        require_md_suffix: bool = True,
+    ) -> str:
         """Validates and normalizes a client-supplied path under `root`.
 
         Rejects anything that isn't a plain, relative path: control
@@ -102,25 +734,100 @@ class LocalFileStorage(WikiStorage):
         segments (reserved for `history_dirname`), and segments/paths long
         enough to trip OS-level filename limits. The final `resolve()` +
         `is_relative_to()` check is defense-in-depth against symlink
-        escapes on top of the explicit segment checks above.
+        escapes on top of the explicit segment checks above -- and its
+        result is now also the returned identity (see below), not just an
+        escape check.
+
+        Returns the RESOLVED path (relative to `root`), not necessarily
+        the literal `path` string -- found auditing this in round 21: an
+        ordinary, non-escaping internal symlink (`root/mirror.md ->
+        root/notes/foo.md`, both endpoints inside root -- this module's
+        own docstring elsewhere explicitly treats this as a normal,
+        expected scenario, "an ordinary artifact of many sync tools,
+        shared-notes setups, or an admin linking in a shared doc") used to
+        have this method return the literal, UN-resolved `rel_path`
+        string unchanged -- so "mirror.md" and "notes/foo.md" normalized
+        to two different strings even though they're the exact same file.
+        Every identity this class derives from that return value --
+        `_lock_for()`'s lock-table key, `_history_fs_path()`'s `.srcs`
+        file location, `_page_fs_path()`'s live-file location -- then
+        silently diverged for the two aliases of one physical page:
+        `_lock_for("mirror.md")` and `_lock_for("notes/foo.md")` returned
+        two independent `threading.Lock`s (defeating the whole point of
+        this class's per-page lock table), each alias accumulated its OWN,
+        unrelated `.srcs` history, and `write_page()`'s atomic
+        replace-via-rename (`_atomic_write`) doesn't preserve a
+        destination that's a symlink -- the first write through either
+        alias silently replaced the symlink itself with an independent
+        regular file. Two threads writing concurrently through the two
+        different alias names could both "succeed" with zero mutual
+        exclusion, each permanently and silently diverging from the
+        other's version of "the same page" with no error, no
+        StorageCorruptionError, no conflict at all -- exactly the class of
+        silent, undetected corruption every OTHER defense in this class
+        goes out of its way to catch loudly. Resolving to the real,
+        canonical path here -- the same `candidate` this method already
+        computes for the escape check below, just no longer discarded --
+        makes every alias of the same physical file collapse onto the one
+        identity every other part of this class already assumes is
+        unique, closing the lock/history-duplication/rename hazards all
+        at once, for every entry point (not just listing-based scans --
+        see `list_page_paths()`'s own companion fix for those).
 
         `require_md_suffix=False` is used only by `resolve_readable_path()`
         for serving static assets (images, etc.) — everything else about
         the validation is identical (and identically strict) either way.
         """
+        self._check_root_is_usable()
+        self._check_history_dir_is_usable()
         if not path:
             raise InvalidPagePathError(path, "path is empty")
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
-            # Catches embedded NUL/LF/etc. Two independent reasons to reject
-            # these outright rather than let them fall through to the OS:
-            # a NUL makes pathlib's resolve()/lstat() raise a bare, unmapped
-            # ValueError (surfaces as a 500), and a '\n' makes SimpleRCS's
-            # own path-vs-raw-content heuristic (it treats any string
-            # containing '\n' as literal content, not a path — see
-            # SimpleRCS.__init__) silently skip creating the history file.
+        # `config._has_control_character()`, not an independent inline
+        # copy of the same check -- found auditing this in round 42. This
+        # method's own check used to be a hand-duplicated
+        # `any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path)`,
+        # textually identical to (but never actually SHARED with)
+        # `config._has_control_character()`'s own pre-round-42 body --
+        # `config.py`'s own docstring even already claimed "the exact
+        # same check `_normalize_rel_path()` already applies", describing
+        # an intended invariant the code never actually enforced via
+        # import. That drift is exactly why this check stayed
+        # ASCII-control-only here (missing Unicode NEL/LINE SEPARATOR/
+        # PARAGRAPH SEPARATOR and the bidi-override/isolate control block
+        # -- see `_has_control_character()`'s own updated docstring) even
+        # after nothing about page paths' own "no legitimate reason to
+        # contain any of these" requirement differs from `root`/
+        # `history_dirname`/`X-Wiki-Author`'s identical requirement.
+        # Importing the ONE shared, already-widened function here instead
+        # closes the drift at its root: any future widening of the shared
+        # policy now automatically applies here too, rather than needing
+        # a second, easy-to-forget edit.
+        #
+        # Catches embedded NUL/LF/etc, PLUS (as of round 42) Unicode
+        # line-break and bidi-control codepoints. Multiple independent
+        # reasons to reject all of these outright rather than let them
+        # fall through to the OS or into rendered HTML: a NUL makes
+        # pathlib's resolve()/lstat() raise a bare, unmapped ValueError
+        # (surfaces as a 500); a '\n' makes SimpleRCS's own
+        # path-vs-raw-content heuristic (it treats any string containing
+        # '\n' as literal content, not a path — see SimpleRCS.__init__)
+        # silently skip creating the history file; and a bidi-override
+        # character (e.g. RIGHT-TO-LEFT OVERRIDE, U+202E) lets a client
+        # construct a filename that displays completely differently from
+        # its real byte sequence in every bidi-aware surface this app
+        # renders it in (`html.escape()` alone, used throughout routers/
+        # views.py and templates.py, neutralizes markup injection but does
+        # NOT neutralize bidi reordering) -- the well-known "Trojan
+        # Source"/CVE-2021-42574 filename-spoofing technique, durable here
+        # since there's no page-rename operation and `.srcs` history is
+        # never deleted even by `delete_page()`.
+        if _has_control_character(path):
             raise InvalidPagePathError(path, "path must not contain control characters")
-        if len(path) > _MAX_PATH_CHARS:
-            raise InvalidPagePathError(path, f"path is longer than {_MAX_PATH_CHARS} characters")
+        # `len(path.encode("utf-8"))`, not `len(path)` -- see
+        # `_MAX_PATH_BYTES`'s own docstring (round 42) for the full
+        # UTF-8-bytes-vs-code-points reasoning.
+        if len(path.encode("utf-8")) > _MAX_PATH_BYTES:
+            raise InvalidPagePathError(path, f"path is longer than {_MAX_PATH_BYTES} bytes")
         if require_md_suffix and not path.endswith(".md"):
             raise InvalidPagePathError(path, "page paths must end with .md")
 
@@ -137,10 +844,111 @@ class LocalFileStorage(WikiStorage):
 
         rel_path = "/".join(parts)
         root_resolved = self.root.resolve()
+        # Checked BEFORE `resolve()` gets anywhere near this path -- found
+        # auditing this in round 36. `Path.resolve(strict=False)` fully
+        # resolves a symlink's LEXICAL target even when that target
+        # doesn't exist (verified directly: a dangling symlink in either
+        # the leaf or a MIDDLE component still gets followed to wherever
+        # it lexically points, appending any remaining segments) -- round
+        # 21's own alias-canonicalization fix (a few lines below) only
+        # ever considered a symlink whose target ALREADY EXISTS (both
+        # names refer to the same real, existing content an admin
+        # deliberately linked together, so collapsing onto one canonical
+        # identity is the correct, intended outcome). It never considered
+        # a DANGLING symlink -- a completely realistic artifact (an
+        # interrupted Dropbox/JuiceFS sync, an admin typo, a stale link
+        # left over from a renamed target) this module's own docstring
+        # already treats local-filesystem quirks like this as normal, not
+        # requiring an attacker. A brand-new page write through a
+        # pre-existing dangling symlink (e.g. `root/newpage.md ->
+        # missing-target.md`) used to silently resolve to, and durably
+        # commit content under, `missing-target.md` instead -- a path the
+        # client never named -- while the literal `newpage.md` symlink
+        # stayed dangling forever, with every future read/write/delete of
+        # "newpage.md" silently redirected the same way, no error or log
+        # anywhere. Checked against every literal PREFIX of the client's
+        # own path (not just the leaf), since the dangling link can sit
+        # at any ancestor level, not only at the very end.
+        literal_prefix = root_resolved
+        for part in parts:
+            literal_prefix = literal_prefix / part
+            try:
+                is_dangling = literal_prefix.is_symlink() and not literal_prefix.exists()
+            except OSError:
+                # Deliberately NOT re-raised as StorageAccessError here --
+                # unlike `_safe_exists()`'s own identical-looking guard,
+                # this probe is reachable from BOTH page operations (which
+                # want a 500 for a permission problem, via `_safe_exists()`
+                # elsewhere) AND `resolve_readable_path()` for asset
+                # serving (`routers/assets.py`), which deliberately masks
+                # ANY OS-level failure as a 404 instead -- "don't hand out
+                # an existence oracle" for a permission-denied path
+                # (round 9's own established reasoning, see that route's
+                # own comment). This method has no way to know which
+                # context called it, so it can't pick the "right" mapped
+                # error itself. Silently treating "can't tell if this is
+                # dangling" as "assume it isn't" and moving on is safe:
+                # if there's a REAL permission problem here, the very next
+                # thing that touches this exact path -- `_safe_exists()`
+                # for page operations, or the asset route's own try/except
+                # around `file_path.is_file()` -- hits the SAME OSError
+                # again immediately after, and maps it exactly the way
+                # that context already, correctly, does today.
+                continue
+            if is_dangling:
+                raise InvalidPagePathError(
+                    path,
+                    "path passes through a broken (dangling) symlink -- its target does not exist",
+                )
         candidate = (root_resolved / rel_path).resolve()
         if not candidate.is_relative_to(root_resolved):
             raise InvalidPagePathError(path, "path escapes the wiki root")
-        return rel_path
+        # `candidate`'s OWN relative path, not the literal `rel_path`
+        # string above -- see this method's own docstring for why. A
+        # no-op for the overwhelmingly common case (no symlink anywhere
+        # in `path`): `resolve()` on a not-yet-existing tail (a brand-new
+        # page) only normalizes lexically without touching the
+        # filesystem, so `candidate` already equals `root_resolved /
+        # rel_path` exactly, byte for byte -- this recomputation only
+        # ever actually changes anything when an existing symlink
+        # somewhere in the path was just resolved through.
+        resolved_rel_path = candidate.relative_to(root_resolved).as_posix()
+        # Re-applies the SAME reserved-namespace check the literal `parts`
+        # above were already checked against (line ~412), this time
+        # against the RESOLVED identity -- found auditing this in round
+        # 28, a critical gap in round 21's own alias-canonicalization fix.
+        # That fix made this method return the resolved identity instead
+        # of the literal client-supplied string specifically so a
+        # non-escaping internal symlink collapses onto one canonical
+        # identity -- but it never re-ran the dot-segment/reserved-
+        # namespace check against THAT resolved identity, only against
+        # the ORIGINAL literal string. A symlink such as
+        # `root/shortcut.md -> root/.srcs/other.md.srcs` (an "ordinary
+        # artifact of many sync tools, shared-notes setups, or an admin
+        # linking in a shared doc" -- this exact same docstring's own
+        # framing, just never considered for a link landing INSIDE the
+        # reserved directory rather than another ordinary page) resolves
+        # to `.srcs/other.md.srcs` -- a string that would have been
+        # rejected outright had the client supplied it literally -- and
+        # every single-page operation built on this method's return value
+        # (read_page, write_page, delete_page, get_history, get_version,
+        # diff_versions, resolve_readable_path) then silently operated on
+        # `other.md`'s REAL, raw SimpleRCS history file instead: verified
+        # directly, `read_page('shortcut.md')` returned `other.md`'s
+        # entire raw delta-log (every historical version's full content,
+        # author, date, and commit message) served as if it were
+        # `shortcut.md`'s own content -- and `write_page('shortcut.md',
+        # ...)` took `self._lock_for('.srcs/other.md.srcs')`, a lock
+        # entirely independent from `self._lock_for('other.md')` (the one
+        # every legitimate operation on `other.md` actually uses),
+        # completely bypassing this class's own per-page mutual-exclusion
+        # guarantee for the victim page.
+        if any(part.startswith(".") for part in resolved_rel_path.split("/")):
+            raise InvalidPagePathError(
+                path,
+                f"path resolves (via a symlink) into the reserved {self.history_dirname}/ namespace",
+            )
+        return resolved_rel_path
 
     def _page_fs_path(self, rel_path: str) -> Path:
         return self.root / rel_path
@@ -149,8 +957,390 @@ class LocalFileStorage(WikiStorage):
         return self.root / self.history_dirname / f"{rel_path}.srcs"
 
     def _lock_for(self, rel_path: str) -> threading.Lock:
+        # Keyed on the NFC-normalized path, not the raw `rel_path` string
+        # itself -- `rel_path` stays whatever composition the caller/
+        # on-disk filename actually is (this class deliberately never
+        # silently rewrites path composition wholesale -- see
+        # markup.resolve_target_path's own docstring on why NFC/NFD
+        # aliasing is treated as "just a bug, not a design choice", unlike
+        # the deliberately-deferred case-insensitive-filesystem question,
+        # GPC-191). But the LOCK this method hands out has to key on
+        # Unicode-canonical equivalence, not raw string equality: on a
+        # normalization-folding filesystem (macOS's default APFS, various
+        # network/cloud-sync mounts), two Unicode-canonically-equivalent
+        # but differently-composed strings for the same visible page name
+        # (precomposed "e"+acute vs. "e" + a combining acute accent --
+        # routinely produced by different IME/OS/keyboard layers, a real
+        # concern for this wiki's actual Korean content, not a contrived
+        # one) address the exact same underlying file at the OS level, yet
+        # used to produce two different dict keys here -- and therefore
+        # two entirely independent `threading.Lock` objects -- silently
+        # defeating the very serialization this method exists to provide
+        # (found auditing this in round 16: two concurrent writes to the
+        # page differing only in which Unicode composition the client
+        # happened to send would run their non-atomic SimpleRCS .srcs
+        # commits fully unserialized against each other, risking exactly
+        # the torn/corrupted history this per-page lock table's own
+        # module-docstring section says it exists to prevent).
+        key = unicodedata.normalize("NFC", rel_path)
         with self._locks_guard:
-            return self._locks.setdefault(rel_path, threading.Lock())
+            return self._locks.setdefault(key, threading.Lock())
+
+    @contextlib.contextmanager
+    def _locked_for_write(self, rel_path: str):
+        """`write_page()`'s own lock acquisition -- holds not just
+        `_lock_for(rel_path)` but ALSO `_lock_for()` for every ANCESTOR
+        prefix of `rel_path` (e.g. for `"foo.md/bar.md"`, both `"foo.md"`
+        and `"foo.md/bar.md"`), all for the duration of the call.
+
+        Found auditing this in round 34: round 33's own
+        `_check_no_directory_collision()` closed the SEQUENTIAL version
+        of the cross-page directory-name collision bug (writing
+        `foo.md/bar.md` after `foo.md` already exists, or vice versa) by
+        checking up front, before `SimpleRCS` is ever opened -- but that
+        check has no mutual exclusion with a write to the OTHER,
+        colliding path, because `foo.md` and `foo.md/bar.md` are two
+        different `rel_path` identities with two entirely independent
+        `_lock_for()` locks (this class's whole per-page locking scheme
+        is deliberately per-`rel_path` only -- see `_lock_for`'s own
+        docstring). Two concurrent writers to `foo.md` and
+        `foo.md/bar.md` can both pass `_check_no_directory_collision()`
+        before either has touched disk, then both durably commit real
+        SimpleRCS history before either one's live-tree write discovers
+        the collision -- reproduced with near-100% reliability under
+        ordinary two-thread concurrency (FastAPI runs this class's sync
+        methods in a real threadpool, so this is a genuine, reachable
+        race, not a theoretical one), leaving the losing write's history
+        permanently orphaned (readable forever via `GET .../history`,
+        with no live page and no way to ever create one at that path
+        again).
+
+        Locking every ancestor PREFIX too -- not just `rel_path` itself
+        -- means any two paths that could ever collide (sharing a
+        directory-prefix relationship at ANY depth, not just the
+        immediate parent) always contend on their shortest SHARED
+        prefix's lock, serializing them against each other regardless of
+        which one a given thread happens to reach first. Acquired
+        shortest-prefix-first (the same order every caller uses, since
+        this is the only place that acquires more than one of these
+        locks at once) -- deadlock-free by construction: two writers
+        sharing a prefix always attempt to acquire THAT shared lock
+        first (never a longer, writer-specific one out of order), so
+        contention can only ever resolve at the single shortest common
+        prefix, never form a cycle.
+
+        Real, accepted tradeoff (POC scope): this also serializes writes
+        to unrelated SIBLING pages under a shared parent directory (e.g.
+        `notes/foo.md` and `notes/bar.md` now both momentarily contend on
+        a `"notes"` prefix lock, despite never actually colliding) --
+        strictly coarser than the previous single-page-only locking, in
+        exchange for the correctness guarantee above. Given this
+        project's own POC-scope, small-team-wiki framing (module
+        docstring), that tradeoff is judged worth it here; a busier
+        deployment might want a more surgical fix (e.g. only escalating
+        to the wider lock once `_check_no_directory_collision()` itself
+        finds a live candidate to worry about).
+        """
+        parts = Path(rel_path).parts
+        prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+        with contextlib.ExitStack() as stack:
+            for prefix in prefixes:
+                stack.enter_context(self._lock_for(prefix))
+            yield
+
+    @staticmethod
+    def _safe_exists(fs_path: Path, rel_path: str) -> bool:
+        """`fs_path.is_file()`, but with the OS errors `Path.is_file()` can
+        still raise turned into a clear, mapped `StorageAccessError`
+        instead of an unhandled crash.
+
+        `Path.exists()`/`Path.is_file()` only swallow OSErrors shaped like
+        "doesn't exist" (ENOENT/ENOTDIR/EBADF/ELOOP) -- they re-raise
+        everything else, including `PermissionError` (EACCES) from a
+        containing directory with restrictive permissions. A realistic
+        scenario, not a contrived one: this module's own docstring above
+        frames a Dropbox/JuiceFS-synced or admin-locked-down subtree under
+        `WIKI_ROOT` as a normal, supported case. Found auditing this in
+        round 10: round 9 already fixed the identical gap one router over,
+        in `routers/assets.py`'s asset-serving route -- every method below
+        that calls `.exists()`/`.is_file()` on a page/history path goes
+        through this instead of calling it directly, so that fix now
+        covers the core storage methods too, not just asset serving.
+
+        `.is_file()`, not the bare `.exists()` this originally shipped
+        with: every caller of this method (page_path, history_path) is
+        expected to be a regular file when it "exists" at all, but plain
+        `.exists()` is also true for a *directory* occupying that exact
+        path -- a real, reachable case, not contrived: writing a nested
+        page like "foo.md/bar.md" creates real directories via
+        `mkdir(parents=True)` along the way, and if a *sibling* page
+        "foo.md" is written first (or attempted after), the "foo.md"
+        segment is a directory, not a file. Before this fix, `_safe_exists`
+        reported such a path as "exists" (true), and every downstream
+        caller that then unconditionally calls `.read_text()` on it once
+        this returns True -- read_page(), write_page()'s seed-before-write
+        read, delete_page()'s equivalent seed read -- crashed with an
+        unhandled `IsADirectoryError` (an `OSError` subclass this method
+        was never given the chance to catch, since it never even ran
+        `is_file()` on that path before). Treating a directory the same as
+        "this page doesn't exist" here is not just crash-avoidance, it's
+        the semantically correct answer: from a page-storage point of
+        view, there IS no page at that path (found auditing this in
+        round 13).
+        """
+        try:
+            return fs_path.is_file()
+        except OSError as exc:
+            logger.error("Permission/OS error checking %r: %s", rel_path, exc)
+            raise StorageAccessError(rel_path) from exc
+
+    def _remove_empty_ancestor_directories(self, start: Path) -> None:
+        """Best-effort cleanup, called after `delete_page()` unlinks a
+        nested page's live `.md` file: removes `start` (the unlinked
+        page's own parent directory) and any FURTHER-UP ancestor
+        directories that are also now empty, stopping at the first
+        non-empty one or at `self.root` itself (never removed).
+
+        Found auditing this in round 35: `write_page()`'s own directory
+        creation (`page_path.parent.mkdir(parents=True, exist_ok=True)`)
+        creates real, on-disk directories for a nested page path, but
+        `delete_page()` never undid that -- it only ever unlinked the
+        live `.md` file, leaving the (now possibly empty) parent
+        directory behind FOREVER, since nothing else in this class ever
+        calls `rmdir()`. Concretely: `write_page("foo.md/bar.md", ...)`
+        creates a real directory `root/foo.md/`; `delete_page(
+        "foo.md/bar.md", ...)` correctly tombstones its history and
+        unlinks `bar.md`, but used to leave `root/foo.md/` sitting there,
+        empty, permanently -- so a subsequent `write_page("foo.md", ...)`
+        (an ordinary top-level page at the exact name that used to be a
+        directory prefix, something a user has every reason to expect
+        works once the only page nested under it is gone) was
+        PERMANENTLY rejected by `_check_no_directory_collision()`'s
+        reverse-collision check (`page_path.is_dir()` was still `True`
+        purely because of the stray empty directory), with a misleading
+        error message claiming a page is nested there when the wiki has
+        no such page -- and no API-level way to recover; an operator had
+        to manually shell in and `rmdir` the stray directory.
+
+        Best-effort and silent on ANY failure -- directory not empty
+        (correctly stops there: other pages still need that directory,
+        e.g. a sibling `foo.md/baz.md`), permission denied, or a
+        concurrent write racing to recreate/repopulate it. This cleanup
+        is a nice-to-have, not a correctness-critical step:
+        `delete_page()`'s own success (tombstone commit + live-file
+        unlink) is already fully durable by the time this runs, so a
+        failure here must never turn an already-successful delete into a
+        reported failure.
+        """
+        current = start
+        while current != self.root:
+            try:
+                current.rmdir()
+            except OSError:
+                return
+            current = current.parent
+
+    def _check_no_directory_collision(self, rel_path: str, page_path: Path) -> None:
+        """Refuses a write whose LIVE path collides, in either direction,
+        with an unrelated page already using part of that same path as a
+        directory prefix -- called as early as possible in `write_page()`,
+        before `SimpleRCS` is ever opened or anything is ever committed.
+
+        Found auditing this in round 33: `foo.md` and `foo.md/bar.md` are
+        two different `rel_path` identities with two independent,
+        unsynchronized per-page locks (`_lock_for()`), so nothing already
+        serializes this pair -- and the `.srcs` HISTORY tree, despite
+        mirroring the live tree's directory structure, never actually
+        collides for this exact pair even when the LIVE tree does: it
+        uses a flat `.srcs` SUFFIX per page (`_history_fs_path()`), so
+        `foo.md`'s own history file is `.srcs/foo.md.srcs` -- a
+        completely different name from the DIRECTORY `.srcs/foo.md/` that
+        `foo.md/bar.md`'s own history file would need, which is what lets
+        `SimpleRCS(...)`, `rcs.log()`, every precondition check, and
+        `rcs.commit()` all sail through and durably commit a real history
+        entry -- before the LIVE tree's own collision is discovered
+        several lines later, purely as a side effect of `page_path.parent
+        .mkdir()`/`_atomic_write()` failing with an `OSError` the
+        existing handler there maps to a 400. That 400 gives the client
+        zero indication the write was, in fact, already durably persisted
+        to a (permanently unwritable, but permanently READABLE via GET
+        .../history and .../versions/N) phantom history -- and every
+        naive client retry of that "please retry" 400 appends yet another
+        real commit before failing again, unbounded.
+
+        Checks both directions a collision can take:
+        - Forward (`foo.md` already exists, this write is `foo.md/bar.md`):
+          some ancestor directory `page_path` needs to pass through
+          already exists as a plain FILE, not a directory -- creating it
+          as a directory is therefore impossible.
+        - Reverse (`foo.md/bar.md` already exists, this write is
+          `foo.md`): `page_path` itself already exists as a DIRECTORY (a
+          real directory `mkdir(parents=True)` created while writing the
+          nested page), not available to become a plain file.
+
+        Deliberately checks the LIVE tree only, walking `rel_path`'s own
+        segments relative to `self.root` -- not `self.root` itself or
+        anything above it, which is out of this class's scope and may be
+        a real, unrelated directory tree the process doesn't own.
+        """
+        rel_parts = Path(rel_path).parts
+        try:
+            for i in range(1, len(rel_parts)):
+                ancestor = self.root.joinpath(*rel_parts[:i])
+                if ancestor.exists() and not ancestor.is_dir():
+                    raise InvalidPagePathError(
+                        rel_path,
+                        f"path collides with an existing page at {'/'.join(rel_parts[:i])!r} "
+                        "(used here as a directory prefix)",
+                    )
+            if page_path.is_dir():
+                raise InvalidPagePathError(
+                    rel_path,
+                    f"path collides with another page nested underneath it (e.g. {rel_path}/some-other-page.md)",
+                )
+        except OSError as exc:
+            logger.error("write_page: permission/OS error checking for a directory collision on %r: %s", rel_path, exc)
+            raise StorageAccessError(rel_path) from exc
+
+    def _check_no_history_directory_collision(self, rel_path: str) -> None:
+        """The `.srcs`-history-tree counterpart to
+        `_check_no_directory_collision()` above -- closes a DISTINCT
+        collision that method's own docstring explicitly (and, per round
+        40's audit, WRONGLY) claimed could never happen for history
+        paths.
+
+        `_check_no_directory_collision()`'s docstring reasons that
+        `foo.md` and `foo.md/bar.md` -- the one pair it actually analyzes
+        -- never collide in the `.srcs` tree, since `foo.md`'s history is
+        the flat file `.srcs/foo.md.srcs`, a different name from the
+        DIRECTORY `.srcs/foo.md/` that `foo.md/bar.md`'s own history
+        would need. True for that one pair -- but `_history_fs_path()`
+        doesn't map `rel_path -> rel_path`, it maps `rel_path ->
+        f"{rel_path}.srcs"` (a flat SUFFIX appended to the whole path,
+        not a parallel subtree) -- so an entirely DIFFERENT pair collides
+        instead: an ordinary, non-colliding-in-the-LIVE-tree page
+        literally named `X.md.srcs/anything.md` needs
+        `.srcs/X.md.srcs/anything.md.srcs` to exist, which means
+        `.srcs/X.md.srcs/` itself must be a DIRECTORY -- but that's the
+        EXACT flat file `X.md`'s own history already occupies (or would
+        occupy). Found auditing this in round 40: with no auth in this
+        POC (`dependencies.get_author`'s own docstring), any client could
+        PUT `X.md.srcs/anything.md` first, then PUT (or already have)
+        `X.md` fail with a generic 400 `InvalidPagePathError` -- clean,
+        not a crash, but with no indication what happened, and no
+        recovery: `delete_page()` deliberately never removes `.srcs`
+        history (soft-delete/tombstone is a documented, intentional
+        design goal), so deleting the squatting page does NOT free the
+        directory it created -- `X.md` became PERMANENTLY unwritable
+        through the API, a real, trivially-triggerable, unauthenticated
+        denial-of-service against any page name, including ones that
+        don't exist yet.
+
+        Mirrors `_check_no_directory_collision()`'s own two-direction
+        shape, just walking `f"{rel_path}.srcs"`'s own path segments
+        (its TRUE location in the history tree) instead of `rel_path`'s
+        live-tree segments, rooted at `root / history_dirname` instead of
+        `root`:
+        - Forward (some earlier page's history already occupies an
+          ancestor segment of MY OWN history path as a plain file): an
+          ancestor of `f"{rel_path}.srcs"`, under the history tree,
+          already exists and isn't a directory.
+        - Reverse (some earlier page already created a nested history
+          directory at the EXACT location my own history file needs):
+          `_history_fs_path(rel_path)` itself already exists as a
+          directory.
+
+        Called from both `write_page()` and `delete_page()`, at the same
+        "before SimpleRCS is ever opened, before anything commits" point
+        `_check_no_directory_collision()` is -- `delete_page()` can hit
+        this exact collision too, the first time it ever seeds real
+        history for a page placed directly on disk (this module's own
+        documented Dropbox/JuiceFS-sync scenario) whose would-be history
+        location was, in the meantime, squatted by an unrelated write.
+
+        Two checks, not one -- an EXISTENCE-based pair (mirroring
+        `_check_no_directory_collision()`'s own forward/reverse shape)
+        PLUS a STRUCTURAL, existence-independent one:
+
+        The existence-based pair alone is NOT enough to prevent the
+        actual attack this finding describes, only to give it a cleaner
+        error message: in the finding's own repro, the squatting write
+        (`X.md.srcs/anything.md`) happens BEFORE `X.md` ever exists --
+        there is nothing on disk yet for an existence check to detect a
+        collision against, so the squat still succeeds, still creates
+        `.srcs/X.md.srcs/` as a real directory, and `X.md` is still
+        permanently blocked afterward, just with a clearer 400 instead of
+        a confusing one. Closing the actual vulnerability requires
+        refusing the SQUATTING write itself, unconditionally, regardless
+        of whether the colliding sibling currently exists: `_history_fs_path()`
+        ALWAYS appends the literal suffix `".srcs"` (hardcoded, not
+        `self.history_dirname` -- verified directly against that
+        method), so ANY live-tree path segment that is EXACTLY
+        `"{name}.srcs"` is unconditionally hazardous -- it's the flat
+        history-file name every possible page named `"{name}"` would
+        ever need, whether or not that page has been created yet. This
+        can only ever be an ANCESTOR segment, never the leaf: page paths
+        always have `require_md_suffix=True`, which forces the leaf
+        segment to end in `.md`, never bare `.srcs` -- exactly the shape
+        the attack needs (a live-tree DIRECTORY prefix, not a filename).
+
+        Deliberately checked only here (called from `write_page()`/
+        `delete_page()`), NOT inside `_normalize_rel_path()` itself (used
+        by every READ operation too): rejecting this segment SHAPE
+        unconditionally is correct for NEW writes (nothing legitimate
+        should ever create it), but retroactively 400ing every READ of an
+        already-existing page that happens to have this segment shape
+        (e.g. one placed directly on disk before this fix existed) would
+        be a real regression for content this module's own docstring
+        already treats as a first-class, supported scenario -- reads stay
+        governed by the existence-based checks above instead.
+
+        Accepted, narrower residual gap, not closed by this fix: unlike
+        `_check_no_directory_collision()` (whose mutual exclusion against
+        a CONCURRENT colliding write comes from `_locked_for_write()`
+        also holding every LIVE-tree ancestor's lock, closed in round 34),
+        this check's own history-tree ancestors aren't covered by that
+        same lock set -- `rel_path="foo.md"` and
+        `rel_path="foo.md.srcs/bar.md"` share no LIVE-tree ancestor
+        prefix at all, so two genuinely concurrent writes to this exact
+        colliding pair could both pass the EXISTENCE-based half of this
+        check before either commits (the new STRUCTURAL half above isn't
+        subject to this race at all -- it never depends on what currently
+        exists on disk, so it closes the primary, deterministic,
+        single-actor vulnerability regardless of timing). The residual
+        concurrent race for the existence-based half is a narrower,
+        separate hardening step, in the same spirit as how round 33 first
+        added `_check_no_directory_collision()`'s sequential check and
+        round 34 closed ITS OWN concurrent race as a distinct, later
+        step.
+        """
+        if any(part.endswith(".srcs") for part in rel_path.split("/")):
+            raise InvalidPagePathError(
+                rel_path,
+                "path must not contain a segment ending in '.srcs' -- reserved, since it would "
+                "collide with the flat history-file name every page named that way (minus the "
+                "'.srcs' suffix) needs",
+            )
+        history_rel_parts = Path(f"{rel_path}.srcs").parts
+        history_root = self.root / self.history_dirname
+        try:
+            for i in range(1, len(history_rel_parts)):
+                ancestor = history_root.joinpath(*history_rel_parts[:i])
+                if ancestor.exists() and not ancestor.is_dir():
+                    raise InvalidPagePathError(
+                        rel_path,
+                        "path's history location collides with an existing page's history "
+                        f"file at {'/'.join(history_rel_parts[:i])!r} (under the history tree, "
+                        "used here as a directory prefix)",
+                    )
+            if self._history_fs_path(rel_path).is_dir():
+                raise InvalidPagePathError(
+                    rel_path,
+                    "path's history location collides with another page's history nested underneath it",
+                )
+        except OSError as exc:
+            logger.error("permission/OS error checking for a history-tree directory collision on %r: %s", rel_path, exc)
+            raise StorageAccessError(rel_path) from exc
 
     def resolve_readable_path(self, path: str) -> Path:
         """Resolves any path under `root` (not just `.md` pages) to a real
@@ -167,64 +1357,962 @@ class LocalFileStorage(WikiStorage):
     # -- SimpleRCS helpers ------------------------------------------------
 
     @staticmethod
-    def _close(rcs: SimpleRCS) -> None:
+    def _close(rcs: SimpleRCS, rel_path: str) -> None:
         """Explicitly closes the handle SimpleRCS opened for us.
 
         SimpleRCS only closes it in `__del__`; relying on GC timing for file
         handles is asking for FD exhaustion under load, so we close eagerly.
+
+        `rel_path` (required, not optional) is used only for the
+        StorageAccessError this raises on a close failure -- found
+        auditing this in round 24: `rcs.stream.close()` calls `flush()`
+        internally on a buffered file object, and `flush()` re-raises any
+        OSError encountered writing out buffered data (disk-full/ENOSPC, a
+        transient I/O error on a synced/network-mounted directory, EIO --
+        the exact class of failure this module's own docstrings repeatedly
+        treat as real, e.g. write_page's own `except OSError` on
+        `rcs.commit()`). Every caller of this method invokes it from an
+        unguarded `finally:` -- an exception raised THERE propagates past
+        every sibling `except` clause of that same try/except/finally
+        statement (finally runs after exception handling has already been
+        decided), bypassing this class's entire StorageAccessError-mapping
+        discipline even though the try body itself completed successfully.
+        Catching it here and re-raising as the properly-typed
+        StorageAccessError (instead of letting a bare OSError escape)
+        means callers' EXISTING `except StorageAccessError` handlers --
+        including the ones several layers up in routers/*.py -- correctly
+        catch it. Callers should generally go through `_close_in_finally()`
+        below instead of calling this directly from their own unguarded
+        `finally:` -- see that function's own docstring for why (round 25).
         """
         if rcs.owns_handle and not rcs.stream.closed:
-            rcs.stream.close()
+            try:
+                rcs.stream.close()
+            except OSError as exc:
+                logger.error(
+                    "_close: failed to close history file handle for %r -- data written this "
+                    "request may not be safely flushed to disk: %s",
+                    rel_path,
+                    exc,
+                )
+                raise StorageAccessError(rel_path) from exc
+
+    @staticmethod
+    def _close_in_finally(rcs: SimpleRCS, rel_path: str) -> None:
+        """Calls `_close()` from an unguarded `finally:` block without
+        letting a close-time failure MASK a different exception already
+        propagating out of that same try/except/finally statement.
+
+        Found auditing this in round 25: round 24 taught `_close()` to
+        raise `StorageAccessError` on a close-time flush failure
+        specifically so it wouldn't go unmapped -- but every call site
+        except `_head_meta()`'s own (which wraps its call in a further
+        try/except for a DIFFERENT reason -- to degrade to `{}` instead
+        of raising at all, matching its own established philosophy) still
+        called `_close()` directly from an unguarded `finally:`. By
+        ordinary Python `finally` semantics, an exception raised INSIDE a
+        `finally` block REPLACES whatever exception was already
+        propagating from the `try` body -- the original survives only as
+        `__context__`, invisible to both this class's own typed-exception
+        callers and, several layers up, `wiki_api/errors.py`'s handlers.
+        Concretely: a client requesting a version that genuinely doesn't
+        exist could get a raw 500 instead of the correct 404
+        (`VersionNotFoundError` masked by a close-time `StorageAccessError`
+        in `get_version()`/`diff_versions()`), or a client whose
+        optimistic-concurrency PUT/DELETE correctly failed a precondition
+        could get a bare 500 instead of the 412 `ConflictErrorDetail` body
+        (`PageConflictError` masked the same way in `write_page()`/
+        `delete_page()`) -- exactly the kind of masked-error scenario this
+        codebase has repeatedly hardened against elsewhere, reintroduced
+        by round 24's own fix at the five sibling call sites that never
+        got `_head_meta()`'s guard.
+
+        `sys.exc_info()[0] is not None` inside a `finally:` block reliably
+        tells us whether an exception is currently propagating THROUGH it
+        (standard, correct Python idiom) -- if one is, the close failure
+        is logged (not silently dropped -- an admin should still be able
+        to see it happened) but NOT raised, so the original, more
+        specific exception keeps propagating unchanged. If nothing was
+        already propagating (the try body completed normally), the close
+        failure IS the only problem to report, so it's raised exactly as
+        `_close()` on its own already would.
+        """
+        # Captured BEFORE the try/except below, not inside its own
+        # `except` handler -- by the time that handler runs, `_close()`'s
+        # OWN `StorageAccessError` is itself "the currently handled
+        # exception" from `sys.exc_info()`'s point of view, which would
+        # make this always look non-None regardless of whether the
+        # CALLER's frame had anything propagating beforehand. Checking it
+        # here, before anything in this method has raised or caught
+        # anything of its own, correctly reflects the caller's state.
+        was_already_propagating = sys.exc_info()[0] is not None
+        try:
+            LocalFileStorage._close(rcs, rel_path)
+        except StorageAccessError as close_exc:
+            if was_already_propagating:
+                logger.error(
+                    "_close_in_finally: close() failed for %r while a different exception was "
+                    "already propagating -- logging this close failure, not raising it, so it "
+                    "doesn't mask the real error the caller is about to see: %s",
+                    rel_path,
+                    close_exc,
+                )
+            else:
+                raise
+
+    @staticmethod
+    def _remove_stray_zero_commit_history_file(rcs: SimpleRCS, history_path: Path, rel_path: str) -> None:
+        """Cleans up after aborting write_page()/delete_page()'s seed-read
+        OSError branch: SimpleRCS's own constructor physically creates
+        `history_path` on disk (a real file, with a v2 header written to
+        it -- verified directly against the installed simple_rcs package)
+        the moment `SimpleRCS(str(history_path))` is constructed for a
+        path that doesn't exist yet, *before* either function ever
+        attempts the seed-read that can raise `OSError`. Aborting on that
+        OSError (see the callers' own comments on why aborting, not
+        silently proceeding without seeding, is required) stops the
+        caller's edit/delete from completing -- but it does NOT undo
+        SimpleRCS's own side effect: without this cleanup, the header-only
+        `.srcs` file it already created is left behind on disk.
+
+        That stray file isn't cosmetic debris -- it silently reintroduces
+        the exact data-loss bug the abort itself was written to prevent,
+        one call later: `_safe_exists(history_path, rel_path)` (this
+        class's own `history_exists`/`history_existed` check) reports
+        `True` for it (it IS a real file), so a client's natural retry
+        after seeing the transient error (permissions flapping, a brief
+        network/FUSE-mount hiccup -- the exact scenarios these seed-reads'
+        own OSError branches already treat as real and expected) takes the
+        "history already exists" branch instead of the seed-before-write/
+        seed-before-tombstone branch -- silently skipping the seed
+        entirely and permanently, with no trace of the original content
+        anywhere once the retry succeeds (found auditing this in round 16:
+        this is the SAME critical data-loss class round 15's OSError-abort
+        fix set out to close, just moved one call later instead of
+        eliminated).
+
+        Best-effort: a second OSError removing the stray file (e.g. the
+        SAME underlying permission problem that caused the original abort)
+        is logged, not raised -- the original `StorageAccessError` the
+        caller is about to raise already correctly reports the real
+        failure; masking it behind a cleanup-step exception would only
+        make the actual problem harder to diagnose. The now-still-stray
+        file remains a known, narrow residual risk in that specific
+        double-failure case, no worse than the pre-round-15 baseline.
+
+        Same "best-effort, don't mask the real error" reasoning now also
+        covers `_close()` itself (round 24: it can raise StorageAccessError
+        on a close-time flush failure, see its own docstring) -- caught
+        and logged here too, rather than letting it propagate and skip
+        BOTH the unlink cleanup below AND the caller's own pending
+        `raise StorageAccessError(...)` this whole cleanup exists to run
+        ahead of.
+        """
+        try:
+            LocalFileStorage._close(rcs, rel_path)
+        except StorageAccessError as close_exc:
+            logger.error(
+                "Failed to close history file handle for %r while cleaning up a stray zero-commit file: %s",
+                rel_path,
+                close_exc,
+            )
+        try:
+            history_path.unlink(missing_ok=True)
+        except OSError as cleanup_exc:
+            logger.error(
+                "Failed to remove stray zero-commit history file for %r after aborting: %s",
+                rel_path,
+                cleanup_exc,
+            )
 
     def _head_meta(self, history_path: Path) -> dict:
         """Reads just the HEAD metadata. Caller must hold `_lock_for(rel_path)`."""
-        if not history_path.exists():
-            return {}
-        rcs = SimpleRCS(str(history_path))
         try:
+            # `.is_file()`, not the bare `.exists()` this originally shipped
+            # with -- same fix _safe_exists() itself got in round 13, for
+            # the identical reason: `history_path` can legitimately be a
+            # *directory* rather than a file (writing a nested page like
+            # "foo.md.srcs/something.md" via the normal write path creates
+            # root/.srcs/foo.md.srcs/ as a real directory, to hold
+            # "something.md.srcs" underneath it -- and a page can validly
+            # be named "foo.md.srcs" itself too, no different from any
+            # other name). `.exists()` alone can't tell files and
+            # directories apart, so it returned True here for a directory,
+            # and execution fell straight through to the unconditional
+            # `SimpleRCS(str(history_path))` a few lines below -- which
+            # opens the path directly and crashes with an uncaught
+            # `IsADirectoryError` (not the `SimpleRCSCorruptionError` this
+            # method already handles). Unlike `_safe_exists()` itself,
+            # this doesn't re-raise as `StorageAccessError` on an OSError
+            # -- see the `except OSError` branch right below, unchanged --
+            # this method's own established philosophy is "supplement an
+            # otherwise-fine page read/listing, never block it", so a
+            # directory-collision here degrades to `{}` (treated as
+            # "unknown metadata") the exact same way a genuinely-missing
+            # history file already does, rather than raising anything at
+            # all. Found auditing this in round 14: this was the one
+            # remaining call site round 13's `_safe_exists()`/
+            # `list_page_paths()` fixes for the identical directory-
+            # collision bug class never reached, and because `_head_meta`
+            # backs BOTH `read_page()` (a single page) and `list_pages()`
+            # (the WHOLE wiki listing / sidebar, hit on nearly every
+            # route), the crash here was strictly worse: one colliding
+            # page broke the entire site's page listing, not just itself.
+            if not history_path.is_file():
+                return {}
+        except OSError:
+            # Degrades to "no metadata" rather than raising a
+            # StorageAccessError, for the same reason the
+            # SimpleRCSCorruptionError branch below does -- this is only
+            # ever used to supplement an otherwise-fine page read/listing,
+            # not to answer "does this page's history exist" as a hard
+            # requirement (found auditing this in round 10, alongside
+            # StorageAccessError's introduction for every OTHER `.exists()`
+            # call site in this class, where raising IS the right call).
+            logger.warning("_head_meta: permission/OS error checking %s; treating as unknown", history_path)
+            return {}
+        # `rcs = None` first, not `rcs = SimpleRCS(...)` directly followed
+        # by its own `try:` -- the constructor itself does real file I/O
+        # (`open(content_or_path, mode)` inside simple_rcs's own
+        # `__init__`) and can raise a bare OSError (a permission-denied
+        # history file the `.is_file()` check above didn't catch --
+        # that's a stat-only check, needing only directory search
+        # permission, which can succeed even when the file's own read
+        # permission is denied; or a TOCTOU removal between that check and
+        # this open) -- found auditing this in round 20: the constructor
+        # call used to sit OUTSIDE the try block below entirely, so this
+        # exact OSError propagated straight past every layer of this
+        # method's "always degrade to {}, never block an otherwise-fine
+        # page read or whole-wiki listing" philosophy (see this method's
+        # own docstring/comments above), crashing `read_page()` and, worse,
+        # `list_pages()` (the WHOLE wiki listing) with a bare, unmapped
+        # 500 -- the identical "one page's problem takes down the whole
+        # listing" shape round 14's directory-collision fix above already
+        # called out as strictly worse than a single-page failure.
+        # `rcs = None` lets `finally` below tell "construction itself
+        # failed, nothing to close" apart from "construction succeeded,
+        # `rcs.log()` failed" without a second nested try.
+        rcs = None
+        try:
+            rcs = SimpleRCS(str(history_path))
             entries = rcs.log(limit=1)
+        except OSError:
+            logger.warning("_head_meta: permission/OS error opening %s; treating as unknown", history_path)
+            return {}
+        except ValueError:
+            # SimpleRCS's own constructor does real v2-header parsing and
+            # raises a bare ValueError (not SimpleRCSCorruptionError, not
+            # OSError) for a malformed header it can't make sense of --
+            # e.g. a `hash_algo=` value hashlib doesn't recognize (found
+            # auditing this in round 23). A realistic way a .srcs file can
+            # reach this state: a hand-restored backup, a file migrated in
+            # from elsewhere, or a crash mid-write leaving a torn header
+            # line -- the same "expected, not contrived" scenarios this
+            # module's own comments already treat as real elsewhere.
+            # Degrades to "no metadata" for the same reason the
+            # SimpleRCSCorruptionError branch below does -- this method's
+            # entire philosophy is "supplement an otherwise-fine page read
+            # or whole-wiki listing, never block it".
+            logger.warning("_head_meta: SimpleRCS raised ValueError opening %s; treating as unknown", history_path)
+            return {}
+        except SimpleRCSCorruptionError:
+            # Degrades to "no metadata" (same as history_path not existing,
+            # handled above) rather than raising: unlike get_version()/
+            # get_history()/diff_versions() -- whose entire purpose IS the
+            # historical data, so corruption there means the request
+            # genuinely can't be fulfilled -- this is only ever used to
+            # supplement an otherwise-fine page read (read_page()'s content
+            # comes straight from the live .md file, not from history) or a
+            # whole-wiki listing (list_pages()). Losing metadata for one
+            # page shouldn't block reading that page's actual content or
+            # break the listing for every other page -- callers already
+            # treat `{}`/missing keys as "unknown" via the `meta.get(key)
+            # or default` pattern (see read_page/write_page/get_history/
+            # get_version's own comments on why `or`, not the dict's
+            # built-in default-on-missing-key behavior).
+            logger.warning("_head_meta: SimpleRCS reported corrupted history for %s; treating as unknown", history_path)
+            return {}
         finally:
-            self._close(rcs)
-        return entries[0] if entries else {}
+            # `rcs` can still be `None` here -- the `except OSError` branch
+            # above returns before reaching this `finally` on a
+            # construction failure, but a DIFFERENT, unanticipated
+            # exception type from the constructor (not OSError) would
+            # propagate through this `finally` with `rcs` still unset;
+            # guarding avoids `_close(None)` crashing on top of that.
+            if rcs is not None:
+                try:
+                    self._close(rcs, str(history_path))
+                except StorageAccessError:
+                    # `_close()` can now raise StorageAccessError on a
+                    # close-time flush failure (round 24, see its own
+                    # docstring) -- caught and degraded here, not let
+                    # through: an exception raised inside `finally`
+                    # overrides any `return {}` an `except` branch above
+                    # already decided on, which would otherwise defeat
+                    # this method's entire "always degrade, never block
+                    # an otherwise-fine page read or whole-wiki listing"
+                    # philosophy (every OTHER failure mode in this method
+                    # already degrades; this is the one call that
+                    # naturally runs in `finally`, after that decision has
+                    # already been made, so it needs its own explicit
+                    # guard rather than inheriting an `except` branch's).
+                    logger.warning(
+                        "_head_meta: failed to close history file handle for %s; treating as unknown",
+                        history_path,
+                    )
+                    return {}
+        if not entries:
+            return {}
+        if _log_has_corrupted_entry(entries):
+            # Found auditing this in round 29: every OTHER method in this
+            # class that peeks at HEAD metadata (write_page()'s and
+            # delete_page()'s own pre-commit peeks, get_history(),
+            # get_version(), diff_versions()) checks for SimpleRCS's
+            # documented HEAD-detection false-positive corruption
+            # signature (an entry with blank `author` AND blank `date`,
+            # per `_log_has_corrupted_entry()`'s own docstring) and
+            # refuses to trust it -- this method was the sole exception.
+            # `_head_meta()` backs BOTH `read_page()` (every single-page
+            # GET) and `list_pages()` (GET /pages, the sidebar on every
+            # HTML page, and get_recent_changes()) -- so a page whose HEAD
+            # entry is already corrupted (durably persisted: the
+            # corrupting delta is committed BEFORE write_page()'s own
+            # post-commit round-trip check can abort the request that
+            # caused it -- SimpleRCS has no "undo last commit") used to
+            # keep returning a normal 200 with a `version`/`ETag` value
+            # taken straight from the corrupted entry, no warning
+            # anywhere -- while a client that faithfully echoed that exact
+            # value back as `If-Match` on its next write hit write_page()'s
+            # OWN corruption check, which unconditionally rejects it
+            # regardless of what If-Match said: a confusing dead end,
+            # since the client has no way to know the version it copied
+            # from a completely successful-looking GET was the very same
+            # poisoned value the server was refusing to honor. Degrading
+            # to "unknown metadata" here instead (the exact same
+            # "supplement an otherwise-fine page read/listing, never
+            # block it" philosophy this method already applies to every
+            # other failure mode above) means a corrupted page instead
+            # reads with an empty version/ETag/author/date -- matching
+            # this API's own existing "live file present, no history yet"
+            # shape (read_page()/GET already report `version=""` for
+            # that case) -- rather than surfacing a version no write can
+            # ever actually satisfy.
+            logger.warning(
+                "_head_meta: HEAD entry for %s looks corrupted (blank author and date) -- "
+                "likely SimpleRCS's HEAD-detection false-positive bug, treating as unknown",
+                history_path,
+            )
+            return {}
+        return entries[0]
 
     @staticmethod
-    def _atomic_write(path: Path, content: str) -> None:
+    def _refuse_if_hard_linked(fs_path: Path, rel_path: str, *, what: str = "live file") -> None:
+        """Refuses to proceed if `fs_path` currently has more than one
+        POSIX hard link (`st_nlink > 1`) -- found auditing this in round
+        23. `_normalize_rel_path()`'s round-21 canonicalization closes the
+        "two names, one physical file" hazard for SYMLINK aliases (via
+        `Path.resolve()`, which follows symlinks) -- but a hard link is a
+        second directory entry sharing the same inode with no symlink
+        (and therefore no traversal step) involved at all, so it's
+        completely invisible to `.resolve()`. Left unchecked, two
+        hard-linked names get two independent `_lock_for()` locks (no
+        mutual exclusion), two independently-diverging `.srcs` histories,
+        and `_atomic_write()`'s rename-based replace silently BREAKS the
+        hard link on the first write through either name -- each name
+        left with its own file and its own history, permanently diverged,
+        with no error or conflict raised anywhere (verified directly: two
+        concurrent unconditional writes through two hard-linked names both
+        "succeed" with completely different final content on each name).
+
+        Called as the very first thing write_page()/delete_page() do
+        after confirming the live page exists, before any SimpleRCS
+        commit or `_atomic_write()` call -- refusing loudly here, before
+        anything is mutated, turns what would otherwise be silent,
+        undetected data corruption into a safe, clear rejection instead.
+        This can't distinguish "hard-linked to another page elsewhere
+        under WIKI_ROOT" from "hard-linked to some unrelated file outside
+        WIKI_ROOT the admin doesn't care about" (an `os.stat()` inode
+        count alone carries no path information) -- an acceptable
+        false-positive in exchange for never silently corrupting a page a
+        client didn't realize was hard-linked; an admin can always break
+        the unrelated external hard link if it blocks a legitimate edit.
+        Best-effort: a stat() failure here (TOCTOU removal, permissions)
+        is deliberately swallowed rather than raised -- the write/delete's
+        own subsequent I/O will surface that same failure through its
+        already-established error handling regardless.
+
+        `what` (round 27): a short description of which file `fs_path` is,
+        embedded in the log/error message, since this method is called for
+        BOTH the live `.md` file (the original, round-23/24 use) AND the
+        `.srcs` history file (round 27 -- see the call sites in
+        write_page()/delete_page() that pass `history_path`). The history
+        file needed the identical protection this method already gave the
+        live file: `SimpleRCS.commit()` rewrites `.srcs` via
+        `seek()`+`write()`+`truncate()` on the SAME open file handle/inode
+        -- genuine in-place mutation, not `_atomic_write()`'s rename-based
+        replace -- so a hard-linked `.srcs` file is actually WORSE off
+        than a hard-linked `.md` file once mutated: `_atomic_write()`'s
+        rename merely breaks the hard link going forward (each name ends
+        up with its own complete, uncorrupted file), whereas an in-place
+        truncate+rewrite can expose a genuinely torn/partial write to
+        every other name sharing that inode, and all names remain the
+        SAME inode afterward, permanently sharing every future mutation
+        with no lock coverage on the other name's own access path. A
+        completely realistic, non-contrived trigger: an admin running
+        `rsync -a --link-dest=/backup/prev /wiki_root/ /backup/current/`
+        (a standard incremental-backup pattern) hard-links everything
+        under `WIKI_ROOT`, `.srcs/` included, not just the live `.md`
+        files -- the very next edit to any backed-up page would otherwise
+        silently corrupt the backup's history file in place (and vice
+        versa), with no `StorageCorruptionError`, no log line, and no
+        indication anywhere that it happened.
+        """
+        try:
+            hard_linked = fs_path.stat().st_nlink > 1
+        except OSError:
+            return
+        if hard_linked:
+            logger.error(
+                "refusing to write/delete %r: its %s has multiple hard links (st_nlink > 1), "
+                "which would silently defeat this class's per-page locking/history guarantees",
+                rel_path,
+                what,
+            )
+            raise StorageCorruptionError(
+                rel_path,
+                f"this page's {what} is hard-linked from another location on disk and cannot be "
+                "safely written to or deleted -- contact an administrator to resolve the hard link first",
+            )
+
+    @staticmethod
+    def _atomic_write(path: Path, content: str, rel_path: str) -> None:
         tmp_path = path.with_name(f"{path.name}.tmp-{uuid.uuid4().hex}")
-        tmp_path.write_text(content, encoding="utf-8")
-        tmp_path.replace(path)  # atomic rename on POSIX filesystems
+        try:
+            # `write_text()` moved INSIDE this try block -- found auditing
+            # this in round 26: the round-22 cleanup below was written on
+            # the explicit assumption that "`write_text()` ... already
+            # durably wrote `tmp_path` to disk by the time `replace()` can
+            # fail", i.e. that `write_text()` itself can't fail. False:
+            # ENOSPC (disk full mid-write), a permission/ACL flap on the
+            # containing directory, or a transient I/O error on a synced/
+            # network mount (the exact class of failure this module
+            # elsewhere treats as real and expected for every other
+            # filesystem touchpoint) can all raise OSError out of
+            # `write_text()` after it has already partially written
+            # `tmp_path` -- and until this fix, that specific failure
+            # propagated straight out of this method, bypassing the
+            # cleanup below entirely and leaking the partially-written
+            # orphan exactly like the sibling failures this except block
+            # was built to clean up after.
+            # Created via `os.open()` with an explicit, restrictive 0o600
+            # mode -- NOT `tmp_path.write_text()`'s plain `open(path, "w")`,
+            # which creates a brand-new file under the process's default
+            # umask (typically 0o644, world-readable) -- found auditing
+            # this in round 38. Round 28's fix a few lines below already
+            # guarantees `tmp_path` ends up matching an EXISTING
+            # destination's real permission bits before the rename, but it
+            # only ever ran AFTER the content was already fully written --
+            # so for the exact "admin `chmod 600 sensitive.md`" scenario
+            # that fix's own comment describes, the brand-new content sat
+            # on disk under the far more permissive default mode for the
+            # entire duration of the write (up to this app's own 20MB
+            # content cap), readable by any other local user with read
+            # access to the containing WIKI_ROOT directory but deliberately
+            # NOT to `sensitive.md` itself -- exactly the access `chmod 600`
+            # was set up to deny. `os.open(..., 0o600)` sidesteps this
+            # entirely: POSIX ANDs the requested mode with `~umask`, so an
+            # explicit 0o600 request can only ever come out AT MOST as
+            # permissive as 0o600 (owner read/write only) regardless of the
+            # process's actual umask -- there's no window where the content
+            # is briefly more exposed than the safest case this method ever
+            # produces.
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                tmp_file.write(content)
+            # `_refuse_if_hard_linked()` re-checked HERE, immediately
+            # before the actual rename -- not earlier in write_page(),
+            # where it used to run right after the SimpleRCS commit/
+            # checkout/log round trip (real file I/O, not instantaneous)
+            # instead of right before this method's own mutating step --
+            # found auditing this in round 24: a hard link created by
+            # something OUTSIDE this class's API (an external `ln`, a
+            # backup tool, rsync --link-dest -- this class's own per-page
+            # lock never covers a process that doesn't go through this API
+            # at all) during that earlier window was completely invisible
+            # to a check that already ran and passed. This doesn't fully
+            # close the gap (nothing can, short of an OS-level advisory
+            # lock spanning the whole request -- real, disproportionate
+            # scope for a POC) but it shrinks the window to the absolute
+            # minimum this architecture allows: everything between this
+            # `stat()` and the `replace()` syscall two lines below.
+            if path.is_file():
+                LocalFileStorage._refuse_if_hard_linked(path, rel_path)
+                # Preserves the destination's existing POSIX permission
+                # bits onto `tmp_path` before the rename -- found auditing
+                # this in round 28. `tmp_path` above is created at 0o600
+                # (round 38, see the comment on `os.open()` above) --
+                # completely independent of whatever mode the file actually
+                # being replaced had -- and since `tmp_path.replace(path)`
+                # below swaps the new inode in wholesale (standard POSIX
+                # rename semantics, not a content overwrite), any
+                # non-default permission an admin (or another tool) had
+                # deliberately set on an existing page -- e.g.
+                # `chmod 600 sensitive.md` to restrict a page to only the
+                # wiki-serving user, or conversely `chmod 644` to make an
+                # already-0600 page group-readable again -- would otherwise
+                # get silently reset on the very next edit made through
+                # `write_page()`, with no warning, log line, or way for the
+                # caller to know it happened. Real, not hypothetical, given
+                # this module's own repeatedly-stated design goal of pages
+                # being "a real filesystem... friendly to being opened
+                # directly in an editor" and directly admin-managed.
+                # Best-effort: a stat()/chmod() failure here (TOCTOU
+                # removal, permissions) is logged and swallowed, not
+                # raised -- losing the OLD mode is a strictly smaller
+                # problem than blocking the write itself over it, and the
+                # write's own subsequent I/O will surface any genuine
+                # access problem through its already-established error
+                # handling regardless.
+                try:
+                    tmp_path.chmod(stat.S_IMODE(path.stat().st_mode))
+                except OSError as exc:
+                    logger.warning(
+                        "_atomic_write: could not preserve existing permission bits for %r: %s",
+                        rel_path,
+                        exc,
+                    )
+            else:
+                # No existing destination to inherit a mode from (this is a
+                # brand-new page) -- widen `tmp_path` back out from the
+                # 0o600 it was created at to the conventional default file
+                # mode (0o644: owner read/write, group/other read-only)
+                # instead of silently leaving every new page locked to
+                # owner-only forever, which nothing before this round-38
+                # fix ever did and nothing about this app asks for as a
+                # default. This deliberately does NOT try to reproduce the
+                # caller process's actual umask -- there is no race-free way
+                # to read it (`os.umask()` is a global, process-wide
+                # get-AND-set with no read-only variant; briefly changing it
+                # here could alter the mode of an unrelated file another
+                # thread happens to be creating via a plain `open()` at the
+                # exact same moment) -- 0o644 matches what the overwhelming
+                # majority of systems' default umask (022) already
+                # produces, and no part of this codebase has ever treated
+                # umask-fidelity for brand-new pages as a deliberate
+                # feature (only round 28's *existing*-file-mode preservation
+                # above is). Same best-effort log-and-continue as above.
+                try:
+                    tmp_path.chmod(0o644)
+                except OSError as exc:
+                    logger.warning(
+                        "_atomic_write: could not set default permission bits for %r: %s",
+                        rel_path,
+                        exc,
+                    )
+            tmp_path.replace(path)  # atomic rename on POSIX filesystems
+        except (OSError, StorageCorruptionError):
+            # Found auditing this in round 22 (and extended in round 26 to
+            # also cover `write_text()`'s own failure, see the comment
+            # above): once `tmp_path` might exist on disk -- whether fully
+            # written, partially written, or (per round 26) not created at
+            # all if `write_text()` failed on its very first internal
+            # write -- every caller's own `except OSError` handling
+            # (write_page's, documented at length) discusses the resulting
+            # .srcs/.md desync, but none of them ever cleaned up THIS temp
+            # file, which has no `.md` suffix so `list_page_paths()`'s
+            # `rglob("*.md")` never surfaces it anywhere in the app (GET
+            # /pages, the sidebar, etc.) -- an orphan invisible to any
+            # admin using only this app's own UI/API. Every retry of a
+            # write that keeps failing the same way (an entirely natural
+            # client reaction to seeing an error) left ANOTHER orphan
+            # behind: unbounded disk growth from ordinary, non-malicious
+            # use, not a single leaked handle. Best-effort cleanup here
+            # (`missing_ok=True` handles the case where `write_text()`
+            # itself never got far enough to create the file at all), then
+            # re-raise the ORIGINAL exception unchanged (via a bare
+            # `raise`, not `from` a new one) -- a failure to clean up the
+            # orphan is a secondary problem next to the real error the
+            # caller needs to see and handle. `StorageCorruptionError`
+            # added in round 24 alongside the hard-link re-check just
+            # above -- the identical orphaned-temp-file hazard applies to
+            # it exactly as much as to a bare OSError from `replace()`.
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as cleanup_exc:
+                logger.error("_atomic_write: failed to remove orphaned temp file %s: %s", tmp_path, cleanup_exc)
+            raise
 
     # -- WikiStorage ------------------------------------------------------
 
-    def list_page_paths(self) -> list[str]:
-        if not self.root.exists():
+    def list_page_paths(self) -> list[str]:  # noqa: C901 -- round-37 non-UTF-8-filename guard added a branch
+        self._check_root_is_usable()
+        # Found auditing this in round 36: `_check_history_dir_is_usable()`'s
+        # own docstring already CLAIMED this call existed here ("Called
+        # from the same two entry points (_normalize_rel_path()/
+        # list_page_paths()) as _check_root_is_usable(), immediately after
+        # it") -- but it was never actually wired in, so that claim was
+        # simply false. Every single-page operation (`_normalize_rel_path()`,
+        # used by read_page/write_page/delete_page/get_history/get_version/
+        # diff_versions) already calls both checks -- without this,
+        # `list_page_paths()` (and everything built on it: `list_pages()`,
+        # `get_recent_changes()`, `get_backlinks()`, `get_link_graph()`)
+        # was the one path that only checked `root`, never `history_dirname`.
+        # A dangling/misconfigured `.srcs` tree made `GET /pages`, the HTML
+        # sidebar/list view, `GET /recent-changes`, backlinks, and the
+        # graph view all silently return a normal 200 with every page's
+        # version/author/date/message blank -- instead of the clear
+        # `StorageMisconfiguredError` (500) a direct single-page GET on the
+        # exact same broken storage already correctly raises -- exactly
+        # the misleading-empty-data failure mode `_check_history_dir_is_usable()`
+        # exists to prevent in the first place, just never actually applied
+        # to the ONE surface (whole-wiki listings) an operator is most
+        # likely to be watching when trying to notice something's wrong.
+        self._check_history_dir_is_usable()
+        # This `self.root.exists()` is a second, separate call from the one
+        # inside `_check_root_is_usable()` just above -- that one raising
+        # `StorageMisconfiguredError` on an OSError means this one is
+        # already safe for the overwhelmingly common case, but not
+        # airtight: the two calls aren't atomic, so a permission change
+        # landing in the microseconds between them (or a symlink loop that
+        # only manifests non-deterministically) could still let this one
+        # raise an uncaught OSError, crashing the request with a raw 500
+        # instead of the graceful StorageMisconfiguredError JSON/HTML error
+        # response every other root-level failure gets (found auditing
+        # this in round 11 as the second of two culprits alongside
+        # `_check_root_is_usable()` itself, which was already fixed
+        # separately). Narrow as the window is, wrapping it costs nothing
+        # and keeps this method's failure mode consistent with every other
+        # entry point on this class.
+        try:
+            root_exists = self.root.exists()
+        except OSError as exc:
+            logger.error("WIKI_ROOT (%s): permission/OS error while checking it: %s", self.root, exc)
+            raise StorageMisconfiguredError from exc
+        if not root_exists:
             return []
         paths = []
-        for md_path in sorted(self.root.rglob("*.md")):
+        # Resolved once, up front, and reused by every entry's own
+        # symlink-escape check below -- see that check's own comment.
+        root_resolved = self.root.resolve()
+
+        # Sorting Path objects (the old `sorted(self.root.rglob(...))`) is
+        # NOT equivalent to sorting the relative-path *strings* this method
+        # actually returns: PurePath comparison orders by path-segment
+        # tuples, not by the joined string, so e.g. a file "foo.md" and a
+        # directory "foo/bar.md" come out in the opposite order ("foo/bar.md"
+        # before "foo.md") from a plain string sort ("foo.md" before
+        # "foo/bar.md", since "." sorts before "/" in ASCII) -- found
+        # auditing this: build the rel_path strings first, sort those.
+        #
+        # `self.root.walk(on_error=...)`, not the old `self.root.rglob(
+        # "*.md")` -- found auditing this in round 40. `rglob()`'s own
+        # underlying directory walk SILENTLY swallows any OSError/
+        # PermissionError encountered while `os.scandir()`-ing a
+        # directory during the recursive descent -- it just treats that
+        # directory as if it had no entries at all, with no warning, no
+        # exception, nothing for round 18's own per-entry `is_file()`
+        # guard just below to ever even see (that guard only runs for
+        # paths `rglob()` actually YIELDS -- an unreadable directory's
+        # contents are never yielded in the first place). Round 39's
+        # `check_usable()` (called eagerly at startup) doesn't catch this
+        # either: `Path.exists()`/`Path.is_dir()` on a SPECIFIC, named
+        # path only ever need EXECUTE (traverse) permission on that
+        # path's OWN PARENT, never READ permission on the path itself --
+        # which is what `os.scandir()`/listing a directory's CONTENTS
+        # actually requires. So a directory that's stat-able (exists, is
+        # a directory) but not LISTABLE -- e.g. `chmod 111` on WIKI_ROOT
+        # itself (execute-only, a real "traversable but not browsable"
+        # Unix permission shape), or -- far more commonly -- just one
+        # ordinary subdirectory somewhere under an otherwise-fine root
+        # losing read permission (an admin `chmod 000` on one folder, a
+        # partially-restored backup, a Dropbox/JuiceFS sync leaving one
+        # folder's ACLs wrong -- this module's own docstring repeatedly
+        # calls exactly this class of "admin-locked-down subtree" a
+        # first-class, expected scenario) -- passed `check_usable()`
+        # cleanly (no error at startup, `/health` reports 200), yet this
+        # method silently returned FEWER paths than actually exist, with
+        # ZERO indication anything was wrong: not merely cosmetic, since
+        # a page under the inaccessible subtree stays fully readable/
+        # writable BY DIRECT PATH the whole time (`_normalize_rel_path()`
+        # only needs the SAME execute-only permission on ancestors that a
+        # known name always has) -- so the observable symptom was a page
+        # invisible from `GET /pages`, the sidebar rendered on every HTML
+        # page, `GET /recent-changes`, `get_backlinks()` (any link
+        # pointing AT it renders as an unresolved/dashed node instead of
+        # resolving), and `get_link_graph()`, while being perfectly
+        # readable/writable if you already knew its exact path -- exactly
+        # the "wiki looks empty/incomplete rather than misconfigured"
+        # failure class `check_usable()`'s own docstring says round 39
+        # was added specifically to eliminate, just reached through a
+        # permission combination `exists()`/`is_dir()` alone can never
+        # detect. `on_error` re-raises the SAME `OSError` `os.scandir()`
+        # itself raised, unchanged, letting the `except OSError` block
+        # below map it to `StorageAccessError` the same way every OTHER
+        # permission failure on this class already is -- not a new error
+        # shape, just finally catching one that used to vanish silently.
+        def _reraise_scandir_error(exc: OSError) -> None:
+            raise exc
+
+        md_paths: list[Path] = []
+        try:
+            for dir_path, _dirnames, filenames in self.root.walk(on_error=_reraise_scandir_error):
+                md_paths.extend(dir_path / filename for filename in filenames if filename.endswith(".md"))
+        except OSError as exc:
+            failing_path = getattr(exc, "filename", None) or str(self.root)
+            logger.error("list_page_paths: permission/OS error scanning the wiki tree at %r: %s", failing_path, exc)
+            raise StorageAccessError(str(failing_path)) from exc
+
+        for md_path in md_paths:
             rel_path = md_path.relative_to(self.root).as_posix()
-            if self.history_dirname in rel_path.split("/"):
+            try:
+                rel_path.encode("utf-8")
+            except UnicodeEncodeError:
+                # Found auditing this in round 37. On a POSIX filesystem
+                # that permits arbitrary bytes in filenames (ext4/xfs --
+                # the realistic Linux deployment target for this app,
+                # unlike the macOS/APFS dev machine, which refuses to
+                # even CREATE such a name), Python decodes a filename
+                # that isn't valid UTF-8 via the platform's
+                # `surrogateescape` error handler into a `str` containing
+                # LONE SURROGATE codepoints (e.g. byte 0xFF becomes
+                # U+DCFF) -- this succeeds completely silently, no
+                # exception anywhere during `rglob()`/`.is_file()`. That
+                # surrogate-laden string used to flow straight through
+                # into this method's return value, then into
+                # `list_pages()` -> `PageSummary`/`PageInfo.path`, where
+                # it crashed FastAPI's JSON response serialization
+                # (`UnicodeEncodeError: 'utf-8' codec can't encode
+                # characters ...: surrogates not allowed`) with NO
+                # registered exception handler for it -- an unmapped,
+                # non-JSON 500 (the same class of gap round 9's
+                # ResponseValidationError handler was added to close for
+                # a different trigger). Worse than a single endpoint:
+                # `templates.py`'s sidebar -- rendered on literally every
+                # HTML page -- also iterates this method's output and
+                # embeds each path into the returned HTML string, which
+                # crashes `HTMLResponse`'s own UTF-8 encoding the same
+                # way -- so ONE badly-encoded filename anywhere under
+                # WIKI_ROOT used to take down every HTML page in the
+                # wiki, not just `GET /pages`. A realistic, non-malicious
+                # trigger this module's own docstring already treats as
+                # first-class ("placed directly under WIKI_ROOT...
+                # synced via Dropbox/JuiceFS", "friendly to being opened
+                # directly in an editor"): a tar/rsync restore from a
+                # different locale, a Samba share preserving raw
+                # Windows-1252/EUC-KR bytes (this deployment has real
+                # Korean content, per the futureworklab.co.kr domain), or
+                # an editor bug -- distinct from, and never covered by,
+                # the existing non-UTF-8-*content* handling
+                # (`PageEncodingError`), which only guards a page's
+                # BYTES, never its filename. Cannot be triggered directly
+                # through the HTTP API itself (Starlette's own URL
+                # percent-decoding replaces invalid byte sequences with
+                # U+FFFD, not surrogates) -- this requires a pre-existing
+                # badly-encoded filename already on disk, matching this
+                # module's own stated support for exactly that class of
+                # external sync/restore. Skipped here, at the source (the
+                # same "fixes every caller at once" reasoning as the
+                # dot-prefix/directory-collision/symlink-escape filters
+                # just below), with a warning logged so an operator can
+                # actually find and fix it -- rather than every listing-
+                # based route in the app crashing until they do.
+                logger.warning(
+                    "list_page_paths: skipping %r -- filename is not valid UTF-8 (likely "
+                    "surrogateescape-decoded from a non-UTF-8 byte sequence on disk, e.g. from an "
+                    "external sync/restore) -- this page is invisible via the API until its filename "
+                    "is fixed on disk",
+                    rel_path,
+                )
+                continue
+            segments = rel_path.split("/")
+            if self.history_dirname in segments:
                 continue  # defensive; history lives under a name .md pages can't use anyway
+            if any(segment.startswith(".") for segment in segments):
+                # Path.rglob(), unlike shell globbing, DOES match dotfiles
+                # under a bare "*" pattern (verified directly) -- so a
+                # hidden/dot-prefixed .md file dropped straight under
+                # WIKI_ROOT (a common POSIX convention for "private"/
+                # "draft", and this module's own docstring explicitly
+                # supports pages placed directly on disk outside the API,
+                # e.g. synced via Dropbox/JuiceFS) used to sail through
+                # here and get listed everywhere (GET /pages, the sidebar
+                # rendered on every single HTML page, tag/backlink/graph
+                # views) while _normalize_rel_path() unconditionally
+                # rejects any dot-prefixed segment with a 400
+                # InvalidPagePathError (see its own comment: reserved for
+                # {history_dirname}/) -- every single-page operation
+                # (read/write/delete/history/version/diff) goes through
+                # that check, so such a page was permanently visible
+                # everywhere yet a dead link everywhere else (found
+                # auditing this in round 12; routers/views.py's tag_view()
+                # already had a defensive except InvalidPagePathError
+                # specifically guarding against exactly this class of
+                # list_page_paths()/_normalize_rel_path() contract
+                # mismatch, with a comment admitting it didn't know a
+                # concrete trigger -- this is that trigger). Filtering it
+                # out here, at the source, fixes every caller at once
+                # instead of requiring the same defensive catch at each of
+                # list_pages()/_sidebar_html()/get_backlinks()/
+                # get_link_graph()/tag_view()/get_recent_changes().
+                continue
+            try:
+                is_real_file = md_path.is_file()
+            except OSError as exc:
+                # Every OTHER `.is_file()`/`.exists()` call in this class
+                # is guarded against OSError (_safe_exists() itself, this
+                # same method's own `self.root.exists()` a few lines above
+                # -- see that fix's own round-11 comment, "narrow ... but
+                # wrapping it costs nothing" -- and _head_meta()'s
+                # history_path.is_file()) -- this per-entry check, added
+                # in round 13 alongside the directory-collision filter
+                # below, was the one remaining unguarded copy (found
+                # auditing this in round 18). `.is_file()` only swallows
+                # OSErrors shaped like "doesn't exist" and re-raises
+                # everything else, including PermissionError from a
+                # containing directory whose access changes in the narrow
+                # window between rglob() yielding this path and this
+                # line's stat call -- the same class of TOCTOU race this
+                # module's own docstring already treats as real (a
+                # Dropbox/JuiceFS-synced or admin-locked-down subtree).
+                # Left unguarded, this crashed the WHOLE wiki's listing
+                # (GET /pages, the sidebar rendered on every page, tag/
+                # backlink/graph views, recent-changes -- everything that
+                # calls list_page_paths()) over one page's transient
+                # permission blip, with an unmapped raw 500.
+                logger.error("list_page_paths: permission/OS error checking %r: %s", rel_path, exc)
+                raise StorageAccessError(rel_path) from exc
+            if not is_real_file:
+                # `rglob("*.md")` matches directories too, not just files --
+                # a directory literally named e.g. "foo.md" is a normal,
+                # reachable side effect of writing a *nested* page at
+                # "foo.md/bar.md" first (page_path.parent.mkdir(parents=True)
+                # creates it). Before this filter, that phantom directory
+                # got listed as if it were a real page everywhere
+                # (GET /pages, the sidebar, tag/backlink/graph views), and
+                # every single-page operation on it (read_page/write_page's
+                # seed-read/delete_page's seed-read all call
+                # page_path.read_text() unconditionally once _safe_exists
+                # -- now is_file()-based, see its own docstring -- reports
+                # True) would otherwise crash with an unhandled
+                # IsADirectoryError, the same "listed everywhere, dead
+                # link/hard crash everywhere else" shape round 12 already
+                # fixed for dot-prefixed segments above (found auditing
+                # this in round 13). Skipping it here, at the source, fixes
+                # every caller at once, the same reasoning as that fix.
+                continue
+            resolved_md_path = md_path.resolve()
+            if not resolved_md_path.is_relative_to(root_resolved):
+                # A symlink under WIKI_ROOT whose target resolves OUTSIDE
+                # root -- an ordinary artifact of many sync tools, shared-
+                # notes setups, or an admin linking in a shared doc; this
+                # module's own docstring already frames files "placed
+                # directly under WIKI_ROOT... synced via Dropbox/JuiceFS"
+                # as a normal, first-class scenario, and a symlink is a
+                # completely ordinary way such a file lands in the tree.
+                # `_normalize_rel_path()` (used by every single-page
+                # operation -- read/write/delete/history/version/diff)
+                # already resolves the candidate path and rejects exactly
+                # this case with "path escapes the wiki root" -- but this
+                # method never applied the identical check to what IT
+                # lists, so such a path used to sail through here and get
+                # listed as a normal page (GET /pages, the sidebar) while
+                # every single-page operation on it correctly 400s.
+                # Worse than the "listed but a dead link" shape rounds 12/
+                # 13 already fixed for dot-prefixed segments/directory
+                # collisions: get_backlinks()/get_link_graph() iterate
+                # this method's own output and read each entry's content
+                # via `_page_fs_path(other).read_text(...)` directly, with
+                # no escape check of their own -- so a root-escaping
+                # symlink's content (potentially real secrets from
+                # anywhere the process can read) got silently scanned for
+                # #tags/[[wikilinks]] and republished through the public
+                # /pages/{path}/backlinks and /graph endpoints, even
+                # though reading that same path directly is correctly
+                # refused with a 400 (found auditing this in round 14).
+                # Filtering it out here, at the source -- the same
+                # "fixes every caller at once" reasoning as the two
+                # filters just above -- closes this off for every
+                # existing and future caller of list_page_paths(), not
+                # just the two known-vulnerable ones.
+                continue
+            if resolved_md_path.relative_to(root_resolved).as_posix() != rel_path:
+                # An ordinary, non-escaping INTERNAL symlink -- both this
+                # entry's own path and its real target are inside root
+                # (the escape check just above already ruled out the
+                # other case) -- e.g. `root/mirror.md ->
+                # root/notes/foo.md`. `_normalize_rel_path()`'s own
+                # companion fix (see that method's docstring) now
+                # canonicalizes any single-page operation on either name
+                # to the SAME resolved identity -- so listing `mirror.md`
+                # here as if it were a second, independent page would
+                # just be a literal duplicate entry pointing at content
+                # every caller already sees once, under its real name
+                # (found auditing this in round 21, alongside that
+                # method's own critical fix: before it, the two names
+                # didn't even resolve to the same lock/history/live-file
+                # identity, so this was two ACTUALLY-independent-looking
+                # pages, not merely a cosmetic duplicate). The real
+                # target -- `notes/foo.md` here -- is still listed
+                # normally on its own iteration of this same loop (it's
+                # a regular file, not a symlink, so it hits neither this
+                # branch nor the one above).
+                continue
             paths.append(rel_path)
-        return paths
+        return sorted(paths)
 
     def list_pages(self) -> list[PageInfo]:
         pages = []
         for rel_path in self.list_page_paths():
             with self._lock_for(rel_path):
+                # Re-checked under THIS path's own lock, not trusted from
+                # the list_page_paths() snapshot above (taken with no lock
+                # held at all) -- delete_page() is a soft delete: it
+                # commits a real "[deleted]" tombstone to the .srcs
+                # history (a bumped version, the deleting user as author)
+                # and only afterward unlinks the live .md file, all under
+                # its OWN single lock acquisition for this same rel_path.
+                # If that whole delete_page() call runs to completion in
+                # the window between this method's snapshot and its own
+                # (separate) lock acquisition for the same path, the
+                # `_head_meta()` call below would happily return the
+                # tombstone's real-looking metadata for a page whose live
+                # file is already gone -- silently listing a "ghost" entry
+                # (GET /pages, GET /recent-changes, and their HTML views)
+                # that's inconsistent with page_exists()/read_page() for
+                # the identical path at the identical moment, which both
+                # correctly report "not found" (found auditing this in
+                # round 20). get_recent_changes() is built directly on
+                # this method, so it inherits the fix for free.
+                if not self._safe_exists(self._page_fs_path(rel_path), rel_path):
+                    continue
                 meta = self._head_meta(self._history_fs_path(rel_path))
             pages.append(
                 PageInfo(
                     path=rel_path,
-                    version=meta.get("ver", ""),
-                    author=meta.get("author", ""),
-                    date=meta.get("date", ""),
-                    message=meta.get("log", ""),
+                    # `meta.get(key) or default`, not `meta.get(key, default)`
+                    # -- see read_page/write_page/get_history/get_version's
+                    # own comments on why (SimpleRCS's HEAD-detection
+                    # corruption bug can return a metadata dict with these
+                    # keys *present but explicitly None*, which `.get(key,
+                    # default)` only falls back for on a *missing* key).
+                    # Found auditing this in round 7: this method -- and
+                    # get_recent_changes(), which calls it -- was the one
+                    # sibling missed when that fix was applied everywhere
+                    # else, so a single corrupted page's None fields used
+                    # to fail PageSummary's non-Optional str validation and
+                    # crash GET /pages / GET /recent-changes for the
+                    # *entire* wiki listing, not just that one page.
+                    version=meta.get("ver") or "",
+                    author=meta.get("author") or "",
+                    date=meta.get("date") or "",
+                    message=meta.get("log") or "",
                 ),
             )
         return pages
 
     def page_exists(self, path: str) -> bool:
         rel_path = self._normalize_rel_path(path)
-        return self._page_fs_path(rel_path).exists()
+        return self._safe_exists(self._page_fs_path(rel_path), rel_path)
 
     def read_page(self, path: str) -> PageContent:
         rel_path = self._normalize_rel_path(path)
@@ -232,7 +2320,7 @@ class LocalFileStorage(WikiStorage):
         history_path = self._history_fs_path(rel_path)
 
         with self._lock_for(rel_path):
-            if not page_path.exists():
+            if not self._safe_exists(page_path, rel_path):
                 raise PageNotFoundError(rel_path)
 
             # Read the live file directly rather than via SimpleRCS.checkout():
@@ -240,19 +2328,72 @@ class LocalFileStorage(WikiStorage):
             # filesystem" goal), and HEAD reads are what SimpleRCS optimizes
             # for anyway, so this just skips a redundant file open. Version
             # metadata still comes from history, since the .md file has none.
-            content = page_path.read_text(encoding="utf-8")
+            try:
+                content = page_path.read_text(encoding="utf-8")
+            except UnicodeDecodeError as exc:
+                # Unlike get_backlinks()/get_link_graph() below (which scan
+                # *every* page and can just skip a bad one and keep going),
+                # this is a single-page read -- there's no other page to
+                # fall back to, so this has to surface as a real, mapped
+                # error instead of silently returning nothing or leaking an
+                # unhandled 500 (found auditing this: this file is meant to
+                # be "friendly to being opened directly in an editor, synced
+                # via Dropbox/JuiceFS" -- see module docstring -- so a
+                # non-UTF-8 .md file from some other tool is a real scenario,
+                # not a hypothetical).
+                raise PageEncodingError(rel_path, str(exc)) from exc
+            except OSError as exc:
+                # `_safe_exists()` just above only needs directory search/
+                # traverse permission to succeed (a plain is_file() stat)
+                # -- it says nothing about whether the file's own contents
+                # are actually READABLE. A file that stat()s fine but can't
+                # be opened (permissions restricted directly on the file
+                # itself, not just a containing directory; a transient I/O
+                # error from a network/FUSE mount hitting on open rather
+                # than on stat) used to raise an uncaught PermissionError/
+                # OSError straight out of this method -- this module's own
+                # docstrings elsewhere already treat exactly this class of
+                # failure as a real, supported scenario (see _safe_exists's
+                # own comment), but this specific read was never given the
+                # same StorageAccessError mapping every OTHER filesystem
+                # touchpoint in this class has (found auditing this in
+                # round 15). Concretely, this made tag_view()'s per-page
+                # loop's own `except StorageAccessError` (added in round
+                # 12 specifically for this failure class) dead code for
+                # this trigger, since read_page() never actually raised
+                # that type here.
+                logger.error("read_page: permission/OS error reading %r: %s", rel_path, exc)
+                raise StorageAccessError(rel_path) from exc
             meta = self._head_meta(history_path)
 
         return PageContent(
             path=rel_path,
             content=content,
-            version=meta.get("ver", ""),
-            author=meta.get("author", ""),
-            date=meta.get("date", ""),
-            message=meta.get("log", ""),
+            # `meta.get(key) or default`, not `meta.get(key, default)`: the
+            # latter only falls back when `key` is *absent*, but a
+            # corrupted SimpleRCS parse (see write_page's own comment on
+            # the HEAD-detection bug this defends against) can return a
+            # metadata dict where these keys are *present with an explicit
+            # None value* instead of missing -- `.get(key, default)` would
+            # pass that None straight through, which then fails schemas.py's
+            # non-Optional `str` fields with an unmapped pydantic
+            # ValidationError instead of degrading to an empty string the
+            # same way a genuinely-missing key already does.
+            version=meta.get("ver") or "",
+            author=meta.get("author") or "",
+            date=meta.get("date") or "",
+            message=meta.get("log") or "",
         )
 
-    def write_page(
+    # mccabe complexity here is inherent to RFC 7232 If-Match/If-None-Match
+    # precondition semantics (see the branches' own extensive comments on
+    # *why* each check exists, e.g. history-presence-vs-live-existence for
+    # soft-deleted pages) plus SimpleRCS's own two-stage commit/checkout
+    # error handling; splitting this into several smaller methods would
+    # scatter a single, already-carefully-reasoned-about critical section
+    # (held under one `with self._lock_for(rel_path):`) across multiple
+    # call boundaries for no real readability gain.
+    def write_page(  # noqa: C901
         self,
         path: str,
         content: str,
@@ -266,7 +2407,127 @@ class LocalFileStorage(WikiStorage):
         history_path = self._history_fs_path(rel_path)
         page_path = self._page_fs_path(rel_path)
 
-        with self._lock_for(rel_path):
+        # `_locked_for_write()`, not the bare `_lock_for(rel_path)` every
+        # other method here uses -- found auditing this in round 34, see
+        # that method's own docstring for the full reasoning: it also
+        # holds every ANCESTOR prefix's lock, which is what actually
+        # gives `_check_no_directory_collision()` below real mutual
+        # exclusion against a concurrent write to a colliding path,
+        # closing the race the sequential-only round-33 fix left open.
+        with self._locked_for_write(rel_path):
+            # Checked before ANYTHING else in this method -- including
+            # before `history_exists` is even computed -- found auditing
+            # this in round 33. See `_check_no_directory_collision`'s own
+            # docstring for the full reasoning: this is the one check
+            # that must run before `SimpleRCS(...)` is ever opened, since
+            # everything from that point on (log/precondition-check/
+            # commit) can durably succeed even though this exact
+            # collision makes the LIVE write downstream impossible.
+            self._check_no_directory_collision(rel_path, page_path)
+            # `_check_no_directory_collision()`'s own HISTORY-tree
+            # counterpart -- found auditing this in round 40, see that
+            # method's own docstring for the full reasoning (a DIFFERENT
+            # collision from the one `_check_no_directory_collision()`
+            # itself checks, not a duplicate). Same "as early as
+            # possible, before SimpleRCS is ever opened" placement.
+            self._check_no_history_directory_collision(rel_path)
+
+            # A page with no .srcs file yet has current_version == None,
+            # full stop -- no need to open SimpleRCS to learn that. This
+            # matters because SimpleRCS's own constructor creates the
+            # history file as a side effect of merely *opening* it (see
+            # simple_rcs.simple_rcs.SimpleRCS.__init__), so unconditionally
+            # constructing one before checking preconditions -- the
+            # original approach here -- left a permanent empty .srcs file
+            # behind on every *rejected* write to a page that was never
+            # created (a stale/wrong If-Match on a page a client thinks
+            # exists is a completely normal pattern, not a corner case).
+            # get_history() then treats that empty file as "this page has
+            # history", so GET .../history returned 200 [] for a path
+            # GET .../{path} correctly still 404s on -- settling the
+            # precondition first closes that off instead of just papering
+            # over the symptom.
+            history_exists = self._safe_exists(history_path, rel_path)
+            if history_exists:
+                # Checked as early as possible, same as the live-file
+                # check just below -- found auditing this in round 27:
+                # every hard-link check in this class used to only ever
+                # look at `page_path` (the live `.md` file), never
+                # `history_path` (the `.srcs` file) -- see
+                # `_refuse_if_hard_linked`'s own docstring for why a
+                # hard-linked `.srcs` file is, if anything, a WORSE gap
+                # than the live-file case this method already guarded.
+                self._refuse_if_hard_linked(history_path, rel_path, what="history (.srcs) file")
+            # Computed once, up front -- reused by both this early gate
+            # (before SimpleRCS is even opened) and the "real
+            # current_version" re-check further down, so the two agree on
+            # what a live-but-history-less page's version is instead of
+            # each carrying its own, easy-to-drift copy of the same
+            # distinction.
+            page_exists_live = self._safe_exists(page_path, rel_path)
+            if page_exists_live:
+                # Checked as early as possible -- before any precondition
+                # gate, commit, or write -- see _refuse_if_hard_linked's
+                # own extensive docstring (found auditing this in round
+                # 23).
+                self._refuse_if_hard_linked(page_path, rel_path)
+            if not history_exists:
+                # A page with no .srcs history yet can still have a real
+                # live .md file with real content -- the "directly placed
+                # on disk" scenario (Dropbox/JuiceFS sync, etc.) this
+                # module's own docstring documents. Such a page's
+                # effective version, for precondition purposes, is `""`
+                # (matching exactly what read_page()/GET report: `""`
+                # content version, `ETag: ""`) -- not unconditionally
+                # None. Shared by both the If-None-Match and If-Match
+                # checks right below so they agree on it.
+                seed_version = "" if page_exists_live else None
+                # If-Match checked BEFORE If-None-Match -- RFC 7232 §6's
+                # fixed evaluation order (If-Match/If-Unmodified-Since,
+                # THEN If-None-Match/If-Modified-Since), found auditing
+                # this in round 24: the two used to be evaluated in the
+                # opposite order, which doesn't change whether a request
+                # with both headers set is ultimately accepted (either
+                # both preconditions pass, or -- if either fails -- some
+                # PageConflictError is raised either way), only WHICH
+                # precondition's failure gets reported when BOTH fail at
+                # once. Evaluating If-None-Match first meant its failure
+                # (which always hardcodes `expected_version=None`, since
+                # If-None-Match has no single "expected" version the way
+                # If-Match does) was the one raised and reported, even
+                # though If-Match -- the precondition RFC 7232 says must
+                # be evaluated, and therefore surfaced, first -- was ALSO
+                # failing and carried the client's actual expected version
+                # via `_normalized_expected_version(if_match)`.
+                if if_match is not None:
+                    # NOT unconditionally False/None (`seed_version`,
+                    # computed above, is `""` whenever the live .md file
+                    # exists -- see this block's own opening comment):
+                    # RFC 7232 §3.1 is explicit that "*" "MUST" succeed
+                    # whenever the resource has ANY current representation
+                    # -- and a client that GETs this exact page and PUTs
+                    # back `If-Match: ""` (faithfully echoing the ETag it
+                    # just received) is doing exactly the textbook
+                    # optimistic-concurrency dance this precondition
+                    # mechanism exists to support. Before this fix, BOTH of
+                    # those were rejected with a spurious 412 (found
+                    # auditing this in round 13) -- the mirror-image
+                    # "history present, live file soft-deleted" case the
+                    # re-check further below already guards for (round 10)
+                    # -- this was the one remaining ordering never given
+                    # the same treatment. Only a genuinely nonexistent page
+                    # (page_exists_live False, no representation at all)
+                    # still unconditionally fails every If-Match, including
+                    # "*", per that same RFC section.
+                    if not _if_match_satisfied(if_match, seed_version):
+                        raise PageConflictError(
+                            rel_path,
+                            expected_version=_normalized_expected_version(if_match),
+                            current_version=seed_version,
+                        )
+                if if_none_match is not None and not _if_none_match_satisfied(if_none_match, seed_version):
+                    raise PageConflictError(rel_path, expected_version=None, current_version=seed_version)
+
             try:
                 history_path.parent.mkdir(parents=True, exist_ok=True)
                 rcs = SimpleRCS(str(history_path))
@@ -275,22 +2536,336 @@ class LocalFileStorage(WikiStorage):
                 # used as a directory prefix (e.g. 'foo.md' then
                 # 'foo.md/bar.md'), or a segment/OS name-length limit was
                 # hit despite _normalize_rel_path's own headroom check.
-                raise InvalidPagePathError(rel_path, f"filesystem rejected this path: {exc}") from exc
+                #
+                # str(exc) is logged, not put in the client-facing message:
+                # OSError's text includes the real absolute filesystem path
+                # (self.root resolved), and every other InvalidPagePathError
+                # in this file is careful to only ever echo back the
+                # client-already-knows-it rel_path -- found auditing this,
+                # the client was getting the server's absolute WIKI_ROOT path
+                # (deployment layout, OS username, temp-dir naming, etc.) in
+                # a plain 400 response.
+                logger.error("write_page: filesystem rejected history path for %r: %s", rel_path, exc)
+                raise InvalidPagePathError(rel_path, "filesystem rejected this path (see server logs)") from exc
+            except ValueError as exc:
+                # SimpleRCS's own constructor does real v2-header parsing
+                # on an EXISTING .srcs file and raises a bare ValueError
+                # (not OSError, not SimpleRCSCorruptionError) for a
+                # malformed header it can't make sense of -- e.g. a
+                # `hash_algo=` value hashlib doesn't recognize (found
+                # auditing this in round 23; same underlying SimpleRCS
+                # behavior get_version()/diff_versions() already catch
+                # incidentally via their own round-21 `except (KeyError,
+                # ValueError)` guard, which happens to sit in the same try
+                # block as their own SimpleRCS(...) construction -- this
+                # site never got the equivalent treatment). Distinct from
+                # the `except OSError` branch just above (that one is
+                # about the PATH itself being rejected by the filesystem;
+                # this one is about the EXISTING FILE's own content being
+                # unparseable) -- mapped to StorageCorruptionError, not
+                # InvalidPagePathError, to match every sibling
+                # SimpleRCS-corruption check in this class.
+                logger.error("write_page: SimpleRCS raised ValueError opening history for %r: %s", rel_path, exc)
+                raise StorageCorruptionError(rel_path, str(exc)) from exc
 
             try:
-                existing = rcs.log(limit=1)
-                current_version = existing[0]["ver"] if existing else None
+                existing = rcs.log(limit=1) if history_exists else []
+                if existing:
+                    # Defense against the same SimpleRCS HEAD-detection
+                    # false-positive bug get_history()/get_version()/
+                    # diff_versions() already detect at read time (see
+                    # get_history()'s own extensive comment) -- applied
+                    # here too, to this method's OWN pre-commit HEAD peek.
+                    # Without this, write_page() blindly trusted whatever
+                    # rcs.log(limit=1) returned as the true current_version
+                    # -- including a corrupted phantom entry (blank
+                    # author/date, per SimpleRCS's own documented
+                    # corruption shape) left behind by an EARLIER write
+                    # that itself failed and correctly aborted via the
+                    # content.strip()/stored_content.strip() check further
+                    # below -- because that check catches the corruption
+                    # only AFTER rcs.commit() has already durably written
+                    # it (SimpleRCS exposes no "undo last commit"
+                    # operation, same limitation the sibling OSError
+                    # branches document). Trusting that poisoned peek had
+                    # two real consequences (found auditing this in
+                    # round 19, reproduced end-to-end): a client's
+                    # entirely accurate `If-Match` was wrongly rejected
+                    # with a 412 reporting the phantom's blank
+                    # current_version instead of the real one, AND a
+                    # subsequent PLAIN write (no If-Match) would silently
+                    # commit on top of the poisoned base, producing a
+                    # duplicate/colliding version number with an
+                    # unrelated earlier commit -- corrupting the history
+                    # get_version()/get_history() then permanently 500 on
+                    # for this page. Refusing to trust the peek here, at
+                    # the source, stops the corruption from ever
+                    # propagating into a NEW write's own bookkeeping.
+                    if not (existing[0].get("author") or existing[0].get("date")):
+                        logger.error(
+                            "write_page: HEAD entry for %r looks corrupted (blank author "
+                            "and date) -- likely SimpleRCS's HEAD-detection false-positive "
+                            "bug, refusing to trust it as the current version",
+                            rel_path,
+                        )
+                        raise StorageCorruptionError(
+                            rel_path,
+                            "the page's current history entry appears corrupted and cannot "
+                            "be safely written over -- contact an administrator if this persists",
+                        )
+                    current_version = existing[0]["ver"]
+                elif not existing and page_exists_live:
+                    # No COMMITS to derive a version from (`existing` is
+                    # empty), but the live .md file exists -- same ""
+                    # (empty-string) version read_page()/GET's ETag already
+                    # report for this exact case, kept consistent with this
+                    # function's own earlier If-Match/If-None-Match gate
+                    # above (before SimpleRCS was even opened), which makes
+                    # the identical distinction on the same
+                    # page_exists_live value. NOT folded into the bare
+                    # `else: None` branch below -- that one is for a page
+                    # that plainly doesn't exist at all (no commits AND no
+                    # live file), which is a genuinely different, still-None
+                    # case.
+                    #
+                    # Checks `not existing`, NOT `not history_exists` --
+                    # found auditing this in round 39. `history_exists`
+                    # only asks "does a `.srcs` FILE exist on disk", not
+                    # "does it have any commits" -- a `.srcs` file can
+                    # exist with a valid v2 header but zero commits (this
+                    # is literally what SimpleRCS's own constructor
+                    # produces the moment it opens a not-yet-existing path,
+                    # see `_remove_stray_zero_commit_history_file`'s own
+                    # docstring for how that state normally gets cleaned
+                    # up -- but it can also survive as a documented
+                    # "narrow residual risk" after a second cleanup
+                    # failure, or arrive pre-formed via this module's own
+                    # "friendly to Dropbox/JuiceFS sync" design goal). The
+                    # OLD `not history_exists` condition treated THAT exact
+                    # state -- history_exists True, existing empty,
+                    # page_exists_live True -- as falling through to the
+                    # `else: None` branch below instead of here, even
+                    # though the live page genuinely exists and
+                    # read_page()/GET report its version as `""`, not
+                    # `None`. Two concrete, confirmed consequences: (1) a
+                    # client's `If-None-Match: *` (create-only) trivially
+                    # "succeeded" against `current_version=None` (RFC 7232's
+                    # "no representation exists" case), silently
+                    # overwriting the page's real, live content instead of
+                    # 412ing; (2) a client faithfully echoing the page's
+                    # own real ETag (`If-Match: ""`) was wrongly rejected
+                    # with 412, since `_if_match_satisfied` unconditionally
+                    # returns False whenever `current_version` is `None`.
+                    current_version = ""
+                else:
+                    current_version = None
 
-                # Create-only precondition: tied to the *live* page, not to
-                # history presence. delete_page() intentionally leaves a
+                # Re-checked here (not just above) because this is the
+                # branch that has a *real* current_version to compare
+                # against when history_exists was already True on entry.
+                # Create-only precondition is tied to the *live* page, not
+                # to history presence: delete_page() intentionally leaves a
                 # tombstone commit behind, so history presence alone would
                 # wrongly treat a soft-deleted page as "still existing" and
-                # block recreating it.
-                if if_none_match == "*" and page_path.exists():
+                # block recreating it. `page_exists_live` itself was
+                # already computed once, up front, before this method even
+                # opened SimpleRCS -- not recomputed here, since nothing
+                # mutates it in between and this whole method already runs
+                # under `self._lock_for(rel_path)`.
+                #
+                # If-Match checked BEFORE If-None-Match -- RFC 7232 §6's
+                # fixed evaluation order, same fix and reasoning as this
+                # method's other precondition gate above (found auditing
+                # this in round 24; see that gate's own extensive comment
+                # for the full reasoning on why this only changes WHICH
+                # precondition's failure gets reported when both fail at
+                # once, not whether the request succeeds).
+                if if_match is not None:
+                    # `current_version if page_exists_live else None`, not
+                    # bare `current_version` -- a soft-deleted page (live
+                    # .md file gone, but delete_page()'s tombstone commit
+                    # still makes history's current_version non-None) must
+                    # NOT satisfy any If-Match value, including "*". This is
+                    # the exact same "history presence != page exists"
+                    # principle the If-None-Match check right below this
+                    # one already applies (see its own comment) -- found
+                    # auditing this in round 10: this branch was never
+                    # given the same treatment, so `If-Match: *` incorrectly
+                    # succeeded against a soft-deleted page and silently
+                    # resurrected/overwrote it, when RFC 7232 §3.1's "*"
+                    # ("the resource currently has ANY representation") is
+                    # exactly false for one. The *reported* current_version
+                    # in the exception below stays the real history value
+                    # either way -- only the satisfaction check itself needs
+                    # the live-existence gate.
+                    if not _if_match_satisfied(if_match, current_version if page_exists_live else None):
+                        raise PageConflictError(
+                            rel_path,
+                            expected_version=_normalized_expected_version(if_match),
+                            current_version=current_version,
+                        )
+                # `_if_none_match_satisfied`, not a bare `if_none_match ==
+                # "*"` check: that only ever implemented the wildcard
+                # create-only case -- a client sending a specific-etag
+                # `If-None-Match: "<etag>"` (valid per the same RFC 7232
+                # §3.2 grammar, just a narrower/more theoretical case since
+                # typical wiki clients only ever send the wildcard form)
+                # was silently ignored, the write proceeding unconditionally
+                # as if the header were absent (found auditing this in
+                # round 13 -- see _if_none_match_satisfied's own docstring).
+                if if_none_match is not None and not _if_none_match_satisfied(
+                    if_none_match,
+                    current_version if page_exists_live else None,
+                ):
                     raise PageConflictError(rel_path, expected_version=None, current_version=current_version)
-                if if_match is not None and _unquote_etag(if_match) != current_version:
-                    raise PageConflictError(rel_path, expected_version=if_match, current_version=current_version)
 
+                if not history_exists and page_exists_live:
+                    # A page whose .md file was placed directly under
+                    # WIKI_ROOT -- never went through write_page, e.g.
+                    # synced in via Dropbox/JuiceFS, a workflow this
+                    # module's own docstring explicitly supports ("friendly
+                    # to being opened directly in an editor, synced via
+                    # Dropbox/JuiceFS") -- has no .srcs history at all yet.
+                    # Without first capturing its current content as a real
+                    # version, the commit() call right below this would be
+                    # SimpleRCS's "First Commit Case" (seeds a brand-new
+                    # history out of nothing but the caller's NEW content),
+                    # permanently destroying whatever was on disk a moment
+                    # ago with zero trace in history -- contradicting this
+                    # class's own stated intent that "nothing in a
+                    # reverse-delta history should be silently destroyed"
+                    # (module docstring). Mirrors delete_page()'s identical
+                    # seed-before-write handling of this exact precondition
+                    # shape (found auditing this in round 12: delete_page
+                    # already closed this gap for the delete path, but the
+                    # edit path -- what a user actually hits first, via the
+                    # built-in Edit-and-Save button, which sends no
+                    # If-Match/If-None-Match headers at all -- still had it).
+                    try:
+                        live_content = page_path.read_text(encoding="utf-8")
+                    except UnicodeDecodeError:
+                        # Same fallback as delete_page(): can't meaningfully
+                        # commit non-UTF-8 bytes as a text version -- proceed
+                        # with just the caller's write rather than blocking
+                        # it outright over an encoding issue on content this
+                        # write isn't even touching.
+                        live_content = None
+                    except OSError as exc:
+                        # NOT the same "proceed without seeding" fallback as
+                        # UnicodeDecodeError above: that case can't
+                        # meaningfully read the content either way, so
+                        # skipping the seed loses nothing new. An OSError
+                        # here (permissions restricted on the file itself,
+                        # a transient I/O error from a network/FUSE mount)
+                        # means the pre-existing content DOES exist and
+                        # would be perfectly readable under normal
+                        # conditions -- silently proceeding to overwrite the
+                        # live file with just the caller's new content
+                        # would be exactly the silent-data-loss bug this
+                        # whole seeding mechanism exists to prevent (found
+                        # auditing this in round 15; same reasoning as
+                        # read_page()'s own identical fix). Abort instead,
+                        # before the real edit is ever committed or the
+                        # live file touched.
+                        #
+                        # `_remove_stray_zero_commit_history_file` also
+                        # undoes SimpleRCS's own side effect of physically
+                        # creating `history_path` the moment it was
+                        # constructed a few lines above (before this
+                        # seed-read ever ran) -- without this, that stray
+                        # header-only file makes `history_exists` report
+                        # True on this page's NEXT write_page() call (a
+                        # natural retry after seeing this exact transient
+                        # error), silently skipping this whole seed branch
+                        # on the retry and permanently losing the original
+                        # content anyway -- the identical data-loss bug
+                        # this abort itself exists to prevent, just moved
+                        # one call later (found auditing this in round 16).
+                        logger.error(
+                            "write_page: permission/OS error reading pre-existing content for %r: %s",
+                            rel_path,
+                            exc,
+                        )
+                        self._remove_stray_zero_commit_history_file(rcs, history_path, rel_path)
+                        raise StorageAccessError(rel_path) from exc
+                    if live_content is not None:
+                        rcs.commit(live_content, author=author, log="")
+                        # Same defense as the final content.strip()/
+                        # stored_content.strip() check further below, applied
+                        # to THIS seed commit specifically: SimpleRCS's HEAD-
+                        # detection bug (see that check's own extensive
+                        # comment) can silently corrupt a commit whenever the
+                        # committed text contains a word ending in "...ver"
+                        # immediately followed by an "@mention" -- and the
+                        # seed commit's content is the PRE-EXISTING file
+                        # content, not the caller's new input, so the
+                        # existing final check (which only ever compares the
+                        # new commit's own round-trip) can't catch a
+                        # corrupted seed at all -- it would silently proceed
+                        # to overwrite the live file with the caller's new
+                        # content while the "preserve what was there before"
+                        # guarantee this whole seeding mechanism exists for
+                        # quietly failed, with the write still reporting
+                        # success (found auditing this in round 15). Failing
+                        # loudly here, before ever reaching the real content
+                        # commit or touching the live file, keeps the live
+                        # file at its original, unmodified content -- the
+                        # corrupted seed commit itself can't be rolled back
+                        # (SimpleRCS has no such operation, same limitation
+                        # the sibling checks document), but nothing else is
+                        # lost or silently misreported.
+                        if live_content.strip() and not rcs.checkout().strip():
+                            logger.error(
+                                "write_page: seed commit for %r returned empty content from "
+                                "checkout() despite non-empty pre-existing input -- looks like "
+                                "SimpleRCS's HEAD-detection false-positive bug, aborting before "
+                                "the real edit is committed",
+                                rel_path,
+                            )
+                            raise StorageCorruptionError(
+                                rel_path,
+                                "the page's pre-existing content appears to trigger a storage "
+                                "engine bug and could not be safely preserved -- this edit was "
+                                "not applied; contact an administrator to recover the original "
+                                "content directly from disk before retrying",
+                            )
+
+                # Re-checked here, immediately before the actual mutating
+                # commit -- same reasoning as `_atomic_write()`'s own
+                # hard-link recheck right before its rename (round 24):
+                # everything between the early check at the top of this
+                # method (mkdir, opening SimpleRCS, `rcs.log()`, the
+                # precondition checks, and -- on the seed-commit branch
+                # above -- a full extra commit/checkout round trip) is
+                # real I/O, not instantaneous, so a hard link created by
+                # something OUTSIDE this class's API during that window
+                # would otherwise be invisible to a check that already ran
+                # and passed.
+                #
+                # Called UNCONDITIONALLY, not gated on the stale
+                # entry-time `history_exists` flag the way an earlier
+                # version of this fix was -- found auditing this in round
+                # 31: `history_exists` being False at entry only means
+                # `history_path` didn't exist BEFORE this method started;
+                # it says nothing about whether it exists NOW. When the
+                # seed-commit branch above runs (the documented "live
+                # .md file exists, no .srcs yet" case, e.g. a Dropbox/
+                # JuiceFS-synced page), `SimpleRCS(str(history_path))`'s
+                # own constructor already physically created the file,
+                # and the seed commit itself durably wrote real content
+                # to it -- real, non-instantaneous I/O, during which an
+                # external process outside this API's control (this
+                # class's own docstring cites `rsync -a
+                # --link-dest=...` incremental backups as a realistic,
+                # non-contrived trigger) could hard-link to it, exactly
+                # the same TOCTOU window this recheck exists to close
+                # everywhere else. `_refuse_if_hard_linked()` itself
+                # already degrades to a no-op on a stat() failure (a
+                # genuinely-nonexistent path), so calling it
+                # unconditionally here is always safe, never a new
+                # false-positive source for the (vanishingly rare) case
+                # where neither branch above ever created the file at all.
+                self._refuse_if_hard_linked(history_path, rel_path, what="history (.srcs) file")
                 new_version = rcs.commit(content, author=author, log=message)
                 # SimpleRCS may normalize content (e.g. appends a trailing
                 # newline for text — see SimpleRCS.commit's EOL policy), so
@@ -299,12 +2874,138 @@ class LocalFileStorage(WikiStorage):
                 # version `new_version` is.
                 stored_content = rcs.checkout()
                 meta = rcs.log(limit=1)[0]
+            except SimpleRCSCorruptionError as exc:
+                logger.error("write_page: SimpleRCS reported corrupted history for %r: %s", rel_path, exc)
+                raise StorageCorruptionError(rel_path, str(exc)) from exc
+            except OSError as exc:
+                # SimpleRCS's own commit()/checkout()/log() operate on a
+                # real open file handle (self.stream.write()/read()/seek()/
+                # truncate() -- verified directly against the installed
+                # simple_rcs package: no internal try/except around any of
+                # it, and SimpleRCSCorruptionError above is raised only for
+                # malformed-delta *parsing* failures, never I/O failures)
+                # -- a disk-full write, or a transient I/O error on a
+                # synced/network-mounted directory (both scenarios this
+                # module's own docstring already treats as real, not
+                # contrived), can raise a bare OSError here that nothing in
+                # this file used to catch, unlike the surrounding
+                # filesystem touchpoints (mkdir, page_path.read_text/
+                # unlink, _atomic_write, _safe_exists/_head_meta's own stat
+                # calls) this same file goes out of its way to guard
+                # (found auditing this in round 17). Mapped the same way
+                # every other filesystem-access failure in this class is:
+                # StorageAccessError, not left to crash as an unmapped
+                # exception past this API's {"detail": ...} contract.
+                logger.error("write_page: OS error writing history for %r: %s", rel_path, exc)
+                raise StorageAccessError(rel_path) from exc
             finally:
-                self._close(rcs)
+                self._close_in_finally(rcs, rel_path)
+
+            # Defense against a known SimpleRCS bug, not paranoia: SimpleRCS
+            # locates its own HEAD block by scanning the raw .srcs bytes for
+            # the literal marker "ver @", but that same 5-byte substring can
+            # occur *inside ordinary @-escaped content* -- '@' is escaped to
+            # '@@', so any text containing a word ending in "...ver"
+            # immediately followed by an "@mention" (e.g. "whoever @admin",
+            # "changelog: version @2") makes the scanner false-positive
+            # match inside the content field itself. When that happens the
+            # commit/checkout/log round trip above doesn't raise anything --
+            # it silently "succeeds" with checkout() returning truncated
+            # (often empty) content and log() entries with author/date/log
+            # fields explicitly None. Found auditing this: verified directly
+            # against the installed simple_rcs package, not speculation.
+            # Rather than persist/return that silently, catch the one
+            # unambiguous symptom every trigger case shares -- real,
+            # non-whitespace input coming back empty -- and fail loudly
+            # instead. This can't fix the underlying bug (that's inside a
+            # third-party dependency this project doesn't own), but it can
+            # stop this process from writing corrupted data to disk and
+            # telling the caller it succeeded. Note this doesn't undo the
+            # .srcs commit itself -- SimpleRCS doesn't expose an "undo last
+            # commit" operation, and by this point rcs.commit() has already
+            # durably written it (same "no rollback" limitation the sibling
+            # OSError branch below already documents) -- so a later read of
+            # this exact version will still hit the same corrupted parse;
+            # what this DOES stop is the live .md file getting overwritten
+            # with the wrong content and the caller being told it worked.
+            if content.strip() and not stored_content.strip():
+                logger.error(
+                    "write_page: commit() for %r returned empty content from checkout() despite "
+                    "non-empty input -- looks like SimpleRCS's HEAD-detection false-positive bug, "
+                    "not persisting the corrupted result",
+                    rel_path,
+                )
+                raise StorageCorruptionError(
+                    rel_path,
+                    "the write appears to have been silently corrupted by the underlying storage "
+                    "engine (content came back empty) -- not saved; please retry, ideally rephrasing "
+                    "any text near an '@' mention",
+                )
+            elif not content.strip() and not (meta.get("author") or meta.get("date")):
+                # Closes a gap in the check just above -- found auditing
+                # this in round 33. The `content.strip() and not
+                # stored_content.strip()` check can only ever notice
+                # this bug via ONE unambiguous symptom: real,
+                # non-whitespace INPUT coming back empty -- so it's
+                # unconditionally skipped whenever the caller's own new
+                # content is itself blank/whitespace-only (`content`
+                # itself is already falsy, both sides of `and` are moot).
+                # But the SAME underlying SimpleRCS bug can just as
+                # easily be triggered by the `author` or `message`
+                # fields instead -- both get written into the identical
+                # raw .srcs block, through the identical `codec.escape()`
+                # call `content` itself goes through -- silently
+                # corrupting THIS commit's own metadata (author/date
+                # coming back `None`) while `checkout()` still correctly
+                # returns the empty content the check above is looking
+                # at, so nothing notices anything went wrong. Checked the
+                # same way `get_version()` already checks a HISTORICAL
+                # entry for this exact signature at read time: a real
+                # commit ALWAYS has a non-blank author (this parameter is
+                # required, defaulting no lower than "anonymous" via
+                # `dependencies.get_author`) and date, so both coming
+                # back blank together with blank content is SimpleRCS's
+                # own documented corrupted-parse shape, not a legitimate
+                # "someone saved an empty page" case. Concrete, ordinary
+                # (non-adversarial) trigger: `PUT` with `content=""` and
+                # `X-Wiki-Author: "whoever @admin"` -- looked like a
+                # clean 201 before this fix, but permanently bricked the
+                # page's history (`get_history()`/`get_version()` 500 on
+                # it forever after).
+                logger.error(
+                    "write_page: commit() for %r returned a corrupted metadata entry (blank "
+                    "author and date) for blank/whitespace-only content -- likely SimpleRCS's "
+                    "HEAD-detection false-positive bug triggered by the author or message field, "
+                    "not persisting the corrupted result",
+                    rel_path,
+                )
+                raise StorageCorruptionError(
+                    rel_path,
+                    "the write appears to have been silently corrupted by the underlying storage "
+                    "engine (the commit's metadata came back blank) -- not saved; please retry, "
+                    "ideally rephrasing any text near an '@' mention in the author or message",
+                )
 
             try:
                 page_path.parent.mkdir(parents=True, exist_ok=True)
-                self._atomic_write(page_path, stored_content)
+                # `rel_path` passed through so `_atomic_write()` can
+                # re-check `_refuse_if_hard_linked()` itself, immediately
+                # before its own rename -- see that method's own comment
+                # (round 24) for why that's strictly tighter than checking
+                # here instead.
+                self._atomic_write(page_path, stored_content, rel_path)
+            except StorageCorruptionError:
+                # `_atomic_write()`'s own re-check (round 24) -- propagated
+                # as-is, not wrapped: unlike the `except OSError` branch
+                # below (a generic filesystem failure this method
+                # translates into its own client-facing message), this
+                # exception's own message from `_refuse_if_hard_linked()`
+                # is already the correct, specific, client-facing
+                # explanation. Same ".srcs already committed, .md write
+                # aborted, no rollback" desync as every sibling branch here
+                # -- unavoidable given SimpleRCS exposes no "undo last
+                # commit" operation (see module docstring).
+                raise
             except OSError as exc:
                 # The .srcs commit above already succeeded and is durable
                 # (SimpleRCS.commit() writes+truncates the real file handle,
@@ -319,113 +3020,1218 @@ class LocalFileStorage(WikiStorage):
                     rel_path,
                     exc,
                 )
-                raise InvalidPagePathError(rel_path, f"filesystem rejected this path: {exc}") from exc
+                # See the sibling except OSError branch above for why
+                # str(exc) stays out of the client-facing message (it
+                # contains the real absolute filesystem path).
+                raise InvalidPagePathError(rel_path, "filesystem rejected this path (see server logs)") from exc
 
         return PageContent(
             path=rel_path,
             content=stored_content,
             version=new_version,
-            author=meta.get("author", author),
-            date=meta.get("date", ""),
-            message=meta.get("log", message),
+            # `or`, not the dict's own default arg -- see read_page's
+            # comment on why (a present-but-None value must fall through
+            # too, not just an absent key).
+            author=meta.get("author") or author,
+            date=meta.get("date") or "",
+            message=meta.get("log") or message,
+            # `page_exists_live` -- the SAME atomic, under-the-lock
+            # existence check this method already computed (and needed)
+            # for its own precondition/version logic, near the top of this
+            # method -- not a fresh check, and not something recomputed
+            # after the write. See PageContent.created's own docstring
+            # (storage/base.py) for the round-39 finding this surfaces a
+            # fix for.
+            created=not page_exists_live,
         )
 
-    def delete_page(self, path: str, *, author: str) -> None:
+    # mccabe complexity here is inherent to the same real branching logic
+    # write_page()'s own noqa above is justified by: the seed-before-
+    # tombstone precondition shape, SimpleRCS's two-stage commit/checkout
+    # error handling, and (round 17) the filesystem-touchpoint OSError
+    # guards mirroring write_page's own -- splitting this into several
+    # smaller methods would scatter a single, already-carefully-reasoned-
+    # about critical section (held under one `with self._lock_for(rel_path):`)
+    # across multiple call boundaries for no real readability gain.
+    def delete_page(self, path: str, *, author: str, if_match: str | None = None) -> None:  # noqa: C901
         rel_path = self._normalize_rel_path(path)
         page_path = self._page_fs_path(rel_path)
         history_path = self._history_fs_path(rel_path)
 
-        with self._lock_for(rel_path):
-            if not page_path.exists():
-                raise PageNotFoundError(rel_path)
+        # `_locked_for_write()`, not the bare `_lock_for(rel_path)` this
+        # used to read -- found auditing this in round 36. Round 35's own
+        # `_remove_empty_ancestor_directories()` cleanup (called near the
+        # end of this method, after the live file is unlinked) removes
+        # `page_path.parent` and any further-up now-empty ancestor
+        # directories -- but with only `_lock_for(rel_path)` held, nothing
+        # serializes that `rmdir()` against a CONCURRENT `write_page()` to
+        # an unrelated SIBLING page under the same parent directory
+        # (`_locked_for_write()` is the mechanism round 34 introduced
+        # specifically to close this exact class of cross-path race for
+        # write-vs-write; delete_page() never joined it). Concretely: if
+        # `write_page("foo.md/baz.md", ...)` has already durably committed
+        # its `.srcs` history (that happens well before its own live-file
+        # `mkdir()`/temp-file write) at the exact moment
+        # `delete_page("foo.md/bar.md", ...)` finds `root/foo.md/` newly
+        # empty and calls `rmdir()` on it, the concurrent write's own
+        # temp-file write then fails with `FileNotFoundError` (the
+        # directory just vanished out from under it) -- mapped to a
+        # misleading 400 `InvalidPagePathError`, while its `.srcs` commit
+        # is already permanently recorded: a real page, correctly
+        # requested, ends up 404ing forever with an orphaned phantom
+        # history entry. Acquiring the SAME ancestor-prefix locks
+        # `write_page()` already holds for the identical directory-prefix
+        # relationship closes this the same way round 34 already closed
+        # it for write-vs-write.
+        with self._locked_for_write(rel_path):
+            # NOT an early `raise PageNotFoundError` the way this used to
+            # read -- moved below the If-Match precondition block instead
+            # (found auditing this in round 21). RFC 7232 §3.1/§4.2
+            # requires a failed If-Match precondition to respond 412
+            # regardless of whether the target resource currently has a
+            # representation at all (a specific version, or the wildcard
+            # `*`, can never be satisfied by "no representation exists"
+            # either) -- write_page() gets this right (its own precondition
+            # gate evaluates If-Match against `current_version = None` for
+            # a page that doesn't exist yet, so `PUT .../ghost.md` with any
+            # If-Match correctly 412s, and round 10's fix already covers
+            # the identical soft-deleted-page case for PUT too), but this
+            # method raised PageNotFoundError -- a plain 404 -- as its
+            # very first check, before if_match was examined at all. A
+            # DELETE with an If-Match header against a page that has
+            # never existed, or one that's already been soft-deleted,
+            # used to always 404 no matter what the header said, instead
+            # of the 412 RFC 7232 requires -- a genuine cross-endpoint
+            # inconsistency with PUT's own handling of the identical
+            # resource states on the identical page.
+            page_exists_live = self._safe_exists(page_path, rel_path)
+            if page_exists_live:
+                # Checked as early as possible -- before If-Match is even
+                # evaluated, let alone any commit/unlink -- same fix and
+                # reasoning as write_page()'s own identical call (see
+                # _refuse_if_hard_linked's own extensive docstring, found
+                # auditing this in round 23). Deliberately ahead of the
+                # If-Match precondition block below too: a hard-linked
+                # page can't be safely deleted regardless of what If-Match
+                # says, so a 412 here would misleadingly suggest a
+                # "correct" If-Match value could make the request
+                # succeed, when the real problem is unrelated to
+                # versioning at all.
+                self._refuse_if_hard_linked(page_path, rel_path)
 
-            if history_path.exists():
+            # history_path.exists() checked *before* constructing SimpleRCS
+            # -- same reason write_page does (see its own comment): the
+            # constructor creates the file as a side effect of merely
+            # opening it, so this has to be captured first to know whether
+            # there's genuinely no prior history to seed.
+            history_existed = self._safe_exists(history_path, rel_path)
+            if history_existed:
+                # Checked as early as possible, same as the live-file
+                # check just above -- found auditing this in round 27, see
+                # `_refuse_if_hard_linked`'s own docstring for the full
+                # reasoning (a hard-linked `.srcs` file is, if anything, a
+                # WORSE gap than the live-file case this method already
+                # guarded, since SimpleRCS.commit() mutates it in place
+                # rather than via an atomic rename).
+                self._refuse_if_hard_linked(history_path, rel_path, what="history (.srcs) file")
+            # `_check_no_directory_collision()`'s HISTORY-tree counterpart
+            # -- found auditing this in round 40, see that method's own
+            # docstring for the full finding this closes. Placed right
+            # before `SimpleRCS(...)` opens, same as write_page()'s own
+            # call: this is EXACTLY the scenario the comment on the
+            # `except OSError` branch just below already described as a
+            # real trigger ("a DIFFERENT, unrelated page's nested history
+            # path required this page's own flat history-file path to be
+            # a directory") -- that comment documented the SYMPTOM (a
+            # clean 400) without anything ever having PREVENTED the
+            # underlying collision, or warning that -- unlike most 400s --
+            # this one can be PERMANENT (delete_page() never removes
+            # `.srcs` history, so deleting the squatting page doesn't free
+            # the directory it created).
+            self._check_no_history_directory_collision(rel_path)
+            try:
+                history_path.parent.mkdir(parents=True, exist_ok=True)
                 rcs = SimpleRCS(str(history_path))
-                try:
-                    rcs.commit("", author=author, log="[deleted]")
-                finally:
-                    self._close(rcs)
+            except OSError as exc:
+                # Same guard as write_page()'s identical construction (see
+                # that call's own comment) -- this one was the sole
+                # remaining unguarded copy of it (found auditing this in
+                # round 17). The one collision shape that used to reach
+                # here unprevented is now caught earlier, by
+                # `_check_no_history_directory_collision()` just above
+                # (round 40) -- this handler now only catches genuinely
+                # OTHER filesystem-rejection reasons (permissions, OS path
+                # length limits despite `_normalize_rel_path`'s own
+                # headroom check, etc.).
+                logger.error("delete_page: filesystem rejected history path for %r: %s", rel_path, exc)
+                raise InvalidPagePathError(rel_path, "filesystem rejected this path (see server logs)") from exc
+            except ValueError as exc:
+                # Same guard, and same reasoning, as write_page()'s
+                # identical fix (see that call's own extensive comment) --
+                # found auditing this in round 23.
+                logger.error("delete_page: SimpleRCS raised ValueError opening history for %r: %s", rel_path, exc)
+                raise StorageCorruptionError(rel_path, str(exc)) from exc
+            try:
+                # current_version peeked the same way write_page()'s own
+                # precondition gate does: a page WITH history uses its
+                # peeked HEAD version (checked for the same blank-
+                # author+date corruption signature write_page()'s own peek
+                # was hardened against, so a corrupted HEAD can't be
+                # silently trusted here either); a live page with no
+                # history yet has version "" (matching read_page()/GET's
+                # own ETag for that exact case); a page that has never
+                # existed at all has no version to speak of, `None`.
+                #
+                # Computed UNCONDITIONALLY -- not nested inside
+                # `if if_match is not None:` the way this used to read --
+                # found auditing this in round 32: the corruption check
+                # this peek performs is the ONLY thing standing between a
+                # page whose history is already known-corrupted (per
+                # `_log_has_corrupted_entry`'s own documented reasoning:
+                # "once any corrupted entry is found anywhere in the log,
+                # the entire history is treated as untrustworthy") and a
+                # DELETE that silently discards it anyway. write_page(),
+                # get_history(), get_version(), and diff_versions() all
+                # refuse to trust a corrupted HEAD regardless of whether
+                # the caller sent any precondition header -- delete_page()
+                # was the one method where this guard was reachable ONLY
+                # via If-Match, even though a bare `DELETE` with no
+                # If-Match (there's no natural If-Match value to send for
+                # "just delete this page", unlike an edit) is the
+                # ordinary, most common way this app's own API exposes
+                # deletion. An editor -- or, since this is a POC with no
+                # real auth per GPC-188, anyone with ordinary write access
+                # -- could trigger SimpleRCS's known HEAD-detection
+                # corruption via an otherwise-ordinary rejected PUT, and
+                # then remove all trace of it with a plain DELETE that
+                # returned a clean success, leaving an unreadable
+                # corrupted entry under a tombstone forever.
+                if history_existed:
+                    existing = rcs.log(limit=1)
+                    if existing and not (existing[0].get("author") or existing[0].get("date")):
+                        logger.error(
+                            "delete_page: HEAD entry for %r looks corrupted (blank author "
+                            "and date) -- likely SimpleRCS's HEAD-detection false-positive "
+                            "bug, refusing to trust it as the current version",
+                            rel_path,
+                        )
+                        raise StorageCorruptionError(
+                            rel_path,
+                            "the page's current history entry appears corrupted and cannot "
+                            "be safely deleted -- contact an administrator if this persists",
+                        )
+                    # `("" if page_exists_live else None)`, not a bare
+                    # `None`, when `existing` comes back empty -- found
+                    # auditing this in round 39, same root cause as
+                    # write_page()'s identical fix (see that method's own
+                    # extensive comment on this exact distinction).
+                    # `history_existed` only means "a `.srcs` FILE exists
+                    # on disk", not "it has any commits" -- a `.srcs` file
+                    # can genuinely exist with a valid header but zero
+                    # commits (SimpleRCS's own constructor produces this
+                    # as a side effect of merely opening a not-yet-existing
+                    # path; see `_remove_stray_zero_commit_history_file`'s
+                    # docstring for how that normally gets cleaned up, and
+                    # for why it can still survive as a documented
+                    # residual risk). The OLD `else None` here meant a
+                    # live page in exactly that state reported
+                    # `current_version=None` -- not `""`, what
+                    # read_page()/GET actually report -- so a client
+                    # faithfully echoing the page's own real ETag
+                    # (`If-Match: ""`) was wrongly rejected with 412,
+                    # since `_if_match_satisfied` unconditionally returns
+                    # False whenever `current_version` is `None`.
+                    current_version = existing[0]["ver"] if existing else ("" if page_exists_live else None)
+                elif page_exists_live:
+                    current_version = ""
+                else:
+                    current_version = None
 
-            page_path.unlink()
+                if if_match is not None:
+                    # RFC 7232 If-Match support for DELETE -- found
+                    # auditing this in round 19: write_page() has an
+                    # elaborate, spec-compliant If-Match/If-None-Match
+                    # implementation specifically so a client can refuse
+                    # to write over a version it hasn't seen, but
+                    # delete_page() accepted no precondition at all --
+                    # ANY DELETE unconditionally removed the current live
+                    # page regardless of what version the caller actually
+                    # intended to delete, with no way to say "only delete
+                    # if the page is still at version X". A second editor
+                    # who saved a change the deleting client never saw had
+                    # their edit silently discarded by the delete, with
+                    # zero protection.
+                    #
+                    # `current_version if page_exists_live else None`, not
+                    # bare `current_version`, for the SATISFACTION check --
+                    # the exact same substitution write_page()'s own
+                    # identical If-Match check makes (see that method's
+                    # own extensive comment on this line, added for round
+                    # 10): a soft-deleted page (live .md file gone, but
+                    # delete_page()'s own tombstone commit means
+                    # `current_version` above is non-None -- the tombstone's
+                    # real version) must NOT satisfy any If-Match value,
+                    # including "*", since RFC 7232 §3.1's "*" means "the
+                    # resource currently has ANY representation", which is
+                    # exactly false for one with no live file. Before this
+                    # fix (found auditing this in round 21), delete_page()
+                    # didn't reach this If-Match block AT ALL for a
+                    # currently-missing page (an unconditional
+                    # `PageNotFoundError` at the very top of this method
+                    # fired first, before if_match was ever examined) --
+                    # this substitution mirrors write_page()'s already-
+                    # correct handling of the identical resource states,
+                    # now that delete_page() reaches this check for them
+                    # too. The *reported* `current_version` in the
+                    # exception below stays the real peeked value either
+                    # way (useful diagnostic info for the soft-deleted
+                    # case specifically) -- only the satisfaction check
+                    # itself needs the live-existence gate.
+                    if not _if_match_satisfied(if_match, current_version if page_exists_live else None):
+                        # `_remove_stray_zero_commit_history_file()`, guarded
+                        # on `not history_existed` -- found auditing this in
+                        # round 35. `SimpleRCS(str(history_path))` above
+                        # already physically created a real, zero-commit
+                        # `.srcs` file the moment it was constructed, IF
+                        # history didn't already exist -- see that method's
+                        # own docstring for why this is a documented
+                        # SimpleRCS side effect, not something this class
+                        # opted into. The seed-read error branches further
+                        # below already undo this exact side effect before
+                        # re-raising; this 412 path (and the 404 one right
+                        # after it) never got the same treatment, so a
+                        # rejected DELETE against a page that never had real
+                        # history left a permanent stray file behind --
+                        # `_safe_exists(history_path, ...)` reports `True`
+                        # for it forever after, so `GET .../history` returns
+                        # a normal `200 []` for a page `GET /pages/{path}`
+                        # still (correctly) 404s on. Only when `not
+                        # history_existed` -- if history genuinely already
+                        # existed before this call, there's a REAL file here
+                        # that must never be touched.
+                        if not history_existed:
+                            self._remove_stray_zero_commit_history_file(rcs, history_path, rel_path)
+                        raise PageConflictError(
+                            rel_path,
+                            expected_version=_normalized_expected_version(if_match),
+                            current_version=current_version,
+                        )
+                # Deferred from the top of this method (see this method's
+                # own comment there on why) -- reached only once If-Match
+                # (if any was given) is already known to be satisfied, so
+                # a page that's genuinely never existed still correctly
+                # 404s here rather than proceeding into the seed/tombstone
+                # logic below, which assumes a live file actually exists.
+                if not page_exists_live:
+                    # Same stray-file cleanup, and same reasoning, as the
+                    # 412 branch just above (round 35) -- a bare `DELETE`
+                    # with no If-Match against a page that never existed
+                    # reaches this exact 404 instead, and needs the
+                    # identical guard.
+                    if not history_existed:
+                        self._remove_stray_zero_commit_history_file(rcs, history_path, rel_path)
+                    raise PageNotFoundError(rel_path)
+                if not history_existed:
+                    # A page whose .md file was placed directly under
+                    # WIKI_ROOT -- never went through write_page, e.g.
+                    # synced in via Dropbox/JuiceFS, a workflow this
+                    # module's own docstring explicitly supports ("friendly
+                    # to being opened directly in an editor, synced via
+                    # Dropbox/JuiceFS") -- has no .srcs history at all.
+                    # Without first capturing its current content as a real
+                    # version, the tombstone commit below would be the
+                    # page's ONLY history entry ("deleted", with nothing to
+                    # diff/restore against) and the actual content that
+                    # existed a moment ago would be gone with no trace --
+                    # contradicting this class's own stated intent that
+                    # "nothing in a reverse-delta history should be
+                    # silently destroyed" (module docstring). Seed one real
+                    # commit with the live content before the tombstone, so
+                    # this case gets the same guarantee every other page's
+                    # deletion already has (found auditing this in round 9
+                    # -- this base's own ABC docstring in storage/base.py
+                    # unconditionally promised the tombstone, which this
+                    # one case didn't actually deliver on).
+                    try:
+                        live_content = page_path.read_text(encoding="utf-8")
+                    except UnicodeDecodeError:
+                        # Can't meaningfully commit non-UTF-8 bytes as a
+                        # text version (SimpleRCS, like the rest of this
+                        # class, operates on decoded text) -- fall back to
+                        # tombstone-only rather than blocking the deletion
+                        # outright over an encoding issue; still strictly
+                        # better than the old "no history at all" outcome.
+                        live_content = None
+                    except OSError as exc:
+                        # NOT the same "proceed tombstone-only" fallback as
+                        # UnicodeDecodeError above: that case can't
+                        # meaningfully read the content either way, so
+                        # skipping the seed loses nothing new. An OSError
+                        # here (permissions restricted on the file itself,
+                        # a transient I/O error from a network/FUSE mount)
+                        # means the pre-existing content DOES exist and
+                        # would be perfectly readable under normal
+                        # conditions -- silently proceeding to a tombstone-
+                        # only history (and then unlinking the live file a
+                        # few lines below) would destroy content that was
+                        # genuinely recoverable, exactly the silent-data-
+                        # loss shape this seeding mechanism exists to
+                        # prevent (found auditing this in round 15; same
+                        # reasoning as write_page()'s own identical fix).
+                        # Abort instead, before the tombstone is ever
+                        # committed or the live file ever unlinked.
+                        #
+                        # `_remove_stray_zero_commit_history_file` also
+                        # undoes SimpleRCS's own side effect of physically
+                        # creating `history_path` a few lines above -- same
+                        # reasoning as write_page()'s identical cleanup
+                        # (see that call's own comment): without it, the
+                        # stray header-only file makes this page's NEXT
+                        # delete_page() call skip the seed branch entirely
+                        # on retry, permanently losing the content anyway
+                        # (found auditing this in round 16).
+                        logger.error(
+                            "delete_page: permission/OS error reading pre-existing content for %r: %s",
+                            rel_path,
+                            exc,
+                        )
+                        self._remove_stray_zero_commit_history_file(rcs, history_path, rel_path)
+                        raise StorageAccessError(rel_path) from exc
+                    if live_content is not None:
+                        rcs.commit(live_content, author=author, log="")
+                        # Same defense write_page()'s own seed commit got
+                        # (see that check's extensive comment): SimpleRCS's
+                        # HEAD-detection bug can silently corrupt a commit
+                        # whose text contains a word ending in "...ver"
+                        # immediately followed by an "@mention". Left
+                        # unchecked here, a corrupted seed commit collides
+                        # its version number with the tombstone committed
+                        # right below (both "1.0" in testing), and since
+                        # this method also unlinks the live .md file a few
+                        # lines further down, that corrupted, unrecoverable
+                        # seed would be the ONLY copy of the page's content
+                        # left anywhere -- true, silent, permanent data
+                        # loss, with the DELETE still returning a normal
+                        # success (found auditing this in round 15).
+                        # Failing loudly here, before the tombstone is ever
+                        # committed or the live file ever unlinked, keeps
+                        # the live file at its original, untouched content.
+                        if live_content.strip() and not rcs.checkout().strip():
+                            logger.error(
+                                "delete_page: seed commit for %r returned empty content from "
+                                "checkout() despite non-empty pre-existing input -- looks like "
+                                "SimpleRCS's HEAD-detection false-positive bug, aborting before "
+                                "the tombstone is committed or the live file is unlinked",
+                                rel_path,
+                            )
+                            raise StorageCorruptionError(
+                                rel_path,
+                                "the page's content appears to trigger a storage engine bug and "
+                                "could not be safely preserved -- this page was NOT deleted; "
+                                "contact an administrator if this persists",
+                            )
+                # Re-checked here, immediately before the actual mutating
+                # tombstone commit -- same reasoning as this method's own
+                # unlink-time recheck a few lines below (round 24),
+                # applied to `history_path` instead of `page_path` (round
+                # 27): the mkdir/SimpleRCS-open/`rcs.log()`/If-Match
+                # precondition work above is real I/O, not instantaneous,
+                # so a hard link created by something OUTSIDE this class's
+                # API during that window would otherwise be invisible to
+                # the earlier check.
+                #
+                # Called UNCONDITIONALLY, not gated on the stale entry-
+                # time `history_existed` flag -- found auditing this in
+                # round 31, mirroring write_page()'s own identical fix
+                # (see that method's own extensive comment for the full
+                # reasoning): the seed-commit branch above (when
+                # `history_existed` was False at entry) durably creates
+                # and writes real content to `history_path` via a genuine
+                # `rcs.commit(live_content, ...)` call -- real I/O an
+                # external hard-link race could land during, exactly the
+                # window this recheck exists to close. The previous
+                # `if history_existed:` gate assumed that branch couldn't
+                # have created anything worth rechecking, which is false;
+                # `_refuse_if_hard_linked()` already no-ops safely on a
+                # genuinely-nonexistent path, so calling it
+                # unconditionally is always safe.
+                self._refuse_if_hard_linked(history_path, rel_path, what="history (.srcs) file")
+                rcs.commit("", author=author, log="[deleted]")
+                # Post-commit corruption check -- found auditing this in
+                # round 33. write_page()'s own equivalent defense (see
+                # that method's extensive comment on `if content.strip()
+                # and not stored_content.strip():`) against SimpleRCS's
+                # HEAD-detection false-positive bug is gated on the NEW
+                # content being non-blank, because it can only notice the
+                # bug by seeing real input come back empty. That gate
+                # doesn't apply here at all -- this commit's content is
+                # UNCONDITIONALLY "" (a tombstone always is), so there's
+                # no content round-trip to compare -- but the same
+                # underlying SimpleRCS bug can still be triggered by the
+                # `author` field (also written into the raw .srcs block,
+                # through the identical `codec.escape()` call content
+                # itself goes through), corrupting the tombstone's own
+                # metadata while leaving nothing else here able to
+                # notice: `author` is a completely ordinary, realistic
+                # display name here (e.g. "whoever @admin" -- this exact
+                # phrase is already this codebase's own established
+                # non-adversarial trigger example, see
+                # tests/test_local_storage.py's existing corruption
+                # tests), reachable through totally ordinary DELETE
+                # usage, no path traversal or control characters
+                # involved. Checked the same way get_version() already
+                # checks a HISTORICAL entry for this exact signature at
+                # read time (local.py, `get_version`): a real commit
+                # ALWAYS has a non-blank author and date, so both coming
+                # back blank is SimpleRCS's own documented corrupted-
+                # parse shape, not something a legitimate delete could
+                # ever produce. Left unchecked, this DELETE (204, looks
+                # completely successful) permanently bricks the page's
+                # history -- get_history()/get_version()/diff_versions()
+                # 500 on it forever, and any future write_page() to the
+                # same path is refused by the existing round-19
+                # corrupted-HEAD-peek defense, with no in-API recovery.
+                tombstone_meta = rcs.log(limit=1)[0]
+                if not (tombstone_meta.get("author") or tombstone_meta.get("date")):
+                    logger.error(
+                        "delete_page: tombstone commit for %r looks corrupted (blank author and "
+                        "date) -- likely SimpleRCS's HEAD-detection false-positive bug triggered "
+                        "by the author field",
+                        rel_path,
+                    )
+                    raise StorageCorruptionError(
+                        rel_path,
+                        "the delete appears to have been silently corrupted by the underlying "
+                        "storage engine (the tombstone's metadata came back blank) -- please "
+                        "retry, ideally with a different X-Wiki-Author value",
+                    )
+            except SimpleRCSCorruptionError as exc:
+                # Same reasoning as write_page/get_history/get_version/
+                # diff_versions' own handling -- found auditing this in
+                # round 7: this was the one write path missed when that
+                # fix was applied everywhere else, so a corrupted .srcs
+                # file turned DELETE into an unmapped 500 instead of
+                # this API's usual {"detail": ...} shape.
+                logger.error("delete_page: SimpleRCS reported corrupted history for %r: %s", rel_path, exc)
+                raise StorageCorruptionError(rel_path, str(exc)) from exc
+            except OSError as exc:
+                # Same reasoning as write_page()'s identical guard (see
+                # that call's own extensive comment) -- SimpleRCS's own
+                # commit() can raise a bare OSError (disk-full, a
+                # transient I/O error on a synced/network mount) that
+                # nothing here used to catch (found auditing this in
+                # round 17).
+                logger.error("delete_page: OS error writing history for %r: %s", rel_path, exc)
+                raise StorageAccessError(rel_path) from exc
+            finally:
+                self._close_in_finally(rcs, rel_path)
 
-    def get_history(self, path: str, limit: int | None = None) -> list[HistoryEntry]:
+            # The tombstone commit above is already durable (SimpleRCS's
+            # stream is flushed by _close() in the `finally` just above) --
+            # this unlink() runs strictly after it, so an OSError here (the
+            # containing directory losing write/execute permission between
+            # the initial page_exists check and this call, or an external
+            # sync tool removing it concurrently -- the same class of
+            # scenario this module's own docstring already treats as real,
+            # not contrived) can't roll the commit back. Left unguarded,
+            # such an OSError used to propagate straight past this class as
+            # a raw, unmapped exception -- this app has no generic
+            # OSError/Exception handler (wiki_api/errors.py only maps typed
+            # storage exceptions), so it fell through to a bare Starlette
+            # 500, breaking the {"detail": ...} shape every other failure
+            # in this API guarantees -- while leaving history already
+            # recording a "[deleted]" tombstone even though the live file
+            # was never actually removed (found auditing this in round 12).
+            # Every other filesystem touchpoint in this class already
+            # degrades to a clean, typed error the same way (see
+            # write_page's own OSError branches on the identical
+            # "committed to history, but the live file operation failed"
+            # shape) -- this call was the one left unguarded.
+            # Re-checked immediately before the actual unlink, not just the
+            # once at the top of this method -- same fix and reasoning as
+            # write_page()'s own identical re-check (found auditing this
+            # in round 24): the tombstone commit above is real file I/O,
+            # not instantaneous, so a hard link created by something
+            # OUTSIDE this class's API during that window was invisible to
+            # the earlier check. If the file's meanwhile been removed
+            # entirely (externally, or is otherwise inaccessible),
+            # `_refuse_if_hard_linked()`'s own `stat()` failure is
+            # swallowed (see its docstring) and the `unlink()` below
+            # surfaces that same condition through its own, already-
+            # established OSError handling instead.
+            self._refuse_if_hard_linked(page_path, rel_path)
+            try:
+                page_path.unlink()
+            except OSError as exc:
+                logger.error(
+                    "delete_page: committed a '[deleted]' tombstone to history for %r but failed to "
+                    "remove the live page file (%s) -- .srcs and .md are now out of sync for this page",
+                    rel_path,
+                    exc,
+                )
+                raise InvalidPagePathError(rel_path, "filesystem rejected this path (see server logs)") from exc
+            # Best-effort: removes `page_path.parent` and any further-up
+            # ancestor directories that are now empty, stopping at the
+            # first non-empty one or at `root` -- see this helper's own
+            # docstring for the full reasoning (round 35).
+            self._remove_empty_ancestor_directories(page_path.parent)
+
+    def get_history(  # noqa: C901 -- round-34 whole-chain corruption check (before `limit` is applied) added a branch
+        self,
+        path: str,
+        limit: int | None = None,
+    ) -> list[HistoryEntry]:
         rel_path = self._normalize_rel_path(path)
         history_path = self._history_fs_path(rel_path)
 
         with self._lock_for(rel_path):
-            if not history_path.exists():
+            if not self._safe_exists(history_path, rel_path):
+                # A page whose LIVE .md file exists but has no .srcs
+                # history yet is a real, first-class state elsewhere in
+                # this class -- this module's own docstring treats files
+                # "placed directly under WIKI_ROOT... synced via Dropbox/
+                # JuiceFS" as normal, write_page()'s own precondition logic
+                # computes `current_version = ""` for exactly this case,
+                # and read_page()/GET /pages/{path} correctly return 200
+                # for it. Before this fix, this was the one sibling method
+                # that never checked the LIVE file at all, unconditionally
+                # 404ing "page not found" here whenever history was
+                # missing -- a genuine cross-endpoint inconsistency (found
+                # auditing this in round 20): GET /pages/{path} says a page
+                # exists (200) while GET /pages/{path}/history says it
+                # doesn't (404), for the exact same path, at the exact
+                # same moment, even though the page is simultaneously
+                # listed in GET /pages. "Page exists but has no commit
+                # history yet" is correctly modeled as an EMPTY history,
+                # not a missing page.
+                if self._safe_exists(self._page_fs_path(rel_path), rel_path):
+                    return []
                 raise PageNotFoundError(rel_path)
 
-            rcs = SimpleRCS(str(history_path))
+            # `rcs = None` here, and the constructor call moved INSIDE the
+            # try block below (it used to sit here, before the try) --
+            # found auditing this in round 20: the constructor itself does
+            # real file I/O (`open(...)` inside simple_rcs's own
+            # `__init__`) and can raise a bare, unmapped OSError --
+            # `_safe_exists()` just above is a stat-only check (needs only
+            # directory search permission, which can succeed even when the
+            # file's own read permission is denied), and a TOCTOU removal
+            # between that check and this open is an equally real trigger.
+            # The `except OSError` branch a few lines down already exists
+            # for I/O errors from `rcs.log()` itself -- it just never
+            # covered the constructor's own I/O until now. `rcs = None`
+            # lets `finally` tell "construction itself failed, nothing to
+            # close" apart from "construction succeeded" without a second
+            # nested try.
+            rcs = None
             try:
-                entries = rcs.log(limit=limit)
+                rcs = SimpleRCS(str(history_path))
+                # Always the FULL, unlimited log here -- `limit` is applied
+                # by slicing `entries` further down, AFTER the corruption
+                # checks below have already run over the whole chain --
+                # found auditing this in round 34. `rcs.log(limit=N)`
+                # walks the reverse-delta chain newest-first and stops
+                # EARLY once it has collected N entries (see SimpleRCS's
+                # own `log()`), so a caller-supplied `limit` used to mean
+                # this method's corruption checks below only ever saw the
+                # N most recent entries too -- any corruption OLDER than
+                # that window was never even read into `entries` to begin
+                # with, let alone checked. `get_version()`/
+                # `diff_versions()` deliberately always call `rcs.log()`
+                # with no limit specifically so a corrupted entry ANYWHERE
+                # in the chain is caught regardless of which version was
+                # actually requested (see `_log_has_corrupted_entry`'s own
+                # docstring: "once any corrupted entry is found anywhere
+                # in the log, the entire history is treated as
+                # untrustworthy") -- this method's own inline checks never
+                # got the same "whole chain is the unit of trust" treatment
+                # for its OWN `limit` parameter, so
+                # `GET /pages/{path}/history?limit=N` (the client-supplied
+                # `limit` flows straight through from routers/pages.py)
+                # could return a normal 200 with an apparently-clean
+                # partial history for a page every OTHER read on (GET
+                # /pages/{path}, .../versions/{v}, .../diff, and even
+                # .../history with NO limit) already correctly 500s
+                # StorageCorruptionError for, purely because the caller
+                # happened to ask for fewer entries than where the
+                # corruption sits in the chain.
+                entries = rcs.log()
+                # Defense against the same SimpleRCS HEAD-detection false-
+                # positive bug write_page()'s/delete_page()'s own commits
+                # are checked for, and that get_version()/diff_versions()
+                # already detect at READ time via the identical two
+                # signals -- get_history() was the one sibling method that
+                # never got this treatment (found auditing this in
+                # round 18): it used to blindly map every rcs.log() entry
+                # straight into a HistoryEntry, serving fabricated/
+                # duplicate rows with a normal 200 -- e.g. for a page
+                # GET /pages/{path} itself reports 404 for (a poisoned
+                # PageWriteRequest.message can trigger this on a write
+                # that write_page() otherwise correctly REJECTS: the
+                # corrupted .srcs block is already durably written by the
+                # time write_page()'s own content round-trip check runs
+                # and aborts the request -- SimpleRCS exposes no "undo
+                # last commit" operation, so the corrupted row survives in
+                # history regardless of the write's own outcome).
+                seen_versions: set[str] = set()
+                for e in entries:
+                    ver = e.get("ver") or ""
+                    if ver and ver in seen_versions:
+                        logger.error(
+                            "get_history: version %r of %r is ambiguous -- more than one "
+                            "history entry shares this version number, likely SimpleRCS's "
+                            "HEAD-detection false-positive bug",
+                            ver,
+                            rel_path,
+                        )
+                        raise StorageCorruptionError(
+                            rel_path,
+                            f"version {ver!r} is ambiguous (multiple history entries share "
+                            "this version number) -- history cannot be safely listed",
+                        )
+                    seen_versions.add(ver)
+                    if not (e.get("author") or e.get("date")):
+                        logger.error(
+                            "get_history: an entry of %r looks corrupted (blank author and "
+                            "date) -- likely SimpleRCS's HEAD-detection false-positive bug",
+                            rel_path,
+                        )
+                        raise StorageCorruptionError(
+                            rel_path,
+                            "a history entry appears corrupted and cannot be safely listed",
+                        )
+            except SimpleRCSCorruptionError as exc:
+                logger.error("get_history: SimpleRCS reported corrupted history for %r: %s", rel_path, exc)
+                raise StorageCorruptionError(rel_path, str(exc)) from exc
+            except ValueError as exc:
+                # SimpleRCS's own constructor does real v2-header parsing
+                # and raises a bare ValueError (not SimpleRCSCorruptionError)
+                # for a malformed header it can't make sense of -- e.g. an
+                # unrecognized `hash_algo=` value (found auditing this in
+                # round 23; same underlying SimpleRCS behavior write_page()/
+                # delete_page()'s own identical round-23 fixes cover, and
+                # that get_version()/diff_versions() already caught
+                # incidentally via their round-21 `except (KeyError,
+                # ValueError)` guard -- this was the one remaining sibling
+                # read method never given the equivalent treatment).
+                logger.error("get_history: SimpleRCS raised ValueError reading history for %r: %s", rel_path, exc)
+                raise StorageCorruptionError(rel_path, str(exc)) from exc
+            except OSError as exc:
+                # Same reasoning as write_page()'s identical guard (see
+                # that call's own extensive comment) -- found auditing
+                # this in round 17.
+                logger.error("get_history: OS error reading history for %r: %s", rel_path, exc)
+                raise StorageAccessError(rel_path) from exc
             finally:
-                self._close(rcs)
+                if rcs is not None:
+                    self._close_in_finally(rcs, rel_path)
 
+        # `limit` applied HERE -- a plain slice of the already-fully-
+        # validated, newest-first `entries` list, equivalent to what
+        # `rcs.log(limit=limit)` itself would have returned (see the
+        # comment above `rcs.log()` for why the corruption checks
+        # couldn't run on this already-truncated view instead).
+        if limit is not None:
+            entries = entries[:limit]
         return [
             HistoryEntry(
-                version=e.get("ver", ""),
-                author=e.get("author", ""),
-                date=e.get("date", ""),
-                message=e.get("log", ""),
+                # `or`, not the dict's own default arg -- see read_page's
+                # comment on why.
+                version=e.get("ver") or "",
+                author=e.get("author") or "",
+                date=e.get("date") or "",
+                message=e.get("log") or "",
             )
             for e in entries
         ]
 
-    def get_version(self, path: str, version: str) -> PageContent:
+    def get_version(self, path: str, version: str) -> PageContent:  # noqa: C901 -- round-21 KeyError/ValueError guard added a branch
         rel_path = self._normalize_rel_path(path)
         history_path = self._history_fs_path(rel_path)
 
         with self._lock_for(rel_path):
-            if not history_path.exists():
+            if not self._safe_exists(history_path, rel_path):
                 raise PageNotFoundError(rel_path)
 
-            rcs = SimpleRCS(str(history_path))
+            # `rcs = None` + constructor moved inside the try below -- same
+            # fix and reasoning as get_history()'s identical one (found
+            # auditing this in round 20): the constructor itself does real
+            # file I/O and can raise a bare, unmapped OSError that used to
+            # sit outside this method's existing `except OSError` branch.
+            rcs = None
             try:
-                entries_by_version = {e["ver"]: e for e in rcs.log()}
+                rcs = SimpleRCS(str(history_path))
+                entries = rcs.log()
+                if _log_has_corrupted_entry(entries):
+                    # Whole-chain check -- see _log_has_corrupted_entry's
+                    # docstring for why a corrupted entry ANYWHERE in the
+                    # log (not just the specific version requested below)
+                    # already makes checkout() of every version suspect
+                    # (found auditing this in round 19).
+                    logger.error(
+                        "get_version: history for %r contains a corrupted entry -- refusing to "
+                        "read any version until it's resolved, likely SimpleRCS's HEAD-detection "
+                        "false-positive bug",
+                        rel_path,
+                    )
+                    raise StorageCorruptionError(
+                        rel_path,
+                        "this page's history contains a corrupted entry and cannot be safely "
+                        "read until it's resolved -- contact an administrator if this persists",
+                    )
+                entries_by_version = {e["ver"]: e for e in entries}
                 if version not in entries_by_version:
                     raise VersionNotFoundError(rel_path, version)
+                if sum(1 for e in entries if e["ver"] == version) > 1:
+                    # The PRIMARY, directly-demonstrated corruption
+                    # signature (found auditing this in round 16, more
+                    # reliable than the blank-content-and-metadata check
+                    # below): SimpleRCS's HEAD-detection false-positive
+                    # bug can confuse its own version-increment logic into
+                    # generating the SAME "ver" string for two genuinely
+                    # different history entries. `entries_by_version`
+                    # above is a plain dict comprehension -- Python's dict
+                    # literal semantics silently keep only the LAST entry
+                    # seen for a duplicate key, discarding the other one
+                    # entirely -- so `entries_by_version[version]` can
+                    # resolve to a completely different real commit than
+                    # the one the caller actually asked for by that
+                    # version number, with both the metadata (author/
+                    # date/message) AND the checked-out content coming
+                    # from that wrong, silently-substituted entry instead.
+                    # There is no way to disambiguate which of the
+                    # colliding entries the caller meant, so this refuses
+                    # both rather than guessing.
+                    logger.error(
+                        "get_version: version %r of %r is ambiguous -- more than one history "
+                        "entry shares this version number, likely SimpleRCS's HEAD-detection "
+                        "false-positive bug",
+                        version,
+                        rel_path,
+                    )
+                    raise StorageCorruptionError(
+                        rel_path,
+                        f"version {version!r} is ambiguous (multiple history entries share this "
+                        "version number) and cannot be safely read",
+                    )
                 content = rcs.checkout(version)
+                if isinstance(content, bytes):
+                    content = content.decode("utf-8", errors="replace")
+                meta = entries_by_version[version]
+                if not content.strip() and not (meta.get("author") or meta.get("date")):
+                    # Defense against the same SimpleRCS HEAD-detection
+                    # false-positive bug write_page()'s own commits are
+                    # already checked for (see that function's extensive
+                    # comment) -- applied here at READ time, to a
+                    # historical entry this call didn't just write. A
+                    # .srcs file can reach this corrupted state several
+                    # ways this class doesn't fully control: written by a
+                    # version of write_page() from before round 15 added
+                    # its own defensive checks, restored from a backup, or
+                    # migrated in from elsewhere -- this module's own
+                    # docstring already treats externally-placed files
+                    # under WIKI_ROOT as a first-class, supported case.
+                    # The unambiguous symptom: a real commit ALWAYS has a
+                    # non-blank author (write_page/delete_page's `author`
+                    # parameter is required, defaulting no lower than
+                    # "anonymous" via dependencies.get_author) and date --
+                    # both coming back blank together with empty content
+                    # is SimpleRCS's own documented corrupted-parse shape,
+                    # not a legitimate "someone saved an empty page" case
+                    # (found auditing this in round 16: without this,
+                    # get_version() served silently wrong historical
+                    # content -- e.g. a version-number collision this
+                    # exact corruption can itself cause meant a
+                    # DIFFERENT version's real content got served under
+                    # the requested version's number -- with a normal 200
+                    # and no error at all).
+                    logger.error(
+                        "get_version: version %r of %r looks corrupted (blank content and "
+                        "metadata) -- likely SimpleRCS's HEAD-detection false-positive bug",
+                        version,
+                        rel_path,
+                    )
+                    raise StorageCorruptionError(
+                        rel_path,
+                        f"version {version!r} appears corrupted and cannot be safely read",
+                    )
+            except SimpleRCSCorruptionError as exc:
+                # SimpleRCS raises this itself for a genuinely corrupted
+                # delta chain (bad base64/base85, a truncated BSDIFF patch,
+                # a malformed RCS delta script) -- distinct from
+                # write_page's own defensive check above (that one catches
+                # a *silent* false-positive with no exception at all; this
+                # one is SimpleRCS already telling us something's wrong).
+                # Previously uncaught here, so it surfaced as a raw,
+                # unmapped 500 instead of this API's usual {"detail": ...}
+                # shape.
+                logger.error("get_version: SimpleRCS reported corrupted history for %r: %s", rel_path, exc)
+                raise StorageCorruptionError(rel_path, str(exc)) from exc
+            except (KeyError, ValueError) as exc:
+                # SimpleRCS.checkout() itself can raise a bare KeyError
+                # ('text') or ValueError ("...reached start of file")
+                # instead of its own typed SimpleRCSCorruptionError above,
+                # for a DIFFERENT corruption shape than either of this
+                # method's own checks (duplicate-version / blank-metadata)
+                # detect: a non-HEAD .srcs block whose ver/date/author/log
+                # header parses cleanly (so it looks completely normal to
+                # both of those checks -- and to _log_has_corrupted_entry's
+                # whole-chain scan, and to get_history(), which never
+                # touches content at all) but whose delta/text VALUE is
+                # malformed (e.g. a missing closing unescaped '@' before
+                # the next block's marker) -- SimpleRCS's own
+                # `_parse_block_content_no_regex` silently omits the
+                # `text` key in that case rather than raising there, and
+                # its `commit()` method explicitly documents guarding this
+                # exact scenario with `.get()`, but `checkout()`/`diff()`
+                # don't apply the same guard walking the delta chain back
+                # to reconstruct an older version. A realistic, not
+                # contrived, trigger: this module's own docstring already
+                # treats "restored from a backup", "migrated in from
+                # elsewhere", and a crash mid-write (SimpleRCS's
+                # stream.write()+truncate() isn't atomic) as first-class,
+                # expected ways a .srcs file can reach an unexpected state
+                # -- any of these can leave a block with a truncated delta
+                # value while its header fields stay fully intact. Left
+                # uncaught (found auditing this in round 21), this bypassed
+                # the entire `{"detail": ...}` JSON contract every other
+                # failure in this class goes through, surfacing instead as
+                # Starlette's bare, unmapped `text/plain` 500.
+                logger.error(
+                    "get_version: SimpleRCS raised %s reconstructing %r of %r -- likely a malformed delta block",
+                    type(exc).__name__,
+                    version,
+                    rel_path,
+                )
+                raise StorageCorruptionError(
+                    rel_path,
+                    f"version {version!r} appears corrupted and cannot be safely read",
+                ) from exc
+            except OSError as exc:
+                # Same reasoning as write_page()'s identical guard (see
+                # that call's own extensive comment) -- found auditing
+                # this in round 17.
+                logger.error("get_version: OS error reading history for %r: %s", rel_path, exc)
+                raise StorageAccessError(rel_path) from exc
             finally:
-                self._close(rcs)
+                if rcs is not None:
+                    self._close_in_finally(rcs, rel_path)
 
-        if isinstance(content, bytes):
-            content = content.decode("utf-8", errors="replace")
-        meta = entries_by_version[version]
         return PageContent(
             path=rel_path,
             content=content,
             version=version,
-            author=meta.get("author", ""),
-            date=meta.get("date", ""),
-            message=meta.get("log", ""),
+            author=meta.get("author") or "",
+            date=meta.get("date") or "",
+            message=meta.get("log") or "",
         )
 
-    def diff_versions(self, path: str, version_a: str, version_b: str) -> str:
+    def diff_versions(  # noqa: C901 -- round-21 KeyError/ValueError guard added a branch
+        self, path: str, version_a: str, version_b: str
+    ) -> Diff:
         rel_path = self._normalize_rel_path(path)
         history_path = self._history_fs_path(rel_path)
 
         with self._lock_for(rel_path):
-            if not history_path.exists():
+            if not self._safe_exists(history_path, rel_path):
                 raise PageNotFoundError(rel_path)
 
-            rcs = SimpleRCS(str(history_path))
+            # `rcs = None` + constructor moved inside the try below -- same
+            # fix and reasoning as get_history()'s identical one (found
+            # auditing this in round 20): the constructor itself does real
+            # file I/O and can raise a bare, unmapped OSError that used to
+            # sit outside this method's existing `except OSError` branch.
+            rcs = None
             try:
-                known_versions = {e["ver"] for e in rcs.log()}
+                rcs = SimpleRCS(str(history_path))
+                entries = rcs.log()
+                if _log_has_corrupted_entry(entries):
+                    # Whole-chain check -- same reasoning as get_version's
+                    # identical one (see _log_has_corrupted_entry's
+                    # docstring): rcs.diff() reconstructs both endpoints
+                    # via the same reverse-delta chain rcs.checkout() uses,
+                    # so a corrupted entry anywhere in the log can silently
+                    # taint a diff between two OTHER, uncorrupted-looking
+                    # versions too (found auditing this in round 19).
+                    logger.error(
+                        "diff_versions: history for %r contains a corrupted entry -- refusing to "
+                        "diff any versions until it's resolved, likely SimpleRCS's HEAD-detection "
+                        "false-positive bug",
+                        rel_path,
+                    )
+                    raise StorageCorruptionError(
+                        rel_path,
+                        "this page's history contains a corrupted entry and cannot be safely "
+                        "diffed until it's resolved -- contact an administrator if this persists",
+                    )
+                entries_by_version = {e["ver"]: e for e in entries}
                 for version in (version_a, version_b):
-                    if version not in known_versions:
+                    if version not in entries_by_version:
                         raise VersionNotFoundError(rel_path, version)
-                return rcs.diff(version_a, version_b)
+                    if sum(1 for e in entries if e["ver"] == version) > 1:
+                        # The PRIMARY, directly-demonstrated corruption
+                        # signature -- same check and reasoning as
+                        # get_version()'s own identical one (see that
+                        # function's extensive comment): SimpleRCS's own
+                        # version-increment logic can generate the SAME
+                        # "ver" string for two genuinely different history
+                        # entries, and the plain-dict `entries_by_version`
+                        # comprehension above silently keeps only the LAST
+                        # one seen for a duplicate key -- so diffing
+                        # "version" here could silently diff against a
+                        # completely different, wrongly-substituted entry
+                        # than the one the caller actually asked for.
+                        logger.error(
+                            "diff_versions: version %r of %r is ambiguous -- more than one "
+                            "history entry shares this version number, likely SimpleRCS's "
+                            "HEAD-detection false-positive bug",
+                            version,
+                            rel_path,
+                        )
+                        raise StorageCorruptionError(
+                            rel_path,
+                            f"version {version!r} is ambiguous (multiple history entries share "
+                            "this version number) and cannot be safely diffed",
+                        )
+                    meta = entries_by_version[version]
+                    if not (meta.get("author") or meta.get("date")):
+                        # Same defense as get_version()'s own identical
+                        # check (see that function's extensive comment) --
+                        # checked against METADATA alone here, not also
+                        # requiring blank content the way get_version()
+                        # can cheaply cross-check: diff_versions() never
+                        # actually reads either version's own checked-out
+                        # content directly (only rcs.diff()'s *result* is
+                        # visible below), so there's no "checkout content"
+                        # signal available to corroborate against at this
+                        # point -- blank author+date alone is already the
+                        # same unambiguous corrupted-entry signature (a
+                        # real commit's `author` parameter is required,
+                        # defaulting no lower than "anonymous"). Checked
+                        # for BOTH version_a and version_b before ever
+                        # calling rcs.diff(), since a corrupted entry on
+                        # either side silently produces a diff against the
+                        # wrong (or empty) content with no error at all
+                        # (found auditing this in round 16).
+                        logger.error(
+                            "diff_versions: version %r of %r looks corrupted (blank metadata) "
+                            "-- likely SimpleRCS's HEAD-detection false-positive bug",
+                            version,
+                            rel_path,
+                        )
+                        raise StorageCorruptionError(
+                            rel_path,
+                            f"version {version!r} appears corrupted and cannot be safely diffed",
+                        )
+                # `_fix_missing_hunk_header_newline()` -- see that
+                # function's own docstring (round 34): `rcs.diff()`'s raw
+                # output glues each hunk header directly onto its own
+                # first body line with no separating newline, silently
+                # merging them into one gray, uncolored row downstream.
+                #
+                # `Diff(path=rel_path, diff=...)`, not a bare `str` --
+                # found auditing this in round 42, see `Diff`'s own
+                # docstring (storage/base.py) for the full TOCTOU this
+                # closes: `rel_path` was ALREADY computed and resolved
+                # above (this method's very first line), under this SAME
+                # lock acquisition -- surfacing it here, instead of
+                # discarding it, lets a caller needing both the canonical
+                # identity AND the diff text (routers/pages.py's
+                # `diff_versions()` route) get everything from ONE call.
+                return Diff(path=rel_path, diff=_fix_missing_hunk_header_newline(rcs.diff(version_a, version_b)))
+            except SimpleRCSCorruptionError as exc:
+                # Same reasoning as get_version's own handling above.
+                logger.error("diff_versions: SimpleRCS reported corrupted history for %r: %s", rel_path, exc)
+                raise StorageCorruptionError(rel_path, str(exc)) from exc
+            except (KeyError, ValueError) as exc:
+                # Same reasoning as get_version's own identical fix (see
+                # that method's extensive comment) -- rcs.diff() internally
+                # reconstructs both endpoints via the same checkout() path
+                # that can raise a bare KeyError('text')/ValueError on a
+                # non-HEAD block whose header parses cleanly but whose
+                # delta/text value is malformed (found auditing this in
+                # round 21).
+                logger.error(
+                    "diff_versions: SimpleRCS raised %s diffing %r..%r of %r -- likely a malformed delta block",
+                    type(exc).__name__,
+                    version_a,
+                    version_b,
+                    rel_path,
+                )
+                raise StorageCorruptionError(
+                    rel_path,
+                    f"versions {version_a!r}/{version_b!r} appear corrupted and cannot be safely diffed",
+                ) from exc
+            except OSError as exc:
+                # Same reasoning as write_page()'s identical guard (see
+                # that call's own extensive comment) -- found auditing
+                # this in round 17.
+                logger.error("diff_versions: OS error reading history for %r: %s", rel_path, exc)
+                raise StorageAccessError(rel_path) from exc
             finally:
-                self._close(rcs)
+                if rcs is not None:
+                    self._close_in_finally(rcs, rel_path)
+
+    def _read_page_content_within_aggregate_budget(
+        self, path: str, total_bytes_read: int
+    ) -> tuple[str | None, int, bool]:
+        """Reads ONE page's content for get_backlinks()/get_link_graph()'s
+        own scan loop -- factored out here so both share ONE enforcement of
+        `_MAX_AGGREGATE_SCAN_BYTES` (see that constant's own docstring for
+        the full round-41 finding and design rationale) instead of each
+        needing its own copy of this logic. Must be called under
+        `self._lock_for(path)` already held, and only after the caller's
+        own `_safe_exists()` check has already confirmed the page wasn't
+        deleted since the `list_page_paths()` snapshot -- this function
+        itself only ever handles the TWO cases that follow that point:
+        "unreadable" (an `OSError`/`UnicodeDecodeError` reading an
+        existing file, e.g. a non-UTF-8 `*.md`) and, new in round 41,
+        "skipped because the aggregate budget is already spent". Both
+        return `None` for content -- from BOTH call sites' own perspective
+        the two cases are handled identically further down (the page
+        stays a valid resolution TARGET/graph node, it just isn't scanned
+        as a link/tag SOURCE), so collapsing them onto the same `None`
+        return here doesn't lose any distinction either caller actually
+        needs.
+
+        Returns `(content_or_None, new_total_bytes_read, was_budget_drop)`.
+        `new_total_bytes_read` must be threaded into the caller's NEXT
+        call -- this function has no state of its own to carry it across
+        calls in (a mutable default argument or instance attribute would
+        wrongly leak one call's running total into a LATER, unrelated
+        get_backlinks()/get_link_graph() call, or race between two
+        concurrent ones). `was_budget_drop` is `True` only when THIS
+        specific call was skipped for being over budget -- distinct from
+        an ordinary unreadable-file `None`, so the caller can log a single
+        summary at the end of its own loop ("N pages skipped: budget"),
+        not one log line per page once the budget trips (which, for a
+        corpus large enough to exceed a 500MB budget in the first place,
+        could itself be thousands of near-identical lines).
+
+        Checks the file's SIZE (a cheap `stat()` call) against the
+        remaining budget BEFORE ever calling `read_text()` -- found
+        auditing this in round 43: the round-41 version of this check
+        only compared `total_bytes_read` (the sum of *previous* reads)
+        against the budget, with nothing bounding the size of THIS read
+        itself. A single oversized page file -- this module's own
+        docstring already treats a page placed directly on disk,
+        bypassing `write_page()`'s ~20MB `_MAX_CONTENT_BYTES` cap
+        entirely (that cap only ever applies to writes THROUGH this
+        app's own API), as a first-class, expected scenario, not a
+        contrived one -- could defeat the ENTIRE aggregate budget in one
+        shot: even as the very FIRST page scanned (`total_bytes_read ==
+        0`, comfortably "within budget" by the old check's own math), an
+        arbitrarily large file would still be read into memory WHOLE by
+        `read_text()` before the NEXT iteration's check ever got a
+        chance to notice the overrun -- the exact unbounded-memory
+        outcome `_MAX_AGGREGATE_SCAN_BYTES` exists to prevent in the
+        first place, just triggered by ONE file instead of many
+        near-cap ones. Comparing `total_bytes_read + file_size` against
+        the budget up front closes this: an oversized file is skipped
+        (treated as a budget-drop) BEFORE any of its content is ever
+        read into memory, regardless of how much budget was otherwise
+        still available.
+
+        `stat().st_size` (raw on-disk bytes), not `len(content.encode(
+        "utf-8"))` (only knowable AFTER the read this check exists to
+        avoid) -- a deliberate, always-SAFE over-estimate for content
+        containing `\\r\\n`: `Path.read_text()`'s default universal-
+        newline translation collapses `\\r\\n` to `\\n`, so the actual
+        POST-read byte count can be strictly smaller than the raw file
+        size for CRLF-heavy content (a real, common shape now that round
+        43 also fixed `content`/`message` to allow `\\r` at the API
+        level) -- but erring toward treating a file as slightly LARGER
+        than it will actually turn out to be, never smaller, is exactly
+        the conservative direction a budget check should err in.
+        """
+        if total_bytes_read >= _MAX_AGGREGATE_SCAN_BYTES:
+            return None, total_bytes_read, True
+        page_path = self._page_fs_path(path)
+        try:
+            file_size = page_path.stat().st_size
+        except OSError:
+            return None, total_bytes_read, False
+        if total_bytes_read + file_size > _MAX_AGGREGATE_SCAN_BYTES:
+            return None, total_bytes_read, True
+        try:
+            content = page_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None, total_bytes_read, False
+        return content, total_bytes_read + len(content.encode("utf-8")), False
 
     def get_backlinks(self, path: str) -> list[str]:
         rel_path = self._normalize_rel_path(path)
         all_paths = self.list_page_paths()
+        # NFC-normalized once, reused below -- see the `resolved ==
+        # rel_path` comparison further down for why this class of
+        # comparison needs it (found auditing this in round 10: comparing
+        # `other`/`resolved` against a raw, un-normalized `rel_path` here
+        # is the exact same gap markup.resolve_target_path() already
+        # closed for its OWN internal matching, just not propagated to
+        # this file's own use of it -- see that function's docstring on
+        # why composition mismatches are "just a bug, not a design
+        # choice", unlike the deliberately-deferred case-insensitive-
+        # filesystem-aliasing question, GPC-191).
+        rel_path_nfc = unicodedata.normalize("NFC", rel_path)
 
-        backlinks = []
+        # Two passes, not one -- found auditing this in round 22, the
+        # exact same hazard round 20 already fixed for get_link_graph()
+        # (see that method's own extensive comment on why -- this method
+        # was the one sibling never given the equivalent treatment). A
+        # single pass building `all_paths_index` from the raw `all_paths`
+        # snapshot BEFORE the scan loop even starts, then resolving each
+        # page's freshly-read content against that same up-front index as
+        # it goes, meant: if some OTHER page participating in
+        # resolve_target_path()'s ambiguity tie-break (`min(candidates)`)
+        # is deleted by a concurrent delete_page() after the snapshot but
+        # before the scan reaches the page linking to it, the stale index
+        # keeps resolving against a page that's already gone by the
+        # moment the link's owning page is actually read -- producing a
+        # backlinks result that doesn't correspond to the wiki's state at
+        # either the call's start OR any instant during the scan. Reading
+        # every OTHER page's content FIRST, into `page_content` below, and
+        # only building `all_paths_index` from the set of paths that were
+        # actually still readable, closes that off exactly like
+        # get_link_graph()'s own fix.
+        # `str | None`, not just `str` -- found auditing this in round 30,
+        # the exact same distinction get_link_graph() was already hardened
+        # for in round 20 (see that method's own extensive comment): a page
+        # that still EXISTS but whose content can't be read (a non-UTF-8
+        # *.md file -- this module's own docstring treats "a real filesystem
+        # ... friendly to being opened directly in an editor, synced via
+        # Dropbox/JuiceFS" as a first-class scenario, not a contrived one --
+        # or some other transient OSError unrelated to deletion) is a
+        # DIFFERENT case from a page that's genuinely gone: `markup.
+        # build_target_index()`/`resolve_target_path()` only ever need a
+        # page's PATH STRING to serve as a valid link-resolution TARGET,
+        # never its content (content is only needed to scan a page as a
+        # link SOURCE) -- so an unreadable-but-existing page must stay a
+        # valid resolution target for OTHER pages' ambiguous `[[link]]`s,
+        # even though it can't be scanned as a source of its OWN links. A
+        # bare `continue` here used to drop such a page from `page_content`
+        # entirely -- and therefore from `confirmed_paths`/`index_paths`,
+        # silently removing it from `resolve_target_path()`'s own
+        # `min(candidates)` ambiguity tie-break -- so a same-basename
+        # collision where the alphabetically-first (correctly winning) page
+        # happened to be unreadable instead misattributed the backlink to
+        # the OTHER, readable page: verified live, `get_link_graph()`
+        # correctly resolved a `[[keep]]` link to the alphabetically-first
+        # `aaa/keep.md` (unreadable) while `get_backlinks('bbb/keep.md')`
+        # (the readable, WRONG page) incorrectly reported the same link as
+        # its own -- the identical link double-counted/misattributed
+        # instead of correctly belonging only to `aaa/keep.md`.
+        page_content: dict[str, str | None] = {}
+        # This call's own running total, threaded through
+        # `_read_page_content_within_aggregate_budget()` -- see
+        # `_MAX_AGGREGATE_SCAN_BYTES`'s own docstring for the round-41
+        # finding this enforces. `budget_dropped` counts pages skipped
+        # SPECIFICALLY for being over budget (not for an ordinary
+        # unreadable-file reason), so the single summary log line below
+        # can say something more useful than "some pages were skipped".
+        total_bytes_read = 0
+        budget_dropped = 0
         for other in all_paths:
-            if other == rel_path:
+            if unicodedata.normalize("NFC", other) == rel_path_nfc:
                 continue
             # Locked for the same reason read_page() is: consistency with
             # the rest of this file's convention, not because a torn read
@@ -434,18 +4240,114 @@ class LocalFileStorage(WikiStorage):
             # *other* page is being scanned, not the page backlinks were
             # requested for.
             with self._lock_for(other):
-                try:
-                    content = self._page_fs_path(other).read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    # OSError: page vanished between list_page_paths() and
-                    # here. UnicodeDecodeError: some non-.md-editor-written
-                    # file matched the *.md glob but isn't valid UTF-8 text
-                    # (get_backlinks scans *every* page's content on *every*
-                    # call, so leaving this uncaught would break backlinks
-                    # for the whole wiki over one bad file, not just skip
-                    # that file). Either way: skip it.
+                if not self._safe_exists(self._page_fs_path(other), other):
+                    # Deleted by a concurrent delete_page() sometime after
+                    # the list_page_paths() snapshot above -- unlike the
+                    # unreadable-but-existing case below, a genuinely
+                    # deleted page must NOT remain a valid resolution
+                    # target either (that would resurrect a phantom link
+                    # target), so this one case is still excluded entirely,
+                    # matching get_link_graph()'s own identical check.
                     continue
+                # Covers BOTH "some non-.md-editor-written file matched the
+                # *.md glob but isn't valid UTF-8 text" (or a transient
+                # OSError unrelated to deletion, already ruled out by the
+                # _safe_exists() check just above) AND, new in round 41,
+                # "the aggregate content-scan budget is already spent" --
+                # `None` either way, not a dropped dict entry -- see this
+                # loop's own comment above for why the page must still
+                # remain a valid resolution TARGET regardless of which of
+                # the two reasons applies.
+                content, total_bytes_read, was_budget_drop = self._read_page_content_within_aggregate_budget(
+                    other, total_bytes_read
+                )
+                page_content[other] = content
+                if was_budget_drop:
+                    budget_dropped += 1
+        if budget_dropped:
+            logger.error(
+                "get_backlinks(%r): aggregate content-scan budget (%d bytes) exceeded -- "
+                "%d page(s) skipped as link sources for this call (each still counted as a "
+                "valid backlink TARGET)",
+                rel_path,
+                _MAX_AGGREGATE_SCAN_BYTES,
+                budget_dropped,
+            )
 
+        confirmed_paths = sorted(page_content)
+        # `confirmed_paths`, PLUS `rel_path` itself if it was in the
+        # original snapshot -- NOT `confirmed_paths` alone. `rel_path`
+        # (the very page backlinks were requested FOR) is deliberately
+        # excluded from `page_content` above (its own content is never a
+        # link SOURCE worth scanning -- a page can't backlink to itself
+        # meaningfully), but it must still be a valid resolution TARGET
+        # for OTHER pages' ambiguous links, exactly as it was in the
+        # original single-pass version of this method (which built its
+        # index from the full, unfiltered `all_paths`). Found auditing
+        # this while fixing the race above: an early draft of that fix
+        # built the index from `confirmed_paths` alone, which silently
+        # DROPPED `rel_path` from the candidate pool entirely -- breaking
+        # resolve_target_path()'s own `min(candidates)` ambiguity tie-break
+        # whenever `rel_path` was the alphabetically-first (i.e. WINNING)
+        # side of a same-basename collision, making an ambiguous
+        # `[[link]]` that should resolve to `rel_path` silently resolve to
+        # the OTHER colliding page instead, and get_backlinks(rel_path)
+        # wrongly report no backlinks at all
+        # (test_backlinks_not_yet_created_page_does_not_steal_an_ambiguous_
+        # real_match caught this immediately). Not revalidated against a
+        # fresh existence check the way `confirmed_paths` is: `rel_path`
+        # is never read as content in this method (there's no "read"
+        # moment to revalidate against), so "was in the initial
+        # list_page_paths() snapshot" is the same freshness guarantee the
+        # original code always had for it.
+        #
+        # NFC-normalized membership check (`rel_path_nfc` against an
+        # NFC-normalized copy of `all_paths`), not plain `rel_path not in
+        # all_paths` -- found auditing this in round 43. Every OTHER
+        # composition-sensitive comparison in this exact method already
+        # NFC-normalizes both sides first (the self-skip check just above
+        # the scan loop; the final `resolved == rel_path` match at the
+        # bottom of this method) for precisely this reason -- this one
+        # membership check was the sole straggler still comparing raw,
+        # un-normalized strings. On a filesystem/authoring workflow where
+        # the on-disk page name and the client-supplied `path` this
+        # request resolved from carry different (but visually identical)
+        # Unicode compositions -- an NFD-composed filename (some
+        # filesystems/sync tools normalize writes this way) queried via
+        # an NFC-typed URL, the common case for this exact deployment's
+        # own Korean/Hangul content, per this codebase's own recurring
+        # docstrings on the topic -- the plain-string check could wrongly
+        # conclude `rel_path` was "not in the snapshot" even though it
+        # genuinely IS the identical page, one composition removed.
+        # Reproduces the EXACT `min(candidates)` ambiguity-tie-break bug
+        # the comment above already describes for the "index built from
+        # confirmed_paths alone" case: if `rel_path` is the
+        # alphabetically-first side of a same-basename collision with
+        # another real page, wrongly omitting it from `index_paths` here
+        # flips an ambiguous `[[link]]` onto the OTHER, losing page
+        # instead -- silently misattributing that backlink between two
+        # entirely real pages.
+        all_paths_nfc = {unicodedata.normalize("NFC", p) for p in all_paths}
+        index_paths = confirmed_paths if rel_path_nfc not in all_paths_nfc else [*confirmed_paths, rel_path]
+        # Built once, reused for every link of every OTHER page scanned
+        # below -- not rebuilt from scratch inside the innermost loop on
+        # every single link (see markup.build_target_index's own
+        # docstring for why that used to be a real O(P^2 x L) performance
+        # bug, not a style preference: found auditing this in round 16,
+        # measured directly against a 1500-page fixture at 2.6s for one
+        # get_backlinks() call).
+        all_paths_index = markup.build_target_index(index_paths)
+        rel_path_index = markup.build_target_index([rel_path])
+
+        backlinks = []
+        for other in confirmed_paths:
+            content = page_content[other]
+            if content is None:
+                # Unreadable (see the `str | None` comment above) -- stays
+                # a valid resolution TARGET (already included in
+                # `index_paths`/`all_paths_index` via `confirmed_paths`),
+                # but there's no content here to scan it as a link SOURCE.
+                continue
             for link in markup.extract_wikilinks(content):
                 # resolve_target_path() only matches against pages that
                 # actually exist. Resolve against the real page set first —
@@ -462,9 +4364,16 @@ class LocalFileStorage(WikiStorage):
                 # existing pages sharing a basename) onto rel_path instead.
                 resolved = markup.resolve_target_path(
                     link.target,
-                    all_paths,
-                ) or markup.resolve_target_path(link.target, [rel_path])
-                if resolved == rel_path:
+                    all_paths_index,
+                ) or markup.resolve_target_path(link.target, rel_path_index)
+                # NFC-normalized comparison, not plain `==` -- `resolved`
+                # (when it comes from the `all_paths` branch above) is
+                # whatever Unicode composition the target page actually
+                # has on disk, which may differ from `rel_path`'s
+                # composition (e.g. an NFD-composed filename vs. an
+                # ordinary NFC-typed query/URL) while looking identical on
+                # screen. See rel_path_nfc's own comment above.
+                if resolved is not None and unicodedata.normalize("NFC", resolved) == rel_path_nfc:
                     backlinks.append(other)
                     break
 
@@ -474,39 +4383,150 @@ class LocalFileStorage(WikiStorage):
         changes = sorted(self.list_pages(), key=lambda page: page.date, reverse=True)
         return changes[:limit] if limit is not None else changes
 
-    def get_link_graph(self) -> LinkGraph:
+    def get_link_graph(self) -> LinkGraph:  # noqa: C901 -- round-20 ghost-node/race fix added branches
         # One pass over every page, building the whole graph at once --
         # deliberately not "call get_backlinks() once per page", which
         # would re-scan the entire wiki N times over for N pages. Same
         # underlying resolution rules as get_backlinks (resolve against
         # real pages; an unresolved link becomes its own node instead of
         # being dropped), just accumulated instead of filtered to one
-        # target.
+        # target. Tags are collected in the same pass (same `content`
+        # already in hand) rather than a second wiki-wide scan -- see
+        # LinkGraph.page_tags.
         all_paths = self.list_page_paths()
+
+        # Two passes, not one -- found auditing this in round 20. A single
+        # pass building `all_paths_index` from the raw (unlocked, possibly
+        # stale-by-the-time-it's-used) `all_paths` snapshot, then reading
+        # each page's content and resolving links against that SAME index
+        # as it goes, meant a page deleted by a concurrent delete_page()
+        # after the snapshot but before this scan reached it still (a)
+        # stayed in the returned `nodes` list (never revalidated, just
+        # copied from the stale snapshot) and (b) still resolved as a
+        # normal, live target for any OTHER page's [[wikilink]] to it
+        # (`all_paths_index` still listed it) -- rendering a page that's
+        # already gone (and 404s if clicked) identically to a real one in
+        # the graph view, instead of the dashed/hollow "unresolved" style
+        # that view deliberately uses to mark exactly that distinction.
+        # Reading every page's content FIRST, into `page_content` below,
+        # and only building `all_paths_index`/scanning links from the set
+        # of paths that were actually still readable, closes that off: a
+        # page removed anywhere in this window is simply never added to
+        # `page_content`, so it can't end up in `nodes` OR be resolved
+        # against as a link target either.
+        # `str | None`, not just `str` -- a page that still exists but
+        # whose content can't be read (a non-UTF-8 *.md file, or some
+        # other OSError unrelated to it having been deleted) is a
+        # DIFFERENT case from a page that's actually gone: it's still a
+        # real node and a valid link TARGET for other pages, it just can't
+        # be scanned as a SOURCE of its own tags/links -- unlike a
+        # genuinely deleted page (which must be excluded from `nodes`
+        # entirely, see this method's own comment above). `None` (not
+        # skipping the dict entry) keeps such a page in `page_content`'s
+        # keys -- and therefore in `nodes`/the resolution index below --
+        # while the second pass's own `if content is None: continue` skips
+        # extracting tags/links FROM it (found auditing this in round 20,
+        # a regression a first draft of the above fix introduced: it
+        # conflated "unreadable content" with "deleted", dropping a real,
+        # still-live but non-UTF-8-encoded page out of the graph entirely).
+        page_content: dict[str, str | None] = {}
+        # Same aggregate-budget enforcement (and the same reasoning for
+        # why it's threaded as local variables rather than instance
+        # state) as get_backlinks() -- see
+        # `_read_page_content_within_aggregate_budget()`'s own docstring.
+        total_bytes_read = 0
+        budget_dropped = 0
+        for path in all_paths:
+            with self._lock_for(path):
+                if not self._safe_exists(self._page_fs_path(path), path):
+                    # Deleted by a concurrent delete_page() sometime after
+                    # the list_page_paths() snapshot above -- see this
+                    # method's own extensive comment above for why this
+                    # must be excluded entirely, not just skipped as a
+                    # link source. Checked under this SAME lock
+                    # acquisition delete_page() itself needs for the whole
+                    # soft-delete operation, so no delete can complete
+                    # between this check and the read just below.
+                    continue
+                # Same rationale as get_backlinks: don't let one bad file
+                # (or, new in round 41, an exhausted aggregate scan
+                # budget) break the graph for the whole wiki -- but keep
+                # the page itself as a node (see the `str | None` comment
+                # above).
+                content, total_bytes_read, was_budget_drop = self._read_page_content_within_aggregate_budget(
+                    path, total_bytes_read
+                )
+                page_content[path] = content
+                if was_budget_drop:
+                    budget_dropped += 1
+        if budget_dropped:
+            logger.error(
+                "get_link_graph(): aggregate content-scan budget (%d bytes) exceeded -- "
+                "%d page(s) skipped as link/tag sources for this call (each still counted "
+                "as a graph node)",
+                _MAX_AGGREGATE_SCAN_BYTES,
+                budget_dropped,
+            )
+
+        confirmed_paths = sorted(page_content)
+        # Built once, reused for every link of every page scanned below --
+        # same reasoning (and the same measured 3x-pages-produces-24x-
+        # latency scaling) as get_backlinks()'s identical fix just above;
+        # see markup.build_target_index's own docstring.
+        all_paths_index = markup.build_target_index(confirmed_paths)
         unresolved: set[str] = set()
         edges: list[GraphEdge] = []
         seen_edges: set[tuple[str, str]] = set()
+        page_tags: dict[str, list[str]] = {}
 
-        for path in all_paths:
-            with self._lock_for(path):
-                try:
-                    content = self._page_fs_path(path).read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    # Same rationale as get_backlinks: don't let one bad
-                    # file break the graph for the whole wiki.
-                    continue
+        for path in confirmed_paths:
+            content = page_content[path]
+            if content is None:
+                continue
+            tags = markup.extract_tags(content)
+            if tags:
+                page_tags[path] = sorted(tags)
 
             for link in markup.extract_wikilinks(content):
-                resolved = markup.resolve_target_path(link.target, all_paths)
-                target = resolved if resolved is not None else link.target
+                resolved = markup.resolve_target_path(link.target, all_paths_index)
+                # NFC-normalized BEFORE normalize_wikilink_target() (which
+                # only ever appends/case-fixes the trailing ".md" -- it
+                # never touches Unicode composition), on the unresolved
+                # branch -- resolve_target_path() already NFC-normalizes
+                # internally when deciding whether something resolves
+                # (see build_target_index's own docstring), but the
+                # *unresolved* branch here used to skip that same
+                # normalization, so two links to the same not-yet-created
+                # page typed in different (but visually identical) Unicode
+                # compositions -- e.g. NFC-precomposed vs. NFD-decomposed,
+                # a real, non-contrived scenario for this wiki's own
+                # Korean content depending on which IME/editor produced
+                # them, per this file's own recurring docstrings on the
+                # topic -- produced two distinct "unresolved" node
+                # identities for what a user sees as one missing page
+                # (found auditing this in round 20; the identical
+                # composition-mismatch class _lock_for()/get_backlinks()/
+                # resolve_target_path() were all separately hardened
+                # against in earlier rounds, but this one remaining call
+                # site was missed).
+                target = (
+                    resolved
+                    if resolved is not None
+                    else markup.normalize_wikilink_target(unicodedata.normalize("NFC", link.target))
+                )
                 if target == path:
                     continue  # self-link: no information for a graph view
                 if resolved is None:
-                    unresolved.add(link.target)
+                    unresolved.add(target)
                 edge_key = (path, target)
                 if edge_key in seen_edges:
                     continue  # multiple links to the same target -> one edge
                 seen_edges.add(edge_key)
                 edges.append(GraphEdge(source=path, target=target))
 
-        return LinkGraph(nodes=sorted(all_paths), unresolved=sorted(unresolved), edges=edges)
+        return LinkGraph(
+            nodes=confirmed_paths,
+            unresolved=sorted(unresolved),
+            edges=edges,
+            page_tags=page_tags,
+        )

@@ -30,6 +30,113 @@ class InvalidPagePathError(WikiStorageError):
         super().__init__(f"Invalid page path {path!r}: {reason}")
 
 
+class PageEncodingError(WikiStorageError):
+    """Raised when a page's on-disk `.md` file exists but isn't valid UTF-8 text.
+
+    Distinct from `InvalidPagePathError`, which is about the *path* being
+    unacceptable -- here the path is fine and the file exists, the bytes on
+    disk just aren't decodable as text (e.g. a file synced in from an
+    editor/tool that wrote a different encoding, or a non-text file that
+    happens to match the `*.md` glob). `reason` is `str(UnicodeDecodeError)`,
+    which is safe to expose as-is (byte offset + codec name, no filesystem
+    path in it) -- unlike the raw `OSError` text `write_page()` has to keep
+    out of `InvalidPagePathError` (see local.py's write_page).
+    """
+
+    def __init__(self, path: str, reason: str) -> None:
+        self.path = path
+        self.reason = reason
+        super().__init__(f"Page {path!r} is not valid UTF-8 text: {reason}")
+
+
+class StorageMisconfiguredError(WikiStorageError):
+    """Raised when the storage root itself isn't usable -- e.g. `WIKI_ROOT`
+    points at a regular file instead of a directory (or a directory that
+    used to be there got replaced by one after the process started).
+
+    Distinct from every other exception here: those are all about a
+    specific *page path* being invalid/not-found/conflicting, which is
+    meaningful, client-facing information. This one means the *deployment*
+    is broken, which the client can't do anything about and shouldn't be
+    told the server's real filesystem layout for (see `wiki_api.errors` --
+    mapped to a generic 500, message intentionally doesn't repeat the path
+    -- that's logged server-side by the caller instead). Found auditing
+    this: without a proactive check, a file-shaped WIKI_ROOT made
+    `list_page_paths()`'s `rglob()` silently return `[]` (a real wiki looks
+    "empty" instead of "misconfigured") and made writes fail with an
+    `InvalidPagePathError` that wrongly blamed the client-supplied page
+    path instead of the actual root problem.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("Storage root is misconfigured (not a directory) -- see server logs")
+
+
+class StorageAccessError(WikiStorageError):
+    """Raised when the OS denies access to a path under `WIKI_ROOT` that a
+    storage operation needed to check/read/write -- most commonly a
+    `PermissionError` from a containing directory with restrictive
+    permissions (a realistic scenario for a Dropbox/JuiceFS-synced or
+    admin-locked-down subtree -- see `storage/local.py`'s module docstring
+    on that use case; `pathlib.Path.exists()`/`is_file()` only swallow
+    OSErrors shaped like "doesn't exist" -- ENOENT/ENOTDIR/EBADF/ELOOP --
+    and re-raise everything else, including EACCES).
+
+    Distinct from `StorageMisconfiguredError` (that's specifically about
+    `WIKI_ROOT` itself not being a directory) and from
+    `InvalidPagePathError` (that's about the client-supplied path being
+    unacceptable -- here the path is fine, the OS just won't let this
+    process touch it right now). Mapped to a generic 500, like the other
+    storage-environment exceptions: not the client's fault, and a
+    different request input wouldn't avoid it. Found auditing this in
+    round 10: round 9 already fixed the identical gap one router over, in
+    `routers/assets.py`'s asset-serving route -- this is the same fix
+    applied to the core page storage methods that route was never meant
+    to cover.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        super().__init__(f"Cannot access {path!r} -- see server logs")
+
+
+class StorageCorruptionError(WikiStorageError):
+    """Raised when a page's SimpleRCS history can't be trusted -- either
+    SimpleRCS's own `SimpleRCSCorruptionError` (a genuinely corrupted delta
+    chain: bad base64/base85, a truncated BSDIFF patch, a malformed RCS
+    delta script), or a post-commit consistency check in `write_page()`
+    that catches a known SimpleRCS HEAD-detection bug before it can
+    silently persist/return wrong content (see `storage/local.py`'s
+    `write_page` for the specific failure mode this defends against --
+    ordinary content containing a word ending in "...ver" right before an
+    "@mention" can make SimpleRCS misparse its own history file).
+
+    Also raised (round 23) when a page's LIVE file is currently a POSIX
+    hard link (`st_nlink > 1`) -- not corrupted data, but an unsafe
+    write/delete precondition of the same "can't be safely trusted"
+    shape: round 21's `_normalize_rel_path()` canonicalization closes this
+    exact "two names, one physical file" hazard for symlink aliases (via
+    `Path.resolve()`), but a hard link is invisible to `.resolve()`
+    entirely (no traversal step involved) -- two hard-linked names would
+    otherwise get two independent locks, two independently-diverging
+    `.srcs` histories, and `_atomic_write()`'s rename-based replace would
+    silently break the hard link on the first write through either name.
+    Refusing loudly here, before any commit or write happens, turns what
+    would otherwise be silent, undetected data corruption into a clear,
+    safe rejection -- see `storage/local.py`'s `_refuse_if_hard_linked()`.
+
+    Mapped to a generic 500, like `StorageMisconfiguredError`: this isn't
+    bad client input and a different request wouldn't avoid it (a *later*
+    write of different content might; that's not something to promise in
+    an error message though).
+    """
+
+    def __init__(self, path: str, reason: str) -> None:
+        self.path = path
+        self.reason = reason
+        super().__init__(f"Storage for {path!r} appears corrupted: {reason}")
+
+
 class PageConflictError(WikiStorageError):
     """Raised when a write's `If-Match` / `If-None-Match` precondition fails."""
 

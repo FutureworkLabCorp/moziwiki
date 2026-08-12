@@ -1,0 +1,297 @@
+"""Tests for wiki_api.errors's exception-handler registration itself, as
+opposed to tests/test_pages.py etc. which exercise it indirectly through
+real routes. Some registered exceptions (ResponseValidationError) aren't
+reachable through any route this app actually ships today, so testing them
+needs a throwaway app/route built directly against register_exception_handlers."""
+
+from typing import Annotated
+
+from fastapi import FastAPI, Header
+from fastapi.testclient import TestClient
+from pydantic import BaseModel, field_validator
+
+from wiki_api.errors import register_exception_handlers
+
+
+def test_response_validation_error_is_normalized_to_detail_string() -> None:
+    """Regression test for a confirmed round-9 audit finding:
+    ResponseValidationError -- raised whenever a route's actual return
+    value fails validation against its declared response_model/return
+    type -- is a *sibling* of RequestValidationError (both extend
+    fastapi.exceptions.ValidationException directly; ResponseValidationError
+    is not a subclass of RequestValidationError), so it wasn't caught by
+    the RequestValidationError handler, and FastAPI registers no default
+    handler for it either. Left unhandled, it fell through to Starlette's
+    generic ServerErrorMiddleware: a bare text/plain "Internal Server
+    Error", breaking the {"detail": ...} shape every other error in this
+    app guarantees."""
+
+    class Out(BaseModel):
+        x: int
+
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    @app.get("/broken", response_model=Out)
+    def broken():
+        return {"x": "not-an-int"}  # violates the declared response_model
+
+    client = TestClient(app, raise_server_exceptions=False)
+    resp = client.get("/broken")
+
+    assert resp.status_code == 500
+    assert resp.headers["content-type"].startswith("application/json")
+    assert isinstance(resp.json()["detail"], str)
+
+
+def test_unmapped_exception_is_normalized_to_detail_string_not_bare_text() -> None:
+    """Regression test for a confirmed LOW round-40 audit finding: any
+    exception type this app doesn't explicitly map (a bug in this app's
+    own code, or a third-party dependency raising something unanticipated
+    -- e.g. assets.py's own documented FileResponse TOCTOU RuntimeError)
+    fell all the way through to Starlette's generic ServerErrorMiddleware
+    fallback -- a bare text/plain "Internal Server Error", breaking the
+    {"detail": ...} shape every other error in this app guarantees, the
+    same class of gap the round-9 ResponseValidationError handler above
+    was added to close for a narrower trigger."""
+
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    @app.get("/boom")
+    def boom():
+        raise RuntimeError("kaboom")
+
+    client = TestClient(app, raise_server_exceptions=False)
+    resp = client.get("/boom")
+
+    assert resp.status_code == 500
+    assert resp.headers["content-type"].startswith("application/json")
+    assert resp.json() == {"detail": "Internal server error"}
+    # The real exception message must never leak to the client -- it
+    # wasn't anticipated, so it could contain anything (an internal file
+    # path, etc.) this app's own established discipline elsewhere already
+    # treats as unsafe to expose.
+    assert "kaboom" not in resp.text
+
+
+def test_405_response_lists_every_valid_sibling_method_in_allow_header() -> None:
+    """Regression test for a confirmed MEDIUM round-41 audit finding:
+    Starlette's own router (routing.py's Router.app()) only ever remembers
+    the FIRST route that PARTIALLY matches a request (same path, wrong
+    method) while walking its routes in registration order, and that one
+    route's own Route.handle() builds the 405's Allow header from ONLY
+    its own methods -- with zero awareness of any OTHER route registered
+    for the identical path under a different method (this app's own
+    routers/pages.py registers GET/PUT/DELETE on /pages/{path:path} as
+    three separate decorators, each its own Route object). RFC 7231
+    §6.5.5 requires a 405's Allow header to list every method the
+    resource genuinely accepts, not just the one route Starlette's
+    dispatch happened to pick.
+
+    Uses a throwaway app with three separately-decorated routes sharing
+    one path (mirroring routers/pages.py's own real shape exactly), not
+    this app's real /pages/{path} route -- isolates the fix's own general
+    mechanism from an unrelated, pre-existing routing quirk in THIS app
+    (the greedy {path:path} PUT/DELETE route also matching sub-paths like
+    /pages/{path}/history for non-GET methods, since :path converters
+    match embedded slashes too -- a real but separate routing-precedence
+    question, not part of this finding)."""
+
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    @app.get("/item/{item_id}")
+    def read_item(item_id: str):
+        return {"id": item_id}
+
+    @app.put("/item/{item_id}")
+    def write_item(item_id: str):
+        return {"id": item_id}
+
+    @app.delete("/item/{item_id}")
+    def delete_item(item_id: str):
+        return None
+
+    client = TestClient(app)
+
+    resp = client.post("/item/1")
+    assert resp.status_code == 405
+    assert resp.json() == {"detail": "Method Not Allowed"}
+    allowed = {m.strip() for m in resp.headers["allow"].split(",")}
+    assert allowed == {"GET", "PUT", "DELETE"}
+
+
+def test_405_from_a_mounted_sub_app_does_not_get_a_misleading_allow_header() -> None:
+    """Regression test for a confirmed MEDIUM round-42 audit finding:
+    the round-41 fix above (`_allowed_methods_for_request()`) probes
+    `request.app.routes` by substituting each candidate method into a
+    scratch scope and checking `route.matches()` for `Match.FULL` -- but
+    `starlette.routing.Mount.matches()` (confirmed reading its source)
+    never even looks at `scope["method"]` for path-based matching at all,
+    since a `Mount` delegates ALL method handling to whatever ASGI app
+    it wraps. Two independent, layered bugs this fix closes:
+
+    1. `Mount.matches()` MUTATES its own child scope's `root_path` on
+       every real dispatch (`Router.app()` applies this via `scope.
+       update(child_scope)`, an IN-PLACE mutation of the exact dict
+       `request.scope` wraps) -- so by the time a 405 raised from
+       WITHIN the mounted sub-app reaches this handler, probing the
+       LIVE `request.scope` directly made every route (including the
+       `Mount` itself) fail to match anything at all, `Allow` header
+       completely absent -- confirmed this is genuinely how this app's
+       own real `/static` mount (main.py) behaved before this fix.
+    2. Once the `root_path` mutation is corrected for, `Mount.
+       matches()` returns `Match.FULL` for EVERY probed method
+       indiscriminately (it doesn't discriminate by method at all) --
+       naively trusting that would report `Allow: DELETE, GET, HEAD,
+       OPTIONS, PATCH, POST, PUT` for a mount that -- per its own
+       wrapped `StaticFiles` app -- only genuinely accepts GET/HEAD.
+       An actively WRONG `Allow` header is worse than an absent one
+       (RFC 7231 §6.5.5 violation either way, but only one of them
+       actively misleads a client into believing a method that will
+       405 is safe to use).
+
+    Uses a throwaway app with a real `Mount`+`StaticFiles` (mirroring
+    this app's own real `/static` mount exactly), not this app's real
+    one -- isolates the fix's own general mechanism the same way the
+    sibling test above does for the original round-41 finding."""
+    import tempfile
+    from pathlib import Path
+
+    from starlette.staticfiles import StaticFiles
+
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "file.js").write_text("// hello")
+        app.mount("/static", StaticFiles(directory=tmpdir), name="static")
+
+        client = TestClient(app)
+
+        resp = client.post("/static/file.js")
+        assert resp.status_code == 405
+        # Neither absent NOR (worse) a misleading "every method works" --
+        # this app has no generic way to discover StaticFiles's own true
+        # accepted-method set through the plain BaseRoute interface, so
+        # the honest, non-misleading outcome is no Allow header at all,
+        # same as before either round-41 or round-42's own fix.
+        assert "allow" not in resp.headers
+
+        # GET must still work completely normally -- this fix must not
+        # break the mount's own real, intended functionality.
+        get_resp = client.get("/static/file.js")
+        assert get_resp.status_code == 200
+        assert get_resp.text == "// hello"
+
+
+def test_405_on_this_apps_own_real_static_mount_has_no_misleading_allow_header(client) -> None:
+    """End-to-end companion to the throwaway-app test above -- confirms
+    the fix against this app's own REAL `/static` mount (main.py), not
+    just an isolated reproduction of the general mechanism."""
+    resp = client.post("/static/vendor/cytoscape.min.js")
+    assert resp.status_code == 405
+    assert "allow" not in resp.headers
+
+    get_resp = client.get("/static/vendor/cytoscape.min.js")
+    assert get_resp.status_code == 200
+
+
+def test_request_validation_error_strips_the_location_prefix_for_every_loc_kind() -> None:
+    """Regression test for a confirmed round-37 audit finding:
+    _handle_validation_error's field-name construction only ever filtered
+    out "body" from a pydantic/FastAPI `loc` tuple -- so a body field's
+    detail read as the clean "content: ..." this codebase intends, while
+    the identical kind of failure on a query/path/header param instead kept
+    its location as a literal prefix ("query.limit: ...", "path.id: ...",
+    "header.x-custom: ..."). Same information, stripped for one location
+    and not the others, for no principled reason -- this app's own
+    edit-page JS (routers/views.py's saveWikiPage()) concatenates `detail`
+    straight into an alert(), so the inconsistency was directly user-
+    visible, not just cosmetic."""
+
+    class Body(BaseModel):
+        n: int
+
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    @app.post("/body/{item_id}")
+    def body_route(
+        item_id: int,
+        payload: Body,
+        limit: int,
+        x_custom: Annotated[int, Header()],
+    ):
+        return {"ok": True}
+
+    client = TestClient(app)
+
+    body_resp = client.post("/body/1", params={"limit": 1}, headers={"x-custom": "1"}, json={"n": "not-an-int"})
+    query_resp = client.post("/body/1", params={"limit": "not-an-int"}, headers={"x-custom": "1"}, json={"n": 1})
+    path_resp = client.post("/body/not-an-int", params={"limit": 1}, headers={"x-custom": "1"}, json={"n": 1})
+    header_resp = client.post("/body/1", params={"limit": 1}, headers={"x-custom": "not-an-int"}, json={"n": 1})
+
+    for resp, expected_field in [
+        (body_resp, "n"),
+        (query_resp, "limit"),
+        (path_resp, "item_id"),
+        (header_resp, "x-custom"),  # FastAPI's loc uses the wire header name, not the python param name
+    ]:
+        assert resp.status_code == 422, resp.text
+        detail = resp.json()["detail"]
+        assert detail.startswith(f"{expected_field}:"), detail
+        # No location kind ("body"/"query"/"path"/"header"/"cookie") must
+        # survive into the field name, for any of the four locations.
+        for loc_kind in ("body", "query", "path", "header", "cookie"):
+            assert not detail.startswith(f"{loc_kind}."), detail
+
+
+def test_request_validation_error_strips_pydantics_own_value_error_boilerplate_prefix() -> None:
+    """Regression test for a confirmed LOW round-43 audit finding:
+    pydantic-core auto-injects a literal "Value error, " prefix onto a
+    bare `raise ValueError(...)` from inside a custom `@field_validator`
+    (every one of PageWriteRequest's content/message checks in
+    schemas.py does exactly this) -- _handle_validation_error's own
+    "<field>: <message>" shape used `first.get("msg", ...)` directly, so
+    that boilerplate leaked straight into the client-facing `detail`
+    string (e.g. "content: Value error, content must not contain control
+    characters..."), contradicting this handler's own documented goal of
+    a clean shape and duplicating the field name already supplied
+    separately by the "<field>: " half. Uses a throwaway app with its own
+    custom field_validator (mirroring PageWriteRequest's own shape
+    exactly), not this app's real /pages route -- isolates the fix's own
+    general mechanism the same way the sibling test above does for the
+    round-37 finding."""
+
+    class Body(BaseModel):
+        name: str
+
+        @field_validator("name")
+        @classmethod
+        def _name_must_not_be_empty(cls, value: str) -> str:
+            if not value:
+                raise ValueError("name must not be empty")
+            return value
+
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    @app.post("/item")
+    def item_route(payload: Body):
+        return {"ok": True}
+
+    client = TestClient(app)
+
+    resp = client.post("/item", json={"name": ""})
+    assert resp.status_code == 422
+    # The clean shape this handler documents -- NOT "name: Value error, ...".
+    assert resp.json() == {"detail": "name: name must not be empty"}
+    assert "Value error" not in resp.json()["detail"]
+
+    # A built-in pydantic constraint (never carries the "Value error, "
+    # prefix at all) must be completely unaffected by the fix.
+    resp2 = client.post("/item", json={"name": 123})
+    assert resp2.status_code == 422
+    assert "Value error" not in resp2.json()["detail"]

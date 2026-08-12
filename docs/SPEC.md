@@ -53,6 +53,8 @@ wiki_api/
   templates/                # (신규) 서버렌더 HTML (Jinja2 없이 최소 f-string 또는 단일 템플릿)
 ```
 
+**실제 구현은 이 스케치와 다르다** (POC 착수 전 계획이라 확정이 아니었고, 사후 정정 없이 방치돼 있던 부분 — 여기서 정정): `wikilink.py`라는 별도 모듈은 만들어지지 않았고, 위키링크 파싱/렌더링은 `wiki_api/markup.py`(순수 함수: `extract_wikilinks`, `extract_tags` 등)와 `wiki_api/render.py`(mistune 플러그인 등록)에 나뉘어 구현됐다. `templates/` 디렉토리도 없고, 단일 파일 `wiki_api/templates.py`(f-string 기반, §5.3.1의 원래 계획대로 템플릿 엔진 없음)로 구현됐다. 라우터도 `wiki.py`(JSON API)와 `views.py`(서버렌더 HTML)로 나뉘었다 — §7 작업 순서의 5번 항목이 예견한 대로. README.md의 "아키텍처 한눈에" 절이 실제 구조를 정확히 반영한다.
+
 ### 4.1 위키링크/백링크 — 상태 없이
 
 `[[페이지명]]` 파싱은 매 요청마다 정규식으로 콘텐츠에서 뽑아내는 순수 함수로 둔다. 백링크("이 페이지를 링크하는 페이지들")는 별도 인덱스를 만들지 않고, 요청이 오면 `storage.list_pages()`로 전체 페이지를 훑으면서 각 페이지 콘텐츠에서 링크를 추출해 계산한다.
@@ -62,7 +64,9 @@ wiki_api/
 
 ### 4.2 링크 대상 해석 규칙
 
-`[[페이지명]]`은 파일명(확장자 제외, 트리 전체에서 검색)으로 매칭한다. 같은 이름이 여러 폴더에 있으면 첫 매치(정렬 순) + 경고성 backlink 메타데이터에 "ambiguous" 표시. 존재하지 않는 페이지로의 링크는 렌더링 시 "만들기" 링크가 붙은 빨간 링크(위키 관용구)로 표시.
+`[[페이지명]]`은 파일명(확장자 제외, 트리 전체에서 검색)으로 매칭한다. 같은 이름이 여러 폴더에 있으면 첫 매치(정렬 순, `markup.resolve_target_path`의 `min(candidates)`)로 결정론적으로 하나를 고른다. 존재하지 않는 페이지로의 링크는 렌더링 시 "만들기" 링크가 붙은 빨간 링크(위키 관용구)로 표시.
+
+**정정(2026-08-10, 전수조사 4차)**: 이 절에 예전에 "경고성 backlink 메타데이터에 'ambiguous' 표시"라는 문구가 있었는데, 실제로 구현된 적 없는 기능이었다 — `resolve_target_path()`는 `min(candidates)`만 반환하고, `get_backlinks()`/`GET /pages/{path}/backlinks`는 그냥 `list[str]`이라 별도 메타데이터를 실을 자리 자체가 없다(`schemas.py`에도 관련 필드 없음). §8에 남아 있는 "첫 매치 규칙은 임시방편" 메모는 여전히 유효하지만, ambiguous 플래그는 계획 단계에서 빠진 채 한 번도 안 만들어졌으므로 문구를 실제 동작에 맞게 수정.
 
 ### 4.3 "최근 변경" — 왜 별도 저장소가 필요 없는가
 
@@ -77,6 +81,8 @@ Slack 원문의 미결 사항("편집 로그를 DB/jsonl/text log 중 뭘로?")�
 
 렌더링은 새 의존성 없이 순수 SVG + 바닐라 JS로 만든 최소 force-directed layout(`wiki_api/routers/views.py`의 `_GRAPH_SCRIPT`) — D3/vis.js 같은 그래프 라이브러리를 새로 들이지 않는다(원칙 2). 원래 §5.3의 핵심 4개 화면에는 없던 추가 화면(`GET /graph-page`, JSON은 `GET /graph`)이지만 스코프 확장 비용이 낮아(로직 재사용 + 신규 의존성 0) 포함하기로 결정.
 
+**결정 변경 (그래프 뷰 리뉴얼)**: 위 "새 의존성 없이"는 이후 뒤집혔다. 옵시디언 그래프 뷰의 로컬 그래프/줌·팬/필터/그룹(태그)/힘 조절/고아 노드 토글까지 채우려면 순수 SVG+바닐라 JS 손코딩 비용이 기능 대비 너무 커졌고, 검증된 그래프 라이브러리(Cytoscape.js, 선택자 기반 필터링·순회 API가 이 용도에 정확히 맞음)로 교체했다. 원칙 2("새 의존성 없이") 자체를 폐기한 게 아니라 좁게 예외를 둔 것 — CDN이 아니라 `wiki_api/static/vendor/`에 self-host(제공 근거는 그 디렉토리의 README 참고)해서 "외부 서비스 없음" 원칙은 유지한다. `LinkGraph`/`GraphRead`에 `page_tags`(태그를 그래프 노드로 그리기 위한 페이지→태그 맵, `markup.extract_tags` 재사용)가 추가됐고, `GET /graph-page`가 `?focus=<path>&depth=N` 쿼리 파라미터로 로컬(N-hop) 그래프를 지원한다.
+
 ## 5. 기능 명세
 
 ### 5.1 위키링크 API
@@ -84,7 +90,9 @@ Slack 원문의 미결 사항("편집 로그를 DB/jsonl/text log 중 뭘로?")�
 ```
 GET /pages/{path}/backlinks   # 이 페이지를 링크하는 페이지 목록
 ```
-`PageRead` 응답에는 `links: list[str]`(이 페이지가 링크하는 페이지 경로들, 존재 여부와 무관)를 추가.
+`PageRead` 응답에는 `links: list[str]`(이 페이지가 링크하는, 실제 존재하는 페이지 경로들 — 미해결 링크는 제외)를 추가.
+
+**정정(2026-08-11, 전수조사 7차)**: 위 문구에 예전에 "존재 여부와 무관"이라고 쓰여 있었는데, 실제 구현과 반대다 — `routers/pages.py`의 `_page_read()`는 `markup.resolve_target_path()`가 `None`을 반환하는(=실제 페이지로 해석 안 되는) 링크는 `links`에서 걸러낸다. `schemas.py`의 `PageRead.links` 필드 설명("unresolved targets omitted")과 `tests/test_wiki_views.py::test_page_read_includes_resolved_links`(주석: "unresolved 'missing' is omitted")는 이미 정확했고, 이 문구만 안 고쳐져 있었다.
 
 ### 5.2 최근 변경 API
 
@@ -112,16 +120,20 @@ GET /recent-changes?limit=50   # 위키 전역, 최신순
 **Tier 1 — GFM 기본 (mistune 내장 플러그인만 켜면 끝, 사실상 공짜)**
 표, 취소선(`~~text~~`), 체크박스(`- [ ]`), 각주(`[^1]`), 하이라이트(`==text==`)
 
-**Tier 2 — 옵시디언 고유 문법, 정규식 전/후처리로 저비용 구현 (위키링크와 같은 패턴)**
+**Tier 2 — 옵시디언 고유 문법**
 - `[[Page Name]]`, `[[Page Name|표시텍스트]]`
 - `[[Page Name#Heading]]` — 헤딩을 슬러그로 앵커 처리해서 매칭
 - `#tag` — 스타일 있는 링크로 렌더 (태그 인덱스는 백링크와 동일하게 온더플라이 스캔, §4.1 원칙 재사용)
-- YAML 프론트매터(속성) — **PyYAML은 신규 의존성 아님**: `uvicorn[standard]`가 이미 전이 의존성으로 설치해둠. 다만 전이 의존성에 암묵적으로 기대는 건 취약하니, `pyproject.toml`의 `api` extra에 명시적으로 추가는 해둔다 (실질 설치량 증가는 0)
+- YAML 프론트매터(속성) — **PyYAML은 신규 의존성 아님**: `uvicorn[standard]`가 이미 전이 의존성으로 설치해둠. 다만 전이 의존성에 암묵적으로 기대는 건 취약하니, `pyproject.toml`의 `dependencies`에 명시적으로 추가는 해둔다 (실질 설치량 증가는 0) — `pyproject.toml`에는 `api` 같은 별도 extras 그룹이 없고, 다른 의존성들과 마찬가지로 `dependencies` 배열에 바로 들어간다 (정정: 이 문구가 예전에 "api extra"라고 썼는데, 그런 extras 자체가 이 프로젝트에 존재한 적 없다 — 전수조사 7차, 2026-08-11)
 - `%%comment%%` — 렌더링에서 제거
-- `![[Page Name]]` 노트 임베드 (재귀 렌더 + 순환 참조 가드 필요), `![[image.png]]` 이미지 임베드 (정적 파일 서빙 라우트 하나 필요)
+- `![[Page Name]]` 노트 임베드, `![[image.png]]` 이미지 임베드 (정적 파일 서빙 라우트 하나 필요)
+
+**정정(2026-08-10, 전수조사 4차)**: 이 절 헤더에 예전에 "정규식 전/후처리로 저비용 구현 (위키링크와 같은 패턴)"이라는 문구가 있었는데, 실제 구현과 반대다. `wiki_api/render.py`/`wiki_api/markup.py`의 모듈 docstring이 명시하듯, 위키링크/임베드/태그/코멘트는 **mistune 인라인 플러그인**으로 구현됐다 — 순수 텍스트 정규식 치환은 mistune이 코드펜스를 인식하기 *전에* 돌기 때문에 코드펜스 안의 `[[not a link]]`까지 잘못 치환하는 정확성 버그이지, 스타일 선택 문제가 아니라는 게 그 docstring의 요지. (`markup.py`의 `extract_wikilinks`/`extract_tags`만 정규식 패스인데, 이건 렌더링용이 아니라 백링크/`links` 필드 계산용 별도 목적 함수라 무관.) 문구를 실제 구현에 맞게 수정.
+
+`![[Page Name]]` 노트 임베드는 애초 계획("재귀 렌더 + 순환 참조 가드 필요")과 달리, 실제로는 재귀 렌더링 없이 "임베드된 노트로 이동" 링크만 렌더하는 것으로 결정이 바뀌었다 — 순환 참조 가드까지 포함한 진짜 재귀 렌더는 POC 스코프 대비 비용이 커서(`wiki_api/render.py`의 `_make_embed_renderer` 주석 참고), §4.4의 그래프 뷰 라이브러리 교체처럼 "결정 변경"으로 명시했어야 했는데 누락돼 있었다 — 지금 정정.
 
 **Tier 2.5 — 콜아웃 (결정: 포함)**
-- `> [!note]`, `> [!warning]`, `> [!tip]`, `> [!danger]`, `> [!question]`, `> [!example]` 등 5~6종 지원 (Obsidian 전체 ~15종 중 자주 쓰는 것만)
+- `> [!note]`, `> [!abstract]`, `> [!info]`, `> [!tip]`, `> [!success]`, `> [!question]`, `> [!warning]`, `> [!failure]`, `> [!danger]`, `> [!bug]`, `> [!example]`, `> [!quote]`, `> [!todo]` 13종 지원 — Obsidian 기본 제공 타입 사실상 전체(`wiki_api/callout.py`의 `_KNOWN_TYPES`). 미지정 타입은 `note` 스타일로 폴백(파싱 자체는 자유 텍스트 허용).
 - mistune 커스텀 block 플러그인으로 구현: 블록쿼트 첫 줄이 `[!타입]` (옵션: `+`/`-` 접기 상태, 제목)인지 감지해서 `<div class="callout callout-{type}">`로 렌더
 - 접기(`[!note]+`)는 JS 없이 HTML `<details>`/`<summary>`로 처리 (공짜)
 - 타입별 최소 CSS, 파싱 유닛 테스트(제목 없음/중첩 마크다운/여러 콜아웃) 포함
@@ -135,7 +147,7 @@ GET /recent-changes?limit=50   # 위키 전역, 최신순
 ### 5.4 실행 방법 (README 갱신)
 
 ```
-uv sync --extra api
+uv sync
 WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
 # http://localhost:8000/wiki 접속
 ```
@@ -145,6 +157,7 @@ WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
 - 의존성 순증가: `mistune` 1개뿐 (§5.3.1). fastapi/uvicorn/pydantic-settings는 이미 GPC-188에서 추가됨. PyYAML은 신규 설치 없음(§5.3.2).
 - **서버 프로세스 자체는** 외부 서비스 요구 없음 (DB 서버, 캐시 서버, 오브젝트 스토리지 전부 없음). 유일한 예외는 수식이 있는 페이지를 볼 때 **뷰어의 브라우저가** KaTeX CDN에서 스크립트를 받아오는 것(§5.3.2 Tier 3) — 서버는 관여하지 않고, 수식 없는 페이지는 아예 요청 자체가 안 나감.
 - 단일 프로세스, 단일 워커 가정 유지 (GPC-189 크로스 프로세스 락 문제는 여전히 범위 밖).
+- **알려진 제약(전수조사 3차, 2026-08-10)**: `wiki_api/main.py`는 bare `uvicorn`으로 실행되고 요청 타임아웃 설정이 없다 — 클라이언트가 실제보다 큰 `Content-Length`를 보내고 몸체를 다 보내지 않으면 해당 연결이 응답 없이 무기한 걸린다(다른 연결/이벤트 루프 전체는 영향 없음, 확인됨). 리버스 프록시(nginx 등) 뒤에 배치하면 프록시 쪽 타임아웃으로 자연히 막히는 문제라 프로덕션에서는 일반적으로 앱 레이어가 신경 쓸 일이 아니고, 이 프로젝트는 프록시 없이 단독 실행되는 POC이므로 지금 단계에서 별도 타임아웃 미들웨어를 추가하지 않기로 결정 — 실제 배포 시 프록시를 앞에 두거나(권장) `uvicorn --timeout-keep-alive`/`h11` 레벨 설정을 검토.
 
 ## 7. 작업 순서 (한 번에 진행)
 
@@ -159,5 +172,6 @@ WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
 
 ## 8. 결정 필요/확인 필요 (구현하면서 잠정 결정, 나중에 팀 컨펌)
 
-- 위키링크 문법은 `[[Page Name]]`만 지원 (별칭 `[[target|표시텍스트]]`은 POC 범위 밖, 필요해지면 추가)
 - 파일명 충돌 시 "첫 매치" 규칙은 임시방편 — GPC-185(계층 구조 컨벤션)가 확정되면 재검토
+
+**정정(2026-08-07)**: 이 절에 예전에 "위키링크는 `[[Page Name]]`만 지원, 별칭은 POC 범위 밖"이라는 항목이 있었는데, §5.3.2(Tier 2)와 모순되는 낡은 문구였다 — `[[target|표시텍스트]]` 별칭은 실제로 처음부터 구현되어 있고(`render.py`의 `_WIKILINK_PATTERN`/`render_wikilink`) `test_wikilink_display_text` 등으로 테스트도 되어 있다. 결정이 필요한 사안이 아니라 이미 끝난 일이었으므로 목록에서 제거.

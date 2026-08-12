@@ -8,5 +8,11 @@ venv/
 .ruff_cache/
 .pytest_cache/
 
+# IDE
+.idea/
+.vscode/
+
 # Default local wiki storage root (WIKI_ROOT) when running the app locally
 /wiki_data/
+.playwright-mcp
+.coverage

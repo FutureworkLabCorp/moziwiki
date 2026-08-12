@@ -1,6 +1,26 @@
 """Tests for wiki_api.markup: frontmatter, wikilink/tag extraction, path resolution."""
 
-from wiki_api.markup import extract_tags, extract_wikilinks, resolve_target_path, split_frontmatter, unique_id
+import time
+import unicodedata
+
+from wiki_api.markup import (
+    build_target_index,
+    extract_tags,
+    extract_wikilinks,
+    normalize_wikilink_target,
+    resolve_target_path,
+    split_frontmatter,
+    unique_id,
+)
+
+
+def test_normalize_wikilink_target_appends_md_once():
+    assert normalize_wikilink_target("Missing") == "Missing.md"
+    assert normalize_wikilink_target("Missing.md") == "Missing.md"
+
+
+def test_normalize_wikilink_target_md_suffix_check_is_case_insensitive():
+    assert normalize_wikilink_target("Page.MD") == "Page.MD"  # already "has" the extension, not doubled
 
 
 def test_split_frontmatter_extracts_yaml_and_strips_it():
@@ -24,6 +44,31 @@ def test_split_frontmatter_bare_thematic_break_is_not_mistaken_for_frontmatter()
     meta, body = split_frontmatter(content)
     assert meta == {}
     assert body == content
+
+
+def test_split_frontmatter_strips_a_leading_bom_before_matching():
+    # Regression test for a confirmed round-12 audit finding: a leading
+    # UTF-8 BOM (U+FEFF -- common from Windows editors like Notepad,
+    # PowerShell's default Out-File/Set-Content encoding, or Excel/Office
+    # "Save As UTF-8") defeated _FRONTMATTER_RE's `\A---` anchor outright,
+    # silently discarding the whole frontmatter block. LocalFileStorage
+    # reads pages with read_text(encoding="utf-8"), not "utf-8-sig", so a
+    # BOM survives verbatim into `content` rather than being stripped on
+    # load.
+    content = "\ufeff---\ntitle: Hello\ntags: [a, b]\n---\nBody\n"
+    meta, body = split_frontmatter(content)
+    assert meta == {"title": "Hello", "tags": ["a", "b"]}
+    assert body == "Body\n"
+
+
+def test_split_frontmatter_bom_with_no_frontmatter_block_is_still_stripped():
+    # Regression guard: even when there's no frontmatter block at all, the
+    # BOM itself shouldn't leak into the returned body -- it's meaningful
+    # only as a stream-encoding marker, never real page content.
+    content = "\ufeff# Just a heading\n"
+    meta, body = split_frontmatter(content)
+    assert meta == {}
+    assert body == "# Just a heading\n"
 
 
 def test_split_frontmatter_non_mapping_yaml_is_not_frontmatter():
@@ -59,8 +104,86 @@ def test_extract_wikilinks_embed_flag():
     assert links[0].is_embed is True
 
 
+def test_extract_wikilinks_with_trailing_empty_display_still_matches():
+    # Regression test for a confirmed minor round-18 audit finding: same
+    # bug/fix as render.py's _WIKILINK_PATTERN (see test_render.py's
+    # sibling tests) -- the display group's character class required "+",
+    # so "[[Page|]]" (a real, plausible trailing-empty-alias input, not a
+    # contrived one) failed this regex entirely instead of matching with
+    # an empty display. Before this fix, extract_wikilinks() -- and
+    # therefore get_backlinks()/get_link_graph(), which are built on it --
+    # silently missed this link altogether.
+    links = extract_wikilinks("See [[Roadmap|]] for details.")
+    assert len(links) == 1
+    assert links[0].target == "Roadmap"
+    assert links[0].display is None  # empty capture normalizes to None, same as "not provided"
+
+
+def test_extract_wikilinks_with_trailing_empty_heading_still_matches():
+    links = extract_wikilinks("Check [[Budget#]] section.")
+    assert len(links) == 1
+    assert links[0].target == "Budget"
+    assert links[0].heading is None
+
+
+def test_extract_wikilinks_does_not_catastrophically_backtrack_on_unterminated_brackets():
+    # Regression test for a confirmed CRITICAL round-13 audit finding: the
+    # identical character-class shape as render.py's _WIKILINK_PATTERN
+    # (see that module's test for the full ReDoS explanation) is
+    # independently duplicated here in _WIKILINK_RE -- verified
+    # separately, this alone took ~4.4s for "[["*8000 before this fix.
+    # Reachable from LocalFileStorage.get_backlinks()/get_link_graph(),
+    # both of which re-scan every page's raw content on every single
+    # request (this project's "compute-on-the-fly" design), so this
+    # wasn't just a slow function -- it hung every page view and the
+    # site-wide graph views for as long as one such page existed anywhere.
+    start = time.monotonic()
+    extract_wikilinks("[[" * 8000 + "x")
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like the ReDoS regressed"
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_unterminated_comment_markers():
+    # Regression test for a performance bug introduced AND caught/fixed
+    # within round 28 itself, while fixing that round's own confirmed
+    # audit finding (_strip_comments()'s boundary-unaware stripping, see
+    # test_extract_tags_stops_at_a_mid_tag_comment_matching_the_real_renderer
+    # below): the first version of the boundary-aware fix
+    # (_scan_real_content()) called _WIKILINK_RE.search(text, pos) AND
+    # _COMMENT_RE.search(text, pos) independently on every loop iteration.
+    # For content containing many comment-openers but no "[" anywhere at
+    # all, the wikilink search had to re-scan the ENTIRE remaining text
+    # from scratch, from scratch, on every single iteration, before
+    # concluding it never matches -- classic O(n^2), the exact same class
+    # of blowup round 13's own fix (see the test above) was built to
+    # prevent, just via a different mechanism (repeated re-scanning
+    # instead of catastrophic regex backtracking). Measured directly
+    # before the fix: "%%" * 8000 (16KB) took ~0.72s; this app's own
+    # content cap is ~20MB (schemas.py), so the true blowup would have
+    # been effectively unbounded. Fixed by combining both patterns into
+    # ONE alternation scanned via a single finditer() pass (_SCAN_RE).
+    start = time.monotonic()
+    extract_tags("%%" * 8000 + "x")
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like the O(n^2) blowup regressed"
+
+
 def test_extract_tags():
     assert extract_tags("#project and #project/sub, but not a C# language") == {"project", "project/sub"}
+
+
+def test_extract_tags_allows_non_ascii_first_character():
+    # _TAG_RE's first-char class used to be [A-Za-z], which silently
+    # dropped any tag starting with a non-ASCII letter -- a real gap for a
+    # wiki whose actual content is Korean (found auditing this).
+    assert extract_tags("#버그 #진행중 #a한글") == {"버그", "진행중", "a한글"}
+
+
+def test_extract_tags_still_rejects_bare_numbers():
+    # A tag can't be pure digits -- [^\W\d_] (the fixed first-char class)
+    # excludes digits same as the old [A-Za-z] did, just not *other*
+    # languages' letters too.
+    assert extract_tags("#123 #4a") == set()
 
 
 def test_extract_tags_ignores_atx_heading_hash_at_line_start():
@@ -69,20 +192,129 @@ def test_extract_tags_ignores_atx_heading_hash_at_line_start():
     assert extract_tags("# Heading\nSome #realtag here") == {"realtag"}
 
 
+def test_extract_tags_merges_frontmatter_tags_list():
+    content = "---\ntags: [alpha, beta]\n---\n#inline body\n"
+    assert extract_tags(content) == {"alpha", "beta", "inline"}
+
+
+def test_extract_tags_frontmatter_scalar_and_comma_separated():
+    content = "---\ntags: gamma, delta\n---\nbody\n"
+    assert extract_tags(content) == {"gamma", "delta"}
+
+
+def test_extract_tags_frontmatter_strips_leading_hash_and_drops_blanks():
+    content = "---\ntags: ['#epsilon', '']\n---\nbody\n"
+    assert extract_tags(content) == {"epsilon"}
+
+
+def test_extract_tags_frontmatter_blank_list_item_is_not_a_none_tag():
+    """Regression test for a round-11 audit finding: `tags:\\n  - a\\n  -\\n  - c`
+    is valid YAML that parses to `['a', None, 'c']`, and the old code only
+    guarded against list/dict-shaped entries, not None -- so `str(None)`
+    survived as a literal phantom tag `"None"`."""
+    content = "---\ntags:\n  - a\n  -\n  - c\n---\nbody\n"
+    assert extract_tags(content) == {"a", "c"}
+
+
+def test_extract_tags_no_frontmatter_tags_property_is_a_noop():
+    content = "---\ntitle: no tags key here\n---\n#justinline\n"
+    assert extract_tags(content) == {"justinline"}
+
+
+def test_extract_tags_frontmatter_yaml_anchor_bomb_does_not_hang():
+    """Regression test for a confirmed round-6 audit finding: a small
+    (~500-byte) frontmatter block using YAML's anchor/alias syntax
+    (`&name`/`*name`) can describe an exponentially large *shared-
+    reference* structure -- yaml.safe_load() itself builds this cheaply as
+    a DAG (no blowup there), but the old code called `str()` on whatever
+    the `tags:` value was, and str() on a Python list/dict recursively
+    re-stringifies every element with no dedup, fully materializing the
+    exponential structure into one giant string. Verified directly before
+    this fix: ~1s at 24 nesting levels, ~4x growth per +2 levels --
+    extrapolating to tens of seconds/OOM well within a plausible payload
+    size, and reachable by anyone who can save a page (this app has no
+    real auth) then triggered by any unauthenticated GET /tags/{tag} or
+    GET /graph(-page) (both call extract_tags() once per page in the whole
+    wiki on every request). This test would hang/OOM before the fix; a
+    tight timeout isn't needed since the fix makes it instant either way,
+    but the point is it must return promptly with no crash."""
+    lines = ['a0: &a0 ["x"]']
+    for i in range(1, 30):
+        lines.append(f"a{i}: &a{i} [*a{i - 1},*a{i - 1}]")
+    lines.append("tags: *a29")
+    content = "---\n" + "\n".join(lines) + "\n---\nbody\n"
+
+    # A nested-list-shaped `tags:` value isn't a valid tag entry to begin
+    # with, so the safe, correct behavior is "contributes no tags", not an
+    # error -- same degrade-gracefully spirit as every other malformed-
+    # frontmatter case split_frontmatter/extract_tags already handles.
+    assert extract_tags(content) == set()
+
+
 def test_resolve_target_path_exact_and_bare_name():
-    known = ["notes/hello.md", "world.md"]
-    assert resolve_target_path("hello", known) == "notes/hello.md"
-    assert resolve_target_path("world", known) == "world.md"
-    assert resolve_target_path("world.md", known) == "world.md"
+    index = build_target_index(["notes/hello.md", "world.md"])
+    assert resolve_target_path("hello", index) == "notes/hello.md"
+    assert resolve_target_path("world", index) == "world.md"
+    assert resolve_target_path("world.md", index) == "world.md"
 
 
 def test_resolve_target_path_missing_returns_none():
-    assert resolve_target_path("nope", ["world.md"]) is None
+    assert resolve_target_path("nope", build_target_index(["world.md"])) is None
 
 
 def test_resolve_target_path_ambiguous_picks_deterministic_match():
-    known = ["b/dup.md", "a/dup.md"]
-    assert resolve_target_path("dup", known) == "a/dup.md"  # min() -> sorts first
+    index = build_target_index(["b/dup.md", "a/dup.md"])
+    assert resolve_target_path("dup", index) == "a/dup.md"  # min() -> sorts first
+
+
+def test_resolve_target_path_matches_across_unicode_normalization_forms():
+    # Regression test for a confirmed round-7 audit finding: an NFD-
+    # normalized page filename (as e.g. content copied from an NFD-
+    # producing source, or a tool that doesn't normalize, would write) and
+    # an NFC-typed wikilink target are the same string to a human ("café"
+    # looks identical either way) but used to fail a plain `==` comparison
+    # -- Python's `unicodedata.normalize('NFD', 'café.md')` is 8 code
+    # points vs. the NFC form's 7. Distinct from the separately-deferred
+    # GPC-191 case-insensitive-filesystem-aliasing question (that's about
+    # case folding; this reproduces on case-sensitive filesystems too,
+    # between two strings of identical case).
+    import unicodedata
+
+    nfd_name = unicodedata.normalize("NFD", "café.md")
+    nfc_target = unicodedata.normalize("NFC", "café")
+    assert len(nfd_name) != len(unicodedata.normalize("NFC", "café.md"))  # sanity: genuinely different code points
+    assert resolve_target_path(nfc_target, build_target_index([nfd_name])) == nfd_name  # original, un-normalized path
+
+
+def test_resolve_target_path_md_suffix_check_is_case_insensitive():
+    # Regression test for a confirmed round-7 audit finding: a wikilink
+    # target that already includes the extension but in different case
+    # (e.g. "Page.MD") used to get ".md" appended again ("Page.MD.md"),
+    # since the suffix check was `target.endswith(".md")` (case-sensitive).
+    # This doesn't make "Page.MD" resolve against a real "Page.md" (that's
+    # the same separately-deferred case-folding question as the Unicode
+    # test above) -- it only stops the double-suffix from ever being
+    # produced in the first place, which is the narrower, real bug.
+    assert resolve_target_path("Page.MD", build_target_index(["Page.MD"])) == "Page.MD"
+
+
+def test_build_target_index_is_reusable_across_many_resolve_calls():
+    # Regression test for a confirmed major round-16 audit finding:
+    # resolve_target_path() used to take the raw known_paths list and
+    # re-derive its NFC-normalized lookup structure from scratch on EVERY
+    # call -- and it's called once per wikilink, from render.py (once per
+    # page render) and storage/local.py's get_backlinks()/get_link_graph()
+    # (once per link of every OTHER page scanned) -- turning an accepted
+    # O(P) per-request cost into O(P^2 x L). build_target_index() is built
+    # ONCE per outer call and reused across every resolve_target_path()
+    # call that follows -- this just pins that the SAME index correctly
+    # resolves multiple different targets, not a performance assertion
+    # (see the storage-layer tests for a direct timing regression guard).
+    index = build_target_index(["a.md", "notes/b.md", "c.md"])
+    assert resolve_target_path("a", index) == "a.md"
+    assert resolve_target_path("b", index) == "notes/b.md"
+    assert resolve_target_path("c", index) == "c.md"
+    assert resolve_target_path("nope", index) is None
 
 
 def test_unique_id_first_use_is_unchanged():
@@ -106,3 +338,1847 @@ def test_unique_id_does_not_produce_a_literal_duplicate_across_bases():
     assert unique_id("foo", used) == "foo_1"  # auto-suffixed
     assert unique_id("foo_1", used) == "foo_1_1"  # literal "foo_1" already taken -> bumped again
     assert used == {"foo", "foo_1", "foo_1_1"}
+
+
+# -- regression tests for round-20 audit findings -------------------------
+
+
+def test_extract_tags_captures_trailing_combining_marks():
+    # Regression test for a confirmed major round-20 audit finding: `\w`
+    # (used for every tag character after the first) does not match a
+    # Unicode combining mark (category Mn/Mc/Me, e.g. U+0301 COMBINING
+    # ACUTE ACCENT) -- only the base letter it attaches to. An NFD-
+    # decomposed accented tag used to have its match stop right after the
+    # base letter, silently dropping the diacritic from the captured tag
+    # text.
+    nfd = unicodedata.normalize("NFD", "café")
+    assert nfd != "café"  # sanity: genuinely a different code-point sequence
+    assert extract_tags(f"#{nfd} text") == {"café"}
+
+
+def test_extract_tags_nfc_normalizes_both_inline_and_frontmatter_tags():
+    # Regression test for a confirmed minor round-20 audit finding:
+    # extract_tags() (and its frontmatter branch) compared/stored tag
+    # strings with no Unicode normalization at all -- two pages using the
+    # same tag typed in different Unicode compositions (both display
+    # identically) produced two distinct, unequal Python strings.
+    nfc = unicodedata.normalize("NFC", "버그")
+    nfd = unicodedata.normalize("NFD", "버그")
+    assert nfc != nfd  # sanity
+
+    assert extract_tags(f"#{nfc} inline") == extract_tags(f"#{nfd} inline")
+    assert extract_tags(f"---\ntags: [{nfc}]\n---\nbody") == extract_tags(f"---\ntags: [{nfd}]\n---\nbody")
+    # Cross-form too: an inline tag in one composition must equal a
+    # frontmatter tag in the OTHER.
+    assert extract_tags(f"#{nfc} inline") == extract_tags(f"---\ntags: [{nfd}]\n---\nbody")
+
+
+def test_extract_wikilinks_backslash_escaped_bang_is_not_an_embed():
+    # Regression test for a confirmed major round-20 audit finding:
+    # `\![[Target]]` is an author explicitly escaping the `!` to get a
+    # normal link, not an embed -- but this raw-text extractor (with no
+    # awareness of mistune's own escape processing) used to report
+    # is_embed=True regardless, disagreeing with what the page actually
+    # renders as (see test_render.py's matching render-side fix).
+    links = extract_wikilinks(r"See \![[Target]] for an example.")
+    assert len(links) == 1
+    assert links[0].target == "Target"
+    assert links[0].is_embed is False
+
+
+def test_extract_wikilinks_unescaped_bang_is_still_an_embed():
+    # Regression guard for the fix above: a real, unescaped `!` before
+    # `[[...]]` must still be reported as an embed.
+    links = extract_wikilinks("See ![[Target]] for an example.")
+    assert len(links) == 1
+    assert links[0].is_embed is True
+
+
+def test_extract_wikilinks_backslash_parity_before_bang():
+    # Regression test for a confirmed minor round-23 audit finding: the
+    # round-20 fix only checked whether the SINGLE character immediately
+    # before "!" was a backslash -- correct for 0 or exactly 1 preceding
+    # backslash, but wrong for an EVEN count (>=2): mistune's real escape
+    # processing pairs backslashes two at a time, so an even count leaves
+    # "!" completely unescaped (a REAL, rendered embed -- verified via
+    # render_page_html), while the old check saw *a* backslash directly
+    # before "!" and always concluded is_embed=False regardless of parity.
+    for backslash_count, expected_is_embed in [(0, True), (1, False), (2, True), (3, False), (4, True)]:
+        src = "See " + ("\\" * backslash_count) + "![[Target]] for an example."
+        links = extract_wikilinks(src)
+        assert len(links) == 1, f"{backslash_count} backslashes: expected exactly one link"
+        assert links[0].is_embed is expected_is_embed, f"{backslash_count} backslashes"
+
+
+def test_extract_tags_captures_combining_mark_in_the_middle_of_a_tag():
+    # Regression test for a confirmed major round-23 audit finding:
+    # extend_past_combining_marks() (the round-20 fix) only extended a
+    # match past a combining mark immediately followed by the string's
+    # true end -- every existing test only exercised that end-of-string
+    # case. A combining mark followed by MORE tag characters (e.g. a
+    # digit) made the base \w-regex stop at the mark, and the old
+    # extend_past_combining_marks() never resumed matching what came
+    # after it -- silently truncating the tag and leaking the remainder
+    # as literal, unlinked text. Fixed by baking the combining-mark range
+    # directly into _TAG_RE's own character class (matching how
+    # callout.py's CALLOUT_MARKER already correctly handles this),
+    # instead of trying to extend past the base regex's own match after
+    # the fact.
+    nfd = unicodedata.normalize("NFD", "résumé2024")
+    nfc = unicodedata.normalize("NFC", "résumé2024")
+    assert nfd != nfc  # sanity
+
+    assert extract_tags(f"#{nfd} is a real tag") == {nfc}
+
+
+def test_resolve_target_path_preserves_leading_unicode_whitespace():
+    # Regression test for a confirmed minor round-24 audit finding:
+    # resolve_target_path() re-stripped `target` with a bare `.strip()`,
+    # which (unlike render.py's own ASCII-only `_STRIP_CHARS`, introduced
+    # in round 12 for this exact reason) also strips Unicode category-Zs
+    # whitespace (NBSP U+00A0, IDEOGRAPHIC SPACE U+3000, etc.) -- silently
+    # discarding a leading/trailing non-ASCII-whitespace character from a
+    # wikilink target right before the lookup that actually matters, even
+    # though render.py's own token-parsing step deliberately preserves it.
+    nbsp = "\xa0"
+    idx = build_target_index([nbsp + "Target.md"])
+    assert resolve_target_path(nbsp + "Target", idx) == nbsp + "Target.md"
+
+
+def test_resolve_target_path_does_not_silently_resolve_to_the_wrong_page():
+    # Regression guard for the fix above: when BOTH the NBSP-prefixed page
+    # and a same-named page without the NBSP exist, a target with the
+    # NBSP must resolve to the NBSP-prefixed one, not silently fall
+    # through to the other (visually different, but string-different)
+    # page.
+    nbsp = "\xa0"
+    idx = build_target_index([nbsp + "Target.md", "Target.md"])
+    assert resolve_target_path(nbsp + "Target", idx) == nbsp + "Target.md"
+    assert resolve_target_path("Target", idx) == "Target.md"
+
+
+def test_extract_wikilinks_preserves_leading_unicode_whitespace_in_target():
+    # Regression guard for the same round-24 finding: extract_wikilinks()
+    # (used by get_backlinks()/get_link_graph()/the JSON API's `links`
+    # field) never even got the ASCII-only-strip treatment to begin with
+    # -- its own `target`/`heading`/`display` extraction was a bare
+    # `.strip()` from the start.
+    nbsp = "\xa0"
+    links = extract_wikilinks(f"[[{nbsp}Target]]")
+    assert len(links) == 1
+    assert links[0].target == nbsp + "Target"
+
+
+# -- regression tests for round-26 audit findings -------------------------
+
+
+def test_extract_tags_captures_a_mid_word_combining_mark_from_a_non_latin_script():
+    # Regression test for a confirmed major round-26 audit finding: round
+    # 23's fix (see test_extract_tags_captures_combining_mark_in_the_middle_of_a_tag
+    # above) baked ONLY the narrow ̀-ͯ range (Latin/Greek/
+    # Cyrillic combining diacritics) into _TAG_RE's character class -- the
+    # same incompleteness round 25 already found and fixed for callout.py's
+    # marker regex. Scripts whose combining marks are interspersed
+    # throughout a word rather than appearing as a single trailing run
+    # (Hebrew nikud, Arabic tashkeel, Thai vowel/tone marks, Devanagari
+    # matras) still made _TAG_RE stop at the first mid-word mark it didn't
+    # recognize, silently truncating the tag with the remainder leaking as
+    # unlinked plain text. Fixed by baking the FULL
+    # markup.COMBINING_MARK_CHAR_CLASS_RANGES (every Unicode Mn/Mc/Me
+    # codepoint) into _TAG_RE directly, matching callout.py's round-25 fix.
+    hebrew = "שָׁלוֹם"  # Shin, Qamats (Mn), Shin-dot (Mn), Vav, Holam (Mn), Mem -- marks interspersed throughout
+    assert extract_tags(f"#{hebrew} test") == {hebrew}
+
+
+def test_extract_wikilinks_ignores_wikilink_shaped_text_in_frontmatter():
+    # Regression test for a confirmed major round-26 audit finding:
+    # extract_wikilinks() (unlike its sibling extract_tags(), which
+    # explicitly calls split_frontmatter() first) scans the FULL raw page
+    # content, frontmatter included -- a frontmatter property value
+    # containing literal `[[Target]]`-shaped text (a real, common Obsidian-
+    # vault authoring pattern, e.g. a `related:`/`source:` property) was
+    # counted as a genuine wikilink even though nothing on the actually-
+    # rendered page (which every rendering call site splits frontmatter off
+    # of first) ever links to it -- producing phantom backlinks/graph
+    # edges/PageRead.links entries with no corresponding visible link
+    # anywhere.
+    content = '---\nrelated: "[[target]]"\n---\nThis body has no real wikilink at all.\n'
+    assert extract_wikilinks(content) == []
+
+
+def test_extract_wikilinks_still_finds_real_links_in_the_body_alongside_frontmatter():
+    # Regression guard for the fix above: a genuine [[wikilink]] in the
+    # BODY must still be found even when frontmatter (with no wikilink-
+    # shaped text of its own) precedes it -- the frontmatter-matters case,
+    # not "extract_wikilinks() stopped finding real links at all".
+    content = "---\ntitle: Hello\n---\nSee [[real target]] for more.\n"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "real target"
+
+
+# -- regression tests for round-27 audit findings -------------------------
+
+
+def test_extract_wikilinks_ignores_a_wikilink_hidden_inside_a_comment():
+    # Regression test for a confirmed major round-27 audit finding: the
+    # exact same bug class as the round-26 frontmatter fix above, one
+    # level down -- render.py's wikicomment inline plugin renders a
+    # %%...%% span as NOTHING (docs/SPEC.md Section 5.3.2), so a
+    # [[Target]] an author deliberately hid inside a comment (an ordinary
+    # way to leave a draft/internal cross-reference in the source without
+    # it appearing on the rendered page) was still counted as a real link
+    # by extract_wikilinks(), which never stripped %%...%% spans before
+    # scanning for [[...]].
+    content = "Some text. %%[[SecretPage]]%% more text.\n"
+    assert extract_wikilinks(content) == []
+
+
+def test_extract_wikilinks_finds_a_real_link_alongside_an_unrelated_comment():
+    # Regression guard for the fix above: a genuine [[wikilink]] OUTSIDE a
+    # comment must still be found, even when an unrelated %%comment%% is
+    # also present elsewhere in the same content.
+    content = "See [[real target]]. %%an unrelated aside, nothing wikilink-shaped here%%\n"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "real target"
+
+
+def test_extract_tags_ignores_a_tag_hidden_inside_a_comment():
+    # Regression test for a confirmed major round-27 audit finding: the
+    # inline-#tag half of the identical %%comment%% leak -- see
+    # test_extract_wikilinks_ignores_a_wikilink_hidden_inside_a_comment
+    # above for the full reasoning.
+    content = "Some text. %% #secrettag %% more text.\n"
+    assert extract_tags(content) == set()
+
+
+def test_extract_tags_finds_a_real_tag_alongside_an_unrelated_comment():
+    # Regression guard for the fix above: a genuine inline #tag OUTSIDE a
+    # comment must still be found.
+    content = "#realtag some text. %%an unrelated aside%%\n"
+    assert extract_tags(content) == {"realtag"}
+
+
+def test_extract_tags_frontmatter_tags_property_is_unaffected_by_comment_stripping():
+    # Regression guard: comment-stripping only applies to the INLINE #tag
+    # scan -- frontmatter's own `tags:` property (plain YAML, no %%...%%
+    # comment syntax of its own) must be completely unaffected.
+    content = "---\ntags: [fromfrontmatter]\n---\n%%just a comment, no tags here%%\n"
+    assert extract_tags(content) == {"fromfrontmatter"}
+
+
+# -- regression tests for round-28 audit findings -------------------------
+
+
+def test_extract_tags_stops_at_a_mid_tag_comment_matching_the_real_renderer():
+    # Regression test for a confirmed major round-28 audit finding: round
+    # 27's _strip_comments() blindly stripped %%...%% GLOBALLY before
+    # scanning for #tags -- so "#ta%%c%%g" became "#tag" BEFORE the tag
+    # regex ever ran, extracting the merged tag "tag". But the real
+    # renderer never does this: mistune's tag rule's own character class
+    # doesn't include '%', so its match simply stops at "ta" (the first
+    # '%'), the comment rule then separately consumes "%%c%%" (rendering
+    # nothing), and "g" is left over as plain, unlinked text -- the real
+    # page has a #ta tag, never a #tag one. GET /tags/tag would list this
+    # page under a tag invisible on the rendered page; GET /tags/ta
+    # (the tag that IS visibly rendered) would NOT find it.
+    from wiki_api.render import render_page_html
+
+    content = "#ta%%c%%g"
+    assert extract_tags(content) == {"ta"}
+    # Sanity: confirm the real renderer agrees with this, not the other way.
+    html = render_page_html(content, [])
+    assert '<a class="wikitag" href="/tags/ta">#ta</a>g' in html
+
+
+def test_extract_wikilinks_treats_a_percent_sign_inside_a_target_as_literal_text():
+    # Regression test for a confirmed major round-28 audit finding: round
+    # 27's blind global strip turned "[[Ta%%c%%rget]]" into "[[Target]]"
+    # BEFORE the wikilink regex ever ran, resolving a link to "Target.md"
+    # that the actual rendered page never creates. mistune's wikilink
+    # target character class already tolerates '%' (it excludes only
+    # ']'/'|'/'#'/'['), so the wikilink rule's own trigger ('[') occurs
+    # BEFORE the embedded comment's own trigger ('%') and wins that whole
+    # span -- the real render is an UNRESOLVED link to the literal page
+    # "Ta%%c%%rget", never a resolved link to "Target".
+    from wiki_api.render import render_page_html
+
+    content = "[[Ta%%c%%rget]]"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Ta%%c%%rget"
+
+    html = render_page_html(content, ["Target.md"])
+    assert "wikilink-new" in html  # unresolved -- never matches Target.md
+    assert "Ta%%c%%rget" in html
+    assert "/wiki/Target.md" not in html
+
+
+def test_extract_wikilinks_still_ignores_a_comment_that_fully_precedes_a_wikilink():
+    # Regression guard for the fix above: the round-26/27 motivating case
+    # (a comment's OWN trigger occurring before an unrelated wikilink's)
+    # must still work -- "%%[[SecretPage]]%%" is a real comment that
+    # fully consumes the wikilink inside it, exactly as before.
+    content = "%%[[SecretPage]]%% no real link here"
+    assert extract_wikilinks(content) == []
+
+
+def test_extract_tags_lookbehind_still_correct_right_after_a_wikilink_with_no_space():
+    # Regression guard for the fix above: _TAG_RE's own `(?<!\S)` lookbehind
+    # (a tag must not be glued directly onto other content) must see the
+    # REAL preceding character across a text-run boundary too -- a '#'
+    # immediately following "]]" with no separating whitespace is NOT a
+    # tag in the real renderer (the character right before '#' is ']', not
+    # whitespace), and this must stay true even though "]]" ends a
+    # wikilink match (a different _scan_real_content() item) rather than
+    # plain text.
+    content = "[[Page]]#nottag"
+    assert extract_tags(content) == set()
+
+
+# -- regression tests for round-29 audit findings -------------------------
+
+
+def test_extract_wikilinks_ignores_a_phantom_link_escaped_by_a_leading_backslash():
+    # Regression test for a confirmed minor round-29 audit finding: an ODD
+    # number of backslashes immediately before a plain (non-embed) "[["
+    # escapes it in real mistune rendering (its built-in escape rule
+    # consumes "\[", leaving a single unpaired "[" the wikilink rule can
+    # never match against) -- the whole thing renders as literal
+    # "[[Target]]" text, not a link. extract_wikilinks() had no awareness
+    # of this at all (only the embed "!" marker had backslash-parity
+    # handling, round 23) and unconditionally reported a phantom link.
+    from wiki_api.render import render_page_html
+
+    content = "\\[[Target]]"
+    assert extract_wikilinks(content) == []
+    # Sanity: confirm the real renderer agrees -- no <a> tag anywhere.
+    html = render_page_html(content, ["Target.md"])
+    assert "<a" not in html
+    assert "[[Target]]" in html
+
+
+def test_extract_wikilinks_even_backslash_count_before_bracket_is_still_a_real_link():
+    # Regression guard for the fix above: an EVEN backslash count pairs up
+    # completely (each "\\" pair renders as one literal backslash), leaving
+    # the "[[" itself fully unescaped -- a real, live link, exactly the
+    # same parity rule already established for the embed "!" marker.
+    from wiki_api.render import render_page_html
+
+    content = "\\\\[[Target]]"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Target"
+
+    html = render_page_html(content, ["Target.md"])
+    assert '<a class="wikilink" href="/wiki/Target.md">Target</a>' in html
+
+
+def test_extract_wikilinks_finds_a_live_link_hidden_by_an_escaped_comment_opener():
+    # Regression test for a confirmed minor round-29 audit finding: an ODD
+    # backslash count immediately before what would otherwise be a
+    # comment's opening "%%" escapes just the FIRST "%" -- so the "%%"
+    # pair never actually forms, no comment opens at all, and a wikilink
+    # sitting right after it is a REAL, live link in the real renderer.
+    # extract_wikilinks() used to swallow the whole "%%...%%"-shaped span
+    # unconditionally as a comment, silently missing a real, rendered link.
+    from wiki_api.render import render_page_html
+
+    content = "\\%%[[Target]]%%"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Target"
+
+    html = render_page_html(content, ["Target.md"])
+    assert '<a class="wikilink" href="/wiki/Target.md">Target</a>' in html
+
+
+def test_extract_wikilinks_even_backslash_count_before_percent_is_a_real_comment():
+    # Regression guard for the fix above: an EVEN backslash count before
+    # the comment's own "%%" leaves it fully unescaped -- a real comment
+    # that swallows the wikilink inside it, exactly as round 26-28 already
+    # established for the un-escaped case.
+    content = "\\\\%%[[Target]]%%"
+    assert extract_wikilinks(content) == []
+
+
+def test_extract_tags_does_not_recurse_pathologically_on_many_nested_escaped_comment_opens():
+    # Regression test for a performance/stability concern raised while
+    # fixing the finding above: the escaped-comment-opener fix recurses
+    # into the interior of an escaped "%%...%%"-shaped span to find real
+    # content inside it -- verifies this stays fast and doesn't blow
+    # Python's recursion limit even for a deeply-nested adversarial input
+    # (each level finds exactly one new escaped comment-open strictly
+    # inside the previous one's own match span).
+    n = 2000
+    content = ("\\%%" * n) + "x" + ("%%" * n)
+    start = time.monotonic()
+    extract_tags(content)  # must not raise RecursionError or hang
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for round-30 audit findings -------------------------
+
+
+def test_extract_wikilinks_ignores_a_whitespace_only_target():
+    # Regression test for a confirmed minor round-30 audit finding:
+    # _WIKILINK_RE's target group uses "+" (one-or-more) specifically so a
+    # genuinely empty "[[]]" never matches at all -- but a target
+    # consisting of NOTHING BUT spaces (e.g. "[[   ]]") still satisfies
+    # "+", and this function stripped it down to an empty string with no
+    # guard, producing a phantom WikiLink(target='', ...) with no
+    # corresponding visible link anywhere on the rendered page (see
+    # render.py's matching _parse_wikilink fix -- "[[   ]]" now renders
+    # as plain literal text, not a broken link, and this extractor must
+    # agree).
+    assert extract_wikilinks("See [[   ]] here.") == []
+
+
+def test_extract_wikilinks_whitespace_only_target_with_display_is_still_ignored():
+    # Regression guard for the fix above: a present display/heading does
+    # not rescue a whitespace-only target.
+    assert extract_wikilinks("See [[   |Display Text]] here.") == []
+
+
+# -- regression tests for round-32 audit findings -------------------------
+
+
+def test_extract_wikilinks_ignores_a_link_hidden_inside_inline_math():
+    # Regression test for a confirmed medium round-32 audit finding:
+    # mistune's inline math rule triggers on "$" and its math_text
+    # character class ([^$\n]) tolerates "[", "]", and "#" -- so
+    # "$[[Target]]$" is consumed WHOLE as opaque math by the real
+    # renderer, and no <a> is ever emitted. extract_wikilinks() had zero
+    # awareness of math syntax and still reported this as a real link.
+    from wiki_api.render import render_page_html
+
+    content = "$[[Target]]$"
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, ["Target.md"])
+    assert "<a" not in html
+    assert 'class="math"' in html
+
+
+def test_extract_tags_ignores_a_tag_hidden_inside_inline_math():
+    # Regression test for the identical round-32 finding applied to tags.
+    from wiki_api.render import render_page_html
+
+    content = "See $x + #foo$ result"
+    assert extract_tags(content) == set()
+    html = render_page_html(content, [])
+    assert "wikitag" not in html
+    assert 'class="math"' in html
+
+
+def test_extract_wikilinks_ignores_a_link_hidden_inside_block_math():
+    # Regression guard for the fix above: the same swallowing happens for
+    # a "$$...$$" block-math span, single-line or multi-line.
+    assert extract_wikilinks("$$[[Target]]$$") == []
+    assert extract_wikilinks("a $$\nf(x) = [[Target]]\n$$ b") == []
+
+
+def test_extract_wikilinks_an_escaped_dollar_leaves_a_real_link_intact():
+    # Regression guard for the fix above: a backslash-escaped leading "$"
+    # never opens math at all in the real renderer (confirmed directly:
+    # "\$[[Target]]$" renders literal "$", then a live <a>, then a
+    # literal "$") -- extract_wikilinks() must find the real link here,
+    # not swallow it as (non-existent) math, mirroring the exact
+    # backslash-parity handling already established for comments.
+    from wiki_api.render import render_page_html
+
+    content = "\\$[[Target]]$"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Target"
+
+    html = render_page_html(content, ["Target.md"])
+    assert '<a class="wikilink" href="/wiki/Target.md">Target</a>' in html
+
+
+def test_extract_wikilinks_and_tags_still_find_real_links_and_tags_alongside_math():
+    # Regression guard: ordinary, non-math wikilinks/tags elsewhere in the
+    # same content must be completely unaffected by the math-awareness fix.
+    content = "normal $5$ and [[Real]] and #tag"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Real"
+    assert extract_tags(content) == {"tag"}
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_dollar_signs():
+    # Performance regression guard for the fix above, mirroring the
+    # existing comment-marker pin just above: adversarial content with
+    # many "$" openers but no real math close must still scan in O(n),
+    # not re-trigger the two-independent-searches O(n^2) class of bug
+    # this module's own _SCAN_RE comment already documents at length.
+    content = "$" * 8000 + "x"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for round-33 audit findings -------------------------
+
+
+def test_extract_wikilinks_does_not_span_a_wikilink_across_a_blank_line():
+    # Regression test for a confirmed HIGH round-33 audit finding:
+    # _scan_range() had no model of mistune's block structure -- a blank
+    # line always terminates any in-progress inline span in the real
+    # renderer (inline parsing runs once per block), but the raw regex
+    # scanner happily matched "[[" and "]]" straddling one. Before this
+    # fix, extract_wikilinks("[[\n\nTarget]]\n") reported a phantom link
+    # even though the real render is two separate, non-linked paragraphs.
+    from wiki_api.render import render_page_html
+
+    content = "[[\n\nTarget]]\n"
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, ["Target.md"])
+    assert "<a" not in html
+
+
+def test_extract_wikilinks_does_not_span_a_wikilink_across_a_heading_or_list():
+    # Regression test for the realistic variant of the finding above: an
+    # unclosed "[[" followed, several unrelated blocks later, by
+    # coincidental "]]" text must not become a phantom link with garbage
+    # heading/list content stitched into its heading field.
+    content = "See [[ this note for details\n\n## Unrelated heading\n\n- some list item\n- another one]] more text\n"
+    assert extract_wikilinks(content) == []
+
+
+def test_extract_wikilinks_a_heading_interrupts_a_paragraph_with_no_blank_line():
+    # Regression guard for the fix above: CommonMark lets an ATX heading
+    # interrupt an in-progress paragraph with NO blank line required --
+    # this must terminate an open "[[" span just as reliably as a blank
+    # line does.
+    from wiki_api.render import render_page_html
+
+    content = "[[Target\n# Heading\nMore]]\n"
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, ["Target.md"])
+    assert "<a" not in html
+
+
+def test_extract_tags_finds_a_tag_hidden_by_a_comment_that_never_completes_within_one_block():
+    # Regression test for the FALSE NEGATIVE (more dangerous) direction
+    # of the same round-33 finding: neither paragraph individually
+    # contains a complete "%%...%%" pair (the blank line between them
+    # ends the first paragraph's block before the comment ever closes),
+    # so the comment plugin never actually fires in the real renderer --
+    # "#tag_inside_p1" is a live, clickable tag. extract_tags() used to
+    # wrongly treat the whole span as one comment (falsely believing it
+    # spanned the blank line) and silently drop the tag.
+    from wiki_api.render import render_page_html
+
+    content = "%%open #tag_inside_p1\n\nclose%%\n"
+    assert extract_tags(content) == {"tag_inside_p1"}
+    html = render_page_html(content, [])
+    assert 'class="wikitag"' in html
+    assert "tag_inside_p1" in html
+
+
+def test_extract_tags_finds_a_tag_hidden_by_multiline_math_that_never_completes():
+    # Regression guard for the fix above: the identical false-negative
+    # reproduces for both multi-line math forms (backtick-quoted and
+    # "$$...$$"), not just "%%...%%" comments.
+    assert extract_tags("$`open #tag_inside_p1\n\nclose`$\n") == {"tag_inside_p1"}
+    assert extract_tags("$$open #tag_inside_p1\n\nclose$$\n") == {"tag_inside_p1"}
+
+
+def test_extract_wikilinks_and_tags_still_work_normally_within_a_single_block():
+    # Regression guard: ordinary, real multi-line constructs that
+    # legitimately stay within ONE block (a wikilink or comment spanning
+    # an ordinary line break with no blank line/heading/list between)
+    # must be completely unaffected by the chunk-splitting fix.
+    links = extract_wikilinks("[[Multi\nLine\nTarget]]\n")
+    assert len(links) == 1
+    assert links[0].target == "Multi\nLine\nTarget"
+    assert extract_tags("%%hidden #tag\nstill hidden%% visible #real\n") == {"real"}
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_short_paragraphs():
+    # Performance regression guard for the block-splitting fix: many
+    # short blocks (a realistic large wiki page, not adversarial) must
+    # still scan in roughly linear time -- the chunk-splitting itself is
+    # a single O(n) pass over the text.
+    content = ("para\n\n" * 50_000) + "x"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for round-34 audit findings -------------------------
+
+
+def test_extract_tags_a_comment_spanning_two_blockquote_continuation_lines_is_still_hidden():
+    # Regression test for a confirmed HIGH round-34 audit finding: round
+    # 33's own block-boundary-aware chunking force-closed the chunk on
+    # EVERY line matching its combined list/blockquote pattern -- correct
+    # for list items (each marker really is a new block), but wrong for
+    # blockquotes: a repeated ">" on consecutive lines of an ALREADY-OPEN
+    # blockquote does NOT start a new block in CommonMark, it's the
+    # normal way to continue the same paragraph (exactly how every
+    # callout body -- callout.py's whole feature, since a callout IS a
+    # blockquote -- is written). Before this fix, a "%%...%%" comment
+    # spanning two ">" lines got torn into two separate chunks, so
+    # neither half ever completed the pair -- the hidden tag inside it
+    # leaked out as a phantom, even though the real renderer keeps it
+    # genuinely hidden (the comment plugin DOES fire, since the
+    # blockquote's own inline content is one continuous paragraph).
+    from wiki_api.render import render_page_html
+
+    content = "> intro %%hidden\n> #secret%% done\n"
+    assert extract_tags(content) == set()
+    html = render_page_html(content, [])
+    assert "secret" not in html
+
+
+def test_extract_wikilinks_finds_a_link_spanning_two_blockquote_continuation_lines():
+    # Regression test for the mirror-image (false negative) direction of
+    # the same round-34 finding: a real, rendered wikilink inside a
+    # multi-line callout body used to silently vanish from
+    # extract_wikilinks() (and therefore PageRead.links/backlinks/graph)
+    # because its "[[...]]" span got torn apart by the over-eager
+    # per-line re-chunking on every ">" line.
+    from wiki_api.render import render_page_html
+
+    content = "> [!note] Title\n> See also [[Related]] for more.\n"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Related"
+    html = render_page_html(content, ["Related.md"])
+    assert '<a class="wikilink" href="/wiki/Related.md">Related</a>' in html
+
+
+def test_extract_tags_a_new_blockquote_after_a_blank_line_is_still_its_own_chunk():
+    # Regression guard for the fix above: two SEPARATE blockquotes
+    # (genuinely different blocks, split by a blank line) must still be
+    # scanned independently -- the fix only stops RE-chunking on
+    # CONSECUTIVE ">" lines, not on every ">" line unconditionally.
+    assert extract_tags("> #tag1\n\n> #tag2\n") == {"tag1", "tag2"}
+
+
+def test_extract_wikilinks_list_items_still_re_chunk_on_every_marker_line():
+    # Regression guard: the fix is scoped to blockquotes only -- list
+    # items must still re-chunk on EVERY marker line (each one really is
+    # a new block/list item in CommonMark), unlike blockquotes.
+    content = "See [[ this note for details\n\n## Unrelated heading\n\n- some list item\n- another one]] more text\n"
+    assert extract_wikilinks(content) == []
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_blockquote_lines():
+    # Performance regression guard for the fix above: many consecutive
+    # blockquote-marker lines (a large, real callout/quote block, not
+    # adversarial) must still scan in roughly linear time.
+    content = ("> quote\n" * 50_000) + "x"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for round-35 audit findings -------------------------
+
+
+def test_extract_wikilinks_a_nested_blockquote_interrupts_an_open_quote_paragraph():
+    # Regression test for a confirmed HIGH round-35 audit finding: round
+    # 34's "a repeated '>' line continues the same chunk" fix tested only
+    # whether a line ITSELF started with '>', never what followed that
+    # marker -- but a DEEPER nested blockquote ("> > ...") interrupts an
+    # in-progress paragraph inside an already-open quote exactly like at
+    # the top level (mistune's real block parser strips the outer '>'
+    # from both lines, sees the second line's remainder itself starts
+    # with '>', and opens a genuinely separate, deeper blockquote
+    # paragraph). Before this fix, an unclosed "[[" on the first line
+    # kept matching into the second, nested-quote line, producing a
+    # phantom link with a garbage, quote-marker-polluted target even
+    # though nothing renders as a link at all.
+    from wiki_api.render import render_page_html
+
+    content = "> Some [[Pa\n> > ge]] link\n"
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, known_paths=["Pa\n> > ge.md"])
+    assert "<a" not in html
+
+
+def test_extract_wikilinks_a_list_item_interrupts_an_open_quote_paragraph():
+    # Regression guard for the fix above: the identical interruption
+    # happens for a list item opened right after a continuing '>' line,
+    # not just a deeper nested blockquote.
+    from wiki_api.render import render_page_html
+
+    content = "> [[Pa\n> - ge]] link\n"
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, known_paths=["Pa\n> - ge.md"])
+    assert "<a" not in html
+
+
+def test_extract_tags_a_list_item_inside_a_quote_does_not_swallow_a_real_tag():
+    # Regression test for the MORE SEVERE, opposite-direction failure of
+    # the same round-35 finding: a real, visibly rendered tag used to
+    # silently vanish from extract_tags() because the wrongly-extended
+    # phantom wikilink match (spanning across the list-item boundary)
+    # swallowed the tag text into its own "heading" capture group
+    # (_WIKILINK_RE's heading group happily starts at any '#'). Since
+    # extract_tags() backs GET /tags/{tag}'s membership check and
+    # get_link_graph()'s page_tags, this was a genuine, silent data-loss
+    # bug in the tag index, not merely a cosmetic phantom-link nit.
+    from wiki_api.render import render_page_html
+
+    content = "> Some [[Real Page\n> - #tag]]\n"
+    assert extract_tags(content) == {"tag"}
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, known_paths=[])
+    assert 'class="wikitag"' in html
+    assert "tag" in html
+
+
+def test_extract_tags_a_heading_inside_a_quote_also_interrupts_the_paragraph():
+    # Regression guard for the fix above: a heading marker right after a
+    # continuing '>' line must interrupt too, not just list items/nested
+    # blockquotes.
+    content = "> [[Pa\n> # ge]] link\n"
+    assert extract_wikilinks(content) == []
+
+
+def test_extract_tags_ordinary_multi_line_blockquote_paragraphs_still_work():
+    # Regression guard: the fix must not regress round 34's own core
+    # case -- an ordinary paragraph (no nested block markers) spanning
+    # multiple '>' lines of the same quote must still be scanned as one
+    # continuous chunk.
+    content = "> intro %%hidden\n> #secret%% done\n"
+    assert extract_tags(content) == set()
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_nested_blockquote_lines():
+    # Performance regression guard for the fix above: many consecutive
+    # NESTED blockquote-marker lines must still scan in roughly linear
+    # time -- _blockquote_line_opens_a_nested_block() runs once per line,
+    # not once per character.
+    content = ("> > quote\n" * 50_000) + "x"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for round-36 audit findings -------------------------
+
+
+def test_extract_wikilinks_a_bare_blockquote_line_ends_the_open_paragraph():
+    # Regression test for a confirmed HIGH round-36 audit finding: round
+    # 35's "does this line open a NESTED block" check only tested whether
+    # the stripped content matched a heading/list/blockquote pattern -- an
+    # EMPTY stripped content (a bare ">" line, nothing after the marker)
+    # matches none of those, so it was still treated as an ordinary
+    # paragraph-continuation line. But per CommonMark, a bare ">" line is
+    # equivalent to a BLANK line inside the blockquote -- it terminates
+    # the current paragraph, exactly like a genuine blank line does at
+    # the top level. Before this fix, an unclosed "[[" on one line kept
+    # matching across the bare ">" line into an unrelated one, producing
+    # a phantom link with a garbage, quote-marker-and-newline-polluted
+    # target even though the real renderer forms no link at all.
+    from wiki_api.render import render_page_html
+
+    content = "> [[Pa\n>\n> ge]] link\n"
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, [])
+    assert "<a" not in html
+
+
+def test_extract_tags_a_bare_blockquote_line_does_not_hide_a_real_tag():
+    # Regression test for the MORE SEVERE, opposite-direction failure of
+    # the same round-36 finding: a real, visibly rendered tag used to
+    # silently vanish from extract_tags() because the wrongly-merged
+    # chunk (spanning across the bare ">" line) looked like one complete
+    # "%%...%%" comment, even though the real renderer's paragraph break
+    # at the bare ">" line means the comment plugin never actually fires
+    # -- "#tag" is genuinely live and clickable on the page.
+    from wiki_api.render import render_page_html
+
+    content = "> %%hidden\n>\n> #tag%%\n"
+    assert extract_tags(content) == {"tag"}
+    html = render_page_html(content, [])
+    assert 'class="wikitag"' in html
+
+
+def test_extract_tags_a_bare_blockquote_line_inside_a_callout_body_also_works():
+    # Regression guard for the fix above: the identical failure reproduces
+    # inside a real callout body (callout.py's whole feature is built on
+    # blockquote block-parsing), not just a plain blockquote.
+    content = "> [!note] Title\n> %%hidden\n>\n> #tag%%\n"
+    assert extract_tags(content) == {"tag"}
+
+
+def test_extract_tags_blockquote_lines_with_only_trailing_whitespace_are_also_blank():
+    # Regression guard: a ">" line followed by whitespace-only content
+    # (e.g. a stray trailing space) must be treated the same as a bare
+    # ">" line, not as real paragraph content.
+    content = "> [[Pa\n> \n> ge]] link\n"
+    assert extract_wikilinks(content) == []
+
+
+def test_extract_tags_ordinary_multi_line_blockquote_paragraphs_still_unaffected_by_the_blank_check():
+    # Regression guard: the fix must not regress round 34's own core
+    # case -- an ordinary paragraph (no bare continuation lines) spanning
+    # multiple real-content ">" lines must still be scanned as one chunk.
+    content = "> intro %%hidden\n> #secret%% done\n"
+    assert extract_tags(content) == set()
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_bare_blockquote_lines():
+    # Performance regression guard for the fix above: many consecutive
+    # bare ">" lines must still scan in roughly linear time.
+    content = ("> quote\n>\n" * 50_000) + "x"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for round-37 audit findings -------------------------
+
+
+def test_extract_wikilinks_a_nested_heading_ends_the_chunk_at_the_line_boundary():
+    # Regression test for a confirmed HIGH round-37 audit finding: an
+    # ATX heading is ALWAYS exactly one line in CommonMark, regardless of
+    # blockquote nesting depth -- round 35's fix already recognized a
+    # nested heading as something that should START a fresh chunk, but
+    # nothing forced the chunk to CLOSE again right after it, the way it
+    # already does for a top-level heading. Before this fix, an unclosed
+    # "[[" in the heading's own text kept matching straight into the
+    # following, structurally unrelated paragraph, producing a phantom
+    # link with a garbage target even though the real renderer forms no
+    # link at all.
+    from wiki_api.render import render_page_html
+
+    content = "> # Heading [[Pa\n> ge]] link\n"
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, [])
+    assert "<a" not in html
+
+
+def test_extract_tags_a_nested_heading_does_not_hide_a_real_tag_in_the_next_paragraph():
+    # Regression test for the MORE SEVERE, opposite-direction failure of
+    # the same round-37 finding: within the heading's own one-line block,
+    # a "%%" trigger never finds a closing partner on that SAME line, so
+    # it renders as inert literal text and "#tag" is a real, live,
+    # clickable tag -- but the old merged-chunk behavior let the
+    # following line's "%%" close the comment, silently swallowing the
+    # real tag.
+    from wiki_api.render import render_page_html
+
+    content = "> # H %%hidden #tag more\n> stuff%% after\n"
+    assert extract_tags(content) == {"tag"}
+    html = render_page_html(content, [])
+    assert 'class="wikitag"' in html
+
+
+def test_extract_wikilinks_a_nested_heading_does_not_hide_a_real_link_in_the_next_paragraph():
+    # Regression guard for the fix above: the identical dropped-content
+    # failure reproduces for a real wikilink, not just a tag.
+    from wiki_api.render import render_page_html
+
+    content = "> # H %%\n> [[Real]] %%\n"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Real"
+    html = render_page_html(content, ["Real.md"])
+    assert '<a class="wikilink" href="/wiki/Real.md">Real</a>' in html
+
+
+def test_extract_tags_a_heading_on_a_repeated_blockquote_line_still_interrupts_correctly():
+    # Regression guard: round 35's own original test case (a heading on a
+    # REPEATED ">" line, where the previous line was also blockquote
+    # content) must still work correctly with the new close-after fix.
+    content = "> [[Pa\n> # ge]] link\n"
+    assert extract_wikilinks(content) == []
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_nested_headings():
+    # Performance regression guard for the fix above: many consecutive
+    # nested-heading lines must still scan in roughly linear time.
+    content = ("> # h\n> body\n" * 50_000) + "x"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+def test_extract_tags_ignores_a_tag_hidden_inside_a_callout_title():
+    # Regression test for a confirmed MEDIUM round-37 audit finding:
+    # callout.py's own module docstring documents, as a deliberate
+    # "Known simplification", that a callout's title line is HTML-escaped
+    # as plain text and never run through inline markdown at all
+    # (render_callout() puts escape(title) directly into the output, no
+    # mistune inline pass). But markup.py had zero awareness of the
+    # callout marker syntax, scanning the marker+title line exactly like
+    # an ordinary blockquote paragraph line -- a "#tag" written in a
+    # callout's TITLE used to be extracted as a genuine, live tag even
+    # though it's never rendered as one anywhere on the page.
+    from wiki_api.render import render_page_html
+
+    content = "> [!note] Title #tag\n> body\n"
+    assert extract_tags(content) == set()
+    html = render_page_html(content, [])
+    assert "wikitag" not in html
+    assert "Title #tag" in html
+
+
+def test_extract_wikilinks_ignores_a_link_hidden_inside_a_callout_title():
+    # Regression guard for the fix above: the identical false-positive
+    # reproduces for a wikilink in a callout title, not just a tag.
+    from wiki_api.render import render_page_html
+
+    content = "> [!note] Title [[Real]]\n> body\n"
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, ["Real.md"])
+    assert "<a" not in html
+    assert "Title [[Real]]" in html
+
+
+def test_extract_tags_still_finds_a_real_tag_in_the_callout_body():
+    # Regression guard for the fix above: the callout BODY (unlike the
+    # title) genuinely IS run through mistune's normal inline rendering
+    # -- a tag/link there must still be found normally.
+    from wiki_api.render import render_page_html
+
+    content = "> [!note] Title\n> body #realtag [[Real]]\n"
+    assert extract_tags(content) == {"realtag"}
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Real"
+    html = render_page_html(content, ["Real.md"])
+    assert 'class="wikitag"' in html
+    assert 'class="wikilink"' in html
+
+
+def test_extract_tags_a_tag_shaped_callout_marker_text_on_a_continuation_line_is_not_special():
+    # Regression guard: the SAME text shape ("[!type] Title") appearing
+    # as a CONTINUATION line of an ALREADY-OPEN blockquote (not the
+    # first line of a fresh one) is just ordinary paragraph text in the
+    # real renderer, not a callout marker -- must be scanned normally,
+    # not excluded.
+    from wiki_api.render import render_page_html
+
+    content = "> intro #tag\n> [!note] Title\n"
+    assert extract_tags(content) == {"tag"}
+    html = render_page_html(content, [])
+    assert "callout" not in html
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_callouts():
+    # Performance regression guard for the fix above: many consecutive
+    # callout blocks must still scan in roughly linear time.
+    content = ("> [!note] Title\n> body\n\n" * 30_000) + "x"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for a confirmed MEDIUM round-38 audit finding: an
+# ordered-list marker line ("5.", "0)", ...) used to unconditionally
+# force-close the scanner's current chunk, but CommonMark only lets an
+# ordered marker interrupt an ALREADY-OPEN paragraph when its start number
+# is exactly 1 -- any other start value is swallowed as ordinary paragraph
+# continuation text in the real renderer. A bullet marker ("-"/"*"/"+"),
+# in contrast, always interrupts regardless of any number.
+
+
+def test_extract_wikilinks_a_non_one_ordered_marker_does_not_tear_an_open_link():
+    from wiki_api.render import render_page_html
+
+    content = "Some para text [[Pa\n5. ge]] link\n"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Pa\n5. ge"
+    html = render_page_html(content, [])
+    assert "<a" in html
+    assert "wikilink-new" in html
+
+
+def test_extract_tags_a_non_one_ordered_marker_does_not_end_a_hidden_comment():
+    from wiki_api.render import render_page_html
+
+    content = "Some text %%hidden\n5. secret #tag%%\n"
+    assert extract_tags(content) == set()
+    html = render_page_html(content, [])
+    assert "#tag" not in html
+    assert "wikitag" not in html
+
+
+def test_extract_wikilinks_a_paren_form_non_one_ordered_marker_also_does_not_tear():
+    content = "Some para text [[Pa\n5) ge]] link\n"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Pa\n5) ge"
+
+
+def test_extract_wikilinks_an_ordered_marker_starting_at_one_still_tears_correctly():
+    # Regression guard: start=1 DOES interrupt a paragraph per CommonMark
+    # -- must keep tearing the span the way it already correctly did
+    # before this fix.
+    from wiki_api.render import render_page_html
+
+    content = "Some para text [[Pa\n1. ge]] link\n"
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, [])
+    assert "<a" not in html
+
+
+def test_extract_wikilinks_a_bullet_marker_still_tears_regardless_of_any_number():
+    # Regression guard: a bullet marker has no "start value" concept at
+    # all and must keep unconditionally interrupting, exactly like before
+    # this fix.
+    content = "Some para text [[Pa\n- ge]] link\n"
+    assert extract_wikilinks(content) == []
+
+
+def test_extract_wikilinks_a_non_one_ordered_marker_as_the_very_first_line_still_starts_a_list():
+    # When there's no open paragraph to interrupt in the first place (this
+    # is the first line of the whole chunk, right after a blank line),
+    # CommonMark lets an ordered list legitimately start at any number --
+    # the marker line itself is still its own chunk, same as any other
+    # list-item start, so a link fully contained within it is unaffected.
+    content = "intro\n\n5. [[Real]] more\n"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Real"
+
+
+def test_extract_wikilinks_a_non_one_ordered_marker_nested_in_a_blockquote_does_not_tear():
+    # Companion to the top-level case above: the identical CommonMark
+    # paragraph-interruption rule applies one level inside a blockquote
+    # too (_blockquote_line_opens_a_nested_block's own use of the same
+    # helper).
+    from wiki_api.render import render_page_html
+
+    content = "> Some para text [[Pa\n> 5. ge]] link\n"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    html = render_page_html(content, [])
+    assert "<a" in html
+    assert "wikilink-new" in html
+
+
+def test_extract_wikilinks_does_not_quadratically_blow_up_on_many_non_one_ordered_markers():
+    content = ("5. text\n" * 50_000) + "x"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for a confirmed MEDIUM round-39 audit finding: the
+# round-37 callout-title exclusion above only ever recognized a callout
+# marker+title line at the OUTERMOST level -- a callout nested one level
+# inside an already-open blockquote/callout ("> > [!note] Title") wasn't
+# recognized at all, so its title kept being scanned for phantom
+# wikilinks/tags exactly like the round-37 finding, just one nesting
+# level deeper.
+
+
+def test_extract_tags_ignores_a_tag_hidden_inside_a_nested_callout_title():
+    from wiki_api.render import render_page_html
+
+    content = "> plain quote\n> > [!note] Title #tag\n> > body\n"
+    assert extract_tags(content) == set()
+    html = render_page_html(content, [])
+    assert "wikitag" not in html
+    assert "Title #tag" in html
+
+
+def test_extract_wikilinks_ignores_a_link_hidden_inside_a_nested_callout_title():
+    from wiki_api.render import render_page_html
+
+    content = "> plain quote\n> > [!note] Title [[Real]]\n> > body\n"
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, ["Real.md"])
+    assert "<a" not in html
+    assert "Title [[Real]]" in html
+
+
+def test_extract_tags_still_finds_a_real_tag_in_a_nested_callouts_body():
+    from wiki_api.render import render_page_html
+
+    content = "> plain quote\n> > [!note] Title\n> > body #realtag [[Real]]\n"
+    assert extract_tags(content) == {"realtag"}
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Real"
+    html = render_page_html(content, ["Real.md"])
+    assert 'class="wikitag"' in html
+    assert 'class="wikilink"' in html
+
+
+def test_extract_tags_a_callout_marker_shaped_text_on_a_same_depth_continuation_line_is_not_special():
+    # Regression guard for the DEPTH-AWARE design of the round-39 fix:
+    # both lines here are ALREADY 2 levels deep ("> >") from the very
+    # first line -- the second line does NOT open a fresh, one-level-
+    # deeper block, it merely CONTINUES the paragraph at the SAME depth
+    # already established. mistune therefore treats "[!note] Title
+    # #hashtag" as ordinary paragraph continuation text, not a callout at
+    # all -- a real, live tag included. An earlier version of this fix
+    # (using a single-level strip + a plain "was the previous line also a
+    # blockquote line" flag, instead of TRUE nesting depth) couldn't tell
+    # this apart from a genuinely fresh nested callout, and wrongly
+    # excluded (hid) this real tag.
+    from wiki_api.render import render_page_html
+
+    content = "> > intro\n> > [!note] Title #hashtag\n"
+    assert extract_tags(content) == {"hashtag"}
+    html = render_page_html(content, [])
+    assert "callout" not in html
+    assert 'class="wikitag"' in html
+
+
+def test_extract_tags_a_callout_marker_line_that_is_the_first_line_at_a_new_deeper_depth_is_a_real_callout():
+    # Companion/contrast to the test above: here the SECOND line is what
+    # introduces a new, deeper nesting level for the first time (line 1 is
+    # only 1 level deep) -- mistune DOES treat this as a genuinely fresh
+    # nested callout (verified directly against the real renderer), so the
+    # scanner must exclude its title too, not just the "both lines already
+    # equally deep" case above.
+    from wiki_api.render import render_page_html
+
+    content = "> intro #tag\n> > [!note] Title #hidden\n"
+    assert extract_tags(content) == {"tag"}
+    html = render_page_html(content, [])
+    assert 'class="callout' in html
+    assert "#hidden" in html  # literal, escaped title text -- not a live tag
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_nested_callouts():
+    content = ("> outer\n> > [!note] Title\n> > body\n\n" * 20_000) + "x"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for a confirmed MEDIUM round-39 audit finding:
+# _split_into_scan_chunks() had zero awareness of multi-line "$$...$$"
+# block math -- an interior line resembling a block boundary (blank line,
+# ATX heading, list marker, blockquote marker) tore the math span into
+# separate scan chunks, defeating _MATH_RE's own cross-newline matching
+# and letting _WIKILINK_RE/_TAG_RE match inert LaTeX source text as if it
+# were live wikilink/tag syntax.
+
+
+def test_extract_wikilinks_a_heading_shaped_line_inside_block_math_is_still_inert():
+    from wiki_api.render import render_page_html
+
+    content = "$$\n# not a heading, just math [[HiddenMath]]\n$$\n"
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, ["HiddenMath.md"])
+    assert "<a" not in html
+
+
+def test_extract_wikilinks_a_blank_line_and_list_marker_inside_block_math_are_still_inert():
+    from wiki_api.render import render_page_html
+
+    content = "$$\na\n\n[[HiddenMath2]]\n$$\n"
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, ["HiddenMath2.md"])
+    assert "<a" not in html
+
+
+def test_extract_tags_a_hashtag_shaped_line_inside_block_math_is_still_inert():
+    from wiki_api.render import render_page_html
+
+    content = "$$\n#nottag\n$$\n"
+    assert extract_tags(content) == set()
+    html = render_page_html(content, [])
+    assert "wikitag" not in html
+
+
+def test_extract_wikilinks_real_content_after_a_closed_math_block_still_scans():
+    from wiki_api.render import render_page_html
+
+    content = "$$\nx^2\n$$\n\n[[Real]] #realtag\n"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Real"
+    assert extract_tags(content) == {"realtag"}
+    html = render_page_html(content, ["Real.md"])
+    assert 'class="wikilink"' in html
+    assert 'class="wikitag"' in html
+
+
+def test_split_into_scan_chunks_a_closing_dollar_dollar_with_leading_space_does_not_close_the_chunk():
+    # Regression guard for the exact closing-delimiter shape mistune's
+    # BLOCK math rule requires (verified directly against the real
+    # renderer): a "$$" line with even one leading space does NOT close a
+    # block math span at the BLOCK level -- mistune keeps consuming lines
+    # until a true column-0 "$$" appears, so this scanner's chunk
+    # boundary must not appear at the leading-spaced line either.
+    #
+    # Checked directly against _split_into_scan_chunks()'s own chunk
+    # boundaries, not extract_wikilinks()'s end-to-end result: _MATH_RE
+    # (this module's INLINE math pattern, reused here since there's no
+    # separate BLOCK-math-aware regex) has its own, SEPARATE, pre-existing
+    # non-greedy "match through the NEAREST $$" behavior that doesn't
+    # itself understand the block rule's "closing $$ needs column 0"
+    # nuance -- an independent, narrower gap this round-39 fix doesn't
+    # touch (it's about chunk BOUNDARIES, not _MATH_RE's own matching
+    # semantics; confirmed present identically even before this fix, and
+    # even in code with no chunk-awareness at all). Asserting on the
+    # chunk boundaries directly tests exactly what THIS fix is
+    # responsible for, without depending on that separate, pre-existing
+    # `_MATH_RE` characteristic.
+    from wiki_api.markup import _split_into_scan_chunks
+
+    content = "$$\na\n  $$\n[[StillHidden]]\n$$\nb\n"
+    chunks = _split_into_scan_chunks(content)
+    # Everything through the TRUE closing "$$" (and the trailing "b")
+    # must be one contiguous run of chunks with no boundary carved out at
+    # the leading-spaced "  $$" line specifically.
+    covered = sorted(chunks)
+    assert covered[0][0] == 0
+    # No chunk boundary starts or ends exactly at the leading-spaced "$$"
+    # line's own offsets -- i.e. that line was never treated as a genuine
+    # block-boundary/close point.
+    fake_close_start = content.index("  $$")
+    fake_close_end = fake_close_start + len("  $$")
+    boundary_offsets = {offset for start, end in chunks for offset in (start, end)}
+    assert fake_close_start not in boundary_offsets
+    assert fake_close_end not in boundary_offsets
+
+
+def test_extract_wikilinks_a_single_line_dollar_dollar_span_is_unaffected():
+    # Regression guard: the single-line $$...$$ form (already correctly
+    # handled by _MATH_RE alone, no chunk-awareness needed) must keep
+    # working exactly as before this fix.
+    content = "text $$x [[NotALink]]$$ more [[RealLink]]"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "RealLink"
+
+
+def test_extract_wikilinks_an_unclosed_math_block_does_not_crash():
+    # Regression guard: EOF reached while still "inside" an unclosed $$
+    # block must degrade gracefully (no exception, no infinite loop) --
+    # an accepted, documented edge case, not required to match mistune's
+    # own fallback-to-plain-text behavior with full fidelity.
+    content = "$$\nnever closes\n[[Real]]\n"
+    extract_wikilinks(content)  # must not raise
+
+
+def test_extract_wikilinks_an_unclosed_math_block_does_not_permanently_disable_block_detection():
+    # Regression guard for a confirmed MEDIUM round-41 audit finding:
+    # `math_block_open`, once set True by a `$$` opener line with no
+    # matching closer anywhere before EOF, used to never reset back to
+    # False -- every remaining line in the document, however unrelated,
+    # was then treated as inert "still inside the math span" filler
+    # PERMANENTLY, collapsing everything after the opener into one giant
+    # unsplit `_split_into_scan_chunks()` chunk and letting a dangling
+    # `[[` before the opener pair with an unrelated `]]` inside a totally
+    # unrelated LATER block (here, inside an ATX heading two blocks down).
+    #
+    # Verified directly against real mistune output that this renders as
+    # two entirely separate, correctly-bounded blocks with NO link
+    # anywhere -- the fix must match that, not just "must not raise" (the
+    # older, narrower guard just above this one).
+    from wiki_api.markup import _split_into_scan_chunks
+    from wiki_api.render import render_page_html
+
+    content = "$$\nopen bracket [[before\n\n# Heading]] should not merge with #tag\n"
+    html = render_page_html(content, [])
+    assert "<a class" not in html.split("<h1")[0]  # no link inside the first (paragraph) block
+    assert extract_wikilinks(content) == []
+    assert extract_tags(content) == {"tag"}
+    # The scanner's own chunk boundaries must reflect mistune's real block
+    # structure (at least 2 separate chunks: the "$$...[[before" paragraph,
+    # then the "# Heading]]..." heading) -- not one giant unsplit chunk.
+    assert len(_split_into_scan_chunks(content)) >= 2
+
+
+def test_extract_wikilinks_a_real_closed_math_block_is_still_masked_correctly():
+    # Companion to the regression guard above: confirms the round-41 fix
+    # (only entering math-block mode when a real closer exists later in
+    # the document) didn't regress the ordinary, ALREADY-working case of
+    # a real, fully-closed $$ block -- its content must still be masked
+    # from wikilink/tag extraction, and real content after it must still
+    # scan normally.
+    content = "$$\nE = mc^2\n[[NotALink]]\n$$\n[[RealLink]]\n"
+    links = extract_wikilinks(content)
+    assert [link.target for link in links] == ["RealLink"]
+
+
+# -- regression tests for a confirmed LOW round-41 audit finding, a gap
+# round 39 already documented as known-but-out-of-scope and round 41
+# independently reconfirmed with a concrete repro: `_MATH_RE`'s display
+# alternative non-greedily matches through the NEAREST subsequent `$$` it
+# finds, with zero awareness of `_MATH_BLOCK_CLOSE_RE`'s column-0-only
+# closer rule -- so once a chunk correctly stays unsplit at a leading-
+# spaced FAKE closer, `_MATH_RE` could still stop short there instead of
+# the true, later, column-0 closing `$$`, letting whatever's between the
+# fake and real closer (still-inert LaTeX source text, per mistune's real
+# block math parser) leak out as ordinary scanned text -- fixed via
+# `_math_match_effective_end()` (markup.py).
+
+
+def test_extract_wikilinks_a_leading_space_fake_closer_does_not_end_a_block_math_span():
+    # The exact round-41 repro: a leading-space " $$" line does NOT close
+    # a block math span in the real renderer (mirrors
+    # `_MATH_BLOCK_CLOSE_RE`'s own column-0-only rule) -- confirmed
+    # directly that mistune renders the ENTIRE span, fake closer and all,
+    # as one opaque `<div class="math">` with the "[[Real]]" text inside
+    # left completely unrendered as a link.
+    from wiki_api.render import render_page_html
+
+    content = "$$\nfirst line\n $$\n[[Real]] should be masked\n$$\n"
+    html = render_page_html(content, [])
+    assert "<a class" not in html
+    assert extract_wikilinks(content) == []
+    assert extract_tags(content) == set()
+
+
+def test_extract_wikilinks_multiple_leading_space_fake_closers_before_the_real_one():
+    # Generalizes the test above: more than one fake closer between the
+    # real opener and the real (column-0) closer must all stay masked,
+    # not just the first one encountered.
+    content = "$$\na\n $$\nb\n  $$\nc\n[[Real]]\n$$\n"
+    assert extract_wikilinks(content) == []
+
+
+def test_extract_wikilinks_an_unclosed_block_with_only_fake_closers_falls_back_to_inline_math_semantics():
+    # Edge case for the fix's own fallback path: when NO real (column-0)
+    # closer exists anywhere in the document, `_split_into_scan_chunks()`
+    # (round-41 task #102's own fix) never sets `math_block_open` True at
+    # all, so mistune's real behavior here is that its BLOCK math rule
+    # never activates and its INLINE math rule takes over instead --
+    # which, unlike block math, has no column-0 closer restriction and
+    # correctly stops at the nearest "$$" (here, the leading-space one).
+    # `_math_match_effective_end()` must gracefully fall back to
+    # `_MATH_RE`'s own original match end in this case (no real closer
+    # found to extend to), not consume the rest of the document.
+    from wiki_api.render import render_page_html
+
+    content = "$$\n $$\nnever really closes\n[[Real]]\n"
+    html = render_page_html(content, ["Real.md"])
+    assert '<a class="wikilink" href="/wiki/Real.md">Real</a>' in html
+    links = extract_wikilinks(content)
+    assert [link.target for link in links] == ["Real"]
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_closed_math_blocks():
+    content = ("$$\nline\n$$\n\n" * 20_000) + "x"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_one_huge_unclosed_math_block():
+    content = "$$\n" + ("not closing\n" * 50_000) + "$$\n"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for a confirmed LOW round-40 audit finding: the
+# round-39 nested-callout exclusion required callout_depth ==
+# prev_blockquote_depth + 1 EXACTLY -- a single line opening MORE than
+# one new blockquote level at once (either as the very first line of a
+# fresh chunk, or as a jump from an already-open shallower depth straight
+# to a much deeper one) never satisfied that exact equality, so the
+# scanner treated it as an ordinary blockquote continuation instead of an
+# inert callout title, leaking [[link]]/#tag from the title as phantom
+# content.
+
+
+def test_extract_tags_ignores_a_callout_title_opened_two_levels_at_once():
+    from wiki_api.render import render_page_html
+
+    content = "> > [!note] Title [[SecretPage]] #hiddentag\n> > body text\n"
+    assert extract_tags(content) == set()
+    assert extract_wikilinks(content) == []
+    html = render_page_html(content, ["SecretPage.md"])
+    assert "<a" not in html
+    assert "Title [[SecretPage]] #hiddentag" in html
+
+
+def test_extract_tags_ignores_a_callout_title_opened_three_levels_at_once():
+    content = "> > > [!note] Title #hiddentag2\n> > > body\n"
+    assert extract_tags(content) == set()
+
+
+def test_extract_tags_ignores_a_callout_title_jumping_from_an_open_shallower_depth():
+    from wiki_api.render import render_page_html
+
+    content = "> quote\n> > > [!note] Title #hiddentag3\n"
+    assert extract_tags(content) == set()
+    html = render_page_html(content, [])
+    assert 'class="callout' in html
+    assert "#hiddentag3" in html  # literal, escaped title text -- not a live tag
+
+
+def test_extract_tags_a_shallower_depth_callout_marker_is_a_lazy_continuation_not_a_fresh_block():
+    # Companion regression guard: a callout-marker-shaped line at a
+    # SHALLOWER depth than the currently-open blockquote is a CommonMark
+    # "lazy continuation" of the deeper paragraph already in progress,
+    # not a fresh block -- mistune renders it as ordinary literal
+    # continuation text, so a real tag/link on that line must still be
+    # found, not wrongly excluded as if it were a genuine callout title.
+    from wiki_api.render import render_page_html
+
+    content = "> > text at depth 2\n> [!note] Title #hiddentag\n"
+    assert extract_tags(content) == {"hiddentag"}
+    html = render_page_html(content, [])
+    assert 'class="wikitag"' in html
+    assert "callout" not in html
+
+
+def test_extract_tags_still_finds_a_real_tag_in_a_multi_level_callouts_body():
+    from wiki_api.render import render_page_html
+
+    content = "> > [!note] Title\n> > body #realtag [[Real]]\n"
+    assert extract_tags(content) == {"realtag"}
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Real"
+    html = render_page_html(content, ["Real.md"])
+    assert 'class="wikitag"' in html
+    assert 'class="wikilink"' in html
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_multi_level_callouts():
+    content = ("> > [!note] Title\n> > body\n\n" * 20_000) + "x"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for a confirmed MEDIUM round-42 audit finding:
+# _split_into_scan_chunks() had zero awareness that a setext-heading
+# underline (a bare "==="/"---" line right after an open paragraph, no
+# blank line) or a thematic break ("***"/"---"/"___") are real CommonMark
+# paragraph-interrupting block boundaries -- an unclosed [[/%% span on the
+# paragraph line before either was allowed to keep matching straight
+# through into whatever followed, producing a phantom multi-line link/tag
+# mistune's real renderer never shows. Fixed via _SETEXT_UNDERLINE_RE/
+# _THEMATIC_BREAK_RE (markup.py), which mirror mistune's own
+# block_parser.py SPECIFICATION patterns exactly.
+
+
+def test_extract_wikilinks_a_setext_heading_underline_does_not_let_a_link_span_across_it():
+    # The exact round-42 repro for "===" (setext H1).
+    from wiki_api.render import render_page_html
+
+    content = "open bracket [[before\n===\nHeading]] should not merge #tag\n"
+    html = render_page_html(content, [])
+    assert "<a class" not in html.split("<h1")[1].split("</h1>")[0]  # no link INSIDE the heading
+    assert extract_wikilinks(content) == []
+    assert extract_tags(content) == {"tag"}
+
+
+def test_extract_wikilinks_a_setext_h2_underline_does_not_let_a_link_span_across_it():
+    # Companion for "---" (setext H2) -- ambiguous with a thematic break,
+    # but mistune's own precedence resolves it as a heading whenever a
+    # paragraph is genuinely open for it to convert (confirmed directly).
+    from wiki_api.render import render_page_html
+
+    content = "open bracket [[before\n---\nHeading]] should not merge #tag\n"
+    html = render_page_html(content, [])
+    assert "<h2" in html
+    assert extract_wikilinks(content) == []
+    assert extract_tags(content) == {"tag"}
+
+
+def test_extract_wikilinks_a_thematic_break_does_not_let_a_link_span_across_it():
+    # The exact round-42 repro for "***" (unambiguously a thematic break
+    # -- "*"/"_" characters are never a valid setext underline at all).
+    from wiki_api.render import render_page_html
+
+    content = "open bracket [[before\n***\nHeading]] should not merge #tag\n"
+    html = render_page_html(content, [])
+    assert "<hr" in html
+    assert extract_wikilinks(content) == []
+    assert extract_tags(content) == {"tag"}
+
+
+def test_extract_wikilinks_a_bare_setext_underline_with_no_open_paragraph_is_ordinary_text():
+    # Edge case for the fix's own scope: a setext-underline-shaped line
+    # with NOTHING open before it (the very first line of a chunk) is
+    # NOT a heading at all in real mistune -- confirmed directly that
+    # "===\nfoo\n" renders as one ordinary two-line paragraph, since "="
+    # doesn't ALSO match the thematic-break fallback mistune's own
+    # parse_setex_heading tries when no paragraph is open to convert.
+    # Must be completely unaffected by this fix (still one merged chunk,
+    # a real link spanning both lines must still resolve normally).
+    content = "===\n[[Real]]\n"
+    links = extract_wikilinks(content)
+    assert [link.target for link in links] == ["Real"]
+
+
+def test_extract_wikilinks_a_bare_dash_underline_with_no_open_paragraph_is_a_thematic_break():
+    # Companion to the test above: "-" IS also a valid thematic-break
+    # character (unlike "="), so a bare "---" with nothing open before it
+    # becomes an <hr> instead of merging into a paragraph -- confirmed
+    # directly. The scanner must exclude it from any chunk, and a link
+    # entirely on the line AFTER it must still resolve normally (not get
+    # dragged into an earlier, already-closed chunk).
+    content = "---\n[[Real]]\n"
+    links = extract_wikilinks(content)
+    assert [link.target for link in links] == ["Real"]
+
+
+def test_extract_wikilinks_interior_spaced_dashes_are_always_a_thematic_break():
+    # "- - -" (interior spaces between the dashes) never matches the
+    # setext pattern (which requires a solid, ungapped run) -- it's
+    # unconditionally a thematic break, even with an open paragraph
+    # right before it, confirmed directly against real mistune output.
+    content = "open bracket [[before\n- - -\nHeading]] should not merge\n"
+    links = extract_wikilinks(content)
+    assert links == []
+
+
+def test_extract_wikilinks_a_setext_underline_lazily_continuing_a_blockquote_paragraph_is_not_a_heading():
+    # Regression guard for the single most dangerous edge case this fix
+    # had to get right (caught before landing by testing it directly, not
+    # by trusting the "open chunk" proxy this function's other checks
+    # already rely on): a BARE (non ">"-prefixed) "==="/"---" line
+    # immediately following an open BLOCKQUOTE paragraph, with no blank
+    # line, is a CommonMark "lazy continuation" of that SAME blockquote
+    # paragraph in real mistune -- NOT a setext heading at all (mistune's
+    # own parse_setex_heading explicitly excludes this exact position via
+    # its lazy_line_starts check). A real link spanning the blockquote
+    # line, the bare "===" line, and the line after it must still resolve
+    # -- if the `not prev_was_blockquote` guard were missing, this fix
+    # would have wrongly force-closed the chunk at "===", tearing the
+    # link in half and silently dropping it.
+    content = "> quoted [[Real\n===\nLink]] paragraph\n"
+    links = extract_wikilinks(content)
+    # The "===" line is genuinely literal text WITHIN the still-open
+    # wikilink target here (not a boundary at all) -- confirmed directly
+    # against real mistune output, whose own target character class
+    # already tolerates embedded newlines.
+    assert [link.target for link in links] == ["Real\n===\nLink"]
+
+
+def test_extract_wikilinks_a_bare_dash_underline_still_closes_a_blockquote_lazy_continuation():
+    # Companion to the test above: unlike "===", a bare "---" (or any
+    # other thematic-break-shaped line) DOES still close out a lazily-
+    # continued blockquote paragraph in real mistune (it always matches
+    # the unconditional thematic_break rule, which has no "was a
+    # paragraph open" gate at all) -- confirmed directly:
+    # "> quoted paragraph\n---\nmore\n" ends the blockquote, renders a
+    # real <hr>, then "more" becomes an ordinary top-level paragraph. A
+    # link split across the "---" line must NOT resolve (mistune never
+    # lets one span this boundary either).
+    content = "> quoted [[Real\n---\nLink]] paragraph\n"
+    links = extract_wikilinks(content)
+    assert links == []
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_thematic_breaks():
+    content = ("para\n***\n" * 20_000) + "x"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_setext_headings():
+    content = ("para\n===\n\n" * 20_000) + "x"
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for a confirmed MEDIUM round-42 audit finding: a GFM
+# table (header row + valid delimiter row, no blank line needed) can
+# interrupt an open paragraph -- confirmed directly against real mistune
+# output -- but _split_into_scan_chunks() had zero awareness of table
+# syntax at all, so an unclosed [[/%% span on the paragraph line right
+# before a table was allowed to keep matching straight THROUGH the
+# table's own header/delimiter/row syntax into whatever followed it.
+# Fixed via _TABLE_PIPE_ROW_RE/_TABLE_NP_ROW_RE/_TABLE_DELIMITER_ROW_RE
+# (markup.py), which mirror mistune's own mistune/plugins/table.py
+# patterns closely.
+
+
+def test_extract_wikilinks_a_gfm_table_interrupting_a_paragraph_does_not_let_a_link_span_across_it():
+    # The exact round-42 repro.
+    from wiki_api.render import render_page_html
+
+    content = "open bracket [[before\nCol1 | Col2\n---|---\nHeading]] more #tag\n"
+    html = render_page_html(content, [])
+    assert "<table" in html
+    assert extract_wikilinks(content) == []
+    assert extract_tags(content) == {"tag"}
+
+
+def test_extract_wikilinks_a_well_formed_table_still_scans_real_links_and_tags_in_its_cells():
+    # Companion regression guard: table CELLS genuinely DO get normal
+    # inline parsing in the real renderer (confirmed directly), unlike a
+    # blank line or thematic break -- this fix must not regress that
+    # already-working case by excluding table content from scanning.
+    content = "Col1 | Col2\n---|---\n[[Real]] | #tag\n"
+    links = extract_wikilinks(content)
+    assert [link.target for link in links] == ["Real"]
+    assert extract_tags(content) == {"tag"}
+
+
+def test_extract_wikilinks_real_content_immediately_after_a_table_still_scans_normally():
+    # A table's END must also force a boundary, not just its start --
+    # content immediately after a table (no blank line) is a genuinely
+    # separate block in real mistune, confirmed directly.
+    content = "Col1 | Col2\n---|---\na | b\nAfter]] table [[Real2]]\n"
+    links = extract_wikilinks(content)
+    assert [link.target for link in links] == ["Real2"]
+
+
+def test_extract_wikilinks_a_line_with_a_pipe_but_no_valid_delimiter_is_not_treated_as_a_table():
+    # Regression guard: a line containing "|" with no valid delimiter row
+    # right after it is NOT a real table in mistune -- must stay an
+    # ordinary, unsplit paragraph (a real multi-line link spanning it
+    # must still resolve, matching mistune's own real behavior here).
+    content = "some text | more\nnot a delimiter row\n[[Real]]\n"
+    links = extract_wikilinks(content)
+    assert [link.target for link in links] == ["Real"]
+
+
+def test_extract_wikilinks_blockquote_text_with_a_pipe_is_not_mistaken_for_a_table():
+    # Regression guard for the specific false-positive risk this fix's
+    # own docstring flags: `_TABLE_NP_ROW_RE` alone would also match
+    # ordinary blockquote paragraph text that merely contains a "|" --
+    # the `not _BLOCKQUOTE_RE.match(line)` guard must prevent this from
+    # ever being mistaken for a table start. A real link on the
+    # blockquote's continuation line must still resolve normally.
+    content = "> some text | more text\n> continues [[Real]]\n"
+    links = extract_wikilinks(content)
+    assert [link.target for link in links] == ["Real"]
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_separate_tables():
+    content = "Col | Col2\n---|---\na | b\n\n" * 20_000
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_one_huge_table():
+    content = "Col | Col2\n---|---\n" + ("a | b\n" * 50_000)
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_near_miss_table_headers():
+    # Adversarial: many lines that LOOK like a table header candidate
+    # (contain a "|") but are never followed by a valid delimiter row --
+    # each one costs a constant-time lookahead + regex check, not a
+    # rescan of the remaining document.
+    content = "almost | a | table\nnot a delimiter\n" * 20_000
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for a confirmed MEDIUM round-43 audit finding: the
+# round-42 GFM-table-start boundary check force-closed the current chunk
+# for ANY table-header-candidate line followed by a valid delimiter row,
+# with no awareness that a line ALSO shaped like a list marker (ordered OR
+# bullet) is NEVER a top-level table in real mistune, regardless of
+# whether that marker is actually allowed to interrupt an open paragraph
+# -- mistune's own `list` block rule always wins the rule-priority race
+# over `table` for such a line (parsed as an ordinary list whose item
+# happens to contain a NESTED table, or -- when the marker can't
+# interrupt -- falls through as ordinary literal paragraph text with NO
+# table forming at all). This is the MIRROR-IMAGE failure mode from every
+# other fix in this section: a REAL, rendered wikilink was silently
+# DROPPED (extract_wikilinks() wrongly returned []) instead of a phantom
+# one being fabricated.
+
+
+def test_extract_wikilinks_a_non_interrupting_ordered_list_shaped_table_header_does_not_hide_a_real_link():
+    # The exact round-43 repro: "5." cannot interrupt an open paragraph
+    # (CommonMark's own ordered-list start-value-1 rule), so mistune never
+    # forms a list OR a table here -- the whole thing (including the
+    # would-be "table" syntax) is one continuous paragraph with a single,
+    # real, live (if unresolved) wikilink spanning it.
+    from wiki_api.render import render_page_html
+
+    content = "open [[before\n5. Col1 | Col2\n---|---\nafter]] #tag\n"
+    html = render_page_html(content, [])
+    assert "<table" not in html
+    assert "<ol" not in html
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "before\n5. Col1"
+    assert extract_tags(content) == {"tag"}
+
+
+def test_extract_tags_a_list_shaped_table_header_is_never_treated_as_a_top_level_table():
+    # Companion tests for the other three combinations verified live
+    # against real mistune output: bare (no preceding paragraph) and
+    # interrupt-eligible (start value 1) list-shaped table headers are
+    # BOTH parsed as an ordinary list with a NESTED table inside the item
+    # -- never as a top-level table -- so this scanner must never enter
+    # `table_open` mode for any of them either. A hidden tag inside what
+    # would (wrongly) be treated as inert table syntax must still be
+    # found as a real, live tag.
+    from wiki_api.render import render_page_html
+
+    for content in (
+        "5. Col1 | Col2\n---|---\n#hiddentag | row2\n",
+        "1. Col1 | Col2\n---|---\n#hiddentag | row2\n",
+        "para\n1. Col1 | Col2\n---|---\n#hiddentag | row2\n",
+    ):
+        html = render_page_html(content, [])
+        assert "<ol" in html
+        assert "<table" in html  # nested INSIDE the list item, not top-level
+        assert extract_tags(content) == {"hiddentag"}, content
+
+
+def test_extract_wikilinks_a_bullet_shaped_table_header_is_also_excluded():
+    # _LIST_START_RE covers bullet markers too, not just ordered ones --
+    # confirmed directly that "- Col1 | Col2" right after an open
+    # paragraph is ALSO parsed as a list-with-nested-table, never a
+    # top-level table, same as the ordered-marker case.
+    from wiki_api.render import render_page_html
+
+    content = "open [[before\n- Col1 | Col2\n---|---\nafter]] #tag\n"
+    html = render_page_html(content, [])
+    assert "<ul" in html
+    links = extract_wikilinks(content)
+    # "[[before" (unclosed, on the paragraph line before the list) is
+    # never closed within the scanner's own chunk for that paragraph
+    # (the list genuinely DOES interrupt here, per CommonMark -- a bullet
+    # marker can always interrupt, no start-value restriction the way
+    # ordered markers have) -- confirmed no link forms in the real
+    # renderer either, matching the "[[before" text staying literal.
+    assert links == []
+    assert extract_tags(content) == {"tag"}
+
+
+def test_extract_wikilinks_a_genuine_top_level_table_interrupt_still_works():
+    # Regression guard: the round-42 fix's own ALREADY-working case (a
+    # table header with no list-marker ambiguity at all) must be
+    # completely unaffected by this round-43 refinement.
+    content = "open bracket [[before\nCol1 | Col2\n---|---\nHeading]] more #tag\n"
+    assert extract_wikilinks(content) == []
+    assert extract_tags(content) == {"tag"}
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_list_shaped_table_candidates():
+    content = "5. Col1 | Col2\n---|---\nrow | row2\n\n" * 20_000
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# -- regression tests for a confirmed MEDIUM round-44 audit finding: a
+# footnote-definition line (`[^1]: ...`, GFM-plugin syntax render.py's own
+# _GFM_PLUGINS already enables -- live, in-use functionality) ALWAYS
+# interrupts an open paragraph with no blank line needed, and mistune
+# SPLICES the definition line's own text back OUT entirely, re-merging the
+# paragraph text on either side into one contiguous inline-parsed span --
+# so a real, live wikilink whose raw target spans across a footnote
+# definition rendered as a genuine <a>, while extract_wikilinks() silently
+# reported nothing (the definition line's own literal "[" breaks
+# _WIKILINK_RE's target match). Fixed via _mask_footnote_definitions()
+# (markup.py), which mirrors mistune's own REF_FOOTNOTE pattern to blank
+# out footnote-definition spans (same length, so all offsets stay valid)
+# before _scan_range() ever sees them -- _split_into_scan_chunks() itself
+# needed NO changes (a bare "[^1]: ..." line doesn't match any of its
+# existing boundary patterns, so the chunk was already correctly unsplit).
+
+
+def test_extract_wikilinks_a_link_spanning_a_footnote_definition_is_still_found():
+    # The exact round-44 repro.
+    from wiki_api.render import render_page_html
+
+    content = "See [[Target Page\n[^1]: a footnote\nName]] for more.\n"
+    html = render_page_html(content, [])
+    assert '<a class="wikilink' in html
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    # Known, documented approximation (see _mask_footnote_definitions()'s
+    # own docstring): the extracted target contains the blanked
+    # (space-filled) footnote span verbatim, not mistune's own fully-
+    # spliced-out text -- but stripped of INTERIOR whitespace runs, the
+    # real page-to-page identity ("Target Page" .. "Name") is preserved.
+    assert links[0].target.split() == ["Target", "Page", "Name"]
+
+
+def test_extract_wikilinks_a_link_spanning_a_multiline_footnote_definition_is_still_found():
+    # Companion: mistune's own REF_FOOTNOTE pattern lets a footnote
+    # definition span MULTIPLE lines (indented continuation lines) --
+    # confirmed directly this is spliced out in its ENTIRETY, not just
+    # its first line.
+    content = "See [[Target\n[^1]: line one\n    continuation of footnote\nName]] more.\n"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target.split() == ["Target", "Name"]
+
+
+def test_extract_wikilinks_a_real_link_elsewhere_is_unaffected_by_an_unrelated_footnote():
+    # Regression guard: a footnote that never intersects a wikilink at
+    # all must have zero effect on ordinary link extraction.
+    content = "See [[Real]] and text.[^1]\n\n[^1]: footnote body.\n"
+    links = extract_wikilinks(content)
+    assert [link.target for link in links] == ["Real"]
+
+
+def test_extract_wikilinks_an_ordinary_multiline_link_with_no_footnote_is_unaffected():
+    # Regression guard: content with no footnote syntax at all (the
+    # overwhelming common case) must produce byte-identical output to
+    # before this fix -- the masking fast bail-out (`"[^" not in text`)
+    # must never alter or mis-detect ordinary content.
+    content = "See [[Target Page\nName]] for more.\n"
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Target Page\nName"  # untouched, no blanking applied at all
+
+
+def test_extract_tags_a_hashtag_inside_a_footnote_definition_is_still_found():
+    # Regression guard for `_mask_footnote_definitions()`'s own effect on
+    # `extract_tags()` specifically -- found verifying this fix:
+    # `extract_tags()` (unlike `extract_wikilinks()`) only ever uses
+    # `_scan_real_content()`'s returned "text" ITEMS for their (start, end)
+    # OFFSET RANGES, then independently re-scans `_TAG_RE` against the
+    # REAL, un-masked `body` string within those ranges (see
+    # `extract_tags()`'s own docstring on why: `_TAG_RE`'s lookbehind
+    # needs the real preceding character, not an isolated substring's
+    # position 0) -- so a footnote-definition span being blanked to
+    # spaces for `_WIKILINK_RE`/`_COMMENT_RE`/`_MATH_RE` matching purposes
+    # has NO effect on tag extraction at all; a #tag physically inside a
+    # footnote's OWN definition text (which mistune genuinely does render,
+    # live, just relocated into a separate <section class="footnotes"> at
+    # the bottom of the page) is still correctly found either way.
+    content = "Body text.[^1]\n\n[^1]: #hiddentag in the footnote body.\n"
+    from wiki_api.render import render_page_html
+
+    html = render_page_html(content, [])
+    assert 'class="wikitag"' in html
+    assert extract_tags(content) == {"hiddentag"}
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_footnotes():
+    content = "".join(f"para{i}.[^{i}]\n\n[^{i}]: footnote {i} body.\n\n" for i in range(20_000))
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_near_miss_footnote_markers():
+    content = "text [^not-a-def text [^another text\n" * 20_000
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"

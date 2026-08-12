@@ -17,29 +17,171 @@ Two things to keep in mind before touching this file:
    the bare `GET /pages/{path:path}` below; don't reorder them.
 
    Registration order alone isn't sufficient for `/versions/{version}`,
-   though: unlike the literal `/history`/`/diff` suffixes (which a valid
-   `*.md` page path can never end with), the default `{version}` segment
-   matches any non-slash text — including one ending in `.md` — so it could
-   still swallow a genuine page path containing a `versions/` segment (e.g.
-   `notes/versions/1.0.md`) ahead of the bare route below. The custom
-   `version` path converter registered below closes that gap by requiring
-   `{version}` to actually look like a SimpleRCS version string.
+   though: unlike the literal `/history`/`/diff`/`/backlinks` suffixes
+   (which a valid `*.md` page path can never end with), the default
+   `{version}` segment matches any non-slash text — including one ending in
+   `.md` — so it could still swallow a genuine page path containing a
+   `versions/` segment (e.g. `notes/versions/1.0.md`) ahead of the bare
+   route below. The custom `version` path converter registered below closes
+   that gap by requiring `{version}` to actually look like a SimpleRCS
+   version string.
 """
 
+import logging
+import re
 from dataclasses import asdict
-from typing import Annotated
+from typing import Annotated, NoReturn
 
-from fastapi import APIRouter, Depends, Header, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 
 from wiki_api import (
-    converters,  # noqa: F401 -- imported for its registration side-effect, not used by name
+    converters,
     markup,
 )
 from wiki_api.dependencies import get_author, get_storage
-from wiki_api.schemas import DiffRead, HistoryEntryRead, PageRead, PageSummary, PageWriteRequest
+from wiki_api.schemas import (
+    ConflictErrorDetail,
+    DiffRead,
+    ErrorDetail,
+    HistoryEntryRead,
+    PageRead,
+    PageSummary,
+    PageWriteRequest,
+)
 from wiki_api.storage.base import PageContent, WikiStorage
+from wiki_api.storage.exceptions import InvalidPagePathError, StorageAccessError, StorageMisconfiguredError
 
-router = APIRouter(prefix="/pages", tags=["pages"])
+logger = logging.getLogger(__name__)
+
+# `responses={422: {"model": ErrorDetail}}` -- overrides FastAPI's own
+# default `HTTPValidationError` schema for this ONE status code, for every
+# route on this router, without needing the identical override repeated on
+# each one individually. See ErrorDetail's own docstring (schemas.py) for
+# why the default schema was actively wrong here, not just incomplete.
+router = APIRouter(prefix="/pages", tags=["pages"], responses={422: {"model": ErrorDetail}})
+
+# Documents the `ETag` header `read_page`/`write_page` both set imperatively
+# on the injected `Response` object (`response.headers["ETag"] = ...`
+# below) -- found auditing this in round 29: FastAPI can only include a
+# response header in the generated OpenAPI schema if it's declared
+# statically via a route's own `responses={code: {"headers": {...}}}`,
+# never one set at runtime like this; left undeclared, `app.openapi()`
+# reported `headers: None` for every response entry on both routes despite
+# this API's own comments describing If-Match/If-None-Match/ETag as the
+# headline feature of exactly these two routes -- a genuine spec-accuracy
+# gap for a documented, load-bearing feature, the same class of gap rounds
+# 22-24 already closed for these same two routes' response BODY shapes
+# (201, 412 `ConflictErrorDetail`, `ErrorDetail`). A client/codegen
+# consumer (openapi-generator, orval, etc.) following only the generated
+# spec had no way to discover an ETag is returned at all.
+_ETAG_RESPONSE_HEADER = {
+    "ETag": {
+        "description": (
+            "This page's current version as an RFC 7232 entity-tag (a quoted version string, "
+            'e.g. `"1.1"`) -- pass it back as `If-Match` on a subsequent PUT/DELETE for '
+            "optimistic-concurrency control."
+        ),
+        "schema": {"type": "string"},
+    },
+}
+
+
+def _join_repeated_header(values: list[str] | None) -> str | None:
+    """Collapses every repeated `If-Match`/`If-None-Match` header LINE a
+    client sent into the single comma-joined string
+    `storage/local.py`'s own `_if_match_satisfied`/`_if_none_match_satisfied`
+    already know how to parse -- found auditing this in round 33.
+
+    `if_match`/`if_none_match` used to be declared as a scalar
+    `Annotated[str | None, Header()]`, which FastAPI resolves via
+    Starlette's `Headers.get(name)` -- and that returns only the FIRST
+    occurrence when a header name appears more than once on the wire,
+    silently dropping the rest. Repeating a comma-separable header across
+    multiple header lines is explicitly legal HTTP (RFC 7230 §3.2.2:
+    combining them is semantically identical to one comma-joined header),
+    and If-Match/If-None-Match are exactly this kind of list-valued
+    header (RFC 7232 §3.1/§3.2, `1#entity-tag`) -- this module's own
+    `_if_match_satisfied`/`_if_none_match_satisfied` already implement
+    multi-tag matching for the comma-joined-on-one-line form, but that
+    silently broke the moment the same semantic list arrived as separate
+    repeated header fields instead: only the first tag was ever seen,
+    which could wrongly 412 a real If-Match match (only the first,
+    non-matching tag considered) or wrongly let an If-None-Match sail
+    through unrejected (a later, real-matching tag never even reaching
+    the check).
+
+    Fixed by declaring `if_match`/`if_none_match` as `list[str] | None`
+    instead -- FastAPI/Starlette then collects EVERY occurrence via
+    `Headers.getlist(name)` rather than just the first -- and joining
+    them here with `,`. This is safe and idempotent even when a single
+    line was already itself comma-joined (the common case): re-splitting
+    a comma-joined string on `,` and rejoining with `,` reproduces the
+    same string, and `_unquote_etag`'s own `.strip()` already tolerates
+    the extra whitespace a naive join can introduce around each part.
+    """
+    if not values:
+        return None
+    return ",".join(values)
+
+
+# Matches a path ending in "/versions/<tail>", used only by
+# `_clarify_error_for_malformed_version()` below to give a more helpful
+# error when `<tail>` doesn't look like a real SimpleRCS version string --
+# see that function's own docstring (round 36) for why this can't be
+# fixed by adding another ROUTE instead.
+_VERSIONS_TAIL_RE = re.compile(r"^(?P<page>.+)/versions/(?P<tail>[^/]+)$")
+_VALID_VERSION_RE = re.compile(rf"^{converters.VersionConvertor.regex}$")
+
+
+def _clarify_error_for_malformed_version(path: str, exc: InvalidPagePathError) -> NoReturn:
+    """Re-raises `exc` with a clearer message when it looks like the
+    client actually meant `GET /pages/{page}/versions/{version}` with a
+    MALFORMED `{version}` (not a genuinely invalid page path) -- called
+    from `read_page()`'s own `except InvalidPagePathError` below when
+    `storage.read_page(path)` rejects a path for not ending in `.md`.
+
+    Found auditing this in round 36: the dedicated `GET
+    /{path:path}/versions/{version:version}` route above requires
+    `{version}` to match SimpleRCS's own `N.N` format (`VersionConvertor`,
+    `wiki_api/converters.py`) -- deliberately narrow, per this file's own
+    routing-order docstring, so it can NEVER accidentally hijack a real
+    page path containing a literal `versions/` segment (e.g.
+    `notes/versions/1.0.md`). But that means any MALFORMED version --
+    `"1.2.3"`, `"abc"`, `"-1.0"`, a typo, extra whitespace -- simply
+    doesn't match that route at all, so Starlette falls through to this
+    bare `GET /{path:path}` route instead, which treats the ENTIRE
+    string (`"foo.md/versions/1.2.3"`) as a page path -- `InvalidPagePathError`
+    for not ending in `.md`, an accurate but thoroughly unhelpful message
+    that talks about `.md`-suffix rules with no relation to the client's
+    actual mistake. A validly-formatted-but-nonexistent version (`GET
+    .../versions/9.9`) correctly reaches the dedicated route and gets a
+    clear 404 `"Version '9.9' not found"` -- this is the one class of
+    "your version string is wrong" input that got a confusing, unrelated
+    error instead.
+
+    Deliberately does NOT add a second, more permissive route for this
+    shape -- `{path:path}/versions/{version}` with a bare (unrestricted)
+    `{version}` would be exactly as greedy as `{path:path}` itself, so it
+    would just as happily (and WRONGLY) swallow `notes/versions/1.0.md`'s
+    own `.md`-suffixed final segment as if IT were the version, reopening
+    the identical hijacking risk `VersionConvertor` exists to prevent
+    (see `test_page_path_containing_versions_segment_is_readable`).
+    Enriching the error message here instead -- only ever reached AFTER
+    `storage.read_page()` has already genuinely failed to find a real
+    page at the literal path -- adds no such risk: a real nested page
+    named `.../versions/1.0.md` still reads normally through this exact
+    route, never reaching this function at all.
+    """
+    if "must end with .md" not in str(exc):
+        raise exc
+    m = _VERSIONS_TAIL_RE.match(path)
+    if not m or _VALID_VERSION_RE.match(m.group("tail")):
+        raise exc
+    raise InvalidPagePathError(
+        path,
+        f"page paths must end with .md; if you intended to request a specific version, "
+        f"{m.group('tail')!r} is not a valid version string (expected the form 'N.N', e.g. '1.0')",
+    ) from exc
 
 
 def _page_read(storage: WikiStorage, page: PageContent) -> PageRead:
@@ -50,15 +192,57 @@ def _page_read(storage: WikiStorage, page: PageContent) -> PageRead:
     HTML — this is the JSON API, not the HTML view (wiki_api/routers/wiki.py
     does the actual markdown rendering), so there's no HTML to derive it
     from here.
+
+    Degrades `links` to `[]` on a `StorageAccessError`/`StorageMisconfiguredError`
+    from `list_page_paths()`'s wiki-wide scan, rather than letting it fail
+    the whole response -- found auditing this in round 25. `list_page_paths()`
+    walks EVERY `.md` file under `WIKI_ROOT` (needed here purely to resolve
+    THIS page's own wikilinks against the real page set) and is already
+    hardened (rounds 11/13/18) to raise on an OSError encountered on ANY
+    file during that scan, including one that has nothing to do with the
+    page actually being read/written -- a permission blip on a completely
+    unrelated page's directory, or a transient failure on a Dropbox/
+    JuiceFS-synced subtree, both real, expected scenarios per this
+    codebase's own comments elsewhere. For `read_page`/`get_version`
+    (simple GETs), that used to turn a perfectly healthy page's response
+    into an unrelated 500. For `write_page` specifically, it was worse:
+    `storage.write_page()` had ALREADY durably committed the new content/
+    history by the time this function runs, so the client received a
+    500 -- indistinguishable from "the write never happened" -- for a
+    write that, in fact, fully succeeded; a client trusting this API's
+    own RFC 7232 If-Match/If-None-Match semantics for optimistic
+    concurrency could retry with `If-None-Match: *` (assuming create
+    didn't happen) and get a spurious 412 against the page it just
+    created, or retry unconditionally and silently commit a duplicate
+    history entry for content already saved. `links` is this project's
+    own "computed on the fly, no persisted index, best-effort" data
+    (§4.1/§4.3 of docs/SPEC.md) -- degrading it to an empty list on this
+    specific failure keeps that same spirit, instead of let a best-effort
+    field's own failure mode block the authoritative page data (content/
+    version/ETag) this function's callers actually exist to return.
     """
-    known_paths = storage.list_page_paths()
-    links = sorted(
-        {
-            resolved
-            for link in markup.extract_wikilinks(page.content)
-            if (resolved := markup.resolve_target_path(link.target, known_paths)) is not None
-        },
-    )
+    try:
+        known_paths = storage.list_page_paths()
+        # Built once, reused for every link this page contains -- not rebuilt
+        # from scratch inside the comprehension below on every iteration (see
+        # markup.build_target_index's own docstring for why that distinction
+        # is a real O(P^2) performance bug this class of call site can hit).
+        path_index = markup.build_target_index(known_paths)
+        links = sorted(
+            {
+                resolved
+                for link in markup.extract_wikilinks(page.content)
+                if (resolved := markup.resolve_target_path(link.target, path_index)) is not None
+            },
+        )
+    except (StorageAccessError, StorageMisconfiguredError) as exc:
+        logger.warning(
+            "_page_read: failed to compute links for %r (wiki-wide scan hit an unrelated failure); "
+            "degrading to an empty links list rather than failing this page's own response: %s",
+            page.path,
+            exc,
+        )
+        links = []
     return PageRead(**asdict(page), links=links)
 
 
@@ -74,18 +258,43 @@ def list_pages(storage: Annotated[WikiStorage, Depends(get_storage)]) -> list[Pa
 def get_history(
     path: str,
     storage: Annotated[WikiStorage, Depends(get_storage)],
-    limit: int | None = None,
+    # ge=1: bare `int | None` let limit=0 silently mean "unlimited" and any
+    # negative value silently mean "just the 1 most recent entry" --
+    # SimpleRCS.log()'s own `if limit and len(history) >= limit: break`
+    # falls through to those exact surprises (0 is falsy, so the guard
+    # never fires; a negative int is truthy and `len >= negative` is true
+    # immediately). Neither is a value a caller could sensibly mean, so
+    # reject them with a normal 422 instead of passing them through.
+    limit: Annotated[int | None, Query(ge=1)] = None,
 ) -> list[HistoryEntryRead]:
     return [HistoryEntryRead(**asdict(entry)) for entry in storage.get_history(path, limit=limit)]
 
 
-@router.get("/{path:path}/versions/{version:version}")
+@router.get("/{path:path}/versions/{version:version}", responses={200: {"headers": _ETAG_RESPONSE_HEADER}})
 def get_version(
     path: str,
     version: str,
+    response: Response,
     storage: Annotated[WikiStorage, Depends(get_storage)],
 ) -> PageRead:
-    return _page_read(storage, storage.get_version(path, version))
+    # `response.headers["ETag"] = ...`, and the matching `responses=`
+    # OpenAPI declaration above -- found auditing this in round 43. This
+    # route returns the exact same `PageRead` shape (including its own
+    # `version` field) as `read_page`/`write_page` just below, which both
+    # already treat setting this header as a deliberate, load-bearing
+    # feature (see `_ETAG_RESPONSE_HEADER`'s own docstring right above --
+    # "the headline feature of exactly these two routes") -- but this
+    # third sibling, reading one SPECIFIC historical version rather than
+    # the live one, never set it at all, an inconsistency in a
+    # response-shape/header contract this codebase otherwise treats as
+    # first-class everywhere else. A client fetching a specific version
+    # (e.g. to compare against the live one, or to re-PUT it as a
+    # revert) had no ETag to build a conditional If-Match/If-None-Match
+    # request from without a SEPARATE read_page() call, unlike the
+    # identical workflow against the live page.
+    page = storage.get_version(path, version)
+    response.headers["ETag"] = f'"{page.version}"'  # RFC 7232 entity-tag = quoted-string
+    return _page_read(storage, page)
 
 
 @router.get("/{path:path}/diff")
@@ -95,8 +304,32 @@ def diff_versions(
     b: str,
     storage: Annotated[WikiStorage, Depends(get_storage)],
 ) -> DiffRead:
-    diff_text = storage.diff_versions(path, a, b)
-    return DiffRead(path=path, version_a=a, version_b=b, diff=diff_text)
+    # A SINGLE `diff_versions()` call, not two separate storage calls --
+    # found auditing this in round 42, completing a fix round 22 started
+    # and round 41 already narrowed once. `canonical_path` (not the raw
+    # `path` path-parameter) belongs in the response below for the same
+    # reason every sibling endpoint (`read_page`/`write_page`/
+    # `get_version`) already reports the RESOLVED, canonical identity for
+    # a page reached through an internal-alias symlink (round 22; see
+    # `storage/local.py`'s own module docstring on why this is an
+    # ordinary, supported scenario, not an edge case) -- `diff_versions()`
+    # used to return only a bare diff string with no path of its own, so
+    # this route needed a SEPARATE `get_version(path, a)` call just to
+    # learn it, and round 41 already found (and narrowed, not fully
+    # closed) the resulting TOCTOU: two independent `_normalize_rel_path()`
+    # resolutions, each under its OWN separate lock acquisition, could
+    # still resolve to two DIFFERENT physical pages if an admin retargets
+    # the alias (or plants a NEW symlink at the already-resolved canonical
+    # location -- round 41's own reuse-the-canonical-path fix narrowed the
+    # window to just this second, rarer shape, but never eliminated it).
+    # `diff_versions()` was ALREADY computing its own resolved path
+    # internally (as `rel_path`) and simply never surfacing it -- now it
+    # does (see `Diff`, storage/base.py), so this route gets the
+    # canonical path AND the diff text from the exact same call, under
+    # the exact same single lock acquisition, closing the race completely
+    # rather than narrowing it further.
+    result = storage.diff_versions(path, a, b)
+    return DiffRead(path=result.path, version_a=a, version_b=b, diff=result.diff)
 
 
 @router.get("/{path:path}/backlinks")
@@ -114,48 +347,194 @@ def get_backlinks(
 # -- bare page routes -------------------------------------------------------
 
 
-@router.get("/{path:path}")
+@router.get("/{path:path}", responses={200: {"headers": _ETAG_RESPONSE_HEADER}})
 def read_page(
     path: str,
     response: Response,
     storage: Annotated[WikiStorage, Depends(get_storage)],
 ) -> PageRead:
-    page = storage.read_page(path)
+    try:
+        page = storage.read_page(path)
+    except InvalidPagePathError as exc:
+        # See `_clarify_error_for_malformed_version()`'s own docstring
+        # (round 36) -- re-raises with a clearer message when this path
+        # looks like a malformed `.../versions/{version}` request that
+        # fell through the dedicated, strictly-typed version route above.
+        _clarify_error_for_malformed_version(path, exc)
     response.headers["ETag"] = f'"{page.version}"'  # RFC 7232 entity-tag = quoted-string
     return _page_read(storage, page)
 
 
-@router.put("/{path:path}")
+@router.put(
+    "/{path:path}",
+    # Documents the 201-on-create case for OpenAPI/codegen consumers --
+    # without this, only the (also real) 200-on-update path is declared,
+    # since FastAPI can only infer a single status from a bare `-> PageRead`
+    # return annotation. The body shape is identical either way (see
+    # `response.status_code = 200 if existed else 201` below); only the
+    # status code itself needed spelling out here (found auditing this).
+    #
+    # 412 also added here (found auditing this in round 23): this route is
+    # one of only two in the whole API built specifically around RFC 7232
+    # conditional-request semantics (If-Match/If-None-Match), and routinely
+    # returns 412 -- with its own richer ConflictErrorDetail body
+    # (`expected_version`/`current_version`, fields no other response
+    # shape in this API has) -- via wiki_api/errors.py's PageConflictError
+    # handler. Undocumented, a client/codegen consumer following the
+    # generated spec would have no indication this route can return the
+    # very precondition-failure response its own headers exist to produce.
+    # 400/404 are the other real, reachable outcomes here (an invalid path,
+    # or -- via PageEncodingError, not applicable to a fresh write, but
+    # this route also inherits the read side's own possible failures via
+    # `storage.page_exists()` above) but are left undocumented same as
+    # every other route in this file that can 400/404 -- 412 is the one
+    # that's genuinely unique to this route's own advertised feature
+    # (If-Match/If-None-Match), not a generic path-validation failure
+    # already implied by every route accepting a `{path:path}` parameter.
+    responses={
+        200: {"headers": _ETAG_RESPONSE_HEADER},
+        201: {"model": PageRead, "description": "Page created", "headers": _ETAG_RESPONSE_HEADER},
+        412: {"model": ConflictErrorDetail, "description": "Precondition Failed (If-Match/If-None-Match)"},
+    },
+)
 def write_page(
     path: str,
     body: PageWriteRequest,
     response: Response,
     storage: Annotated[WikiStorage, Depends(get_storage)],
     author: Annotated[str, Depends(get_author)],
-    if_match: Annotated[str | None, Header()] = None,
-    if_none_match: Annotated[str | None, Header()] = None,
+    if_match: Annotated[
+        list[str] | None,
+        Header(
+            description=(
+                "RFC 7232 optimistic-concurrency precondition for UPDATING an existing page: "
+                'either "*" (the page must currently exist, any version) or a quoted entity-tag '
+                'matching this page\'s current `ETag` response header (e.g. `"1.1"`, as returned '
+                "by a prior GET/PUT/DELETE on the same path) -- rejected with 412 "
+                "(`ConflictErrorDetail`) if the page's real current version doesn't match, "
+                "protecting against silently overwriting a concurrent edit you never saw. Per "
+                "RFC 7230 §3.2.2, this may be repeated as several `If-Match:` header lines "
+                "instead of one comma-joined line -- both forms are accepted identically."
+            ),
+        ),
+    ] = None,
+    if_none_match: Annotated[
+        list[str] | None,
+        Header(
+            # Corrected in round 39: this used to claim only "*" has any
+            # effect here. Factually wrong -- `_if_none_match_satisfied()`
+            # (storage/local.py) has implemented the FULL RFC 7232 §3.2
+            # `1#entity-tag` grammar since round 13, not just the wildcard
+            # form: `If-None-Match: "1.0"` against a page whose current
+            # version really is "1.0" is rejected with 412 too, exactly
+            # like If-Match's own (correctly documented) behavior --
+            # confirmed live (`app.openapi()`'s generated schema carried
+            # this same wrong text, misleading any client/codegen
+            # consumer reading only the documented contract into believing
+            # a specific-etag If-None-Match on this route is a no-op, when
+            # it can silently turn an expected-success request into a 412
+            # rejection).
+            description=(
+                "RFC 7232 optimistic-concurrency precondition for CREATING a page: either the "
+                'wildcard `"*"` (meaning the page must NOT already exist at all) or a '
+                "comma-separated list of one or more quoted entity-tags, rejected with 412 "
+                "(`ConflictErrorDetail`) if the page's current version matches ANY of them "
+                '(most commonly used as `"*"` for create-only semantics, but a specific tag is '
+                "honored too -- e.g. to refuse creating over a version you've already seen and "
+                "don't want to touch). Protects against silently overwriting existing content "
+                "you intended to create fresh. Evaluated AFTER If-Match, per RFC 7232 §6, if "
+                "both are somehow sent together. Per RFC 7230 §3.2.2, this may be repeated as "
+                "several `If-None-Match:` header lines instead of one comma-joined line -- both "
+                "forms are accepted identically."
+            ),
+        ),
+    ] = None,
 ) -> PageRead:
-    # Cosmetic only (201 vs 200) — not a concurrency check. The real
-    # create-only / update-only guarantees come from if_match/if_none_match
-    # plus the per-page lock inside storage.write_page().
-    existed = storage.page_exists(path)
     page = storage.write_page(
         path,
         body.content,
         author=author,
         message=body.message,
-        if_match=if_match,
-        if_none_match=if_none_match,
+        if_match=_join_repeated_header(if_match),
+        if_none_match=_join_repeated_header(if_none_match),
     )
-    response.status_code = 200 if existed else 201
+    # `page.created`, not a separate `storage.page_exists(path)` call made
+    # BEFORE storage.write_page() (this route's own previous approach,
+    # explicitly dismissed by its own comment as "cosmetic only... not a
+    # concurrency check") -- found auditing this in round 39: that
+    # dismissal understated the real effect. Two non-atomic calls means a
+    # concurrent request can create the page in the WINDOW between the
+    # pre-check and the actual write -- e.g. two clients racing an
+    # unconditional PUT (no If-Match/If-None-Match, the normal default
+    # this app's own Edit-and-Save button sends) to the same brand-new
+    # path both observe "doesn't exist yet" and both report 201 Created,
+    # even though the second one, in reality, silently overwrote the
+    # first's freshly-created content -- misleading, not just cosmetic:
+    # 201 is a real signal ("a new resource was created") a client
+    # legitimately uses to decide whether it just clobbered someone else's
+    # page. `page.created` is computed by write_page() itself, atomically,
+    # under the SAME per-page lock it already needed for its own
+    # precondition/version logic (see PageContent.created's own
+    # docstring, storage/base.py) -- not a second, independently-racing
+    # check.
+    response.status_code = 200 if not page.created else 201
     response.headers["ETag"] = f'"{page.version}"'  # RFC 7232 entity-tag = quoted-string
     return _page_read(storage, page)
 
 
-@router.delete("/{path:path}", status_code=204)
+@router.delete(
+    "/{path:path}",
+    status_code=204,
+    # 412 documented -- same reasoning as write_page (PUT)'s own identical
+    # addition just above (found auditing this in round 23): DELETE is the
+    # other route built around RFC 7232 If-Match semantics (round 19/21),
+    # and routinely returns this same richer ConflictErrorDetail body.
+    responses={412: {"model": ConflictErrorDetail, "description": "Precondition Failed (If-Match)"}},
+)
 def delete_page(
     path: str,
     storage: Annotated[WikiStorage, Depends(get_storage)],
     author: Annotated[str, Depends(get_author)],
-) -> None:
-    storage.delete_page(path, author=author)
+    # write_page (PUT) above accepts If-Match/If-None-Match specifically
+    # so a client can refuse to write over a version it hasn't seen --
+    # DELETE had no such precondition at all until round 19 (found
+    # auditing this: any DELETE unconditionally removed the current live
+    # page, so a second editor's concurrent edit the deleting client never
+    # saw could be silently discarded with zero protection). If-None-Match
+    # isn't meaningful here the way it is for PUT (there's no "create-
+    # only" concept for a delete), so only If-Match is added.
+    if_match: Annotated[
+        list[str] | None,
+        Header(
+            description=(
+                'RFC 7232 optimistic-concurrency precondition: either "*" (the page must '
+                "currently exist, any version) or a quoted entity-tag matching this page's "
+                'current `ETag` response header (e.g. `"1.1"`) -- rejected with 412 '
+                "(`ConflictErrorDetail`) if the page's real current version doesn't match, "
+                "protecting against silently discarding a concurrent edit you never saw. Omitted "
+                "entirely, the delete proceeds unconditionally against whatever the page's "
+                "current state happens to be. Per RFC 7230 §3.2.2, this may be repeated as "
+                "several `If-Match:` header lines instead of one comma-joined line -- both "
+                "forms are accepted identically."
+            ),
+        ),
+    ] = None,
+) -> Response:
+    storage.delete_page(path, author=author, if_match=_join_repeated_header(if_match))
+    # A bare `Response(status_code=204)`, not the implicit `None` return
+    # this used to end with -- found auditing this in round 39: with no
+    # `response_class=` override and a `-> None` return, FastAPI falls
+    # back to building its DEFAULT `JSONResponse` for this route, even
+    # though there's no body to serialize -- confirmed live, it sent an
+    # empty body (correct) alongside a `Content-Type: application/json`
+    # header (not correct: nothing about this response IS JSON). The
+    # generated OpenAPI schema for this same `204` already correctly shows
+    # no `content`/media-type at all (FastAPI knows the return annotation
+    # is `None`), so the real, shipped runtime behavior diverged from this
+    # route's own generated contract -- a strict OpenAPI-conformance
+    # checker, or an intermediary that treats `Content-Type` as a promise
+    # about a corresponding representation, would see a header the spec
+    # says shouldn't be there. Returning a `Response` directly (with no
+    # `media_type`, so no `Content-Type` header at all) bypasses FastAPI's
+    # own default-response-building path entirely, matching the schema.
+    return Response(status_code=204)

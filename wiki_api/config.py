@@ -1,10 +1,143 @@
 """Runtime configuration for the wiki API, overridable via `WIKI_*` env vars."""
 
+import contextvars
+import difflib
+import logging
+import os
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
+
+
+#: The 9 Unicode "explicit bidirectional formatting" and "isolate" control
+#: characters -- LRE/RLE/PDF/LRO/RLO (U+202A-U+202E) and LRI/RLI/FSI/PDI
+#: (U+2066-U+2069). Found auditing this in round 42: none of these is an
+#: ASCII control character or DEL, so `_is_unsafe_control_or_bidi_codepoint()`
+#: below (and every check built on it, previously each independently only
+#: checking `ord(ch) < 0x20 or ord(ch) == 0x7F`) let every one of them
+#: straight through unfiltered -- into page paths (`storage/local.py`'s
+#: `_normalize_rel_path()`), `X-Wiki-Author`, and page `content`/`message`
+#: alike. RLO (U+202E) specifically is the well-known "Trojan Source"
+#: filename/text-spoofing primitive (the same technique CVE-2021-42574
+#: named): it reverses the VISUAL rendering order of every character after
+#: it until a PDF/end-of-line, with no change to the actual byte sequence
+#: -- so a page path like `notes/evil‮gnp.exe.md` (bytes: "evil",
+#: RLO, "gnp.exe", ".md") *displays* as `notes/evilexe.png.md` in any
+#: bidi-aware terminal/file manager/browser, while the real, durably
+#: persisted filename (and the literal string `html.escape()`'d -- never
+#: bidi-neutralized -- into every sidebar/breadcrumb/title/doc-header this
+#: app's own `wiki_api/routers/views.py`/`templates.py` render) is the
+#: reversed-looking one. An unauthenticated client (no auth exists in this
+#: POC, GPC-188) can inflict this on every anonymous visitor to that page,
+#: permanently (there's no path-rename operation, and `.srcs` history is
+#: never deleted even by `delete_page()`). LRM/RLM (U+200E/U+200F,
+#: deliberately NOT included here) are plain directional MARKS, not
+#: override/embedding/isolate controls -- they don't reorder surrounding
+#: text the way these 9 do, and are ordinary, legitimate punctuation in
+#: real RTL-language (Hebrew/Arabic) prose; blocking them would be
+#: over-broad for no matching security benefit.
+_BIDI_CONTROL_CODEPOINTS = frozenset({0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069})
+
+#: NEL (U+0085, a C1 control character -- `ord() == 0x85`, which is
+#: neither `< 0x20` nor `== 0x7F`, so the pre-round-42 ASCII-only check
+#: missed it entirely), LINE SEPARATOR (U+2028), and PARAGRAPH SEPARATOR
+#: (U+2029) -- found auditing this in round 42, alongside
+#: `_BIDI_CONTROL_CODEPOINTS` above. Python's own `str.splitlines()`
+#: treats all three as line breaks (verified directly:
+#: `"alice pwned".splitlines() == ["alice", "pwned"]`), the same way
+#: it treats a literal `\n` -- so any external, line-oriented tooling that
+#: assumes "one filename per line" (an `ls`-style directory dump, a naive
+#: backup/sync script) can be fooled by one of these embedded in a page
+#: path exactly as if it contained a real newline, even though it isn't
+#: the ASCII `\n` byte this app's earlier control-character checks (round
+#: 32/41) were built to catch.
+_UNICODE_LINE_BREAK_CODEPOINTS = frozenset({0x85, 0x2028, 0x2029})
+
+
+def _is_unsafe_control_or_bidi_codepoint(ch: str) -> bool:
+    """True if the single character `ch` is unsafe for a short, single-line
+    identifier this app treats as plain text everywhere (a page path, an
+    author name, `root`/`history_dirname`) to contain -- the ASCII C0
+    control range (0x00-0x1F) and DEL (0x7F) `_has_control_character()`
+    already checked before round 42, UNIONED with the Unicode line-break
+    and bidi-control codepoints found auditing this in round 42 (see
+    `_UNICODE_LINE_BREAK_CODEPOINTS`/`_BIDI_CONTROL_CODEPOINTS`'s own
+    docstrings for the full reasoning on each).
+
+    A single shared predicate -- not independently re-implemented per call
+    site -- specifically BECAUSE the pre-round-42 shape of this exact
+    check was already duplicated three separate times (this function, the
+    identical-looking inline check `storage/local.py`'s
+    `_normalize_rel_path()` had before this fix, and `schemas.py`'s
+    narrower `_has_dangerous_control_character()`), and the widening this
+    round needed to make wasn't applied to any of the three until an
+    auditor went looking specifically -- exactly the drift risk an
+    independently-duplicated "same check" always carries. `storage/
+    local.py` now imports and calls `_has_control_character()` (below)
+    directly instead of keeping its own copy; `schemas.py` imports THIS
+    function specifically (not `_has_control_character()`) since it needs
+    to carve out `\\n`/`\\t` for its own, deliberately narrower policy --
+    see that module's own docstring on why.
+    """
+    cp = ord(ch)
+    return cp < 0x20 or cp == 0x7F or cp in _UNICODE_LINE_BREAK_CODEPOINTS or cp in _BIDI_CONTROL_CODEPOINTS
+
+
+def _has_control_character(value: str) -> bool:
+    """True if `value` contains any character
+    `_is_unsafe_control_or_bidi_codepoint()` (above) flags -- the exact
+    same check `LocalFileStorage._normalize_rel_path()` already applies to
+    client-supplied page paths (storage/local.py), extended here (found
+    auditing this in round 32) to the two config-sourced strings -- `root`
+    and `history_dirname` -- that get concatenated into every single
+    history-file path this app ever builds, via `_history_fs_path()`. A
+    `history_dirname` (or `root`) containing an embedded control character
+    -- most importantly '\\n', a realistic operator mistake via a
+    multi-line YAML/K8s ConfigMap value, a stray newline surviving in a
+    `.env` file, or a copy-paste artifact -- silently defeats SimpleRCS's
+    own path-vs-raw-content detection heuristic (`SimpleRCS.__init__`
+    treats any string containing '\\n' as literal RCS content to parse
+    into memory, not a file path to open/create on disk) -- which, unlike
+    the identical class of bug already fixed for page paths, doesn't fail
+    loudly: it just silently never creates a `.srcs` history file at all,
+    for every page, for the life of the process. The observable damage is
+    severe: `GET .../history` permanently returns `[]` even after many
+    successful-looking writes, If-Match/If-None-Match optimistic
+    concurrency is completely broken (there's never any real persisted
+    version to compare against), and the `rcs.commit()` return value --
+    set verbatim into the public `ETag` response header and the JSON
+    `version` field on every read/write -- ends up contaminated with the
+    server's own absolute filesystem path plus raw internal RCS block
+    text, a genuine information disclosure with a literal embedded
+    newline inside an HTTP header value.
+
+    As of round 42, ALSO rejects Unicode line-break codepoints
+    (NEL/LINE SEPARATOR/PARAGRAPH SEPARATOR) and bidi-control codepoints
+    (LRE/RLE/PDF/LRO/RLO/LRI/RLI/FSI/PDI) -- see
+    `_is_unsafe_control_or_bidi_codepoint()`'s own docstring, and
+    `_BIDI_CONTROL_CODEPOINTS`/`_UNICODE_LINE_BREAK_CODEPOINTS`'s, for the
+    full reasoning on each. `root`/`history_dirname` have exactly the same
+    "no legitimate reason to contain any of these" shape as a page path or
+    author name, so the widened check applies here unchanged.
+    """
+    return any(_is_unsafe_control_or_bidi_codepoint(ch) for ch in value)
+
+
+# Side-channel for `_no_unrecognized_wiki_env_vars` below to learn which
+# field names, if any, the CALLER explicitly passed as `__init__` kwargs --
+# see that validator's own docstring (round 27) for why this exists and why
+# a plain instance/private attribute can't do the same job. A ContextVar
+# (not a plain module global) so this is safe even if `Settings(...)` is
+# ever constructed concurrently from multiple threads/tasks -- each
+# construction gets its own isolated value, never leaking into another's.
+_explicit_init_fields: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "_explicit_init_fields",
+    default=frozenset(),
+)
 
 
 class Settings(BaseSettings):
@@ -24,6 +157,216 @@ class Settings(BaseSettings):
     one SimpleRCS `.srcs` history file per page. Kept out of `root` itself so
     `root` stays a clean, browsable file tree — see GPC-185 (open decision)."""
 
+    def __init__(self, **kwargs: object) -> None:
+        # Records which field names the caller explicitly passed, for
+        # `_no_unrecognized_wiki_env_vars` below to read once it runs
+        # (during `super().__init__()`, via `model_validator(mode="after")`)
+        # -- see that validator's own docstring for why. Must be set via a
+        # ContextVar BEFORE calling `super().__init__()`, not a normal
+        # instance/private attribute set afterward: pydantic runs every
+        # `model_validator` (including this class's own) *during*
+        # `BaseModel.__init__`, and a `PrivateAttr` doesn't durably hold a
+        # value assigned before `super().__init__()` runs -- pydantic
+        # (re-)initializes private attributes as part of that same call,
+        # so anything set beforehand is gone by the time a validator could
+        # read it (confirmed empirically while building this fix).
+        token = _explicit_init_fields.set(frozenset(kwargs))
+        try:
+            super().__init__(**kwargs)
+        finally:
+            _explicit_init_fields.reset(token)
+
+    @field_validator("root", mode="before")
+    @classmethod
+    def _root_must_not_be_empty(cls, value: object) -> object:
+        # mode="before", not the (default) "after": by the time an "after"
+        # validator would see it, pydantic has already coerced the raw env
+        # var string to a Path -- and Path("") immediately normalizes to
+        # Path(".") at construction time (confirmed directly: str(Path(""))
+        # == "."), so an emptiness check on the coerced value can never
+        # trigger; it has to inspect the raw string first.
+        #
+        # Path(".").resolve() == the process's cwd. Found auditing this: an
+        # empty/unset-but-present env var (a blank .env line,
+        # `WIKI_ROOT=${VAR:-}` with VAR unset, a systemd EnvironmentFile
+        # quirk) silently turned "wherever the process happened to be
+        # launched from" into the wiki root -- verified end-to-end: an
+        # unrelated .md file sitting in cwd got listed by GET /pages and
+        # silently overwritten by a PUT to that same path. No error, no
+        # log, nothing short of noticing the wrong content would reveal it.
+        # Rejecting it here, at config-validation time (same layer
+        # history_dirname's own validator already guards a comparable
+        # footgun at), turns that into a clear startup failure instead of
+        # silent data corruption.
+        # `isinstance(value, (str, Path))`, not just `str` -- found
+        # auditing this in round 23. `root`'s declared type IS `Path`, so
+        # constructing this model directly with an already-built `Path`
+        # instance (not sourced from an env-var string) is the ordinary,
+        # type-correct way to use it -- this repo's own test suite does
+        # exactly that (tests/conftest.py's `client` fixture:
+        # `Settings(root=tmp_path / "wiki", ...)`) -- but both this
+        # emptiness check and the whitespace-stripping fix below used to
+        # silently no-op for a `Path` value, since `isinstance(Path(...),
+        # str)` is always False. Only the WHITESPACE half is actually
+        # fixable here, though: `WIKI_ROOT=Path(" /tmp/has-space ")`
+        # (leading/trailing whitespace baked into a Path's own string) is
+        # real, recoverable data this validator can still see and strip.
+        # An originally-EMPTY `Path("")`, by contrast, is NOT recoverable
+        # here no matter what this validator checks: `pathlib.Path`'s own
+        # `__new__` unconditionally collapses `Path("")` to `Path(".")`
+        # the instant it's constructed -- a language-level fact, not
+        # something a pydantic validator (before or after) can intercept
+        # -- so by the time ANY validator sees the value, "the caller
+        # passed a Path built from an empty string" and "the caller
+        # deliberately passed `Path(".")`" are already the same,
+        # indistinguishable object. The real runtime entrypoint
+        # (`get_settings()` -> bare `Settings()`, sourced purely from
+        # env-var strings via pydantic-settings) is unaffected either way
+        # -- pydantic-settings' env source always hands this validator a
+        # raw string, never a pre-built `Path`, so the original round-6
+        # protection this whole check exists for still fully applies
+        # there; this gap only matters for a caller directly constructing
+        # `Settings(root=Path(...))` in code.
+        text = str(value) if isinstance(value, Path) else value
+        if isinstance(text, str) and not text.strip():
+            raise ValueError(
+                "root must not be empty -- an empty WIKI_ROOT resolves to the process's "
+                "current working directory, silently exposing and overwriting whatever "
+                "unrelated files happen to be there",
+            )
+        # Found auditing this in round 32 -- see `_has_control_character`'s own
+        # docstring for the full failure chain (silent, wiki-wide, permanent
+        # history loss plus an information leak into every ETag/version).
+        if isinstance(text, str) and _has_control_character(text):
+            raise ValueError(
+                f"root ({text!r}) must not contain control characters (e.g. an embedded "
+                "newline) -- this silently defeats SimpleRCS's own path-vs-content detection "
+                "heuristic, permanently discarding all page history and leaking internal "
+                "filesystem/history data into every ETag/version field -- see "
+                "_has_control_character's docstring for the full explanation",
+            )
+        # Returns the STRIPPED string (not the raw `value` the emptiness
+        # check above just validated), for the same reason `Path` doesn't
+        # do this on its own: `Path` performs no whitespace trimming at
+        # all, so `WIKI_ROOT="/data/wiki "` (a trailing space) used to
+        # silently become a directory literally named "wiki " -- distinct
+        # from the intended "wiki" -- with no error, no log, nothing short
+        # of noticing the misplaced directory on disk (found auditing this
+        # in round 14). Leading/trailing whitespace on an env var is a
+        # realistic authoring artifact, not a contrived input -- a blank
+        # line or trailing space left in a `.env` file, a systemd
+        # `EnvironmentFile=`, a Docker/Kubernetes env block, or a
+        # copy-paste from documentation/chat that preserves trailing
+        # whitespace -- the same realistic-mistake category as the
+        # already-fixed empty-string (this validator) and tilde-expansion
+        # (`_expand_root_tilde` below) cases.
+        return text.strip() if isinstance(text, str) else value
+
+    @field_validator("root", mode="after")
+    @classmethod
+    def _expand_root_tilde(cls, value: Path) -> Path:
+        # `pathlib.Path` does NOT perform shell-style `~` expansion on its
+        # own -- confirmed directly: `Path('~/wiki_data').resolve()` returns
+        # `<cwd>/~/wiki_data`, a literal directory named `~`, not the home
+        # directory -- and nothing downstream (LocalFileStorage.__init__'s
+        # own `self.root.resolve()`) does it either. `WIKI_ROOT=~/wiki_data`
+        # is a realistic value to set, not a contrived one: it's commonly
+        # written this way in systemd `Environment=`/`EnvironmentFile=`
+        # directives, Docker/Kubernetes env blocks, or `.env` files consumed
+        # by pydantic-settings -- none of which perform tilde expansion
+        # (only an interactive login shell does, and even then only when
+        # unquoted). The failure mode is silent in the worst way: this
+        # class's own `_root_must_not_be_empty` validator only rejects a
+        # blank string, so `~/wiki_data` passes cleanly, the app starts,
+        # and `_check_root_is_usable()`/`list_page_paths()` (storage/
+        # local.py) see a directory that simply doesn't exist yet and treat
+        # it as a legitimately-empty fresh wiki (the normal, supported
+        # first-run state) rather than erroring -- so an operator who
+        # intended to point at their home directory instead silently gets a
+        # brand-new empty wiki rooted at `./~/wiki_data`, with their real
+        # content under `$HOME/wiki_data` invisible, and nothing in logs or
+        # responses indicating the root wasn't expanded as expected (found
+        # auditing this in round 12). `mode="after"` (not "before", the way
+        # the emptiness check above works) because `Path.expanduser()` is a
+        # `Path` method -- this runs once pydantic has already coerced the
+        # raw env var string to a `Path`, rather than needing to duplicate
+        # that coercion by hand on a raw string.
+        #
+        # Wrapped in try/except RuntimeError -- found auditing this in
+        # round 28. `Path.expanduser()` calls `os.path.expanduser()`
+        # internally, which -- when `WIKI_ROOT` starts with `~` and `HOME`
+        # is unset -- falls back to `pwd.getpwuid(os.getuid()).pw_dir`. If
+        # the running UID has no entry in the password database (the
+        # well-known "arbitrary non-root UID" container pattern: OpenShift
+        # restricted SCCs, or any minimal/scratch-based image running as a
+        # numeric UID with no matching `/etc/passwd` row -- a real
+        # deployment shape, not a contrived one, for a containerized app
+        # like this), `posixpath.expanduser()` itself catches that
+        # `KeyError` and returns the path unchanged (still tilde-prefixed)
+        # -- but `pathlib.Path.expanduser()` then sees the still-`~`-
+        # prefixed result and explicitly raises `RuntimeError("Could not
+        # determine home directory.")` instead. pydantic v2 only converts
+        # `ValueError`/`TypeError`/`AssertionError` raised inside a
+        # validator into its own clean `ValidationError` -- every OTHER
+        # exception type (including `RuntimeError`) propagates unmodified.
+        # Since `main.py` calls `get_settings()` eagerly at import time
+        # SPECIFICALLY so a bad `WIKI_ROOT` produces "pydantic's own clear
+        # error instead" of a crash (per that file's own comments), this
+        # exact combination used to crash the entire app at import with a
+        # bare, context-free `RuntimeError` that never even mentions
+        # `WIKI_ROOT` or the offending value -- unlike every sibling
+        # validator in this class, deliberately written to give an
+        # actionable, field-specific message. Re-raising as `ValueError`
+        # here restores that same guarantee for this one, narrow case.
+        #
+        # Two DISTINCT causes collapse into the exact same generic
+        # `RuntimeError("Could not determine home directory.")` here --
+        # found auditing this in round 31. `posixpath.expanduser()` (which
+        # `Path.expanduser()` calls internally) handles `~/...` (bare
+        # tilde -- current user's home) and `~someuser/...` (a NAMED
+        # user's home) via two entirely different lookups:
+        #   - `~/...`: only reached when `HOME` is unset, falls back to
+        #     `pwd.getpwuid(os.getuid())` -- the "current UID has no
+        #     /etc/passwd entry" case this comment already described above.
+        #   - `~someuser/...`: ALWAYS does `pwd.getpwnam("someuser")`,
+        #     completely independent of whether `HOME` is set -- this
+        #     fails when "someuser" simply doesn't exist on the system (a
+        #     typo, or a path copied from a different machine), which has
+        #     nothing to do with HOME or the process's own UID at all.
+        # Both failures return the tilde-prefixed path unchanged, which is
+        # what makes `Path.expanduser()` raise the same generic
+        # `RuntimeError` for either -- the exception itself carries no
+        # information about which case actually happened. The OLD message
+        # here unconditionally blamed "HOME is unset and the current user
+        # has no matching /etc/passwd entry," which is simply FALSE for a
+        # `~someuser/...` value: HOME may well be set, and the process's
+        # own UID may have a perfectly normal /etc/passwd entry -- the
+        # only thing wrong is that "someuser" isn't a real account. An
+        # operator debugging `WIKI_ROOT=~ops/wiki_data` (say, a leftover
+        # from a decommissioned service account) would be sent looking at
+        # entirely the wrong thing. Distinguished here by inspecting the
+        # ORIGINAL value's first path segment (the exception itself can't
+        # tell us) -- a bare `~` segment is the HOME-lookup path, anything
+        # longer (`~someuser`) is the named-user-lookup path.
+        try:
+            return value.expanduser()
+        except RuntimeError as exc:
+            first_segment = value.parts[0] if value.parts else str(value)
+            if first_segment == "~":
+                raise ValueError(
+                    f"root ({value!r}) starts with '~' but its home directory could not be "
+                    "determined -- HOME is unset and the current user has no matching "
+                    "/etc/passwd entry (a common container 'arbitrary UID' deployment shape) -- "
+                    "set WIKI_ROOT to an absolute path instead of a '~'-relative one",
+                ) from exc
+            username = first_segment[1:]
+            raise ValueError(
+                f"root ({value!r}) starts with '~{username}' but no such user exists -- "
+                f"{username!r} has no matching /etc/passwd entry on this system (independent of "
+                "whether HOME is set) -- set WIKI_ROOT to an absolute path instead of a "
+                "'~'-relative one",
+            ) from exc
+
     @field_validator("history_dirname")
     @classmethod
     def _history_dirname_must_be_a_single_hidden_segment(cls, value: str) -> str:
@@ -34,9 +377,231 @@ class Settings(BaseSettings):
         # dirname that doesn't start with '.', or that isn't a single path
         # segment, would silently break that assumption instead of failing
         # loudly, so reject it here at config-load time.
+        #
+        # Stripped first, same reasoning as `root`'s own fix just above:
+        # `WIKI_HISTORY_DIRNAME=".srcs "` (trailing space) used to pass
+        # every check here unmodified and silently create a ".srcs "
+        # directory distinct from the conventional ".srcs" -- even harder
+        # to notice than the `root` case since both render identically in
+        # most terminal/file-manager views (found auditing this in
+        # round 14). Validating (and returning) the stripped value, not
+        # the raw one, closes this the same way.
+        value = value.strip()
+        # Found auditing this in round 32 -- an embedded control character
+        # (e.g. '.sr\ncs') survives `.strip()` (that only trims the ends)
+        # and every check below unchanged, since none of them scan for it.
+        # See `_has_control_character`'s own docstring for the full,
+        # severe failure chain this causes (silent, permanent, wiki-wide
+        # history loss plus an information leak into every ETag/version).
+        if _has_control_character(value):
+            raise ValueError(
+                f"history_dirname ({value!r}) must not contain control characters (e.g. an "
+                "embedded newline) -- same reasoning as root's own check above -- see "
+                "_has_control_character's docstring for the full explanation",
+            )
         if not value.startswith(".") or "/" in value or value in (".", ".."):
             raise ValueError("history_dirname must be a single hidden path segment, e.g. '.srcs'")
         return value
+
+    @model_validator(mode="after")
+    def _history_path_prefix_must_not_look_like_rcs_content(self) -> "Settings":
+        # Found auditing this in round 33 -- the OTHER half of the exact
+        # SimpleRCS path-vs-content heuristic round 32's
+        # `_has_control_character` already guarded the '\n' half of (see
+        # that function's own docstring for the full failure chain --
+        # silent, permanent, wiki-wide history loss plus an information
+        # leak into every ETag/version). SimpleRCS.__init__ decides
+        # whether a `str` argument is a file path to open or literal RCS
+        # content to parse in-memory via (simple_rcs/simple_rcs.py):
+        # `if os.path.exists(p) or (not p.startswith(("@", "ver", "#"))
+        # and "\n" not in p): # assume file path ... else: # treat as raw
+        # content`. For a BRAND-NEW page (the only case where
+        # `os.path.exists()` is False), everything hinges on whether the
+        # composed history-file path string happens to start with '@',
+        # 'ver', or '#' -- which is entirely determined by `root` and
+        # `history_dirname` (a page's own relative path is always
+        # appended AFTER them, so it can never change the STRING'S
+        # leading characters). `history_dirname` can never trigger this
+        # alone (its own validator above already requires it to start
+        # with '.'), but a perfectly ordinary, non-malicious RELATIVE
+        # `root` can -- this class's own default (`Path("./wiki_data")`)
+        # is itself relative, so a relative `WIKI_ROOT` is the documented,
+        # supported norm, not a contrived setup. `WIKI_ROOT=version_notes`
+        # (or 'versions', 'ver-history', '@team-wiki', '#shared-notes' --
+        # all plausible operator-chosen directory names) makes
+        # `str(root / history_dirname / "<page>.srcs")` start with "ver"/
+        # "@"/"#", so SimpleRCS never creates a real `.srcs` file at all:
+        # history is silently, permanently lost for the life of the
+        # process, the returned "version" is contaminated with the
+        # server's own path plus raw internal RCS block text (embedded
+        # verbatim into the public `ETag` response header), and -- since
+        # that corrupted version string contains a literal newline --
+        # uvicorn's own header serialization can crash outright
+        # (`RuntimeError: Invalid HTTP header value`), tearing the
+        # connection down AFTER the live `.md` file was already durably
+        # written, leaving the client with no way to know the write
+        # actually succeeded. Checked against `root / history_dirname`
+        # WITHOUT a page path appended -- sufficient and exact, since any
+        # relpath appended afterward can only ever extend, never change,
+        # this prefix.
+        composed = str(self.root / self.history_dirname)
+        if composed.startswith(("@", "ver", "#")):
+            raise ValueError(
+                f"root ({self.root!r}) combined with history_dirname ({self.history_dirname!r}) "
+                f"produces a history-file path ({composed!r}) that starts with '@', 'ver', or "
+                "'#' -- SimpleRCS's own constructor (see simple_rcs.py) treats any such "
+                "nonexistent path string as literal content to parse instead of a file path to "
+                "create, silently and permanently discarding all page history -- use an "
+                "absolute WIKI_ROOT, or a relative one that doesn't start with '@', 'ver', or "
+                "'#', to avoid this",
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _no_unrecognized_wiki_env_vars(self) -> "Settings":
+        # Found auditing this in round 26: `model_config` has no
+        # `extra="forbid"` (or any `extra=` at all), and pydantic-settings'
+        # default policy for an environment-sourced variable it doesn't
+        # recognize is to silently ignore it -- NOT the same thing as
+        # `extra="forbid"` on a plain BaseModel, which rejects unrecognized
+        # keys in an already-*parsed* input dict. Verified directly: even
+        # explicitly setting `extra="forbid"` here does NOT make
+        # pydantic-settings' `EnvSettingsSource` raise on an unmatched
+        # process env var -- that setting only affects a *dotenv-file*
+        # source (`DotEnvSettingsSource`), which this app doesn't even
+        # configure; a real `os.environ` entry with no matching field is
+        # simply never surfaced to any validator via the normal
+        # field-by-field path, `extra=` notwithstanding.
+        #
+        # Every OTHER validator in this class exists specifically to turn a
+        # silent, realistic misconfiguration into a loud startup failure
+        # (`main.py` even calls `get_settings()` eagerly at import time for
+        # exactly that reason) -- but none of them can catch THIS class of
+        # mistake, since they only ever see a *value* pydantic already
+        # decided belongs to a known field. A misspelled/wrong-cased
+        # variable name (`WIKI_ROOT_DIR` instead of `WIKI_ROOT`, a very
+        # plausible typo) was accepted with zero warning: `root` silently
+        # fell back to its hardcoded default (`./wiki_data`), the app
+        # started up healthy, `/health` returned 200, and every read/write
+        # operated against the wrong directory -- the exact same "wrong
+        # directory silently used" failure mode the round-6 empty-root fix
+        # was built to prevent, just reached via a typo instead of a blank
+        # value.
+        #
+        # The round-26 version of this validator (git blame) closed that
+        # gap too bluntly: it scanned the ENTIRE real `os.environ` for
+        # anything `WIKI_`-prefixed and rejected the whole `Settings`
+        # construction if it wasn't an exact match for a known field --
+        # found auditing this in round 27, that's overbroad in two
+        # different ways:
+        #
+        # 1. It read raw `os.environ` unconditionally, never what the
+        #    CALLER actually passed to `__init__`. A caller supplying every
+        #    field explicitly (`Settings(root=..., history_dirname=...)` --
+        #    e.g. this repo's own tests/conftest.py `client` fixture) never
+        #    consults the environment for anything, yet still crashed if
+        #    some UNRELATED `WIKI_`-prefixed variable merely happened to
+        #    exist in the process environment -- a false failure with
+        #    nothing to do with what was actually being constructed.
+        # 2. Even for the real env-sourced path (bare `Settings()` via
+        #    `get_settings()`), it could not distinguish "a typo of one of
+        #    THIS app's own fields" from "a completely unrelated variable
+        #    that happens to share the `WIKI_` prefix" -- a secret-manager-
+        #    injected token, another internal tool's config, CI/container
+        #    orchestration metadata, all realistic in a real deployment.
+        #    Since `main.py` calls `get_settings()` eagerly at import time,
+        #    ANY such variable crashed the entire process outright, not a
+        #    scoped, ignorable error -- a disproportionate blast radius for
+        #    a variable this app was never going to read in the first
+        #    place.
+        #
+        # Both are fixed here: (1) this validator now skips entirely when
+        # `_explicit_init_fields` (set by `__init__` above, from a
+        # ContextVar so it reflects exactly what THIS construction's
+        # caller passed) already covers every field this model declares --
+        # env sourcing wasn't consulted for anything in that case, so
+        # there's nothing here to warn about. (2) rather than flagging
+        # every unrecognized `WIKI_`-prefixed key, `difflib.get_close_matches()`
+        # (stdlib, no new dependency) is used to flag only keys that are a
+        # plausible NEAR-typo of a real field's env-var name -- close
+        # enough in spelling that an operator likely meant the real one
+        # (`WIKI_ROOT_DIR`/`WIKI_ROOT_PATH`/`WIKI_ROO` -> `WIKI_ROOT`,
+        # `WIKI_HISTORY_DRNAME` -> `WIKI_HISTORY_DIRNAME`), while a
+        # genuinely unrelated variable (`WIKI_UNRELATED_TOOL_TOKEN`,
+        # `WIKI_SECRET_KEY`) has nothing close enough to match and is
+        # correctly left alone -- verified directly against the exact
+        # examples above. `case_sensitive` is left at pydantic-settings'
+        # own default (False), so matching (both the "known field" set and
+        # the fuzzy comparison) is case-insensitive too, matching how the
+        # real env source itself matches variable names to fields.
+        prefix = self.model_config.get("env_prefix", "")
+        if not prefix:
+            return self
+        known = {(prefix + name).upper() for name in type(self).model_fields}
+        # `(prefix + name).upper()`, not bare `name.upper()` -- found
+        # auditing this in round 29: `_explicit_init_fields` holds BARE
+        # field names (`__init__` above populates it straight from
+        # `frozenset(kwargs)`, e.g. `{"root", "history_dirname"}`), while
+        # `known` (just above) holds ENV-PREFIXED names (`{"WIKI_ROOT",
+        # "WIKI_HISTORY_DIRNAME"}`). Comparing a prefixed set against an
+        # unprefixed one via `<=` can never be True as long as `prefix` is
+        # non-empty (which it always is here) -- so this whole "skip when
+        # every field was passed explicitly" branch, the entire point of
+        # the `_explicit_init_fields` ContextVar plumbing in `__init__`
+        # above, was dead code that could never actually fire. Every
+        # `Settings(root=..., history_dirname=...)` call -- including this
+        # repo's own tests/conftest.py `client` fixture, the exact
+        # explicit-kwargs pattern this branch exists to protect -- kept
+        # falling through to the real `os.environ` scan below regardless,
+        # and could still raise a spurious `ValidationError` from an
+        # ambient `WIKI_*` env var that was never consulted for that
+        # construction at all -- precisely the false-positive this branch
+        # was supposedly already fixed to prevent.
+        #
+        # Downgraded from a raised `ValueError` (which pydantic turns into
+        # a hard `ValidationError`, crashing the whole process via
+        # `main.py`'s eager `get_settings()` call) to a logged WARNING --
+        # found auditing this in round 30: `difflib.get_close_matches()`'s
+        # fuzzy match is a purely SYNTACTIC signal (edit-distance-style
+        # similarity), and there is no syntactic way to distinguish "an
+        # operator's typo of `WIKI_ROOT`, redundantly suffixed" from "a
+        # legitimately distinct, deliberately-named FUTURE setting that
+        # simply extends the same prefix" -- `WIKI_ROOT_DIR` (this
+        # validator's own motivating round-26 typo example) and
+        # `WIKI_ROOT_URL`/`WIKI_ROOT_CA_CERT` (perfectly reasonable names
+        # for a real, unrelated future config knob, or an unrelated
+        # variable injected by a secret-manager/sidecar that happens to
+        # share this app's prefix) are STRUCTURALLY IDENTICAL to each
+        # other -- both are "WIKI_ROOT" plus an extra suffix -- so no
+        # cutoff value, and no alternative string-similarity heuristic,
+        # can ever separate the two classes without also mis-classifying
+        # the other. This is a genuinely undecidable question from the
+        # variable NAME alone; only a human operator, reading the actual
+        # deployment's own intent, can resolve it. Given that, hard-
+        # failing the entire application at import time on a purely
+        # syntactic heuristic that provably has real false positives is a
+        # disproportionate blast radius -- a WARNING still surfaces the
+        # exact same actionable information (which env var, which known
+        # field it resembles) for an operator to notice and fix if it
+        # really was a typo, without taking the whole process down for
+        # what might just as easily be a legitimate, unrelated variable.
+        if known <= {(prefix + name).upper() for name in _explicit_init_fields.get()}:
+            return self  # every field was explicitly supplied -- env was never consulted
+        candidates = sorted(key for key in os.environ if key.upper().startswith(prefix.upper()))
+        likely_typos = sorted(
+            key
+            for key in candidates
+            if key.upper() not in known and difflib.get_close_matches(key.upper(), known, n=1, cutoff=0.6)
+        )
+        if likely_typos:
+            logger.warning(
+                "environment variable(s) that look like a typo of a real setting: %s -- check for a typo "
+                "(this app recognizes: %s); if this is intentional (e.g. a new, unrelated variable that "
+                "happens to share this prefix), this warning is safe to ignore",
+                ", ".join(likely_typos),
+                ", ".join(sorted(known)),
+            )
+        return self
 
 
 @lru_cache

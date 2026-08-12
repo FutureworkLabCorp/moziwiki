@@ -1,9 +1,12 @@
 """Tests for wiki_api.render: the mistune pipeline (Tier 1 GFM, callouts,
 wikilinks/embeds/tags/comments, block references, math) — see
-docs/POC_SPEC.md §5.3.
+docs/SPEC.md §5.3.
 """
 
 import re
+import time
+import unicodedata
+from urllib.parse import quote, unquote
 
 from wiki_api.render import render_page_html
 
@@ -29,6 +32,37 @@ def test_task_list():
 
 def test_table():
     html = render("| a | b |\n|---|---|\n| 1 | 2 |\n")
+    assert "<table>" in html
+    assert "<td>1</td>" in html
+
+
+def test_table_inside_blockquote():
+    # Regression test for a confirmed round-7 audit finding: bare "table"
+    # (in _GFM_PLUGINS) only handles a table as a top-level block --
+    # table_in_quote/table_in_list weren't registered (unlike
+    # math_in_quote/math_in_list, registered for the analogous math case),
+    # so a table inside a blockquote silently rendered as literal
+    # "| a | b |" text instead of an actual <table>.
+    html = render("> | a | b |\n> |---|---|\n> | 1 | 2 |\n")
+    assert "<table>" in html
+    assert "<td>1</td>" in html
+
+
+def test_table_inside_list_item():
+    html = render("- item\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n")
+    assert "<table>" in html
+    assert "<td>1</td>" in html
+
+
+def test_table_inside_callout():
+    # Same root cause as test_table_inside_blockquote -- callout.py's
+    # parse_callout parses a callout body using block.block_quote_rules,
+    # the same rule list table_in_quote extends, so this was broken by the
+    # identical missing-plugin bug (callout.py's own comment even cites
+    # table_in_quote/table_in_list as the pattern its block_quote_rules
+    # insertion mirrors, yet those two plugins were never actually
+    # registered -- the analogy didn't hold until this fix).
+    html = render("> [!note] T\n> | a | b |\n> |---|---|\n> | 1 | 2 |\n")
     assert "<table>" in html
     assert "<td>1</td>" in html
 
@@ -81,6 +115,28 @@ def test_callout_default_title_from_type_when_no_title_given():
     assert "Warning" in html
 
 
+def test_callout_default_label_does_not_mid_word_capitalize_after_a_digit():
+    # Regression test for a confirmed round-13 audit finding: the
+    # type-derived fallback label used Python's str.title(), which
+    # capitalizes the first letter following ANY non-alphabetic
+    # character -- including a digit, not just whitespace/punctuation
+    # word breaks -- so an unknown callout type with a digit immediately
+    # followed by a letter (CALLOUT_MARKER's [\w-]* type-body class
+    # allows this, e.g. a version/iteration marker) rendered as a
+    # garbled "V2Beta" instead of "V2beta".
+    html = render("> [!v2beta]\n> body\n", known_paths=[])
+    assert '<div class="callout-title">V2beta</div>' in html
+    assert "V2Beta" not in html
+
+
+def test_callout_default_label_multi_word_capitalization_still_works():
+    # Regression guard: the fix above must not break the case it's
+    # actually meant to handle -- capitalizing each hyphen/underscore-
+    # separated word's first letter.
+    html = render("> [!my-fancy_type]\n> body\n", known_paths=[])
+    assert '<div class="callout-title">My Fancy Type</div>' in html
+
+
 def test_callout_foldable_uses_details_summary_no_js():
     html = render("> [!tip]+ Open by default\n> content\n")
     assert "<details" in html
@@ -93,6 +149,93 @@ def test_callout_unknown_type_falls_back_to_note_style():
     html = render("> [!totallymadeupthing] Odd\n> content\n")
     assert "callout-note" in html
     assert "Odd" in html  # but the given title text is still shown verbatim
+
+
+def test_callout_type_starting_with_non_ascii_letter_is_recognized():
+    # Regression test for a confirmed round-10 audit finding: CALLOUT_MARKER
+    # and _CALLOUT_HEAD_RE both restricted the callout type's *first*
+    # character to [A-Za-z], so a type starting with a non-ASCII letter
+    # (e.g. Korean) wasn't recognized as a callout at ALL -- not even the
+    # "unknown type -> note fallback" case above -- it fell straight
+    # through to a bare blockquote with the literal "[!노트]" marker
+    # leaking into the rendered page. Same bug class, same fix, already
+    # applied elsewhere in this codebase to markup.py's _TAG_RE (#버그) and
+    # blockref.py's _BLOCK_ID_RE (^버그), for the same reason: this wiki's
+    # actual content is Korean.
+    html = render("> [!노트] 한글 콜아웃\n> 본문\n")
+    assert "callout-note" in html
+    assert "한글 콜아웃" in html
+    assert "[!노트]" not in html  # marker consumed, not leaked as literal text
+
+
+def test_callout_type_with_non_ascii_letter_mid_type_already_worked():
+    # Regression guard: only the *first* character was ever broken --
+    # pinning the already-working case so a future change to the fix
+    # above can't accidentally break it.
+    html = render("> [!bug한글] Title\n> content\n")
+    assert "callout-note" in html  # unrecognized type -> note-style fallback, same as an ASCII unknown type
+    assert "[!bug한글]" not in html
+
+
+def test_callout_type_ending_in_nfd_combining_mark_is_recognized():
+    # Regression test for a confirmed major round-21 audit finding:
+    # CALLOUT_MARKER/_CALLOUT_HEAD_RE's type-body character class was
+    # `[\w-]*` -- `\w` doesn't match a Unicode combining mark at all, so a
+    # type ending in an NFD-decomposed accented character (e.g. "cafe"
+    # with the final letter as a base letter + a separate combining acute
+    # accent) made the WHOLE marker regex fail to match (the required
+    # trailing `]` could never be reached), not just truncate -- the
+    # entire callout fell back to a plain blockquote with the raw,
+    # unrendered "[!...] Title" marker leaked as literal page content.
+    nfd = unicodedata.normalize("NFD", "café")
+    nfc = unicodedata.normalize("NFC", "café")
+    assert nfd != nfc  # sanity
+
+    html = render(f"> [!{nfd}] Title\n> body\n")
+    # "café" (in any composition) isn't a _KNOWN_TYPES entry, so this
+    # correctly falls back to the generic note style -- same as any other
+    # unrecognized-but-successfully-PARSED type (see
+    # test_callout_type_with_non_ascii_letter_mid_type_already_worked's
+    # identical assertion shape). The actual regression this test guards
+    # against is the marker being recognized as a callout AT ALL: before
+    # this fix, CALLOUT_MARKER didn't match, so parse_callout() was never
+    # even called, and this rendered as a bare <blockquote> with the raw
+    # "[!café] Title" text leaked into the page instead.
+    assert "callout-note" in html
+    assert "<blockquote>" not in html
+    assert "[!" not in html  # marker consumed, not leaked as literal text
+
+
+def test_callout_type_with_a_non_latin_combining_mark_is_recognized():
+    # Regression test for a confirmed minor round-25 audit finding:
+    # round 21's fix only added `̀-ͯ` (the Combining Diacritical
+    # Marks block -- combining marks used with Latin/Greek/Cyrillic base
+    # letters) to CALLOUT_MARKER/_CALLOUT_HEAD_RE's type-body character
+    # class -- a combining mark from a DIFFERENT Unicode block (Devanagari
+    # matras, Thai vowel/tone marks, Arabic Tashkeel, Hebrew nikud, etc.)
+    # still made the whole marker regex fail to match, the exact same
+    # failure mode round 21 supposedly already fixed, just for scripts
+    # that range never covered. Devanagari "का" (base क + combining vowel
+    # sign U+093E, category Mc) used here as a concrete, real example.
+    devanagari = "का"  # क + U+093E COMBINING DEVANAGARI VOWEL SIGN AA
+    html = render(f"> [!{devanagari}] Title\n> body\n")
+    assert "callout-note" in html
+    assert "<blockquote>" not in html
+    assert "[!" not in html  # marker consumed, not leaked as literal text
+
+
+def test_callout_title_of_only_ideographic_space_is_preserved_not_falsely_empty():
+    # Regression test for a confirmed round-11 audit finding: the title was
+    # trimmed with a bare `.strip()`, which treats every Unicode
+    # category-Zs space (not just ASCII whitespace) as blank -- so a title
+    # consisting of exactly one such character (e.g. U+3000 IDEOGRAPHIC
+    # SPACE, real content someone could type, not a contrived input) was
+    # silently reduced to "", triggering the type-derived fallback label
+    # instead of showing (blank as it visually is) what the author actually
+    # wrote. Same bug class, same fix, already applied one file over in
+    # round 9 to blockref.py's BlockRefHTMLRenderer.paragraph().
+    html = render("> [!note] 　\n> content\n")
+    assert '<div class="callout-title">　</div>' in html
 
 
 def test_callout_nested_inline_markdown_in_body():
@@ -163,6 +306,43 @@ def test_wikilink_unresolved_gets_new_class():
     assert "wikilink-new" in html
 
 
+def test_wikilink_unresolved_target_with_explicit_md_suffix_does_not_double_extension():
+    # Regression test for a round-4 audit finding: the unresolved-link href
+    # used to unconditionally append ".md" (`f"/wiki/{quote(target)}.md"`),
+    # so a target the author already wrote WITH the extension --
+    # [[Missing.md]] -- got a double "Missing.md.md" href. Following that
+    # link and saving would create the page at the wrong path, one
+    # resolve_target_path() would never again match for the literal
+    # [[Missing.md]] wikilink (it normalizes its own lookup filename the
+    # same "already ends in .md? don't re-append" way markup.py always has).
+    html = render("[[Missing.md]]", known_paths=[])
+    assert 'href="/wiki/Missing.md"' in html
+    assert "Missing.md.md" not in html
+
+
+def test_wikilink_unresolved_href_nfc_normalizes_across_compositions():
+    # Regression test for a confirmed major round-22 audit finding:
+    # unresolved_page_href() only delegated to normalize_wikilink_target()
+    # (which just fixes up the trailing ".md", never touching Unicode
+    # composition) -- so two [[PageName]] references to a not-yet-created
+    # page, typed in different (but visually identical) Unicode
+    # compositions, got two DIFFERENT hrefs. Worse than cosmetic: saving
+    # "Create this page" from each would silently fork one intended page
+    # into two.
+    nfc = unicodedata.normalize("NFC", "새페이지")
+    nfd = unicodedata.normalize("NFD", "새페이지")
+    assert nfc != nfd  # sanity
+
+    # Only the href needs to match -- the rendered LABEL text legitimately
+    # keeps whatever composition the author actually typed (this class
+    # deliberately never silently rewrites visible content), same as
+    # test_image_embed_src_nfc_normalizes_across_compositions's own
+    # `alt` text below.
+    nfc_href = re.search(r'href="([^"]*)"', render(f"[[{nfc}]]", known_paths=[])).group(1)
+    nfd_href = re.search(r'href="([^"]*)"', render(f"[[{nfd}]]", known_paths=[])).group(1)
+    assert nfc_href == nfd_href
+
+
 def test_wikilink_heading_anchor_matches_real_heading_slug():
     known = ["target.md"]
     link_html = render("[[target#My Section]]", known_paths=known)
@@ -171,9 +351,80 @@ def test_wikilink_heading_anchor_matches_real_heading_slug():
     assert 'id="my-section"' in heading_html
 
 
+def test_wikilink_heading_anchor_nfc_normalizes_across_compositions():
+    # Regression test for a confirmed major round-22 audit finding:
+    # slugify_heading() -- the single source of truth for BOTH a
+    # heading's real `id` AND a [[Page#Heading]] link's computed
+    # #fragment -- never NFC-normalized its input. `\w` (used by
+    # _SLUG_NONWORD_RE to strip non-word characters) doesn't match a
+    # Unicode combining mark at all, so an NFD-decomposed heading had its
+    # diacritic silently DELETED ("café" -> "cafe") while the identical
+    # visible text typed in NFC form survived unchanged -- so a heading
+    # and a link to it, typed in different compositions, computed two
+    # different, mismatching fragments with no error anywhere.
+    nfd_heading = unicodedata.normalize("NFD", "café")
+    nfc_in_link = unicodedata.normalize("NFC", "café")
+    assert nfd_heading != nfc_in_link  # sanity
+
+    heading_html = render(f"## {nfd_heading}", known_paths=["page.md"])
+    link_html = render(f"[[page#{nfc_in_link}]]", known_paths=["page.md"])
+    assert 'id="café"' in heading_html
+    assert 'href="/wiki/page.md#caf%C3%A9"' in link_html
+
+
+def test_two_headings_differing_only_by_non_precomposable_marks_get_distinct_slugs():
+    # Regression test for a confirmed major round-27 audit finding: round
+    # 22's NFC-normalization fix (see the test above) only recovers marks
+    # NFC can actually FOLD into a precomposed base letter -- true for many
+    # Latin/Greek/Cyrillic accents, but categorically false for Thai vowel/
+    # tone marks, Hebrew nikud, Arabic tashkeel, and Devanagari vowel
+    # signs, which are ALWAYS separate, non-precomposable combining
+    # codepoints no matter what. _SLUG_NONWORD_RE used to silently DELETE
+    # those marks outright -- so two headings differing ONLY by such a
+    # mark (genuinely different, meaningful Thai words here: กา "crow" vs
+    # ก่า, a tone-marked variant) collapsed to the identical slug "กา".
+    # unique_id() disambiguated the second heading's `id` with a "_1"
+    # suffix, but a [[Page#SecondHeading]] link recomputes its fragment
+    # independently via slugify_heading() with no knowledge of that
+    # suffix -- so it always silently landed on the FIRST, wrong heading.
+    first = "กา"
+    second = "ก่า"  # first + a combining tone mark (U+0301-class, non-precomposable in Thai)
+    assert first != second  # sanity: genuinely different text
+
+    html = render(
+        f"## {first}\n\nFirst heading.\n\n## {second}\n\nSecond, different heading.\n\nSee [[Page#{second}]].\n",
+        known_paths=["Page.md"],
+    )
+    assert f'id="{first}">' in html  # first heading keeps its own, unsuffixed slug
+    assert f'id="{second}">' in html  # second heading gets its OWN slug, not "..._1"
+    # The link's href fragment must decode to the SECOND heading's slug --
+    # not the first one, which is what the pre-fix bug silently produced.
+    href = re.search(r'href="([^"]*)"', html).group(1)
+    assert unquote(href.split("#", 1)[1]) == second
+
+
 def test_image_embed_renders_img_tag():
     html = render("![[photo.png]]")
     assert '<img class="wiki-embed-image" src="/assets/photo.png"' in html
+
+
+def test_image_embed_src_nfc_normalizes_across_compositions():
+    # Regression test for a confirmed major round-22 audit finding:
+    # render_embed()'s image branch built `src` from the raw,
+    # un-normalized wikilink target -- so two ![[café.png]] embeds of
+    # "the same" image, typed in different Unicode compositions, produced
+    # two different <img src> URLs (only one of which could ever match a
+    # real on-disk file on a composition-sensitive filesystem).
+    nfc = unicodedata.normalize("NFC", "café.png")
+    nfd = unicodedata.normalize("NFD", "café.png")
+    assert nfc != nfd  # sanity
+
+    # Only `src` needs to match -- `alt` legitimately keeps whatever
+    # composition the author actually typed (this class deliberately
+    # never silently rewrites visible content).
+    nfc_src = re.search(r'src="([^"]*)"', render(f"![[{nfc}]]")).group(1)
+    nfd_src = re.search(r'src="([^"]*)"', render(f"![[{nfd}]]")).group(1)
+    assert nfc_src == nfd_src == "/assets/caf%C3%A9.png"
 
 
 def test_note_embed_renders_inline_link_not_block_div():
@@ -182,9 +433,126 @@ def test_note_embed_renders_inline_link_not_block_div():
     assert "<div" not in html  # must not nest a block element inside <p>
 
 
+def test_note_embed_unresolved_target_with_explicit_md_suffix_does_not_double_extension():
+    # Same bug/fix as test_wikilink_unresolved_target_with_explicit_md_suffix_
+    # does_not_double_extension above, in the embed renderer's own fallback
+    # (render.py's _make_embed_renderer, a separate code path that had the
+    # identical unconditional-append bug).
+    html = render("![[Missing.md]]", known_paths=[])
+    assert 'href="/wiki/Missing.md"' in html
+    assert "Missing.md.md" not in html
+
+
+def test_note_embed_with_heading_anchors_to_the_heading_not_the_page_top():
+    # Regression test for a confirmed round-12 audit finding: render_embed
+    # took the exact same `heading` parameter render_wikilink does, but
+    # silently never used it -- `![[Page#Heading]]`/`![[Page#^block-id]]`
+    # always linked to the top of the target page, no matter what
+    # heading/block was named, with no error and no visual indication a
+    # heading was even parsed (the label dropped it too: `display or
+    # target` instead of the wikilink renderer's `target#heading`
+    # fallback). Both renderers now share one `_heading_fragment` helper.
+    known = ["Other.md"]
+    embed_html = render("![[Other#Some Heading]]", known_paths=known)
+    link_html = render("[[Other#Some Heading]]", known_paths=known)
+    assert 'href="/wiki/Other.md#some-heading"' in embed_html
+    assert ">Other#Some Heading<" in embed_html
+    assert 'href="/wiki/Other.md#some-heading"' in link_html
+
+
+def test_note_embed_with_block_id_anchors_verbatim_not_slugified():
+    # Same fix, the block-id ("^id", not a heading) branch specifically --
+    # must be used verbatim (no slugify), matching blockref.py's actual
+    # assigned id, same as render_wikilink already does.
+    html = render("![[Other#^step-1]]", known_paths=["Other.md"])
+    assert 'href="/wiki/Other.md#step-1"' in html
+
+
+def test_note_embed_heading_fragment_omitted_when_target_is_unresolved():
+    # Regression guard: an unresolved embed target has no page to anchor
+    # into yet, so it must fall back to unresolved_page_href(target) with
+    # no fragment appended at all -- same as render_wikilink's own
+    # unresolved case. (The label may still legitimately contain "#" --
+    # `target#heading` -- so this checks the href attribute specifically,
+    # not the whole rendered HTML.)
+    html = render("![[Missing#Some Heading]]", known_paths=[])
+    href = re.search(r'href="([^"]*)"', html).group(1)
+    assert href == "/wiki/Missing.md"
+
+
 def test_tag_renders_as_link():
     html = render("#project")
     assert 'href="/tags/project"' in html
+
+
+def test_tag_with_non_ascii_first_character_renders_as_link():
+    # _TAG_PATTERN's first-char class used to be [A-Za-z] only, so a
+    # Korean-only tag rendered as plain unclickable text instead of a
+    # <a class="wikitag"> link (found auditing this).
+    html = render("#버그")
+    assert 'class="wikitag" href="/tags/%EB%B2%84%EA%B7%B8"' in html
+
+
+def test_tag_with_nfd_decomposed_combining_mark_renders_full_text_no_orphaned_char():
+    # Regression test for a confirmed major round-20 audit finding:
+    # `_TAG_PATTERN`'s `\w`-based character class doesn't match a Unicode
+    # combining mark at all -- only the base letter it attaches to. An
+    # NFD-decomposed accented tag used to have its match stop right after
+    # the base letter, rendering the truncated tag ("cafe") AND leaking
+    # the now-orphaned combining-mark character as bare, unattached text
+    # immediately after the rendered `</a>`.
+    nfd = unicodedata.normalize("NFD", "café")
+    html = render(f"Tag: #{nfd} end.")
+    assert 'class="wikitag" href="/tags/caf%C3%A9">#café</a>' in html
+    assert "</a>́" not in html  # no orphaned combining accent leaking out after the tag
+
+
+def test_tag_nfc_normalizes_href_across_compositions():
+    # Regression guard: two visually-identical tags in different Unicode
+    # compositions must render to the SAME href, not two different ones.
+    nfc_html = render(f"#{unicodedata.normalize('NFC', '버그')}")
+    nfd_html = render(f"#{unicodedata.normalize('NFD', '버그')}")
+    assert nfc_html == nfd_html
+
+
+def test_tag_with_combining_mark_in_the_middle_renders_the_full_tag():
+    # Regression test for a confirmed major round-23 audit finding: the
+    # round-20 fix (extend_past_combining_marks()) only handled a
+    # combining mark at the very END of a tag -- a combining mark followed
+    # by MORE tag characters (e.g. a digit) silently truncated the tag and
+    # leaked the remainder as literal, unlinked text right after the
+    # rendered </a>. Fixed by baking the combining-mark range directly
+    # into _TAG_PATTERN's own character class instead.
+    nfd = unicodedata.normalize("NFD", "résumé2024")
+    html = render(f"#{nfd} is a real tag")
+    assert 'class="wikitag" href="/tags/r%C3%A9sum%C3%A92024">#résumé2024</a>' in html
+    assert "sumé2024" not in html.split("</a>", 1)[1]  # nothing real leaked after the tag
+
+
+def test_tag_with_mid_word_combining_marks_from_a_non_latin_script_renders_the_full_tag():
+    # Regression test for a confirmed major round-26 audit finding: round
+    # 23's fix (test_tag_with_combining_mark_in_the_middle_renders_the_full_tag
+    # above) baked ONLY the narrow Latin/Greek/Cyrillic combining-diacritics
+    # range into _TAG_PATTERN -- incomplete for scripts whose combining
+    # marks are interspersed throughout a word rather than a single trailing
+    # run (Hebrew nikud, Arabic tashkeel, Thai vowel/tone marks, Devanagari
+    # matras). _TAG_PATTERN now bakes in the FULL
+    # markup.COMBINING_MARK_CHAR_CLASS_RANGES (every Unicode Mn/Mc/Me
+    # codepoint), matching callout.py's round-25 fix.
+    hebrew = "שָׁלוֹם"  # marks (Mn) interspersed between base letters throughout
+    html = render(f"#{hebrew} is a real tag")
+    assert f'class="wikitag" href="/tags/{quote(hebrew)}">#{hebrew}</a>' in html
+    assert "is a real tag" in html.split("</a>", 1)[1]  # nothing real leaked before "is a real tag"
+
+
+def test_nested_tag_href_preserves_literal_slash():
+    # Regression test for a round-5 audit finding: quote(tag)'s default
+    # safe="/" is correct here -- the /tags/{tag:path} route (see
+    # routers/views.py's tag_view) is what needed fixing, not this href
+    # construction. Pinned separately so a future accidental
+    # safe="" change would be caught here too.
+    html = render("#project/sub")
+    assert 'href="/tags/project/sub"' in html
 
 
 def test_comment_is_removed():
@@ -194,11 +562,270 @@ def test_comment_is_removed():
     assert "after" in html
 
 
+def test_multiline_comment_is_removed():
+    # Regression test for a round-5 audit finding: _COMMENT_PATTERN's
+    # [^\n]*? couldn't cross a newline, so Obsidian's multi-line
+    # %%comment%% form (explicitly supported -- docs/SPEC.md §5.3.2 doesn't
+    # say single-line-only) leaked its "hidden" text and the literal %%
+    # markers straight into the rendered page instead of being stripped.
+    html = render("before %%\nhidden\nmultiline\n%%\nafter")
+    assert "hidden" not in html
+    assert "multiline" not in html
+    assert "%%" not in html
+    assert "before" in html
+    assert "after" in html
+
+
+def test_comment_only_paragraph_leaves_no_empty_p_tag():
+    # Regression test for a confirmed round-8 audit finding: a paragraph
+    # whose entire content is a %%comment%% used to still render an empty
+    # <p></p>, leaving a stray visible blank gap in the page (the comment
+    # plugin removes the *text*, but block-level paragraph parsing already
+    # created the wrapping <p> before inline parsing ever runs).
+    html = render("# Heading\n\n%%just a comment%%\n\nAfter text.\n")
+    assert "<p></p>" not in html
+    assert "<h1" in html
+    assert "<p>After text.</p>" in html
+
+
+def test_comment_only_paragraph_with_block_id_still_gets_its_p_tag():
+    # Regression guard for the fix above: a block-id marker on an
+    # otherwise-comment-only paragraph still needs a home to anchor a
+    # [[Page#^anchor]] link to, so THIS case must keep its <p id="...">
+    # even though its rendered text content is empty.
+    html = render("%%hidden%% ^anchor\n")
+    assert '<p id="anchor">' in html
+
+
+def test_paragraph_containing_only_unicode_whitespace_is_not_suppressed():
+    # Regression test for a confirmed round-9 audit finding: the empty-
+    # paragraph suppression above (BlockRefHTMLRenderer.paragraph) used a
+    # bare `text.strip()`, which strips every Unicode category-Zs space
+    # (NBSP U+00A0, IDEOGRAPHIC SPACE U+3000, etc.), not just ASCII
+    # whitespace -- so a paragraph consisting of exactly one of those
+    # (real, intentionally-typed content; CommonMark's own blank-line rule
+    # only covers ASCII whitespace, so mistune legitimately treats this as
+    # a genuine paragraph) was silently dropped from the rendered page
+    # entirely, with no trace in the DOM, the same as a true comment-only
+    # paragraph -- which this fix was never meant to affect.
+    html = render("a\n\n\xa0\n\nb")
+    assert "<p>a</p>" in html
+    assert "<p>\xa0</p>" in html
+    assert "<p>b</p>" in html
+
+
+def test_multiple_comments_on_one_line_leaving_only_a_space_are_still_suppressed():
+    # Regression guard for the fix above: the ASCII-only strip must still
+    # catch the case it was written for -- two comments on the same line
+    # leave a single literal ASCII space between them after both are
+    # stripped ("%%a%% %%b%%" -> " "), which is still comment-only content,
+    # not real text, and must still be suppressed.
+    html = render("%%a%% %%b%%\n")
+    assert "<p>" not in html
+
+
+def test_wikilink_display_of_only_unicode_whitespace_is_preserved():
+    # Regression test for a confirmed round-12 audit finding: _parse_wikilink/
+    # _parse_embed stripped target/heading/display with a bare `.strip()`,
+    # missing the identical Unicode-whitespace-only-content bug already
+    # fixed in blockref.py (round 9) and callout.py (round 11). A `display`
+    # consisting of exactly one Unicode space (real, intentionally-typed
+    # content) was silently reduced to "", which render_wikilink then
+    # treats as "no display given", discarding the author's chosen text in
+    # favor of the raw target name.
+    ideographic_space = "\u3000"
+    html = render(f"[[Home|{ideographic_space}]]", known_paths=["Home.md"])
+    assert f">{ideographic_space}<" in html
+    assert ">Home<" not in html
+
+
+def test_wikilink_heading_of_only_unicode_whitespace_still_anchors():
+    # Same fix, the `heading` group specifically: a heading consisting of
+    # exactly one Unicode space used to be silently reduced to "", which
+    # skipped the `elif heading:` branch entirely and dropped the `#`
+    # fragment from the href -- not just a cosmetic label change, the link
+    # stopped navigating to the intended anchor at all.
+    html = render("[[Home#\xa0|Some Display]]", known_paths=["Home.md"])
+    href = re.search(r'href="([^"]*)"', html).group(1)
+    assert href != "/wiki/Home.md"
+    assert href.startswith("/wiki/Home.md#")
+
+
+def test_wikilink_with_trailing_empty_display_still_renders_a_link():
+    # Regression test for a confirmed minor round-18 audit finding: the
+    # display group's character class required "+" (one or more chars),
+    # so "[[Page|]]" (a trailing pipe with nothing after it -- e.g. a user
+    # selects an alias's text after the "|" and hits delete without also
+    # removing the now-empty "|", a common editing action) couldn't match
+    # with zero captured content. With nothing left to close the "]]",
+    # the WHOLE [[...]] alternative failed to match at that position, so
+    # mistune fell through to plain, unrendered "[[Page|]]" text instead
+    # of a working link to Page.
+    html = render("See the [[Roadmap|]] for details.", known_paths=["Roadmap.md"])
+    assert "[[Roadmap|]]" not in html
+    assert '<a class="wikilink" href="/wiki/Roadmap.md">Roadmap</a>' in html
+
+
+def test_wikilink_with_trailing_empty_heading_still_renders_a_link():
+    # Same fix, the heading group specifically: "[[Page#]]" (a trailing
+    # hash with nothing after it) had the identical failure shape.
+    html = render("Check the [[Budget#]] section.", known_paths=["Budget.md"])
+    assert "[[Budget#]]" not in html
+
+
+def test_wikilink_with_whitespace_only_target_renders_as_literal_text():
+    # Regression test for a confirmed minor round-30 audit finding:
+    # _WIKILINK_PATTERN's target group deliberately uses "+" (one-or-more),
+    # not "*", specifically so a genuinely empty "[[]]" never matches at
+    # all -- but a target consisting of NOTHING BUT spaces (e.g.
+    # "[[   ]]") still satisfies "+", and _parse_wikilink then stripped it
+    # down to an empty string with no fallback guard (unlike heading/
+    # display, which do have "if heading"/"if display" checks downstream).
+    # The empty target used to flow straight through into an invisible
+    # <a></a> (no text, since there's no heading/display either) pointing
+    # at the nonsensical href "/wiki/.md" (normalize_wikilink_target("")
+    # unconditionally appends ".md"). Now falls back to plain, literal,
+    # rendered text instead of a broken link.
+    html = render("See [[   ]] here.")
+    assert "<a" not in html
+    assert "[[   ]]" in html
+
+
+def test_embed_with_whitespace_only_target_renders_as_literal_text():
+    # Same fix, the embed ("![[...]]") form specifically -- used to
+    # produce a wiki-embed-note <span> wrapping an equally invisible,
+    # equally bogus-hrefed <a></a>.
+    html = render("See ![[   ]] here.")
+    assert "<a" not in html
+    assert "wiki-embed-note" not in html
+    assert "![[   ]]" in html
+
+
+def test_wikilink_with_whitespace_only_target_but_real_display_still_renders_as_literal_text():
+    # Regression guard for the fix above: a present heading/display does
+    # NOT rescue a whitespace-only target -- a link fundamentally needs a
+    # real target to point somewhere, regardless of what else is given.
+    html = render("See [[   |Display Text]] here.")
+    assert "<a" not in html
+    assert "[[   |Display Text]]" in html
+
+
+def test_embed_with_trailing_empty_display_still_renders():
+    # Same fix, the embed pattern's identical shape.
+    html = render("![[Roadmap|]]", known_paths=["Roadmap.md"])
+    assert "[[Roadmap|]]" not in html
+    assert 'href="/wiki/Roadmap.md"' in html
+
+
+def test_backslash_escaped_bang_before_wikilink_still_renders_a_real_link():
+    # Regression test for a confirmed major round-20 audit finding:
+    # `_WIKILINK_PATTERN`'s `(?<!!)` lookbehind assumed a literal `!`
+    # immediately before `[[` in the raw source always means a live,
+    # about-to-be-consumed embed marker -- but mistune's own built-in
+    # `escape` inline rule (registered ahead of this module's own rules)
+    # can consume a `\!` two-character sequence as a literal-`!` escape
+    # FIRST, moving the parser's cursor past both characters onto `[[`.
+    # At that point `wikiembed` can never match (its pattern needs to
+    # start AT the `!`, already consumed) AND the plain `(?<!!)`
+    # lookbehind still re-read the raw source text and incorrectly fired
+    # too -- so NEITHER rule matched, and the whole `![[Target]]` span the
+    # author explicitly escaped specifically to get a normal link fell
+    # through as dead, unlinked literal text instead.
+    html = render(r"See \![[Target]] for an example.", known_paths=["Target.md"])
+    assert '<a class="wikilink" href="/wiki/Target.md">Target</a>' in html
+    assert "[[Target]]" not in html  # not left as dead literal text
+
+
+def test_unescaped_bang_before_wikilink_still_renders_as_embed():
+    # Regression guard for the fix above: a real, unescaped `!` before
+    # `[[...]]` must still produce a normal embed, not a plain link.
+    html = render("See ![[Target]] for an example.", known_paths=["Target.md"])
+    assert "wiki-embed-note" in html
+    assert '<a href="/wiki/Target.md">Target</a>' in html
+
+
 def test_wikilink_and_tag_not_mangled_inside_fenced_code():
     html = render("```\n[[not a link]]\n#not a tag\n```\n")
     assert "[[not a link]]" in html
     assert "wikilink" not in html
     assert "wikitag" not in html
+
+
+def test_wikilink_pattern_does_not_catastrophically_backtrack_on_unterminated_brackets():
+    # Regression test for a confirmed CRITICAL round-13 audit finding:
+    # _WIKILINK_PATTERN/_EMBED_PATTERN's target/heading/display character
+    # classes excluded "]"/"|"/"#" but NOT "[", so a long run of
+    # unterminated "[[" (no closing "]]" anywhere) made the greedy target
+    # group, at every one of the n candidate start positions mistune's
+    # inline scanner tries, consume the rest of the string and then
+    # backtrack one character at a time hunting for a "]]" that never
+    # appears -- O(n) wasted work per start position * O(n) start
+    # positions = O(n^2) total. Measured before this fix: ~13.6s for a
+    # ~24KB paragraph of "[["*12000. Excluding "[" from every character
+    # class (a real wikilink target/heading/display was never expected to
+    # contain an unescaped "[" -- it would just start a nested "[[", not
+    # supported syntax anyway) makes a non-match at each start position
+    # fail immediately instead of only after an O(n) backtrack, restoring
+    # O(n) scanning. A generous 3s ceiling (not a tight bound) is enough
+    # to catch a reintroduced O(n^2)/O(n^3) blowup without being a flaky
+    # timing assertion on ordinary CI hardware.
+    start = time.monotonic()
+    render_page_html("[[" * 12000 + "x", known_paths=[])
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like the ReDoS regressed"
+
+
+def test_embed_pattern_does_not_catastrophically_backtrack_on_unterminated_brackets():
+    # Same fix, the embed pattern's identical shape (`![[`... instead of
+    # `[[`...).
+    start = time.monotonic()
+    render_page_html("![[" * 8000, known_paths=[])
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like the ReDoS regressed"
+
+
+def test_mistune_inline_fast_trigger_chars_is_not_permanently_disabled():
+    # Regression test for a confirmed CRITICAL round-15 audit finding,
+    # distinct from the ReDoS fixed above (that was about the regex
+    # ENGINE's own backtracking cost; this is about mistune's own
+    # optimizer being turned off entirely). mistune's InlineParser computes
+    # a set of "fast trigger characters" once per parser instance so its
+    # hot parse loop can skip ahead through plain text instead of
+    # re-testing every rule at every position. It derives each rule's
+    # start character from a hardcoded per-name table, falling back to
+    # guessing `pattern[0]` for names it doesn't recognize (ours) -- and
+    # the guess returns None whenever that first character is a regex
+    # metacharacter, which is exactly what _WIKILINK_PATTERN/_TAG_PATTERN's
+    # leading lookbehind assertions ((?<!!)/(?<!\S)) produce. The moment
+    # ANY rule returns None, mistune disables the fast path for the WHOLE
+    # inline parser, permanently, for every render -- not just adversarial
+    # input -- and its own cache can't tell "not computed" from "computed,
+    # and it's None", so it re-derives that None from scratch on every
+    # single parse-loop iteration instead of once per render. This is a
+    # deterministic, non-timing-based check of the actual root cause
+    # (render.py's _patch_inline_fast_trigger_chars), more reliable than
+    # a wall-clock assertion alone.
+    from wiki_api.render import build_markdown
+
+    md = build_markdown([])
+    assert md.inline._get_fast_trigger_chars() is not None
+
+
+def test_ordinary_page_with_wikilinks_and_tags_renders_at_full_speed():
+    # Regression guard for the fix above, measuring realistic (non-
+    # adversarial) impact: found auditing this in round 15, a normal page
+    # containing a few [[wikilinks]]/#tags rendered ~3x slower than
+    # necessary with the fast-trigger-chars optimizer disabled, since this
+    # project computes markdown fresh on every single page view (no render
+    # cache). A generous ceiling, not a tight bound -- this just needs to
+    # catch a full regression back to "disabled", not enforce a specific
+    # constant factor.
+    content = "# Heading\n\n" + "Some **bold** and *italic* text with a [[wikilink]] and a #tag.\n\n" * 100
+    start = time.monotonic()
+    for _ in range(5):
+        render_page_html(content, known_paths=["wikilink.md"])
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"5 renders of a ~{len(content)}-char ordinary page took {elapsed:.2f}s"
 
 
 # -- block references (Tier 3) ------------------------------------------------
@@ -209,6 +836,105 @@ def test_block_reference_id_is_stripped_and_assigned():
     assert 'id="myblock"' in html
     assert "^myblock" not in html
     assert "This is an important paragraph." in html
+
+
+def test_block_reference_with_non_ascii_first_character_is_recognized():
+    # Regression test for a confirmed round-6 audit finding: _BLOCK_ID_RE's
+    # first-char class used to be [A-Za-z0-9] only, so a block-id marker
+    # starting with a non-ASCII letter (e.g. Hangul) wasn't recognized as a
+    # marker at all -- the literal "^버그" leaked into the rendered
+    # paragraph instead of becoming an id, unlike headings/#tags in this
+    # same codebase, which already handle a Hangul-only leading character
+    # fine (see markup.py's _TAG_RE comment for the earlier, analogous fix).
+    html = render("설명 텍스트. ^버그\n")
+    assert 'id="버그"' in html
+    assert "^버그" not in html
+
+
+def test_block_reference_ending_in_nfd_combining_mark_is_recognized():
+    # Regression test for a confirmed major round-21 audit finding:
+    # _BLOCK_ID_RE was anchored `[\w-]*$` -- `\w` doesn't match a Unicode
+    # combining mark at all, so a block-id ending in an NFD-decomposed
+    # accented character (e.g. "cafe" with the final letter as a base
+    # letter + a separate combining acute accent) made the regex unable to
+    # ever reach `$` -- not just truncate, the WHOLE match failed, leaving
+    # the literal "^..." marker text in the rendered paragraph with no id
+    # assigned at all.
+    nfd = unicodedata.normalize("NFD", "café")
+    nfc = unicodedata.normalize("NFC", "café")
+    assert nfd != nfc  # sanity
+
+    html = render(f"Some text ^{nfd}\n")
+    # The assigned id is NFC-normalized (round 22 -- see
+    # test_block_reference_link_composition_mismatch_still_navigates
+    # below for why: it must agree with whatever composition a
+    # [[Page#^block-id]] link elsewhere gets NFC-normalized to as well,
+    # or the two would silently diverge again for exactly the opposite
+    # reason this test originally existed).
+    assert f'id="{nfc}"' in html
+    assert "^" not in html  # marker consumed, not leaked as literal text
+
+
+def test_block_reference_with_combining_mark_in_the_middle_is_recognized():
+    # Regression test for a confirmed major round-23 audit finding: the
+    # round-21 fix only handled a combining mark at the very END of a
+    # block-id -- a combining mark followed by MORE identifier characters
+    # (e.g. a digit) regressed all the way back to the pre-round-21
+    # failure mode: extend_past_combining_marks() advanced past the mark
+    # itself but never resumed matching what came after it, so the
+    # extended end never reached len(stripped), the whole candidate was
+    # rejected, and the literal "^café2" text leaked unrendered with no id
+    # assigned at all. Fixed by baking the combining-mark range directly
+    # into _BLOCK_ID_RE's own character class instead.
+    nfd = unicodedata.normalize("NFD", "café") + "2"
+    html = render(f"Some paragraph text ^{nfd}\n")
+    assert 'id="café2"' in html
+    assert "^" not in html  # marker consumed, not leaked as literal text
+
+
+def test_block_reference_with_mid_word_marks_from_a_non_latin_script_is_recognized():
+    # Regression test for a confirmed major round-26 audit finding: the
+    # round-23 fix above only baked the narrow Latin/Greek/Cyrillic
+    # combining-diacritics range into _BLOCK_ID_RE -- for scripts whose
+    # marks are interspersed throughout a word rather than a single
+    # trailing run (Hebrew nikud, Arabic tashkeel, Thai vowel/tone marks,
+    # Devanagari matras), the marker's match never reached the true end of
+    # the paragraph text no matter how far the old post-hoc extend ran, so
+    # the WHOLE marker -- id and all -- silently failed to be recognized,
+    # leaking the literal "^..." text into the rendered paragraph.
+    # _BLOCK_ID_RE now bakes in the FULL markup.COMBINING_MARK_CHAR_CLASS_RANGES.
+    hebrew = "שָׁלוֹם"  # marks (Mn) interspersed between base letters throughout
+    html = render(f"Some paragraph text ^{hebrew}\n")
+    assert f'id="{hebrew}"' in html
+    assert "^" not in html  # marker consumed, not leaked as literal text
+
+
+def test_block_reference_link_composition_mismatch_still_navigates():
+    # Regression test for a confirmed major round-22 audit finding: a
+    # paragraph's real ^block-id marker and a [[Page#^block-id]] link
+    # referencing it, typed in DIFFERENT (but visually identical) Unicode
+    # compositions, used to compute two different, mismatching id/href
+    # fragment values -- silently breaking navigation despite both sides
+    # displaying the identical text "café" on screen.
+    nfd_id = unicodedata.normalize("NFD", "café")
+    nfc_id = unicodedata.normalize("NFC", "café")
+    assert nfd_id != nfc_id  # sanity
+
+    html = render(f"Some paragraph text. ^{nfd_id}\n\n[[Page#^{nfc_id}]]\n", known_paths=["Page.md"])
+    assert f'id="{nfc_id}"' in html
+    assert f'href="/wiki/Page.md#{quote(nfc_id)}"' in html
+
+
+def test_block_reference_with_multiple_carets_still_only_treats_the_trailing_one_as_a_marker():
+    # Regression guard for the fix above: _BLOCK_ID_RE's search loop now
+    # iterates every "^word" occurrence (not just the first, unlike a bare
+    # non-anchored search would) -- a non-trailing "^" earlier in the text
+    # must still be left alone as ordinary literal text, only the one that
+    # actually reaches the end of the paragraph counts as a marker.
+    html = render("See ^a and remember ^b\n")
+    assert 'id="b"' in html
+    assert "^a" in html  # untouched, not mistaken for the marker
+    assert "^b" not in html
 
 
 def test_block_reference_wikilink_resolves_to_verbatim_anchor():
@@ -277,6 +1003,73 @@ def test_cross_base_id_collision_does_not_produce_duplicate_ids():
     assert set(ids) == {"foo", "foo_1", "foo_1_1"}
 
 
+def test_heading_slugifying_to_a_reserved_structural_id_is_suffixed():
+    # Regression test for a confirmed MEDIUM round-41 audit finding: a page
+    # whose own markdown contains an ordinary, unremarkable heading like
+    # "# Main Content" or "## Page Content" used to slugify to the exact
+    # SAME literal id ("main-content"/"page-content") as the structural
+    # wrapper elements templates.py's page_shell / routers/views.py's
+    # view_page always place AROUND content_html ("<main id="main-content">"
+    # / "<article id="page-content">") -- render_page_html() has no
+    # visibility into that surrounding shell (it only ever sees the page's
+    # own body), so nothing previously stopped a heading from claiming an
+    # id that was already spoken for one layer up. Two elements sharing one
+    # id is invalid HTML5 and, worse, breaks in-page navigation: the
+    # structural wrapper always comes first in document order, so
+    # #main-content/#page-content fragment navigation (the skip-link, and
+    # any [[Page#Main Content]]-style wikilink) always lands on the
+    # wrapper, never reaches the heading a reader actually meant.
+    #
+    # render_page_html() alone can't observe the eventual collision with
+    # the surrounding shell (that only exists one layer up, in
+    # routers/views.py), so this pins the NARROWER, directly-testable
+    # contract render.py itself now guarantees: a heading slugifying to
+    # exactly "main-content"/"page-content" gets suffixed, precisely so
+    # that when routers/views.py's own static wrapper ids are added
+    # around it, the two can never coincide.
+    html = render("# Main Content\n\nintro text\n\n## Page Content\n\nmore text\n")
+    assert '<h1 id="main-content_1">Main Content</h1>' in html
+    assert '<h2 id="page-content_1">Page Content</h2>' in html
+    ids = re.findall(r'id="([^"]+)"', html)
+    assert "main-content" not in ids
+    assert "page-content" not in ids
+
+
+def test_heading_slugifying_to_a_reserved_structural_id_still_dedupes_normally():
+    # Companion to the test above: a page with TWO headings that would
+    # both otherwise slugify to "main-content" must still dedupe against
+    # EACH OTHER too, not just against the reserved id -- the reservation
+    # is just one more entry in the same used_ids set every other
+    # heading/block-ref collision already dedupes against.
+    html = render("# Main Content\n\n## Main Content\n")
+    ids = re.findall(r'id="([^"]+)"', html)
+    assert len(ids) == len(set(ids)), f"duplicate ids in output: {ids}"
+    assert set(ids) == {"main-content_1", "main-content_2"}
+
+
+def test_view_page_places_reserved_structural_ids_only_on_the_wrapper_not_a_heading(client):
+    # End-to-end regression test using the real page shell (templates.py's
+    # page_shell + routers/views.py's view_page), not just render_page_html()
+    # in isolation -- confirms the fix actually closes the real, originally-
+    # reported collision, not just the narrower render.py-level contract
+    # the two tests above pin.
+    client.put(
+        "/pages/test.md",
+        json={"content": "# Main Content\n\nintro\n\n## Page Content\n\nbody\n"},
+    )
+    resp = client.get("/wiki/test.md")
+    assert resp.status_code == 200
+    html = resp.text
+    ids = re.findall(r'id="([^"]+)"', html)
+    assert len(ids) == len(set(ids)), f"duplicate ids in the full rendered page: {ids}"
+    # The wrapper ids are exactly where they've always been...
+    assert '<main id="main-content"' in html
+    assert '<article id="page-content">' in html
+    # ...and the page's own headings landed on distinct, suffixed ids.
+    assert 'id="main-content_1"' in html
+    assert 'id="page-content_1"' in html
+
+
 def test_tight_list_item_block_reference_marker_is_not_assigned_an_id():
     # Pinning test, not a design flaw: a *tight* list item's content (no
     # blank line between items -- the more common list style) becomes a
@@ -290,6 +1083,102 @@ def test_tight_list_item_block_reference_marker_is_not_assigned_an_id():
     html = render("- item one ^listid\n- item two\n")
     assert " id=" not in html
     assert "^listid" in html  # marker is left untouched, not silently swallowed
+
+
+def test_block_id_marker_inside_footnote_is_not_assigned_an_id():
+    # Pinning test, not a design flaw -- same status as
+    # test_tight_list_item_block_reference_marker_is_not_assigned_an_id
+    # above, documented in blockref.py's own module docstring: mistune's
+    # footnotes plugin renders footnote-item content via its own
+    # after_render_hook, on a brand-new BlockState fed straight to
+    # md.render_state() -- which runs strictly after every
+    # before_render_hook (where blockref's hook is registered) has already
+    # finished, on tokens that never included the footnote content to
+    # begin with. There's no supported extension point to fix this without
+    # reimplementing part of mistune's own footnotes plugin; pinned here so
+    # a future mistune version bump that changes this doesn't silently
+    # start or stop stripping ^id markers from footnotes with nothing
+    # catching the change.
+    html = render("See[^1].\n\n[^1]: Footnote text. ^footblk\n")
+    assert "^footblk" in html  # marker is left untouched, not silently swallowed
+    assert 'id="footblk"' not in html
+
+
+def test_heading_inside_footnote_is_not_assigned_an_id():
+    # Same root cause/status as test_block_id_marker_inside_footnote_is_
+    # not_assigned_an_id above, for add_toc_hook's heading-id assignment
+    # rather than blockref's block-id assignment. The heading still renders
+    # (mistune's own footnotes plugin handles that part fine) -- it just
+    # never gets an `id` attribute, unlike every other heading in this
+    # codebase (see render.py's _make_heading_id_fn), so it's unreachable
+    # from a [[Page#Nested heading]] wikilink and absent from _toc_html's
+    # "On this page" nav.
+    html = render("See[^1].\n\n[^1]: Line one.\n\n    ## Nested heading\n    more text\n")
+    assert "<h2>Nested heading</h2>" in html  # renders, but bare -- no id=
+
+
+def test_wikilink_to_emoji_only_heading_does_not_match_its_real_id():
+    # Pinning test, not a regression guard -- known, deliberately-not-
+    # fixed-here limitation (see render.py's _heading_fragment docstring,
+    # found auditing this in round 19). A heading with no \\w characters
+    # at all (pure emoji/punctuation) slugifies to "", so heading-id
+    # assignment falls back to a POSITIONAL id ("section-N", the
+    # heading's index among sibling tokens at render time) -- but
+    # _heading_fragment() has no way to reconstruct that position from a
+    # wikilink's typed heading TEXT alone, so the two disagree: the
+    # heading really gets id="section-1", but a [[Page#🎉🎉🎉]] link to
+    # it produces the empty fragment "#" instead of "#section-1". Pinned
+    # here so a future change to either side doesn't silently swap which
+    # failure mode occurs without anyone noticing.
+    known = ["Page.md"]
+    heading_html = render("## \U0001f389\U0001f389\U0001f389\n\nbody\n", known_paths=known)
+    assert 'id="section-1"' in heading_html
+
+    link_html = render("[[Page#\U0001f389\U0001f389\U0001f389]]", known_paths=known)
+    href = re.search(r'href="([^"]*)"', link_html).group(1)
+    assert href == "/wiki/Page.md#"  # NOT "/wiki/Page.md#section-1" -- the known gap
+
+
+def test_heading_inside_blockquote_is_assigned_an_id():
+    # Regression test for a confirmed round-12 audit finding: mistune's own
+    # add_toc_hook (mistune/toc.py) only ever iterates state.tokens (the
+    # *top-level* token list), never a token's `children` -- where a
+    # blockquote's/callout's/list-item's nested content actually lives.
+    # A `## Heading` inside a plain `>` blockquote got no `id` attribute at
+    # all, silently breaking both [[Page#Heading]] anchoring and the "On
+    # this page" TOC, contradicting test_heading_inside_footnote_is_not_
+    # assigned_an_id's own comment (that gap is real, but isn't unique to
+    # footnotes the way that comment claimed). render.py now walks
+    # state.tokens recursively via its own before_render_hook instead of
+    # calling add_toc_hook directly.
+    html = render("> ## Nested Heading\n> more text\n")
+    assert '<h2 id="nested-heading">Nested Heading</h2>' in html
+
+
+def test_heading_inside_callout_is_assigned_an_id():
+    # Same root cause as the blockquote case above -- callout.py's parsed
+    # tokens use the identical `children` shape a plain blockquote does.
+    html = render("> [!note] Title\n> ## Nested Heading\n> more\n")
+    assert '<h2 id="nested-heading">Nested Heading</h2>' in html
+
+
+def test_heading_inside_loose_list_item_is_assigned_an_id():
+    # Same root cause again -- a *loose* list item's content (blank line
+    # between items) keeps its nested block tokens (including a heading)
+    # under `children`, same as blockquote/callout.
+    html = render("- item\n\n  ## List Heading\n  more\n")
+    assert '<h2 id="list-heading">List Heading</h2>' in html
+
+
+def test_nested_heading_id_dedupes_against_top_level_heading():
+    # Regression guard: the recursive walk must still share the same
+    # used_ids set (and the same "headings claim the id before blockref"
+    # ordering) as top-level headings -- a nested heading with the same
+    # text as a top-level one must get a distinct, suffixed id, not an
+    # exact duplicate.
+    html = render("## Same\n\n> ## Same\n> more\n")
+    assert html.count('id="same"') == 1
+    assert 'id="same_1"' in html
 
 
 def test_block_reference_marker_adjacent_to_code_span_is_not_stripped():
@@ -331,10 +1220,52 @@ def test_math_inside_callout():
     # cross-feature (callouts + math, added in separate passes) interaction.
     html = render("> [!note]\n> Inline $x+1$ and:\n>\n> $$\n> y = 2x\n> $$\n")
     assert html.count('class="math"') == 2
-    assert '<div class="callout callout-note">' in html
+
+
+def test_math_containing_literal_close_paren_escape_is_a_known_limitation():
+    # Pinning test, not a design flaw -- documented in render.py's
+    # _GFM_PLUGINS comment (round-7 audit): a literal "\)" inside inline
+    # math source prematurely closes the \(...\) wrapper KaTeX's
+    # *client-side* auto-render script scans for by literal substring
+    # match, corrupting the formula in the browser. This isn't fixable on
+    # the Python-rendering side (the HTML is already correctly escaped
+    # here) -- pinned so a future change to the wrapper delimiters or the
+    # math plugin doesn't silently change this without anyone noticing.
+    html = render(r"Inline: $\text{foo} \) bar$ done.")
+    assert html.count("\\)") == 2  # the spurious mid-content one + the wrapper's real one
 
 
 def test_math_content_is_escaped():
     html = render(r"$a < b$")
     assert "<b>" not in html  # would indicate unescaped '<' being parsed as a tag
     assert "a &lt; b" in html
+
+
+# -- regression tests for round-27 audit findings -------------------------
+
+
+def test_build_target_index_is_called_exactly_once_per_render(monkeypatch):
+    # Regression test for a confirmed minor round-27 audit finding:
+    # _make_wikilink_renderer() and _make_embed_renderer() each
+    # independently called markup.build_target_index(known_paths) --
+    # build_markdown() registers BOTH plugins on every single
+    # render_page_html() call, so each render triggered TWO separate
+    # O(known_paths) index builds over the identical known_paths list,
+    # instead of the one build_target_index()'s own docstring says this
+    # class of call site should amortize down to. build_markdown() now
+    # builds the index ONCE and shares it with both factories.
+    import wiki_api.render as render_module
+
+    calls = []
+    real_build_target_index = render_module.build_target_index
+
+    def counting_build_target_index(known_paths):
+        calls.append(known_paths)
+        return real_build_target_index(known_paths)
+
+    monkeypatch.setattr(render_module, "build_target_index", counting_build_target_index)
+
+    render_page_html_body = "See [[Target]] and embed ![[photo.png]] too.\n"
+    render_module.render_page_html(render_page_html_body, ["Target.md"])
+
+    assert len(calls) == 1

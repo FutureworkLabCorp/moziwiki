@@ -11,7 +11,7 @@ a code block even is — that's a correctness bug, not a style choice.
 `extract_wikilinks`/`extract_tags` below ARE plain regex passes over raw
 text, and that's fine here specifically because they don't feed HTML output:
 they're only used to compute backlinks and the `links` field (§4.1/§4.3 of
-docs/POC_SPEC.md — deliberately on-the-fly, no persisted index). An
+docs/SPEC.md — deliberately on-the-fly, no persisted index). An
 occasional false positive from text that happens to look like `[[...]]`
 inside a code fence is a minor data-quality nit there, not a rendering bug.
 """
@@ -19,22 +19,1716 @@ inside a code fence is a minor data-quality nit there, not a rendering bug.
 from __future__ import annotations
 
 import re
+import sys
+import unicodedata
 from dataclasses import dataclass
 
 import yaml
+from mistune.plugins.math import INLINE_MATH_PATTERN
 
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(?P<yaml>.*?)\r?\n(?:---|\.\.\.)[ \t]*\r?\n?", re.DOTALL)
 
+# Every character class below excludes `[`, not just `]`/`|`/`#` -- kept in
+# sync with render.py's _WIKILINK_PATTERN/_EMBED_PATTERN, see that
+# module's comment for the full ReDoS explanation (found auditing this in
+# round 13: this exact character-class shape, independently duplicated
+# here, has the identical catastrophic-backtracking bug -- verified
+# separately, extract_wikilinks('[['*8000 + 'x') alone took ~4.4s before
+# this fix). This function is reachable from
+# LocalFileStorage.get_backlinks()/get_link_graph(), both of which
+# re-scan every page's raw content on every single request (this
+# project's "compute-on-the-fly, no persisted index" design) -- so a
+# quadratic blowup here doesn't just slow this one function down, it
+# hangs every page view and the site-wide graph views for as long as one
+# pathological page exists anywhere in the wiki.
+#
+# heading/display groups use `*`, not `+` -- see render.py's
+# _WIKILINK_PATTERN/_EMBED_PATTERN comment for why (round 18: `[[Page|]]`/
+# `[[Page#]]`, a real trailing-empty-segment input, used to fail this
+# regex entirely instead of matching with an empty captured group).
 _WIKILINK_RE = re.compile(
-    r"(?P<embed>!)?\[\[(?P<target>[^\]|#]+)(?:#(?P<heading>[^\]|]+))?(?:\|(?P<display>[^\]]+))?\]\]",
+    r"(?P<embed>!)?\[\[(?P<target>[^\]|#\[]+)(?:#(?P<heading>[^\]|\[]*))?(?:\|(?P<display>[^\]\[]*))?\]\]",
 )
+
+# Kept in sync with render.py's own identical `_COMMENT_PATTERN` -- can't
+# just import it from there (render.py already imports FROM this module,
+# so the reverse import would be circular; and render.py's own version is
+# a plain `str` pattern meant for mistune's inline-plugin registration, not
+# a compiled `re.Pattern`, so sharing one object wouldn't even fit both use
+# sites). `(?s:...)` scopes DOTALL to just the inner `.`, matching
+# render.py's own reasoning for why: a `%%...%%` comment spanning a blank
+# line is real, explicitly-supported Obsidian syntax (docs/SPEC.md §5.3.2),
+# not just a single-line construct.
+_COMMENT_RE = re.compile(r"%%(?s:.*?)%%")
+
+# `mistune.plugins.math`'s OWN pattern string, imported rather than
+# hand-duplicated -- found auditing this in round 32: mistune's inline math
+# rule (registered `before="codespan"` in render.py's `_build_markdown()`)
+# triggers on `$` and its `math_text` character class ([^$\\\n]) tolerates
+# `[`, `]`, and `#` -- so for `$[[Target]]$` or `$x + #foo$`, mistune's own
+# leftmost-trigger-wins inline scan lets math consume the WHOLE span as an
+# opaque, HTML-escaped `<span class="math">`/`<div class="math">`, and
+# neither a wikilink nor a wikitag token is ever emitted there. Before this
+# fix, `_scan_real_content()` had zero awareness of math syntax, so
+# `extract_wikilinks()`/`extract_tags()` still matched and reported
+# `[[Target]]`/`#foo` as real -- causing phantom entries in
+# `PageRead.links`, `get_backlinks()`/`get_link_graph()`, and
+# `tag_view()`'s membership check for a page that, once actually rendered,
+# never displays a clickable link/tag anywhere -- it's purely inert math
+# source text. Importing the pattern string directly (the same way
+# render.py already imports `math_in_list`/`math_in_quote` from this exact
+# module) means this can never independently drift out of sync with
+# whatever the real renderer's math rule actually matches, the same
+# "kept in sync" concern `_COMMENT_RE`'s own comment raises about
+# `render.py`'s parallel copy (there, an import isn't possible due to a
+# circular dependency; here, mistune is a third-party module, so no such
+# cycle exists). Covers inline `$...$`, backtick-quoted inline math
+# (`` $`...`$ ``), and `$$...$$` wherever it appears -- including a
+# multi-line `$$...$$` BLOCK span, even though mistune actually consumes
+# that one at the block-parsing stage (before inline scanning even starts)
+# rather than via this same inline rule: the negated character class
+# `[^$\\]` inside the `$$...$$` alternative already matches embedded
+# newlines with no `re.DOTALL` needed (unlike `.`, a negated class isn't
+# affected by that flag), so the practical outcome -- no wikilink/tag
+# reported from inside the span -- is identical either way, which is all
+# this raw-text extractor needs.
+_MATH_RE = re.compile(INLINE_MATH_PATTERN)
+
+# Combines `_WIKILINK_RE`/`_COMMENT_RE`/`_MATH_RE` into ONE alternation,
+# scanned via a SINGLE `finditer()` pass in `_scan_real_content()` below --
+# NOT independent `.search(text, pos)` calls per loop iteration, which an
+# earlier version of this fix used and which reintroduced exactly the
+# class of O(n^2) blowup round 13 already fixed elsewhere in this module
+# (see `_WIKILINK_RE`'s own comment): for adversarial content containing
+# many comment-openers but no `[` anywhere at all (or vice versa), each
+# iteration's "no match" search for the OTHER pattern had to re-scan the
+# entire remaining text from scratch before concluding it never matches --
+# repeated over many small-match iterations, that's quadratic, not linear.
+# Measured directly: `'%%' * 8000 + 'x'` (16KB) took ~0.72s with the two-
+# separate-searches version -- unacceptable given this app's own ~20MB
+# content cap (schemas.py) extrapolates that to effectively unbounded.
+# A single combined-alternation regex, scanned once via `finditer()`,
+# advances through the text exactly once (the same complexity class
+# `_WIKILINK_RE`/`_COMMENT_RE`/`_MATH_RE` already each have on their own),
+# matching `_WIKILINK_RE`'s own comment: "a quadratic blowup here doesn't
+# just slow this one function down" -- both `extract_wikilinks()`/
+# `extract_tags()` are reachable from `get_backlinks()`/`get_link_graph()`,
+# which re-scan every page's raw content on every request. Group names are
+# unique across all three halves (`_COMMENT_RE` defines none; `_MATH_RE`'s
+# own `display_math_text`/`backtick_math_marker`/`backtick_math_text`/
+# `math_text` don't collide with `_WIKILINK_RE`'s `embed`/`target`/
+# `heading`/`display`), so `_WIKILINK_RE`'s own named groups still work
+# unmodified on a match from this combined pattern -- `m.group("target")`
+# is `None` whenever the COMMENT or MATH alternative matched instead,
+# which is exactly how `_scan_range()` below distinguishes all three.
+_SCAN_RE = re.compile(_WIKILINK_RE.pattern + "|" + _COMMENT_RE.pattern + "|" + _MATH_RE.pattern)
+
+
+# Approximate "does this line start a NEW CommonMark block" signals -- used
+# by `_split_into_scan_chunks()` below to keep `_scan_range()` from ever
+# scanning a `[[`/`%%`/`$` span across a boundary mistune's own real
+# block-then-inline parsing would never let it cross (found auditing this
+# in round 33). Deliberately NOT full CommonMark block-start fidelity --
+# this module's own docstring already accepts a narrower, related
+# approximation (no fenced-code-block awareness at all) as a "minor
+# data-quality nit, not a rendering bug" for the identical reason: this
+# is a raw-text extractor for backlinks/tags, not the renderer itself.
+# Covers the block-interrupting constructs that don't require a blank
+# line first (CommonMark: a heading, list item, or blockquote can
+# interrupt an in-progress paragraph with no blank line at all), PLUS (as
+# of round 42) thematic breaks and setext-heading underlines -- see
+# `_THEMATIC_BREAK_RE`/`_SETEXT_UNDERLINE_RE` below for the full
+# reasoning; TOP-LEVEL only, a documented narrower gap in the same
+# accepted spirit as this function's other scope limits (no fenced-code-
+# block awareness at all; `math_in_quote`/`math_in_list` block math not
+# handled here either). 0-3 leading spaces tolerated per CommonMark's own
+# allowance.
+#
+# ATX headings are split out on their own: a heading is ALWAYS exactly
+# one line (CommonMark §4.2), so `_split_into_scan_chunks` also
+# force-closes its chunk right after that one line -- unlike a list item,
+# whose own paragraph content can legitimately continue across several
+# MORE ordinary lines as the same block (no per-line re-chunking needed
+# for those beyond the initial boundary).
+_ATX_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}(?=[ \t]|$)")
+
+# Mirrors mistune's own `BlockParser.SPECIFICATION["setex_heading"]`
+# pattern EXACTLY (`block_parser.py`, imported by string comparison, not
+# by reference, since it's a plain module-level dict entry, not something
+# this project's own dependency on mistune exposes as a stable public
+# name the way `mistune.plugins.math.INLINE_MATH_PATTERN` is): a run of
+# `=`/`-` characters -- NOT necessarily all the SAME character; verified
+# directly against the real renderer that a mixed run like `=-=-` is a
+# genuine setext underline too, heading level decided by whichever
+# character the run happens to END with -- with only TRAILING whitespace
+# tolerated (no interior gaps at all: "- - -" does NOT match this, see
+# `_THEMATIC_BREAK_RE` below for why that shape is a thematic break
+# instead, never a setext underline, confirmed directly).
+#
+# Found auditing this in round 42: `_split_into_scan_chunks()` had zero
+# awareness that a setext-heading underline converts the paragraph
+# directly above it into a heading (mirrors mistune's own
+# `parse_setex_heading`: `if last_token and last_token["type"] ==
+# "paragraph": ...convert it...`) -- so an unclosed `[[`/`%%` span left
+# open on that paragraph's own line was allowed to keep matching straight
+# THROUGH the underline into whatever followed, exactly the same failure
+# shape rounds 33-41 already closed for every OTHER paragraph-interrupting
+# construct this module already recognizes (blank line, ATX heading, list
+# marker, blockquote marker). Confirmed directly against real mistune
+# output: `"open bracket [[before\n===\nHeading]] should not merge #tag\n"`
+# renders as a completely separate `<h1>open bracket [[before</h1>` (the
+# unclosed `[[` stays inert LITERAL text -- mistune's inline parser only
+# ever runs once per block, and this heading IS its own block) followed by
+# an entirely unrelated `<p>Heading]] should not merge <a>#tag</a></p>` --
+# no link anywhere -- while this scanner used to return ONE giant unsplit
+# chunk spanning both, letting `extract_wikilinks()` fabricate a phantom
+# multi-line `WikiLink(target='before\n===\nHeading', ...)`.
+#
+# TOP-LEVEL only -- deliberately NOT extended to a setext underline nested
+# inside an open blockquote/list item, even though mistune's real parser
+# DOES support that too (verified directly: `"> para\n> ===\n"` renders a
+# real `<h1>` inside the `<blockquote>`) -- a narrower, documented gap in
+# the same accepted spirit as this function's other scope limits (see the
+# module comment above). A blockquote-prefixed underline line (e.g.
+# `"> ==="`) never matches this regex at all (it requires the `=`/`-` run
+# to start within the first 0-3 columns, and a real `>` marker there isn't
+# one), so this omission causes no MISFIRE -- it just means this specific
+# nested shape stays exactly as un-specially-recognized as it already was
+# before this fix, not a regression.
+#
+# Checked ONLY when `chunk_start < line_start` (an open, unclosed span
+# already exists on an EARLIER line) -- mirrors mistune's own
+# `last_token["type"] == "paragraph"` gate exactly: this scanner's own
+# "does an open chunk exist" state is the closest available proxy for
+# "is there an open paragraph for this line to convert", the same
+# approximation every other construct in this function already relies on.
+# Critically, this must ALSO be checked against `prev_was_blockquote`
+# (see the main loop below) before being trusted, NOT on its own --
+# confirmed directly that a BARE (non-`>`-prefixed) `===`/`---` line
+# immediately following an open BLOCKQUOTE paragraph, with no blank line,
+# is a CommonMark "lazy continuation" of that blockquote's own paragraph
+# (mistune's own `parse_setex_heading` explicitly excludes this exact
+# position via `if state.cursor in state.lazy_line_starts: return None`,
+# checked before it even looks at `last_token`) -- `"> quoted paragraph\n
+# ===\nmore\n"` renders `===`/`more` as ordinary LITERAL TEXT still inside
+# the SAME open blockquote paragraph, never converting anything to a
+# heading at all. Naively trusting `chunk_start < line_start` alone here
+# (without the `prev_was_blockquote` guard) would have been a genuine
+# REGRESSION -- caught before landing by testing this exact edge case
+# directly against real mistune output, not by assuming the "open chunk"
+# proxy that already works for every other construct would also hold here.
+_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}[=-]+[ \t]*$")
+
+# Mirrors mistune's own `BlockParser.SPECIFICATION["thematic_break"]`
+# pattern EXACTLY: 3+ repetitions of the SAME character among `-`/`_`/`*`,
+# each optionally followed by trailing whitespace, and nothing else on
+# the line. Unlike `_SETEXT_UNDERLINE_RE` above, a thematic break can
+# interrupt an open paragraph UNCONDITIONALLY (no "was there a paragraph
+# open" gate at all in mistune's own rule) -- confirmed directly:
+# `"para text\n***\nmore text\n"` always renders `<hr>` between two
+# separate paragraphs, whether or not anything precedes it. It's also
+# entirely self-contained (an `<hr>` has no inline content of its own to
+# scan), so this function treats a matching line exactly like a blank
+# line: excluded from every chunk, both the one before it (force-closed)
+# and the one after (starts fresh on the NEXT line).
+#
+# Checked SEPARATELY from, and (in the main loop below) AFTER,
+# `_SETEXT_UNDERLINE_RE` -- their patterns genuinely overlap for a
+# solid, no-interior-gap run of `-` characters alone (e.g. plain `"---"`
+# matches BOTH), and mistune's own precedence in that overlapping case is
+# setext-wins-when-a-paragraph-is-open (confirmed directly:
+# `"open bracket [[before\n---\nHeading]] ...\n"` renders an `<h2>`, not
+# an `<hr>` -- the identical phantom-multi-line-link hazard
+# `_SETEXT_UNDERLINE_RE`'s own docstring describes, just for the `-`
+# variant of the same underline shape). A line with INTERIOR whitespace
+# between its dashes (`"- - -"`) never matches `_SETEXT_UNDERLINE_RE` at
+# all (that pattern requires a solid, ungapped `[=-]+` run) but DOES match
+# THIS pattern, so it's unconditionally a thematic break regardless of
+# precedence -- confirmed directly (`"para\n- - -\nmore\n"` renders
+# `<hr>` even with an open paragraph immediately before it).
+_THEMATIC_BREAK_RE = re.compile(r"^ {0,3}((?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})$")
+
+# One combined pattern (bullet OR ordered, as alternatives inside a single
+# `.match()` call) rather than two separately-matched regexes -- found
+# auditing this in round 38, see `_list_marker_interrupts_a_paragraph()`
+# below for why: an earlier version of this fix's own two-regex split ran
+# up to two independent `.match()` attempts against every single line in
+# a document (one to ask "is this a list marker at all", a second,
+# redundant one to ask "does it interrupt a paragraph"), regardless of
+# whether the line was a list marker at all -- silently doubling this
+# module's own per-line regex overhead for every non-list line too, and
+# measurably regressing this module's own quadratic-blowup performance
+# budget (test_markup.py's many-nested-headings test: ~15-20x wall-clock
+# slowdown from constant-factor overhead alone, even though the underlying
+# algorithm stayed linear, never quadratic). The ordered-marker's start
+# VALUE is captured separately (`num`) -- see
+# `_list_marker_interrupts_a_paragraph()` below for why it matters: unlike
+# a bullet marker, an ordered marker's ability to force-close the
+# scanner's current chunk depends on what number it starts at, not just
+# its shape.
+_LIST_START_RE = re.compile(r"^[ \t]{0,3}(?:(?P<bullet>[-*+])|(?P<num>\d{1,9})[.)])[ \t]")
+
+# Blockquotes get their OWN separate pattern, not folded into
+# `_LIST_START_RE` above -- found auditing this in round 34. Unlike a
+# list marker (which always starts a brand-new list ITEM, hence a new
+# block, every time it repeats), a `>` repeated on consecutive lines of
+# an ALREADY-OPEN blockquote does NOT start a new block in CommonMark --
+# it's simply the conventional way to continue the SAME paragraph across
+# multiple lines (exactly how Obsidian's own editor inserts `>` when you
+# press Enter inside a quote, and how every callout body -- callout.py's
+# whole feature, since a callout IS a blockquote -- is written).
+# `_split_into_scan_chunks` below tracks whether the PREVIOUS line was
+# also a blockquote-marker line and, if so, treats a repeat as a
+# continuation of the SAME chunk, not a new one -- round 33's own fix
+# (which force-closed on EVERY line matching what was then one combined
+# pattern) over-applied the "always start fresh" rule from list items to
+# blockquotes too, silently tearing a `[[...]]`/`%%...%%` span that
+# legitimately continues across two `>` lines into separate chunks --
+# concretely: a real, rendered wikilink inside a multi-line callout body
+# silently vanished from `PageRead.links`/backlinks/graph, and the mirror
+# image (a genuinely HIDDEN tag inside a `%%...%%` comment spanning two
+# `>` lines) leaked out as a phantom tag, since the torn-apart comment
+# never actually "closed" within either half.
+_BLOCKQUOTE_RE = re.compile(r"^[ \t]{0,3}>")
+
+#: A line containing only (optional) whitespace -- a blank line always
+#: ends whatever block precedes it, and never itself has any inline
+#: content worth scanning.
+_BLANK_LINE_RE = re.compile(r"^[ \t]*$")
+
+# GFM table detection -- round 42, mirroring mistune's own
+# `mistune.plugins.table` module (`TABLE_PATTERN`/`NP_TABLE_PATTERN`/the
+# ALIGN_* patterns `_process_thead` checks each delimiter cell against)
+# closely, not by import: like `block_parser.py`'s SPECIFICATION dict
+# (see `_SETEXT_UNDERLINE_RE`'s own docstring), these are plain module-
+# level constants inside a plugin file, not a name this project's own
+# dependency on mistune treats as stable/public the way
+# `mistune.plugins.math.INLINE_MATH_PATTERN` is (already imported
+# elsewhere in this module).
+#
+# Found auditing this in round 42, the SAME failure shape as
+# `_SETEXT_UNDERLINE_RE`/`_THEMATIC_BREAK_RE` just fixed for setext
+# headings/thematic breaks (see those docstrings for the general pattern
+# this module has now closed across FOUR paragraph-interrupting
+# constructs): a GFM table (a header row immediately followed by a valid
+# delimiter row, no blank line needed) can interrupt an open paragraph --
+# confirmed directly against real mistune output -- but
+# `_split_into_scan_chunks()` had zero awareness of table syntax at all,
+# so an unclosed `[[`/`%%` span left open on the paragraph line
+# immediately before a table was allowed to keep matching straight
+# THROUGH the table's own header/delimiter/row syntax into whatever
+# followed it, fabricating a phantom multi-line link/tag spanning all of
+# it. Confirmed: `"open bracket [[before\nCol1 | Col2\n---|---\n
+# Heading]] more #tag\n"` renders as three separate blocks (an ordinary
+# paragraph, a genuine `<table>` with an EMPTY body -- "Heading]] more
+# #tag" never becomes a row, since nothing interrupts a table's END the
+# way its START can interrupt a paragraph -- and a final paragraph with a
+# live `#tag`) with NO link anywhere, while this scanner used to return
+# one giant unsplit chunk for the whole thing.
+#
+# UNLIKE the other three constructs, table CELLS genuinely DO get normal
+# inline parsing in the real renderer (confirmed directly: `[[Real]]` and
+# `#tag` inside a table cell render as real, live links/tags) -- so this
+# fix does NOT exclude a table's own content from scanning the way a
+# blank line/thematic break does. It only needs to force a boundary at
+# the table's START (closing whatever was open before it) and its END
+# (so content immediately after, with no blank line, isn't merged into
+# it either) -- see `_split_into_scan_chunks()`'s own `table_open` state
+# variable for how the table's OWN rows are then just left to extend the
+# chunk normally, matching how the "well-formed, self-contained table"
+# case already worked correctly even before this fix (the bug was
+# specifically about content BEFORE/AFTER a table bleeding in/out, not
+# about scanning WITHIN an already-correctly-bounded one).
+#
+# TOP-LEVEL only -- deliberately NOT extended to a table nested inside an
+# open blockquote (even though mistune's `table_in_quote` plugin, enabled
+# in this app's own `render.py`, DOES support that, confirmed directly),
+# the identical narrower-scope trade-off `_SETEXT_UNDERLINE_RE`'s own
+# docstring already makes for the same reason: correctly handling nested
+# contexts would require re-verifying interaction with this function's
+# existing `prev_was_blockquote`/`prev_blockquote_depth` tracking, a risk
+# disproportionate to a single round's fix given this function's own
+# heightened-scrutiny history. Enforced via `_TABLE_HEADER_CANDIDATE_RE`'s
+# own guard against a leading `>` below.
+_TABLE_PIPE_ROW_RE = re.compile(r"^ {0,3}\|[^\n]*\|[ \t]*$")
+_TABLE_NP_ROW_RE = re.compile(r"^ {0,3}\S[^\n]*\|[^\n]*$")
+
+
+def _is_table_row_shaped(line: str) -> bool:
+    """True if `line` looks like it could be a GFM table row (header,
+    delimiter, or data row) -- either mistune's pipe-leading style
+    (`_TABLE_PIPE_ROW_RE`) or its "nptable" no-leading-pipe style
+    (`_TABLE_NP_ROW_RE`). Used identically for detecting a fresh table's
+    own HEADER candidate and for deciding whether an already-open table
+    CONTINUES on a later line -- mistune's own two styles are checked the
+    same way at both points (`parse_table`/`parse_nptable` in
+    `mistune/plugins/table.py`), so one shared helper avoids the two
+    checks silently drifting out of sync with each other."""
+    return bool(_TABLE_PIPE_ROW_RE.match(line) or _TABLE_NP_ROW_RE.match(line))
+
+
+# A candidate DELIMITER row: one or more pipe-separated cells, each cell
+# either empty or shaped like a CommonMark/GFM table alignment marker
+# (dashes, optionally colon-flanked on either/both ends) -- mirrors
+# mistune's own ALIGN_CENTER/ALIGN_LEFT/ALIGN_RIGHT/ALIGN_NONE checks
+# (table.py's `_process_thead`), collapsed into one pattern. Deliberately
+# does NOT also verify the delimiter row has the SAME NUMBER of cells as
+# the header row immediately above it the way mistune's own
+# `_process_thead` does (rejecting the table entirely, cell-count
+# mismatch and all) -- a narrower approximation, in the same accepted
+# spirit as this function's other documented gaps (no fenced-code-block
+# awareness at all; no exact CommonMark block-start fidelity anywhere in
+# this function): this scanner only needs "is a genuine table boundary
+# here", not full table-validity fidelity, and a cell-count mismatch this
+# check misses either way still forces a REASONABLE boundary (just not
+# necessarily in the exact spot mistune's own stricter rejection would
+# have -- a bounded, narrow imprecision, not a correctness catastrophe).
+#
+# Checked via `_is_table_delimiter_row()` below, not this pattern alone --
+# see that function's own docstring for why a bare pipe-less requirement
+# is enforced separately in Python rather than folded into the regex
+# itself.
+_TABLE_DELIMITER_ROW_RE = re.compile(r"^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
+
+
+def _is_table_delimiter_row(line: str) -> bool:
+    """True if `line` is shaped like a genuine GFM table delimiter row
+    (`_TABLE_DELIMITER_ROW_RE`) AND actually contains at least one `|` --
+    checked as a separate Python-level condition, not folded into the
+    regex itself, specifically to avoid a real ambiguity with
+    `_THEMATIC_BREAK_RE`/`_SETEXT_UNDERLINE_RE` (this module, both round
+    42): `_TABLE_DELIMITER_ROW_RE`'s own pattern, on its own, would also
+    match a bare, pipe-less `"---"` line (a single delimiter cell with no
+    separator needed) -- but mistune's real table rule NEVER treats a
+    delimiter row with zero pipes as valid (every genuine table header,
+    pipe-style OR "nptable" style, requires at least one literal `|` to
+    even be recognized as a header candidate in the first place -- see
+    `_is_table_row_shaped()` -- so a delimiter row belonging to a real
+    table always has one too). Without this extra check, a bare `"---"`
+    immediately following an open paragraph could have been claimed by
+    BOTH this function's table-start detection and
+    `_SETEXT_UNDERLINE_RE`'s own setext-heading detection, an ambiguity
+    that doesn't actually exist in mistune's real block parser (a
+    genuine, pipe-containing table delimiter is never also a valid setext
+    underline, and vice versa)."""
+    return "|" in line and bool(_TABLE_DELIMITER_ROW_RE.match(line))
+
+
+# Multi-line `$$...$$` BLOCK math delimiters, mirroring mistune's own
+# `mistune.plugins.math.BLOCK_MATH_PATTERN` multi-line alternative EXACTLY
+# (imported and split into its two per-line halves, not hand-derived --
+# see `_split_into_scan_chunks()`'s own comment below for why this needs
+# to match mistune's real block-level behavior precisely, not just this
+# module's already-existing `_MATH_RE`, which only covers the INLINE
+# math rule): a `$$` line opens the block with UP TO 3 leading spaces
+# tolerated (CommonMark's usual allowance, same as every other block
+# marker this module recognizes), but mistune's own closing alternative
+# (`r"\n\$\$[ \t]*(?:\n|$)"`) requires the CLOSING `$$` at column 0 --
+# NO leading-space tolerance at all -- verified directly against the real
+# renderer: a closing `$$` line with even one leading space does NOT
+# close the block; mistune keeps consuming lines until a truly
+# column-0 `$$` line appears.
+_MATH_BLOCK_OPEN_RE = re.compile(r"^ {0,3}\$\$[ \t]*$")
+_MATH_BLOCK_CLOSE_RE = re.compile(r"^\$\$[ \t]*$")
+
+# Finds the REAL (column-0-only) closing delimiter of a multi-line `$$`
+# BLOCK math span from an arbitrary position within it -- mirrors
+# mistune's own `BLOCK_MATH_PATTERN` closing alternative
+# (`r"\n\$\$[ \t]*(?:\n|$)"`) exactly, but written as a `search()`-able
+# pattern (a leading `\n` standing in for "start of a fresh line",
+# `[ \t]*` for the trailing whitespace mistune's own alternative allows
+# after the closing `$$`) rather than `_MATH_BLOCK_CLOSE_RE`'s per-line
+# `^...$` shape, which needs `re.MULTILINE`/manual per-line iteration to
+# search forward through a multi-line string the way this needs to.
+# `(?=[ \t]*(?:\n|$))` is a lookahead, not a consuming group, so a
+# match's own `.end()` lands right after the closing `$$` itself (matching
+# `_MATH_RE`'s own inline-match end-position convention -- see
+# `_scan_range()`'s use of this below), not after any trailing whitespace
+# mistune's own closing alternative separately tolerates there, or the
+# newline/EOF that follows it.
+_MATH_BLOCK_CLOSE_SEARCH_RE = re.compile(r"\n\$\$(?=[ \t]*(?:\n|$))")
+
+# Found while verifying `_split_into_scan_chunks()`'s own chunk-boundary
+# fix in round 39, and CONFIRMED with a concrete repro in round 41 (as a
+# genuinely separate bug from that chunk-boundary fix, not something it
+# happens to also cover): `_MATH_RE`'s display alternative
+# (`\$\$(?:[^$\\]|\\.)*?\$\$`) non-greedily matches through the NEAREST
+# subsequent `$$` it finds, with zero awareness of the column-0-only rule
+# `_MATH_BLOCK_OPEN_RE`/`_MATH_BLOCK_CLOSE_RE` (above) already encode for
+# `_split_into_scan_chunks()`'s OWN, separate chunk-boundary decision.
+# Once a chunk correctly stays unsplit at a leading-spaced FAKE closer
+# (that fix's job), `_scan_range()` below used to still hand `_MATH_RE`
+# the whole unsplit chunk and let it stop short at that same fake closer
+# instead of the true, later, column-0 closing `$$` -- letting whatever
+# sits between the fake and real closer (typically still-inert LaTeX
+# source text, as far as mistune's real block math parser is concerned)
+# fall through and get scanned as ordinary text after all, producing a
+# phantom live wikilink/tag mistune's own renderer never shows anywhere
+# (confirmed directly: mistune renders the ENTIRE span, fake closer and
+# all, as one opaque, literally-escaped `<div class="math">`, no inline
+# parsing of any kind inside it). Fixed in `_scan_range()` below: whenever
+# `_MATH_RE`'s display alternative matches AND the line its own opening
+# `$$` sits on is -- by itself -- a genuine `_MATH_BLOCK_OPEN_RE` block
+# opener (not `$$...$$` appearing mid-line, ordinary single-line inline
+# display math, which this regex's own non-greedy matching already
+# handles correctly with no fake/real distinction to make), the match's
+# effective end is independently re-derived via `_MATH_BLOCK_CLOSE_SEARCH_RE`
+# instead of trusted from `_MATH_RE`'s own (fake-closer-stopping) match end.
+
+
+def _list_marker_interrupts_a_paragraph(m: re.Match[str]) -> bool:
+    """Given an already-`_LIST_START_RE`-matched `Match` object (NOT the
+    line text itself -- see this function's own perf note below), True if
+    that marker is one CommonMark lets interrupt an ALREADY-OPEN paragraph
+    with no blank line first.
+
+    Found auditing this in round 38: `_LIST_START_RE` used to match an
+    ordered marker of ANY start value and unconditionally treat it as
+    force-closing the scanner's current chunk -- but CommonMark's own
+    paragraph-interruption rules (spec §5.2, "Lists"): a bullet marker
+    (`-`/`*`/`+`) can ALWAYS interrupt an open paragraph; an ordered marker
+    (`1.`/`2)`/...) can only do so when its start number is exactly `1` --
+    "an ordered list starting with 0 or with a number other than 1 cannot
+    interrupt a paragraph". Verified directly against mistune's real block
+    parser: a line reading `5. text` immediately after an open paragraph
+    line is swallowed as an ordinary CONTINUATION of that same paragraph
+    (no new block starts at all -- the digits and period are just literal
+    paragraph text), while `1. text` in the identical position DOES start
+    a fresh list item, tearing the paragraph in two.
+
+    Without this distinction, a genuine multi-line `[[...]]` wikilink or
+    `%%...%%` comment whose second line happened to start with a non-1
+    numbered marker (`5.`, `0)`, ...) got wrongly force-split into two
+    scanner chunks even though mistune's real block parser never splits
+    anything there at all -- producing exactly the two failure modes this
+    module's docstring already describes for every other boundary type: a
+    real, rendered `[[...]]` link silently vanishing from
+    `extract_wikilinks()`/backlinks/the link graph (the two torn halves
+    never re-form a complete match), or a real tag hidden inside a
+    `%%...%%` comment leaking out as a phantom, apparently-live tag (the
+    torn-apart comment never actually "closes" within either half).
+
+    This governs whether such a marker force-closes an ALREADY-OPEN chunk;
+    it says nothing about whether the marker can start a fresh list when
+    there's no open paragraph in the first place -- both call sites below
+    handle that separately (checking `chunk_start == line_start`, or
+    simply not needing this function's answer at all).
+
+    Takes the MATCH OBJECT, not the raw line text: an earlier version of
+    this fix had this function (and a sibling "is this a list marker AT
+    ALL" one) each run their OWN separate `.match()` call against separate
+    bullet/ordered regexes, so a caller that needed to ask BOTH questions
+    about the same line matched it twice -- and every call site here needs
+    to ask "is this a list marker at all" before it can ask "does it
+    interrupt", so that redundant second match ran on every single list-
+    marker-shaped line in the whole document. Silently doubling this
+    module's own per-line regex overhead measurably regressed its
+    quadratic-blowup performance-regression test budget (test_markup.py's
+    many-nested-headings test): ~15-20x wall-clock slowdown from
+    constant-factor overhead alone, even though the underlying algorithm
+    stayed linear, never quadratic. Taking the match object directly means
+    each call site matches once and reuses that single result for both
+    questions.
+    """
+    return m.group("bullet") is not None or int(m.group("num")) == 1
+
+
+def _blockquote_line_opens_a_nested_block(line: str) -> bool:
+    """True if a `>`-prefixed line's OWN content -- what's left after
+    stripping its OUTERMOST blockquote marker -- itself opens a new block:
+    a DEEPER nested blockquote (`> > ...`), a list item (`> - ...`), or a
+    heading (`> # ...`). Found auditing this in round 35: round 34's
+    "a repeated `>` line continues the same chunk" fix (see
+    `_BLOCKQUOTE_RE`'s own comment) tested only whether a line ITSELF
+    started with `>`, never what followed that marker -- but CommonMark
+    lets a blockquote, list item, or heading interrupt an in-progress
+    paragraph inside an ALREADY-OPEN blockquote exactly the same way it
+    can at the top level (this is precisely how mistune's real block
+    parser handles `> Some [[Pa\\n> > ge]] link\\n`: it strips the
+    outer `>` from both lines, sees the SECOND line's remaining content
+    itself starts with `>`, and opens a genuinely separate, deeper
+    blockquote paragraph -- inline scanning never crosses that boundary).
+    Without this, `_split_into_scan_chunks()` merged both lines into one
+    chunk whenever the previous line was also a `>` line, letting an
+    unclosed `[[` on the first line's paragraph keep matching against
+    text that's actually inside a structurally distinct nested block --
+    producing a phantom link with a garbage, quote-marker-polluted target
+    in the mild case, and -- more severely -- silently swallowing a real,
+    separately-rendered tag into that same phantom link's `heading`
+    capture group in the worse case (`_WIKILINK_RE`'s `heading` group
+    happily starts at any `#`), making a genuinely live, clickable
+    `#tag` vanish from `extract_tags()`'s result entirely.
+
+    CommonMark strips a leading `>` and AT MOST one following space/tab
+    per blockquote level -- mirrored here by stripping the SAME one
+    optional space/tab this function's own single-level check needs.
+    Deliberately does not track exact nesting depth across MULTIPLE
+    lines (a third line continuing a doubly-nested quote is treated as
+    yet another fresh chunk rather than merged with the second) -- a
+    conservative, safe imprecision (extra splitting, never extra
+    merging) in the same spirit as this module's own already-accepted
+    approximations (no fenced-code-block awareness, no thematic-break/
+    setext-heading handling), not a new correctness risk.
+
+    Always applies `_list_marker_interrupts_a_paragraph()`'s ordered-marker
+    start-value restriction to a list-marker `rest`, never the unconditional
+    "any list marker at all" case -- found auditing this in round 38: this
+    function is only ever CALLED when the previous quote line was itself
+    a blockquote continuation (see this function's own call site, which
+    short-circuits past it entirely on the first line of a fresh quote),
+    so `rest` is always potentially interrupting an already-open paragraph
+    within the quote, never starting fresh with nothing to interrupt --
+    exactly the case where CommonMark's "an ordered list starting with 0
+    or with a number other than 1 cannot interrupt a paragraph" rule
+    applies (see that function's own docstring for the full reasoning and
+    repro).
+    """
+    rest = _strip_one_blockquote_level(line)
+    if rest is None:
+        return False
+    if _ATX_HEADING_RE.match(rest):
+        return True
+    list_match = _LIST_START_RE.match(rest)
+    if list_match is not None and _list_marker_interrupts_a_paragraph(list_match):
+        return True
+    return bool(_BLOCKQUOTE_RE.match(rest))
+
+
+def _blockquote_line_is_nested_heading(line: str) -> bool:
+    """True if a `>`-prefixed line's OWN content -- what's left after
+    stripping its outermost blockquote marker -- is itself an ATX
+    heading (e.g. `> # Heading text`). Found auditing this in round 37:
+    `_blockquote_line_opens_a_nested_block()` above already detects this
+    exact shape to decide whether the line should START a fresh chunk --
+    but nothing forced the chunk to CLOSE again right after it, the way
+    `_split_into_scan_chunks()`'s own `close_after_this_line` flag
+    already does for a TOP-LEVEL heading (module comment above
+    `_ATX_HEADING_RE`: "a heading is ALWAYS exactly one line"). That rule
+    doesn't stop applying just because the heading is nested one level
+    inside a blockquote -- CommonMark still closes the heading block
+    after that one line and starts a genuinely separate block (a fresh
+    paragraph) for whatever follows, exactly like at the top level; only
+    the STARTING half of that behavior was implemented for the nested
+    case, not the CLOSING half. Concretely, without this:
+    `'> # Heading [[Pa\\n> ge]] link\\n'` merged the heading line and the
+    following paragraph line into ONE chunk, letting an unclosed `[[` in
+    the heading's own text keep matching straight into the next,
+    structurally unrelated paragraph -- producing a phantom link with a
+    garbage target -- and, more severely, could let a real, live tag or
+    link that only exists within the HEADING's own one-line block (where
+    a `%%`/`[[` trigger might never find its closing partner within that
+    single line, and so renders as inert literal text) get silently
+    swallowed by treating the merged multi-line span as if it completed
+    on the following line instead.
+    """
+    rest = _strip_one_blockquote_level(line)
+    return rest is not None and bool(_ATX_HEADING_RE.match(rest))
+
+
+def _strip_one_blockquote_level(line: str) -> str | None:
+    """Strips ONE level of blockquote marker (a leading `>` plus AT MOST
+    one following space/tab, per CommonMark) from `line`, returning the
+    remainder -- or `None` if `line` isn't a blockquote-marker line at
+    all. Shared by `_blockquote_line_opens_a_nested_block()` above and
+    `_blockquote_line_is_blank()` below (round 36), both of which need
+    the identical stripping step before deciding what a REPEATED `>`
+    line's own content means for chunk-splitting purposes.
+    """
+    m = _BLOCKQUOTE_RE.match(line)
+    if not m:
+        return None
+    rest = line[m.end() :]
+    if rest[:1] in (" ", "\t"):
+        rest = rest[1:]
+    return rest
+
+
+def _blockquote_nesting_depth_and_rest(line: str) -> tuple[int, str]:
+    """Repeatedly applies `_strip_one_blockquote_level()` to fully unwrap
+    EVERY leading blockquote marker on `line`, returning `(depth, rest)`:
+    how many `>` levels were stripped (0 if `line` isn't a blockquote
+    line at all), and whatever's left after stripping all of them.
+
+    Unlike `_strip_one_blockquote_level()` itself (a SINGLE level, used
+    by `_blockquote_line_opens_a_nested_block()`/`_blockquote_line_is_blank()`
+    above), this needs the line's TRUE total nesting depth -- found
+    auditing this in round 39, added for the nested-callout check below.
+    That check must tell "this line opens a genuinely NEW block one level
+    DEEPER than whatever was already open" apart from "this line merely
+    CONTINUES at a depth an earlier line already established" -- and a
+    single-level strip can't make that distinction on its own: for a line
+    already 2+ levels deep, stripping just one `>` still leaves another
+    `>` in front of whatever text follows, indistinguishable from a
+    genuinely fresh one-level-deeper block by a single-level check alone.
+
+    This matters far more here than the existing single-level checks'
+    own "doesn't track exact nesting depth, treated as an accepted,
+    conservative imprecision" limitation (see
+    `_blockquote_line_opens_a_nested_block()`'s own docstring): getting
+    THAT check wrong only ever causes EXTRA chunk-splitting -- safe, since
+    a multi-line span not merged is just scanned as separate single-line
+    pieces, never silently discarded. The nested-callout check below
+    instead EXCLUDES a line's content from scanning entirely when it
+    fires, so getting IT wrong (treating an ordinary same-depth
+    continuation line as a fresh nested callout) would silently hide
+    real, live content instead of merely mis-grouping it -- a correctness
+    bug, not just an imprecision.
+
+    Bounded by `line`'s own length, not `text`'s as a whole (each `>`
+    stripped is consumed, never re-examined) -- linear overall across a
+    full `_split_into_scan_chunks()` scan, even for an adversarially
+    deep-nested single line, not a source of quadratic blowup.
+    """
+    depth = 0
+    rest = line
+    while True:
+        stripped = _strip_one_blockquote_level(rest)
+        if stripped is None:
+            return depth, rest
+        depth += 1
+        rest = stripped
+
+
+def _blockquote_line_is_blank(line: str) -> bool:
+    """True if a `>`-prefixed line's OWN content -- what's left after
+    stripping its outermost blockquote marker -- is itself blank (empty
+    or whitespace-only). Found auditing this in round 36: per CommonMark,
+    a bare `>` line (nothing, or only whitespace, after the marker) is
+    equivalent to a BLANK line INSIDE the blockquote -- it terminates the
+    blockquote's current paragraph, exactly the same boundary
+    `_BLANK_LINE_RE` already enforces at the top level, just never
+    checked for a REPEATED `>` line's own stripped content. Round 35's
+    own "does this line open a NESTED block" check
+    (`_blockquote_line_opens_a_nested_block`) only asked whether the
+    stripped content matched a heading/list/blockquote pattern -- an
+    EMPTY stripped content matches none of those, so a bare `>`
+    continuation line used to be treated as an ordinary paragraph-
+    continuation line (round 34's original fix), silently letting an
+    open `[[`/`%%`/`$` span survive straight across it even though the
+    real renderer treats it as a genuine paragraph break. Concretely:
+    `'> [[Pa\\n>\\n> ge]] link\\n'` produced a phantom wikilink with a
+    garbage, quote-marker-and-newline-polluted target, even though the
+    real render never forms a link at all (the bare `>` ends paragraph 1
+    with an unterminated `[[Pa`); and, more severely,
+    `'> %%hidden\\n>\\n> #tag%%\\n'` made `extract_tags()` swallow a
+    REAL, live, clickable `#tag` the real renderer actually shows,
+    because the (wrongly merged) chunk looked like one complete
+    `%%...%%` comment spanning all three lines.
+    """
+    rest = _strip_one_blockquote_level(line)
+    return rest is not None and rest.strip() == ""
+
+
+def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -- round-36 bare-'>'-line boundary check added a branch
+    """Splits `text` into `(start, end)` offset ranges, each one a single
+    approximated CommonMark "block" of inline content -- so
+    `_scan_real_content()` below can scan each block independently, the
+    same way mistune's own inline parser is only ever invoked once per
+    block, never across a block boundary. Found auditing this in round
+    33: `_scan_range()` previously scanned the ENTIRE post-frontmatter
+    body as one flat string, with zero awareness that a blank line, an
+    ATX heading, a list item, or a blockquote marker always terminates
+    any in-progress `[[`/`%%`/`$` span in the real renderer -- `_WIKILINK_RE`'s
+    target/heading character classes, `_COMMENT_RE`'s `(?s:...)`-scoped
+    DOTALL, and `_MATH_RE`'s multi-line-tolerant forms all happily match
+    straight across those boundaries, producing results that diverge
+    from what `render.py` actually renders in BOTH directions: a phantom
+    link/tag from text spanning unrelated blocks (a forgotten `[[` with
+    unrelated `]]` text appearing paragraphs later), or a live, rendered
+    tag/link silently DROPPED because a `%%...%%`/`$...$` span that never
+    actually completes within a single block gets mistaken for one that
+    does, hiding real content underneath it.
+
+    Skips blank lines entirely (no inline content is possible in one) --
+    every other line becomes part of some chunk. A blank line, an ATX
+    heading (always exactly its own one-line chunk), a list-item marker
+    line, or the FIRST line of a blockquote always starts a fresh chunk;
+    ordinary lines -- including every REPEATED blockquote-marker line
+    continuing an already-open one (found auditing this in round 34, see
+    `_BLOCKQUOTE_RE`'s own comment above) -- just extend the current one.
+    This still lets `[[`/`%%`/`$` spans continue across ordinary line
+    breaks WITHIN one block (real, explicitly-supported Obsidian/
+    CommonMark behavior -- a paragraph, or a `%%...%%` comment, can
+    legitimately span multiple lines with no blank line between them,
+    including across consecutive `>`-prefixed lines of the same
+    blockquote) -- only a genuine block boundary interrupts a span,
+    matching the real renderer.
+    """
+    chunks: list[tuple[int, int]] = []
+    chunk_start = 0
+    pos = 0
+    # True immediately after emitting an ATX heading line -- forces the
+    # VERY NEXT line to start its own fresh chunk too, regardless of its
+    # own shape, since a heading can never share a chunk with anything
+    # that follows it (see this module-level comment above).
+    close_after_this_line = False
+    # True whenever the line just processed was itself a blockquote-
+    # marker line -- lets the next iteration tell "first `>` line of a
+    # new quote" (starts a fresh chunk) apart from "another `>` line
+    # continuing the one already open" (doesn't) -- see `_BLOCKQUOTE_RE`'s
+    # own comment for why these two cases must be treated differently,
+    # unlike list-item markers.
+    prev_was_blockquote = False
+    # The FULL nesting depth of the previous blockquote line (0 whenever
+    # `prev_was_blockquote` is False) -- kept in lockstep with
+    # `prev_was_blockquote` everywhere that flag is set. Only used by the
+    # nested-callout check below (round 39); see
+    # `_blockquote_nesting_depth_and_rest()`'s own docstring for why THAT
+    # check specifically needs true depth, unlike every other blockquote-
+    # related decision in this loop.
+    prev_blockquote_depth = 0
+    # True from the line right after a multi-line `$$` BLOCK math opener
+    # through the line that closes it (inclusive) -- found auditing this
+    # in round 39, see the comment on the check below for the full
+    # reasoning. While this is True, NONE of this function's other
+    # block-boundary logic runs at all for that line: no blank-line/
+    # heading/list/blockquote/callout check, no `close_after_this_line`
+    # handling -- every line inside an open math block is, as far as this
+    # scanner is concerned, inert filler with exactly one job: watch for
+    # the closing delimiter.
+    math_block_open = False
+    # True while inside an already-detected GFM table -- round 42, see
+    # `_TABLE_PIPE_ROW_RE`'s own (module-level) docstring for the full
+    # reasoning. UNLIKE `math_block_open` above, this does NOT bypass the
+    # rest of this loop's logic while True -- a table row is ordinary,
+    # scannable content (real wikilinks/tags DO render inside table
+    # cells), it just needs the table's START and END to each force a
+    # chunk boundary. See the check on this variable, near the top of the
+    # loop below, for exactly how.
+    table_open = False
+    lines = text.split("\n")
+    # Precomputed ONCE, in a single O(n) reverse pass, BEFORE the main
+    # forward-scanning loop below -- `has_closer_at_or_after[i]` is True
+    # iff some line at index `i` or later matches `_MATH_BLOCK_CLOSE_RE`.
+    # Found auditing this in round 41: before this fix, `math_block_open`
+    # (once set True by a `$$` opener line) was NEVER reset back to False
+    # if no matching closer ever appeared before EOF -- every remaining
+    # line in the document, however unrelated (blank lines, headings,
+    # blockquotes, everything), hit this loop's very first check (below)
+    # and was treated as inert "still inside the math span" filler,
+    # PERMANENTLY, for the rest of the document -- collapsing everything
+    # after an unclosed opener into one giant unsplit chunk and letting a
+    # dangling `[[` before the opener pair with an unrelated `]]` inside a
+    # totally unrelated LATER block (confirmed directly against real
+    # mistune output: `"$\nopen bracket [[before\n\n# Heading]] ...\n"`
+    # renders as two entirely separate, correctly-bounded blocks -- no
+    # link anywhere -- while this scanner used to return exactly one
+    # unsplit `(0, len(text))` chunk for it, and `extract_wikilinks()`
+    # fabricated a phantom `WikiLink(target='before', heading='Heading')`
+    # that render.py never produces).
+    #
+    # mistune's real behavior when a `$$` opener never finds a matching
+    # closer: the block_math rule simply doesn't match there at all, so
+    # the opener line falls through as ordinary paragraph text and
+    # completely normal block-boundary detection resumes on the very next
+    # line -- NOT "permanently stuck in a broken math state". Replicated
+    # here by only ever setting `math_block_open = True` (below) when a
+    # real closer is confirmed to exist somewhere later in the document.
+    #
+    # Precomputed ONCE up front rather than having each individual opener
+    # line perform its own forward scan for a closer: for adversarial
+    # input with many consecutive unclosed `$$` openers, each doing its
+    # own "scan ahead to EOF looking for a closer" would compound into
+    # O(n^2) total work across the document -- exactly the class of
+    # self-introduced performance regression round 38 already had to
+    # catch and fix once this session (`_split_into_scan_chunks` itself).
+    # A single reverse pass keeps this whole precompute step O(n), same
+    # asymptotic cost as the forward loop it feeds.
+    has_closer_at_or_after = [False] * (len(lines) + 1)
+    for _i in range(len(lines) - 1, -1, -1):
+        has_closer_at_or_after[_i] = bool(_MATH_BLOCK_CLOSE_RE.match(lines[_i])) or has_closer_at_or_after[_i + 1]
+    for line_index, line in enumerate(lines):
+        line_start = pos
+        line_end = pos + len(line)
+        pos = line_end + 1  # account for the '\n' this split() consumed
+
+        if math_block_open:
+            # Deliberately the FIRST check in the loop body, ahead of
+            # even `close_after_this_line` -- see this function's own
+            # comment on `_MATH_BLOCK_OPEN_RE`/`_MATH_BLOCK_CLOSE_RE`
+            # (module level) for mistune's exact block-math delimiter
+            # shapes. `_MATH_RE`'s own module comment claims a multi-line
+            # `$$...$$` span is safely handled without DOTALL because its
+            # negated character class already matches embedded newlines --
+            # true ONLY if `_scan_range()` ever sees the WHOLE span as one
+            # contiguous unit. Before this fix, that assumption silently
+            # broke the moment any INTERIOR line of a real, multi-line math
+            # span happened to also look like a blank line, an ATX heading,
+            # a list marker, or a blockquote marker: the chunk got torn
+            # there like any other ordinary paragraph, `_MATH_RE` could no
+            # longer match across that boundary, and `_WIKILINK_RE`/
+            # `_TAG_RE` were then free to match inert LaTeX source text
+            # (e.g. `# not a heading, just math [[HiddenMath]]` INSIDE a
+            # `$$...$$` block) as if it were live wikilink/tag syntax --
+            # even though mistune renders the entire span as one opaque,
+            # literally-escaped `<div class="math">` with no inline parsing
+            # inside it whatsoever.
+            if _MATH_BLOCK_CLOSE_RE.match(line):
+                math_block_open = False
+            continue
+
+        if close_after_this_line:
+            if chunk_start < line_start:
+                chunks.append((chunk_start, line_start))
+            chunk_start = line_start
+            close_after_this_line = False
+
+        if _BLANK_LINE_RE.match(line):
+            if chunk_start < line_start:
+                chunks.append((chunk_start, line_start))
+            chunk_start = min(line_end + 1, len(text))
+            prev_was_blockquote = False
+            prev_blockquote_depth = 0
+            continue
+
+        if _blockquote_line_is_blank(line):
+            # A bare `>` line (nothing, or only whitespace, after the
+            # marker) is equivalent to a blank line INSIDE the blockquote
+            # -- found auditing this in round 36, see
+            # `_blockquote_line_is_blank()`'s own docstring. Handled
+            # exactly the same way a genuine blank line is just above:
+            # closes the current chunk, has no inline content of its own
+            # worth scanning, and resets `prev_was_blockquote` so the
+            # NEXT `>` line (if any) starts a fresh chunk too, rather than
+            # being treated as continuing whatever paragraph came before.
+            if chunk_start < line_start:
+                chunks.append((chunk_start, line_start))
+            chunk_start = min(line_end + 1, len(text))
+            prev_was_blockquote = False
+            prev_blockquote_depth = 0
+            continue
+
+        if table_open:
+            # Still inside an already-detected table -- see
+            # `_TABLE_PIPE_ROW_RE`'s own (module-level) docstring for the
+            # full reasoning. `_is_table_row_shaped()` (not a style-
+            # specific check) mirrors mistune's own real continuation
+            # behavior directly: confirmed live that an open table
+            # genuinely swallows ANY subsequent line containing a `|` as
+            # another row, with no special-casing for a line that
+            # happens to also look like a blockquote/list/heading marker
+            # (`"> not part | of the table\n"` right after an open,
+            # top-level table becomes a literal ">"-containing table
+            # CELL, not a blockquote, in the real renderer) -- so this
+            # check intentionally does NOT re-run any of this loop's
+            # OTHER block-boundary logic for a continuing row line.
+            if _is_table_row_shaped(line):
+                continue
+            # This line no longer continues the table -- force a
+            # boundary here (mirrors `starts_new_block` below) and let
+            # the rest of THIS loop iteration decide what this line
+            # actually is (blank, heading, ordinary text, ...) normally.
+            table_open = False
+            if chunk_start < line_start:
+                chunks.append((chunk_start, line_start))
+            chunk_start = line_start
+
+        # Setext-heading-underline / thematic-break handling -- round 42,
+        # see `_SETEXT_UNDERLINE_RE`/`_THEMATIC_BREAK_RE`'s own (module-
+        # level) docstrings for the full reasoning, including why the
+        # `not prev_was_blockquote` guard on the setext branch is load-
+        # bearing (a bare underline lazily continuing an open blockquote
+        # paragraph is NOT a real setext heading, confirmed directly).
+        #
+        # Checked in this exact order -- setext BEFORE thematic-break --
+        # to match mistune's own precedence for the shapes that satisfy
+        # both patterns at once (a solid, no-interior-gap run of `-`
+        # characters, e.g. plain `"---"`): setext wins whenever a
+        # paragraph is genuinely open for it to convert.
+        if chunk_start < line_start and not prev_was_blockquote and _SETEXT_UNDERLINE_RE.match(line):
+            # Converts the still-open paragraph into a heading; this line
+            # is its LAST line -- force a close AFTER it (mirrors the ATX
+            # heading handling below), but do NOT reset `chunk_start`:
+            # unlike an ATX heading (always its own standalone line), a
+            # setext underline is the CONTINUATION/close of the chunk
+            # that's already open, not a fresh start of its own.
+            close_after_this_line = True
+        elif _THEMATIC_BREAK_RE.match(line):
+            # Self-contained, no inline content of its own worth scanning
+            # -- excluded from every chunk exactly like a blank line.
+            if chunk_start < line_start:
+                chunks.append((chunk_start, line_start))
+            chunk_start = min(line_end + 1, len(text))
+            prev_was_blockquote = False
+            prev_blockquote_depth = 0
+            continue
+        elif (
+            not _BLOCKQUOTE_RE.match(line)
+            and not _LIST_START_RE.match(line)
+            and _is_table_row_shaped(line)
+            and line_index + 1 < len(lines)
+            and _is_table_delimiter_row(lines[line_index + 1])
+        ):
+            # A genuine GFM table START -- see `_TABLE_PIPE_ROW_RE`'s own
+            # (module-level) docstring for the full reasoning. Force-
+            # closes whatever was open before it (mirrors
+            # `starts_new_block` below for headings/lists), then lets the
+            # table's own header/delimiter/row lines extend a FRESH chunk
+            # (via `table_open`, checked near the top of this loop) rather
+            # than being scanned separately per line -- table cells still
+            # get their real content scanned normally this way, matching
+            # the "well-formed, self-contained table" case that already
+            # worked correctly even before this fix.
+            #
+            # `not _BLOCKQUOTE_RE.match(line)` -- TOP-LEVEL only, the same
+            # documented, deliberate narrower scope
+            # `_SETEXT_UNDERLINE_RE`'s own docstring already accepts for
+            # setext headings, and for the identical reason: this ALSO
+            # doubles as the guard against a false-positive on ordinary
+            # blockquote paragraph text that merely happens to contain a
+            # `|` (confirmed directly: `"> some text | more text\n"`
+            # would otherwise match `_TABLE_NP_ROW_RE`, even though it is
+            # NOT a table row at all in the real renderer).
+            #
+            # `not _LIST_START_RE.match(line)` -- found auditing this in
+            # round 43: a table-header-candidate line that ALSO happens to
+            # be list-marker-shaped (e.g. "5. Col1 | Col2") is NEVER a
+            # top-level table in real mistune, regardless of whether that
+            # marker is actually allowed to interrupt an open paragraph
+            # (`_list_marker_interrupts_a_paragraph()`'s own concern,
+            # checked separately below for `is_list_start`) -- confirmed
+            # directly against real mistune output for all four
+            # combinations: a bare (no preceding paragraph) OR
+            # interrupt-eligible (start value 1) list-shaped table header
+            # is parsed as an ORDINARY LIST whose ITEM happens to contain
+            # a NESTED table (`<ol><li><table>...`), never as a top-level
+            # table -- and a NON-interrupt-eligible one (start value != 1,
+            # right after an open paragraph) doesn't even open a list,
+            # falling through as ordinary literal paragraph continuation
+            # text instead, with NO table forming at all (mistune's
+            # `list` block rule wins the rule-priority race purely by
+            # PATTERN shape, before any interrupt-eligibility check even
+            # runs, and never falls back to trying `table` as an
+            # alternative when it declines -- unlike `parse_setex_heading`'s
+            # own explicit, hand-coded thematic_break/list fallback,
+            # `list`'s own parser has no equivalent "try table instead"
+            # escape hatch). Before this fix, this scanner force-closed
+            # the current chunk and entered `table_open` mode for EVERY
+            # list-shaped table-header candidate unconditionally --
+            # wrongly splitting (and, worse, in the non-interrupt-eligible
+            # case, wrongly treating as opaque table syntax) content that
+            # mistune actually renders as one continuous, ordinary
+            # paragraph with a real, live wikilink inside it: confirmed
+            # directly that `"open [[before\n5. Col1 | Col2\n---|---\n
+            # after]] #tag\n"` renders ONE real `<a class="wikilink...">`
+            # spanning the ENTIRE span, no table, no list -- while this
+            # scanner used to return three separate chunks for it and
+            # `extract_wikilinks()` wrongly reported NO link at all for a
+            # genuinely live one (the mirror-image failure mode from the
+            # phantom-link bugs this function's other fixes target: a
+            # REAL, rendered link silently dropped instead of a fake one
+            # fabricated). Falling through here (not `continue`-ing) lets
+            # the existing `is_list_start`/`_list_marker_interrupts_a_
+            # paragraph()` logic below decide this line's OWN fate
+            # correctly, exactly as it already did before table detection
+            # existed at all.
+            if chunk_start < line_start:
+                chunks.append((chunk_start, line_start))
+            chunk_start = line_start
+            table_open = True
+            continue
+
+        # A callout's marker+title line (`> [!type] Title`), at ANY
+        # nesting depth -- `>[!type]...` at the top level, `> > [!type]...`
+        # nested one level inside another blockquote/callout, and so on --
+        # ONLY recognized as such when it's the FIRST line of a FRESH
+        # block one level deeper than whatever was already open (verified
+        # directly: the identical text appearing as a CONTINUATION line of
+        # an already-open quote AT THAT SAME DEPTH is just ordinary
+        # paragraph text, no special title/body split at all -- mistune's
+        # own block-rule dispatch only ever tries `CALLOUT_MARKER` at the
+        # START of a new block, per `callout.py`'s
+        # `md.block.register(..., before="block_quote")`). Found auditing
+        # this in round 37 (the depth-1 case) and round 39 (generalized to
+        # any depth): `callout.py`'s own module docstring documents, as a
+        # deliberate "Known simplification", that a callout's title is
+        # HTML-escaped as plain text and NEVER run through inline markdown
+        # at all (`render_callout()` puts `escape(title)` directly into
+        # the output, no mistune inline pass, regardless of nesting depth)
+        # -- but this scanner used to have zero awareness of that
+        # distinction (depth 1) or only handled depth 1 specifically
+        # (round 37's own fix), treating a marker+title line at any OTHER
+        # depth exactly like an ordinary blockquote paragraph line. A
+        # `[[Page]]`/`#tag` written in a callout's TITLE was then extracted
+        # as a genuine, live link/tag even though it's never rendered as
+        # one anywhere on the page -- feeding a phantom entry into
+        # `PageRead.links`/`get_backlinks()`/`get_link_graph()`'s
+        # `page_tags`, with no corresponding clickable content the reader
+        # could ever find.
+        #
+        # Requires TRUE nesting depth (`_blockquote_nesting_depth_and_rest()`,
+        # round 39), not just "was the previous line also a blockquote
+        # line" -- an earlier version of this fix used a single-level
+        # strip + `prev_was_blockquote` check instead, which couldn't tell
+        # "this line opens a genuinely NEW block one level deeper" apart
+        # from "this line CONTINUES at a depth an earlier line already
+        # established" (e.g. `"> > intro\n> > [!note] Title #tag"` -- both
+        # lines equally 2 levels deep, so the second is ordinary paragraph
+        # continuation text per mistune, not a callout at all) -- and
+        # wrongly excluded (hid) a real, live tag/link sitting on that
+        # kind of same-depth continuation line.
+        #
+        # `callout_depth > prev_blockquote_depth` (ANY strict increase),
+        # not `== prev_blockquote_depth + 1` (exactly one level deeper) --
+        # found auditing this in round 40: round 39's own exact-equality
+        # version missed a single line opening MORE than one new
+        # blockquote level at once, either as the very first line of a
+        # fresh chunk (`"> > [!note] ..."`, establishing 2 levels
+        # together -- `prev_blockquote_depth` is 0 there, `callout_depth`
+        # is 2, never satisfying `== 0 + 1`) or as a jump from an
+        # already-open shallower depth straight to a much deeper one
+        # (`"> quote\n> > > [!note] ..."`). Verified directly against
+        # mistune's real block parser that BOTH shapes -- and jumps of
+        # more than 2 levels -- genuinely open a fresh, real callout
+        # (HTML-escaped literal title, no live `<a>`) exactly like the
+        # already-correctly-handled single-level-jump case, so the strict
+        # inequality is the right generalization, not an over-broadening:
+        # `callout_depth > prev_blockquote_depth` is false whenever the
+        # depth is unchanged (the same-depth-continuation case round 39's
+        # OWN fix was specifically about) and ALSO false when depth
+        # DECREASES -- verified separately that a shallower-than-open
+        # blockquote marker is a CommonMark "lazy continuation" of the
+        # deeper paragraph already in progress, not a fresh block at all
+        # (mistune renders it as ordinary literal continuation text
+        # inside the still-open deeper blockquote, matching this
+        # condition's own "not fresh" answer for that case too).
+        #
+        # `_CALLOUT_MARKER_LINE_RE.match(">" + callout_rest)` reuses the
+        # EXISTING single-`>`-prefixed regex rather than a second, near-
+        # duplicate pattern for the marker shape alone: `callout_rest` is
+        # what's left after stripping ALL of this line's own leading `>`
+        # levels, so prepending exactly one `>` back reconstructs the
+        # identical shape that regex already expects.
+        #
+        # Excluded here entirely (no chunk of its own, like a blank line)
+        # -- but `prev_was_blockquote`/`prev_blockquote_depth` are still
+        # updated just below, so the callout's own BODY (the following
+        # `>`-prefixed lines, one level deeper again) continues to be
+        # scanned normally as an ordinary blockquote continuation,
+        # matching `render_callout()`'s own behavior: the body genuinely
+        # IS run through mistune's normal inline rendering, unlike the
+        # title.
+        callout_depth, callout_rest = _blockquote_nesting_depth_and_rest(line)
+        if callout_depth > prev_blockquote_depth and _CALLOUT_MARKER_LINE_RE.match(">" + callout_rest):
+            if chunk_start < line_start:
+                chunks.append((chunk_start, line_start))
+            chunk_start = min(line_end + 1, len(text))
+            prev_was_blockquote = True
+            prev_blockquote_depth = callout_depth
+            continue
+
+        is_heading = bool(_ATX_HEADING_RE.match(line))
+        # `callout_depth > 0`, not a fresh `_BLOCKQUOTE_RE.match(line)`
+        # call -- `callout_depth` (just computed above for the callout
+        # check) already tells us this for free; a redundant second
+        # regex attempt against the same line was exactly the kind of
+        # avoidable per-line overhead round 38's own performance fix
+        # eliminated elsewhere in this function.
+        is_blockquote = callout_depth > 0
+        # A list marker only force-closes the current chunk if it's either
+        # (a) a shape CommonMark always lets interrupt an open paragraph --
+        # a bullet marker, or an ordered marker starting at exactly `1`
+        # (see `_list_marker_interrupts_a_paragraph()`'s own docstring for
+        # the round-38 finding this fixes), or (b) there's no open
+        # paragraph AT ALL for that interrupt-only restriction to matter
+        # against (`chunk_start == line_start`: nothing precedes this line
+        # in the chunk it would otherwise be force-closing) -- CommonMark
+        # lets an ordered list legitimately START at any number when
+        # there's nothing to interrupt. Matched once (`list_match`), not
+        # twice, regardless of which branch below ends up needing it -- see
+        # `_list_marker_interrupts_a_paragraph()`'s own perf note.
+        list_match = _LIST_START_RE.match(line)
+        is_list_start = list_match is not None and (
+            chunk_start == line_start or _list_marker_interrupts_a_paragraph(list_match)
+        )
+        # `or _blockquote_line_opens_a_nested_block(line)` -- found
+        # auditing this in round 35, see that function's own docstring:
+        # a repeated `>` line still starts a fresh chunk when its OWN
+        # content (after the marker) opens a nested blockquote/list/
+        # heading, even though the previous line was also a `>` line.
+        starts_new_block = (
+            is_heading
+            or is_list_start
+            or (is_blockquote and (not prev_was_blockquote or _blockquote_line_opens_a_nested_block(line)))
+        )
+        prev_was_blockquote = is_blockquote
+        # `callout_depth` alone, not a conditional -- it's already exactly
+        # 0 whenever `is_blockquote` is False (`is_blockquote` IS
+        # `callout_depth > 0`, computed together just above).
+        prev_blockquote_depth = callout_depth
+        if starts_new_block:
+            if chunk_start < line_start:
+                chunks.append((chunk_start, line_start))
+            chunk_start = line_start
+        # `or (is_blockquote and _blockquote_line_is_nested_heading(line))`
+        # -- found auditing this in round 37, see that function's own
+        # docstring: a heading is ALWAYS exactly one line in CommonMark,
+        # regardless of blockquote nesting depth -- the STARTING half of
+        # that rule was already implemented (via
+        # `_blockquote_line_opens_a_nested_block()`, just above), but
+        # nothing forced the chunk to CLOSE again right after a
+        # heading nested inside a quote, the way it already does for a
+        # top-level one.
+        if is_heading or (is_blockquote and _blockquote_line_is_nested_heading(line)):
+            close_after_this_line = True
+
+        # Enters math-block mode starting with the NEXT line -- checked
+        # last, after this line's OWN chunk membership is already decided
+        # above: the opening `$$` line itself is ordinary, un-special
+        # paragraph-shaped text (matches none of the checks above), so it
+        # naturally joins whatever chunk it would have anyway. Only
+        # top-level `$$` block math is handled here -- `math_in_quote`/
+        # `math_in_list` (render.py's `build_markdown()`) also enable a
+        # `$$` block to open one level inside a blockquote/list, but
+        # `_MATH_BLOCK_OPEN_RE` requires column 0-3, not a `>`/list-marker
+        # prefix, so a quoted/listed `$$` opener isn't matched here --
+        # narrower than full fidelity, in the same accepted spirit as this
+        # function's other documented gaps (no fenced-code-block
+        # awareness, no thematic-break handling): a real but rare shape,
+        # left for a future round rather than compounding this fix's own
+        # scope.
+        # `and has_closer_at_or_after[line_index + 1]` -- found auditing
+        # this in round 41 (see `has_closer_at_or_after`'s own comment,
+        # above the main loop, for the full reasoning): only enter math-
+        # block mode when a real closer genuinely exists somewhere later
+        # in the document. `line_index + 1`, not `line_index`, since
+        # mistune's own multi-line closer must be on a DIFFERENT, later
+        # line than the opener -- checking from strictly after the
+        # opener's own line matches that (a bare `_MATH_BLOCK_OPEN_RE`
+        # line never simultaneously satisfies `_MATH_BLOCK_CLOSE_RE`'s
+        # own, more restrictive column-0-only shape anyway, but this is
+        # the deliberate, explicit reason rather than an accident of the
+        # two patterns happening not to overlap). `has_closer_at_or_after`
+        # is sized `len(lines) + 1` specifically so `line_index + 1` is
+        # always a valid index, including when the opener is the very
+        # last line (`has_closer_at_or_after[len(lines)]` is the fixed
+        # sentinel `False` -- correctly "no closer" for an opener with no
+        # lines after it at all). When no closer exists, this line is
+        # simply left alone here -- it already finished its OWN ordinary
+        # chunk-membership decision above (matches none of the heading/
+        # list/blockquote checks, so it just joins whatever chunk it
+        # would have anyway), and normal per-line processing resumes
+        # immediately on the next line, matching mistune's real fallback.
+        if _MATH_BLOCK_OPEN_RE.match(line) and has_closer_at_or_after[line_index + 1]:
+            math_block_open = True
+
+    if chunk_start < len(text):
+        chunks.append((chunk_start, len(text)))
+    return chunks
+
+
+# Mirrors mistune's own `mistune.plugins.footnotes.REF_FOOTNOTE`/
+# `_FOOTNOTE_LABEL` patterns EXACTLY (not imported directly -- like
+# `block_parser.py`'s SPECIFICATION dict and `mistune.plugins.table`'s
+# constants elsewhere in this module, these are plain module-level names
+# inside a plugin file, not a name this project's own dependency on
+# mistune treats as stable/public). `re.MULTILINE` -- mistune's own block
+# rules are ALL compiled with this flag (`Parser.sc_flag = re.M`,
+# `mistune/core.py`), so `^` here means "start of a LINE", not "start of
+# the whole string", matching mistune's real semantics exactly.
+#
+# Found auditing this in round 44: a footnote-definition line (`[^1]:
+# ...`, GFM-plugin syntax this app's own render.py already enables via
+# `_GFM_PLUGINS` -- live, in-use functionality, not hypothetical) ALWAYS
+# interrupts an open paragraph with no blank line needed (mistune's
+# `ref_footnote` block rule has no "last_token must be X" interrupt gate
+# the way `setex_heading` does -- it's tried unconditionally, like
+# `table`), and -- critically -- mistune's own `BlockState.add_paragraph()`
+# (mistune/core.py) SPLICES the footnote-definition line's own text back
+# OUT entirely: `parse_ref_footnote()` never appends any token to
+# `state.tokens` at all (only stashes the definition text into
+# `state.env['ref_footnotes']`, consumed later, after the WHOLE document,
+# by the separate `footnotes` section at the bottom of the page) -- so
+# when `add_paragraph()` is next called for the text AFTER the footnote
+# line, it appends onto the SAME, still-open paragraph token from BEFORE
+# it (its own logic: extend the last token if it's already a paragraph,
+# don't start fresh), re-merging the paragraph text on either side into
+# ONE CONTIGUOUS inline-parsed span with the footnote line's own raw
+# characters entirely absent from it. Confirmed directly:
+# `mistune.create_markdown(plugins=['footnotes'])('para1\\n[^1]: def\\n
+# para2\\n')` renders `'&lt;p&gt;para1\\npara2&lt;/p&gt;\\n'` -- ONE paragraph,
+# the footnote-definition line vanished without a trace, not two
+# separate paragraphs the way an ordinary interrupting construct
+# (heading/list/etc) would produce.
+#
+# Confirmed this is a genuinely SEPARATE problem from
+# `_split_into_scan_chunks()`'s own block-boundary job (that function
+# needed NO changes for this fix -- verified directly that a bare
+# `[^1]: ...` line, starting with `[`, doesn't match ANY of its existing
+# boundary patterns, so it was ALREADY correctly staying inside whatever
+# chunk was open, exactly matching mistune's real one-paragraph
+# structure): the bug isn't a wrongly-SPLIT chunk, it's that the
+# footnote-definition line's own raw characters -- still physically
+# present WITHIN the correctly-unsplit chunk's own `(start, end)` span --
+# contain a literal `[` (the `[^1]:` marker itself), which `_WIKILINK_RE`'s
+# `target` character class deliberately EXCLUDES (the round-13 ReDoS
+# fix's own comment, above `_WIKILINK_RE`'s definition) -- breaking a
+# real, multi-line wikilink match that spans across it even though
+# mistune's real, spliced-and-remerged text has no such break in it at
+# all. Confirmed: `render_page_html('See [[Target Page\\n[^1]: a
+# footnote\\nName]] for more.\\n', [])` renders a genuine, live
+# `&lt;a class="wikilink"&gt;` (mistune never even SEES the footnote line as
+# part of the link's own inline-parsed text -- it's gone by the time
+# inline parsing runs), while `extract_wikilinks()` on the identical text
+# returned nothing at all before this fix.
+_FOOTNOTE_LABEL = r"(?:[^\\\[\]\s]|\\.){1,500}"
+_REF_FOOTNOTE_RE = re.compile(
+    r"^(?P<footnote_lead> {0,4})"
+    r"\[\^(?P<footnote_key>" + _FOOTNOTE_LABEL + r")]:[ \t\n]"
+    r"(?P<footnote_text>[^\n]*(?:\n+|$)"
+    r"(?:(?P=footnote_lead) {1,4}(?! )[^\n]*\n+)*"
+    r")",
+    re.MULTILINE,
+)
+
+
+def _mask_footnote_definitions(text: str) -> str:
+    """Returns a copy of `text`, the SAME length, with every footnote
+    DEFINITION's own span (`_REF_FOOTNOTE_RE`, see that pattern's own
+    module-level comment for the full round-44 finding this fixes)
+    replaced by spaces -- every embedded newline is preserved as a real
+    newline (not blanked), everything else in the matched span becomes a
+    space.
+
+    Blanking with SAME-LENGTH filler, not deleting the span outright, is
+    deliberate: `_scan_range()` (below) indexes DIRECTLY into whatever
+    text it's given via absolute character offsets (`m.start()`,
+    backslash-parity lookbehind, chunk `(start, end)` bounds computed
+    from `_split_into_scan_chunks()` against the REAL, unmasked text) --
+    deleting the span outright would shift every LATER position, breaking
+    all of that index math throughout the rest of this module. A
+    same-length, space-filled replacement keeps every OTHER character's
+    own position completely unchanged, so this can be swapped in for
+    `_scan_range()`'s own scanning WITHOUT touching `_split_into_scan_chunks()`
+    (which continues to compute chunk boundaries from the REAL text) or
+    any of `_scan_range()`'s own offset-based logic at all.
+
+    Spaces specifically (not some other filler) because `_WIKILINK_RE`'s
+    own `target`/`heading`/`display` character classes already tolerate
+    both spaces and embedded newlines (confirmed directly: an ordinary
+    multi-line wikilink target like `"Target Page\\nName"` already
+    matches fine with no footnote line involved at all) -- so a
+    real link spanning a blanked footnote span can still match across it,
+    the whole point of this fix -- while a space can never itself
+    accidentally form a NEW trigger character (`[`/`%`/`$`) for any of
+    `_WIKILINK_RE`/`_COMMENT_RE`/`_MATH_RE`, so blanking never fabricates
+    a phantom match either.
+
+    Known, accepted imprecision (documented, not silently swept under the
+    rug, matching this module's own established pattern for narrower
+    gaps elsewhere): the extracted `target`/`heading`/`display` STRING
+    VALUE for a match spanning a blanked footnote span will contain the
+    blanked (space-filled) region verbatim, e.g. `"Target Page\\n    ...
+    \\nName"` -- NOT mistune's own fully-spliced-out `"Target Page\\nName"`
+    with the footnote text truly absent. Getting a byte-for-byte-identical
+    target string would require remapping match positions across a
+    genuinely shortened/reconstructed text, a meaningfully larger change
+    to this already heightened-scrutiny module for a narrow edge case
+    (a wikilink target specifically spanning a footnote DEFINITION line,
+    itself already an unusual document shape) -- this fix's own priority
+    is closing the FAR more consequential bug (a real, live link silently
+    vanishing from backlinks/the link graph entirely), not perfecting the
+    extracted string's exact whitespace shape in this one narrow case.
+
+    `"[^" not in text` fast bail-out: the overwhelming majority of pages
+    contain no footnote syntax at all, and `_REF_FOOTNOTE_RE`'s own
+    nested-quantifier shape (`_FOOTNOTE_LABEL`'s `{1,500}` on an
+    alternation, plus the outer continuation-line repetition) is
+    non-trivial -- skipping straight past it whenever the cheap literal
+    substring `"[^"` (present in every real footnote definition's own
+    `[^key]:` marker) isn't even in the text at all avoids running it on
+    every single page/chunk this module ever scans, the overwhelming
+    common case having nothing to do with footnotes at all.
+    """
+    if "[^" not in text:
+        return text
+
+    def _blank(m: re.Match[str]) -> str:
+        return "".join(ch if ch == "\n" else " " for ch in m.group(0))
+
+    return _REF_FOOTNOTE_RE.sub(_blank, text)
+
+
+def _scan_real_content(text: str) -> list[tuple]:
+    """Single left-to-right scan of `text` resolving `%%...%%` comments
+    against `[[...]]`/`![[...]]` wikilink/embed matches (`_WIKILINK_RE`)
+    using the SAME "leftmost trigger wins" precedence mistune's own inline
+    scanner uses -- see `extract_wikilinks()`/`extract_tags()`'s own
+    docstrings for why this replaced a blind, order-blind "strip every
+    `%%...%%` span globally, THEN scan for `[[...]]`/`#tag`" approach
+    (round 27) that diverges from the real renderer whenever a comment
+    lands adjacent to, or inside, a wikilink target (whose own character
+    class already tolerates `%` -- see `_WIKILINK_RE`'s `target` group) or
+    a tag (whose narrower character class does not, so a mid-tag comment
+    simply truncates the regex match early instead of ever being
+    recognized as a comment there) -- found auditing this in round 28.
+
+    mistune scans left-to-right; at each position it tries every
+    registered inline rule and the one whose TRIGGER CHARACTER occurs
+    earliest wins that span, consuming text via its own regex before the
+    scan continues past it -- rules whose own trigger would otherwise fall
+    INSIDE an already-claimed span never get a chance to fire there. This
+    mirrors that exactly for markup.py's two relevant constructs:
+    - `%%[[SecretPage]]%%`: `%` (the comment's trigger) occurs before `[`
+      (the wikilink's trigger), so the comment rule wins first and
+      consumes the WHOLE span -- `[[SecretPage]]` is never separately
+      recognized as a wikilink (the round-26/27 motivating fix).
+    - `[[Ta%%c%%rget]]`: `[` occurs before the embedded `%%`, so the
+      wikilink rule wins FIRST and its own regex (target class already
+      allows `%`) greedily consumes the entire `Ta%%c%%rget` as literal
+      target text -- the embedded `%%c%%` is never separately recognized
+      as a comment, exactly like real rendering (an unresolved link to
+      the literal page "Ta%%c%%rget", not a resolved link to "Target").
+
+    Also honors CommonMark backslash-escaping of a wikilink's own `[`/a
+    comment's own `%` trigger -- found auditing this in round 29:
+    mistune's built-in `escape` inline rule (registered ahead of every
+    rule this project adds) can consume a leading backslash together with
+    the very next character as a literal, two-character span BEFORE the
+    wikilink/comment rules ever get a chance to fire at that position, the
+    same backslash-PARITY mechanism this module already modeled for the
+    embed `!` marker specifically (round 23) but never extended to the
+    wikilink's own `[[` or the comment's own `%%`:
+    - `\\[[Target]]` (an ODD backslash count before the non-embed `[[`):
+      mistune's escape rule consumes `\\[`, leaving a single, unpaired `[`
+      -- the wikilink rule can never match there, so the whole thing
+      renders as literal `[[Target]]` text, not a link. Handled by
+      demoting such a match to a `("text", start, end)` item instead of
+      `("link", m)`.
+    - `\\%%[[Target]]%%` (an ODD backslash count before the `%%` that
+      would otherwise open a comment): the escape consumes `\\%`, so the
+      SECOND `%` never gets to pair with a first one at all -- no comment
+      ever opens, and `[[Target]]` right after is a REAL, live wikilink.
+      Handled by recursing into the match's own interior (starting right
+      after the one escaped `%`, which becomes a literal-text item on its
+      own) -- bounded by the match's own span, so this can only ever
+      recurse as many times as REAL, well-formed `%%...%%`-shaped spans
+      genuinely nest in the input, not once per scanned character (unlike
+      the O(n^2) two-independent-searches bug an earlier version of this
+      fix introduced and fixed within round 28 itself -- see `_SCAN_RE`'s
+      own comment).
+
+    Returns a list of items, each either `("text", start, end)` -- a run
+    of real (non-comment, non-wikilink, non-escaped-away) text, using
+    ORIGINAL `text` offsets throughout (never a mutated/re-indexed copy,
+    so callers can still slice/lookbehind against the real source) -- or
+    `("link", m)` -- a real `_WIKILINK_RE` match object; its own span
+    (embed marker, target, heading, display, and any literal `%` within
+    them) is real content mistune actually renders as a live
+    wikilink/embed token, never further reinterpreted as containing a
+    nested comment.
+
+    Delegates to `_scan_range()` once per `_split_into_scan_chunks()`
+    chunk, not once over the WHOLE of `text` -- found auditing this in
+    round 33: mistune's inline parser only ever runs once per BLOCK, so a
+    `[[`/`%%`/`$` span can never survive a blank line, ATX heading, list
+    item, or blockquote boundary in the real renderer, but a single
+    unbounded scan over the whole body let exactly that happen (see
+    `_split_into_scan_chunks()`'s own docstring for the full failure
+    chain in both directions -- phantom cross-block links/tags, and real,
+    rendered tags/links silently dropped underneath a comment/math span
+    that never actually completes within one block). Each chunk is
+    scanned independently, but still against effectively-ORIGINAL `text`
+    offsets (`_scan_range`'s own `pos`/`endpos` bounding, not a substring
+    copy), so the returned items compose exactly like a single-pass scan
+    would.
+
+    Chunk BOUNDARIES (`_split_into_scan_chunks(text)`) are computed from
+    the REAL, unmodified `text` -- but `_scan_range()` itself is called
+    against `_mask_footnote_definitions(text)` instead, a SAME-LENGTH
+    (so every offset stays valid) copy with footnote-definition spans
+    blanked to spaces -- see that function's own docstring for the
+    round-44 finding this closes (a footnote-definition line's own raw
+    `[^1]:` text, left un-blanked, breaks `_WIKILINK_RE`'s target match
+    for a real, live wikilink that spans across it, even though mistune's
+    real renderer splices that line out entirely and never sees it as
+    part of the link's own text at all). Computed ONCE here, not once per
+    chunk -- `_REF_FOOTNOTE_RE` only needs a single pass over the whole
+    document, same "precompute once outside the loop" discipline this
+    module already applies elsewhere (e.g. `_split_into_scan_chunks()`'s
+    own `has_closer_at_or_after` math-block lookahead).
+    """
+    items: list[tuple] = []
+    masked_text = _mask_footnote_definitions(text)
+    for start, end in _split_into_scan_chunks(text):
+        items.extend(_scan_range(masked_text, start, end))
+    return items
+
+
+def _math_match_effective_end(text: str, m: re.Match[str], endpos: int) -> int:
+    """Round-41 fix, factored out of `_scan_range()` below to keep that
+    function's own branch count under this module's complexity budget --
+    see `_MATH_BLOCK_CLOSE_SEARCH_RE`'s own (module-level) comment for the
+    full finding this closes. Returns `m.end()` unchanged for every match
+    EXCEPT a genuine multi-line `$$` BLOCK math opener (the physical line
+    `m.start()` sits on is -- by itself -- a `_MATH_BLOCK_OPEN_RE` block
+    opener, not `$$...$$` sharing a line with other content), where it
+    independently re-derives the REAL, later, column-0 closing `$$`'s
+    position instead of trusting `_MATH_RE`'s own match end, which can
+    stop short at an earlier, leading-spaced FAKE closer that mistune's
+    real block math parser doesn't treat as closing anything.
+    """
+    if m.group("display_math_text") is None:
+        return m.end()
+    line_start = text.rfind("\n", 0, m.start()) + 1
+    line_end = text.find("\n", m.start())
+    if line_end == -1 or line_end > endpos:
+        line_end = endpos
+    if not _MATH_BLOCK_OPEN_RE.match(text[line_start:line_end]):
+        return m.end()
+    real_close = _MATH_BLOCK_CLOSE_SEARCH_RE.search(text, line_end, endpos)
+    if real_close is None:
+        return m.end()
+    return max(m.end(), real_close.end())
+
+
+def _scan_range(text: str, pos: int, endpos: int) -> list[tuple]:
+    """`_scan_real_content()`'s actual implementation -- factored out so it
+    can recurse into the interior of an escaped comment-opener's own match
+    span (see that function's own docstring) using `pos`/`endpos` bounds
+    on the SAME original `text` string, rather than a substring copy --
+    match offsets from a bounded `finditer(text, pos, endpos)` call are
+    already relative to `text` itself, so no offset-shifting bookkeeping
+    is needed to merge a recursive call's results back into the caller's
+    own item list.
+    """
+    items: list[tuple] = []
+    cursor = pos
+    for m in _SCAN_RE.finditer(text, pos, endpos):
+        if m.start() < cursor:
+            continue  # already covered by a recursive call issued below
+        if m.start() > cursor:
+            items.append(("text", cursor, m.start()))
+        preceding_backslashes = 0
+        while m.start() - preceding_backslashes - 1 >= 0 and text[m.start() - preceding_backslashes - 1] == "\\":
+            preceding_backslashes += 1
+        escaped = preceding_backslashes % 2 == 1
+        # Which of the three `_SCAN_RE` alternatives matched, by which of
+        # their (mutually exclusive, uniquely-named) groups is non-`None`
+        # -- `_MATH_RE`'s three inline forms (plain `$...$`, backtick-
+        # quoted `` $`...`$ ``, and `$$...$$`) share this one dispatch
+        # branch since all three mean the identical thing here: an opaque
+        # math span with no live wikilink/tag possible inside it.
+        is_math = (
+            m.group("display_math_text") is not None
+            or m.group("backtick_math_marker") is not None
+            or m.group("math_text") is not None
+        )
+        # `effective_end` overrides `m.end()` (used below, for the
+        # unescaped-math "consumed, no item" branch's `cursor` advance)
+        # ONLY for a genuine multi-line `$$` BLOCK math opener -- see
+        # `_math_match_effective_end()`'s own docstring, and
+        # `_MATH_BLOCK_CLOSE_SEARCH_RE`'s module-level comment, for the
+        # round-41 finding this fixes.
+        effective_end = _math_match_effective_end(text, m, endpos)
+        if m.group("target") is not None:
+            # The wikilink/embed alternative matched. An escaped `!` (odd
+            # backslash count) does NOT disqualify the match -- per round
+            # 20/23, `\![[Target]]` is a real, live, non-embed link (the
+            # escaped `!` renders as literal text, and `[[Target]]`
+            # immediately after is untouched) -- only an escaped `[[`
+            # trigger on a match with NO embed marker at all disqualifies it.
+            if m.group("embed") is None and escaped:
+                items.append(("text", m.start(), m.end()))
+            else:
+                items.append(("link", m))
+        elif not escaped:
+            pass  # a real, unescaped comment or math span -- consumed, no item.
+        elif is_math:
+            # The math trigger's own leading "$" (or "$$") is escaped -- it
+            # never actually opens as math (confirmed directly against the
+            # real renderer: `\$[[Target]]$` renders as literal `$`, then a
+            # live `<a>` for `[[Target]]`, then a second literal `$` --
+            # round 32's finding). The one escaped "$" renders as a literal
+            # character; recurse into the rest of this match's own span
+            # (starting right after it, through the position mistune's own
+            # scanner would have closed the math at) for whatever REAL
+            # content -- typically a live wikilink or tag -- is actually
+            # there, same mechanism as the escaped-comment branch below.
+            items.append(("text", m.start(), m.start() + 1))
+            items.extend(_scan_range(text, m.start() + 1, m.end()))
+        else:
+            # The comment's own opening "%%" is escaped -- it never
+            # actually forms. The one escaped "%" renders as a literal
+            # character; recurse into the rest of this match's own span
+            # (starting right after it) for whatever REAL content --
+            # typically a live wikilink -- mistune's own scanner would
+            # resume finding there, the same as at any other text position.
+            items.append(("text", m.start(), m.start() + 1))
+            items.extend(_scan_range(text, m.start() + 1, m.end()))
+        # `effective_end`, not `m.end()` -- see this match's own
+        # `effective_end` computation above: identical to `m.end()` for
+        # every case except a genuine multi-line `$$` BLOCK math opener,
+        # where it's the independently-verified REAL closer position
+        # rather than `_MATH_RE`'s own (possibly fake-closer-stopping)
+        # match end.
+        cursor = effective_end
+    if cursor < endpos:
+        items.append(("text", cursor, endpos))
+    return items
+
+
+# Kept in sync with render.py's own identical `_STRIP_CHARS` -- can't just
+# import it from there (render.py already imports FROM this module, so the
+# reverse import would be circular). ASCII whitespace only, NOT Python's
+# bare `str.strip()` -- found auditing this in round 24: `str.strip()`
+# treats every Unicode category-Zs whitespace character (NBSP U+00A0,
+# IDEOGRAPHIC SPACE U+3000, etc.) as blank too, not just ASCII whitespace,
+# so a wikilink target/heading/display consisting of, or starting/ending
+# in, one of those got it silently discarded -- the exact bug class round
+# 12 already fixed for render.py's own wikilink-token parsing (see that
+# module's `_STRIP_CHARS` docstring), but `resolve_target_path()` below
+# (which every wikilink render AND get_backlinks()/get_link_graph()/the
+# JSON API's `links` field funnel a target through to actually resolve it)
+# and `extract_wikilinks()` (this module's own raw-text extractor, used by
+# the same backlinks/graph/JSON-links call sites) both independently
+# re-stripped with a bare `.strip()`, undoing that exact preservation right
+# before the lookup that actually matters.
+_STRIP_CHARS = " \t\n\r\f\v"
 
 # Requires the '#' to not be preceded by a non-space character (so "C#" or a
 # URL fragment doesn't count) and to be followed by at least one tag
 # character. ATX headings ("# Heading") are stripped out at the markdown
 # *block* level before inline text is ever scanned for tags, so they don't
 # need special-casing here.
-_TAG_RE = re.compile(r"(?<!\S)#(?P<tag>[A-Za-z][\w/-]*)")
+#
+# First-char class is `[^\W\d_]` ("a word character that's neither a digit
+# nor underscore"), not `[A-Za-z]` -- the latter silently dropped any tag
+# starting with a non-ASCII letter (found auditing this: `#버그`/`#진행중`
+# extracted as an empty set, no error, just missing from the tag index --
+# a real gap for a wiki whose actual content is Korean). `\w` under Python's
+# default Unicode matching already covers Hangul/etc. as word characters,
+# so excluding just digits/underscore from it is the standard idiom for
+# "starts with a letter, in any language" without a third-party regex
+# engine. `#123` (a bare number) still correctly isn't a tag.
+#
+_COMBINING_MARK_CATEGORIES = frozenset({"Mn", "Mc", "Me"})
+
+
+def extend_past_combining_marks(text: str, end: int) -> int:
+    """Extends a match's end index past any Unicode combining marks
+    (category Mn/Mc/Me) immediately following it in `text`.
+
+    Kept around (rather than removed once `COMBINING_MARK_CHAR_CLASS_RANGES`
+    existed) for two reasons: (1) blockref.py's `_strip_block_id()` still
+    needs a post-match extend to decide which of several `\\^word` regex
+    matches in a paragraph reaches the true end of the (rstripped) text --
+    that's a "which match wins" decision, not a "did the character class
+    fail to match a mid-word mark" problem, so baking the full range into
+    `_BLOCK_ID_RE` (below) doesn't make this call site redundant; and (2)
+    render.py's `_parse_tag()` still calls this once after `_TAG_PATTERN`
+    matches, as a defensive no-op for any combining mark that somehow
+    trails immediately past the match end -- harmless now that the
+    character class itself already consumes mid-word marks (round 26; see
+    `_TAG_RE`'s own comment below).
+    """
+    while end < len(text) and unicodedata.category(text[end]) in _COMBINING_MARK_CATEGORIES:
+        end += 1
+    return end
+
+
+def _build_combining_mark_char_class_ranges() -> str:
+    """Computes a regex character-class fragment -- a string of
+    `\\Uxxxxxxxx` / `\\Uxxxxxxxx-\\Uxxxxxxxx` escapes -- covering EVERY
+    Unicode codepoint in category Mn/Mc/Me, for embedding directly inside
+    ANOTHER character class.
+
+    Originally added (round 25) only for callout.py's `CALLOUT_MARKER`/
+    `_CALLOUT_HEAD_RE`, whose regex needs to reach a REQUIRED trailing
+    literal character (`]`) inside the very same match, so any combining
+    mark not already part of the character class broke the match entirely
+    before a post-hoc `extend_past_combining_marks()` call could ever run.
+
+    As of round 26, ALSO embedded directly into this module's own `_TAG_RE`
+    (below), render.py's `_TAG_PATTERN`, and blockref.py's `_BLOCK_ID_RE` --
+    round 25's own docstring here assumed those three could keep using the
+    simpler "match with a plain `\\w`-based class first, extend past
+    combining marks afterward" approach, on the (false) assumption that
+    combining marks only ever appear in ONE trailing run right after the
+    matched text. True for a single trailing Latin accent (`#café` in NFD:
+    base letters, then one combining mark, then the match ends) -- false
+    for scripts where marks are interspersed mid-word (Hebrew nikud, Arabic
+    tashkeel, Thai vowel/tone marks, Devanagari matras: base letter, mark,
+    base letter, mark, ...). For those, the old `\\w`-based class stopped
+    at the FIRST mid-word mark it couldn't recognize, the one-shot
+    `extend_past_combining_marks()` call advanced past just that one run
+    and stopped, and nothing resumed matching the remaining word characters
+    after it -- silently truncating a `#tag` (with the remainder leaking as
+    unlinked plain text right after the rendered `<a>`) and rejecting a
+    `^block-id` marker outright (found auditing this in round 26; see
+    those two files' own comments for the concrete Hebrew example).
+
+    Round 21's original fix for callout.py only covered `\\u0300-\\u036f`
+    (the Combining Diacritical Marks block -- combining marks used with
+    Latin/Greek/Cyrillic base letters). Real, but incomplete: it silently
+    missed Devanagari matras, Thai vowel/tone marks, Arabic Tashkeel,
+    Hebrew nikud, and every other script's own combining marks (found
+    auditing this in round 25).
+
+    Computed ONCE, at import time (a real but one-time ~150-200ms cost,
+    not a per-request one) by asking `unicodedata` directly, rather than
+    hand-transcribing a fixed list of 300+ discontiguous ranges: deriving
+    the full, correct set programmatically is far less error-prone than
+    hand-curating (and needing to keep in sync across Python/Unicode
+    version upgrades) that many ranges by hand.
+    """
+    ranges: list[tuple[int, int]] = []
+    range_start: int | None = None
+    for codepoint in range(sys.maxunicode + 1):
+        is_mark = unicodedata.category(chr(codepoint)) in _COMBINING_MARK_CATEGORIES
+        if is_mark and range_start is None:
+            range_start = codepoint
+        elif not is_mark and range_start is not None:
+            ranges.append((range_start, codepoint - 1))
+            range_start = None
+    if range_start is not None:
+        ranges.append((range_start, sys.maxunicode))
+    return "".join(f"\\U{lo:08x}" if lo == hi else f"\\U{lo:08x}-\\U{hi:08x}" for lo, hi in ranges)
+
+
+#: Public (no leading underscore) because callout.py/render.py/blockref.py
+#: all import it -- see `_build_combining_mark_char_class_ranges()`'s own
+#: docstring for why.
+COMBINING_MARK_CHAR_CLASS_RANGES = _build_combining_mark_char_class_ranges()
+
+# `\w` does NOT, however, match a combining mark (Unicode category Mn/Mc/
+# Me, e.g. U+0301 COMBINING ACUTE ACCENT) -- only the base letter it
+# attaches to. An NFD-decomposed accented character (a legitimate, common
+# alternate encoding of the exact same visible text -- routinely produced
+# by different editors/IMEs/OS text layers, the identical class of
+# variance `LocalFileStorage._lock_for()`'s own docstring already treats
+# as real for this wiki's actual content, not contrived) makes a plain
+# `\w`-based regex stop matching right after the base letter, silently
+# dropping the diacritic from the captured tag text (found auditing this
+# in round 20: `#café` written in NFD extracted as `cafe`, not `café`) --
+# or, for scripts whose marks appear mid-word rather than only trailing
+# (Hebrew nikud, Arabic tashkeel, Thai vowel/tone marks, Devanagari
+# matras), silently TRUNCATE the tag at the first mid-word mark instead of
+# just losing the last character (found auditing this in round 26 --
+# round 20's original fix here only handled the trailing-accent case via a
+# post-hoc `extend_past_combining_marks()` call, which can't recover a
+# mid-word gap since nothing resumes `\w`-matching after it runs once).
+# `COMBINING_MARK_CHAR_CLASS_RANGES` (every Unicode Mn/Mc/Me codepoint,
+# built once at import time just above) is baked directly into this
+# character class instead, matching the approach callout.py's
+# `CALLOUT_MARKER`/`_CALLOUT_HEAD_RE` already used starting round 25 -- so
+# marks anywhere in the word, not just a single trailing run, are matched
+# in the same pass as the base letters around them.
+_TAG_RE = re.compile(r"(?<!\S)#(?P<tag>[^\W\d_][\w/" + COMBINING_MARK_CHAR_CLASS_RANGES + r"-]*)")
+
+# Mirrors `callout.py`'s own `CALLOUT_MARKER` exactly -- kept in sync
+# manually, not shared via import: `callout.py` itself imports FROM this
+# module (`from wiki_api import markup`), so the reverse import would be
+# circular, the identical constraint `_COMMENT_RE`'s own comment above
+# already documents for a different pair of modules (`markup.py`/
+# `render.py`). Used only to detect "is this the FIRST line of a fresh
+# blockquote ALSO shaped like a callout marker" for
+# `_split_into_scan_chunks()` below -- see that use site's own comment
+# (round 37) for why this line's content needs to be treated as inert.
+_CALLOUT_MARKER_LINE_RE = re.compile(
+    r"^ {0,3}>[ \t]?\[!(?P<callout_type>[^\W\d_][\w" + COMBINING_MARK_CHAR_CLASS_RANGES + r"-]*)\]"
+    r"(?P<callout_fold>[+-]?)(?P<callout_title>[^\n]*)$",
+)
 
 
 def split_frontmatter(content: str) -> tuple[dict, str]:
@@ -45,7 +1739,29 @@ def split_frontmatter(content: str) -> tuple[dict, str]:
     valid CommonMark (a thematic break / setext heading underline), so we
     only treat it as frontmatter if it both closes with a second `---`/`...`
     marker *and* parses as a dict.
+
+    A leading BOM (U+FEFF -- common from Windows editors like Notepad,
+    PowerShell's default `Out-File`/`Set-Content` encoding, or Excel/
+    Office "Save As UTF-8") is stripped first, if present: it defeats
+    `_FRONTMATTER_RE`'s `\\A---` anchor outright, since `'\\ufeff---'`
+    doesn't start with `'---'`. `LocalFileStorage` reads every page with
+    `read_text(encoding="utf-8")` (not `"utf-8-sig"`), so a BOM survives
+    verbatim into `content` rather than being stripped on load, and
+    nothing else in the read/write path strips it either. Silently
+    discarding a real page's entire frontmatter block this way is bad
+    enough on its own (title/tags/etc. all vanish with no error), but it
+    gets actively worse: a two-line `key: value\\n---` frontmatter block is
+    exactly CommonMark's setext-H2 syntax (a paragraph immediately
+    followed by a line of `-`), so the un-stripped block then gets picked
+    up by mistune's own setext_heading rule and rendered as one giant,
+    garbled `<h2>` containing the raw YAML text -- visible content
+    corruption, not just missing metadata (found auditing this in
+    round 12). A BOM is only ever meaningful as the very first character
+    of a text stream, so stripping at most one from position 0 -- not
+    scanning for it anywhere else in `content` -- is the correct fix, not
+    a broad/lossy one.
     """
+    content = content.removeprefix("\ufeff")
     m = _FRONTMATTER_RE.match(content)
     if not m:
         return {}, content
@@ -67,43 +1783,361 @@ class WikiLink:
 
 
 def extract_wikilinks(content: str) -> list[WikiLink]:
-    """Best-effort `[[...]]` / `![[...]]` extraction from raw markdown text."""
+    """Best-effort `[[...]]` / `![[...]]` extraction from raw markdown text.
+
+    Frontmatter is split off and NOT scanned -- found auditing this in
+    round 26: unlike this module's own sibling `extract_tags()` (which
+    explicitly calls `split_frontmatter()` first and merges the
+    frontmatter's own `tags:` property back in separately, by deliberate
+    design), this function used to run its `[[...]]` regex over the FULL
+    raw content, frontmatter included. Every call site that actually
+    RENDERS a page's HTML (routers/views.py's `view_page()`) already splits
+    frontmatter off first and only feeds the body to `render.render_page_html()`
+    -- so a wikilink-shaped string sitting inside a frontmatter property
+    value (e.g. a `related:`/`source:` property referencing another page by
+    `[[wikilink]]` syntax -- a real, common Obsidian-vault authoring
+    pattern, notably used by plugins like Dataview/Breadcrumbs) was NEVER
+    rendered as a clickable link anywhere on the actual page, while every
+    call site that computes link *data* from raw content (this function,
+    via `_page_read()`'s `PageRead.links`, `get_backlinks()`, and
+    `get_link_graph()`) counted it as a genuine link anyway -- producing a
+    phantom backlink/graph edge/`links` entry with no corresponding visible
+    link anywhere on the rendered page. Unlike `extract_tags()`, there's no
+    frontmatter-side equivalent to merge back in here: Obsidian has no
+    frontmatter property that means "this page links to that page" the way
+    `tags:` means "this page has that tag", so simply not scanning
+    frontmatter (rather than scanning-and-merging) is the complete fix.
+
+    `%%comment%%` spans are ALSO resolved against wikilink boundaries
+    before scanning (round 27 introduced this fix as a blind global strip,
+    replaced in round 28 by `_scan_real_content()`'s boundary-aware
+    combined scan -- see that function's own docstring for the full
+    mechanism/reasoning) -- content inside a REAL Obsidian comment is just
+    as invisible on the rendered page as frontmatter is (render.py's
+    `wikicomment` inline plugin renders it as nothing at all, per
+    docs/SPEC.md §5.3.2), so a `[[Target]]` an author deliberately hid
+    inside `%%...%%` (an ordinary way to leave a draft/internal cross-
+    reference in the source without it appearing on the page) must not be
+    counted as a real link here. But a blind, order-blind strip (round 27)
+    over-corrected: it could also merge text that was never actually
+    contiguous in the real render (a comment landing INSIDE what would
+    otherwise be a wikilink target -- e.g. `[[Ta%%c%%rget]]` -- is real,
+    literal target text in mistune's actual greedy match, per its target
+    character class already tolerating `%`, never a nested comment at
+    all) -- `_scan_real_content()` resolves this the same way mistune's
+    own left-to-right, leftmost-trigger-wins inline scanner does.
+    """
+    _frontmatter, body = split_frontmatter(content)
     links = []
-    for m in _WIKILINK_RE.finditer(content):
+    for item in _scan_real_content(body):
+        if item[0] != "link":
+            continue
+        m = item[1]
+        embed_start = m.start("embed")
+        # A `!` preceded by an ODD number of backslashes (`\![[Target]]`,
+        # `\\\![[Target]]`, ...) is an escaped literal, not a live embed
+        # marker -- mistune's own built-in `escape` inline rule consumes
+        # backslash-escape pairs two characters at a time, left to right,
+        # BEFORE render.py's wikilink/wikiembed rules ever see any of it
+        # (see render.py's `_WIKILINK_PATTERN` comment for the full
+        # mechanism): each `\\` pair collapses to one literal rendered
+        # backslash, and only a single, UNPAIRED trailing backslash
+        # actually escapes the `!` that follows it -- so backslash COUNT
+        # PARITY is what determines whether the eventual `!` is escaped,
+        # not merely whether the one character immediately before it
+        # happens to be a backslash. An EVEN number of backslashes (found
+        # auditing this in round 23, after round 20 only handled the
+        # single-backslash case and its own docstring explicitly scoped
+        # down to "this one, single-character case rather than fully
+        # solving" it) pairs up completely, leaving `!` fully unescaped --
+        # a REAL, rendered embed -- but the round-20 version of this check
+        # only ever looked at the ONE character directly before `!`, saw
+        # a backslash, and wrongly concluded `is_embed=False` regardless
+        # of how many backslashes actually preceded it. This raw-text
+        # regex has no actual awareness of mistune's escape processing
+        # (it's a "best-effort" extractor over raw text, per this
+        # function's own docstring) -- counting consecutive backslashes
+        # here is enough to correctly mirror mistune's own pairing
+        # behavior without reimplementing its inline parser. Counted
+        # against `body` (the ORIGINAL, un-mutated text `_scan_real_content()`
+        # itself scans, per its own docstring), not a comment-stripped
+        # copy -- found auditing this in round 28: stripping first could
+        # bring a backslash and `!` artificially "adjacent" that were
+        # never adjacent in the real source (e.g. `\%%c%%![[Target]]`),
+        # flipping this parity check's result versus what mistune's own
+        # escape rule -- which only ever looks at the RAW source, not a
+        # post-hoc-edited copy of it -- actually produces.
+        preceding_backslashes = 0
+        while embed_start - preceding_backslashes - 1 >= 0 and body[embed_start - preceding_backslashes - 1] == "\\":
+            preceding_backslashes += 1
+        is_embed = embed_start != -1 and preceding_backslashes % 2 == 0
+        target = m.group("target").strip(_STRIP_CHARS)
+        if not target:
+            # A whitespace-only target (e.g. `[[   ]]`) -- found auditing
+            # this in round 30, the identical bug render.py's
+            # `_parse_wikilink()`/`_parse_embed()` were hardened against
+            # in the same round (see their own comments for the full
+            # mechanism): `_WIKILINK_RE`'s `target` group uses `+` (one-
+            # or-more), not `*`, specifically so a genuinely empty
+            # `[[]]` never matches at all -- but that alone doesn't rule
+            # out a match consisting of nothing but spaces, which still
+            # strips down to an empty string here. The real renderer no
+            # longer treats this as a live link at all (falls back to
+            # literal text instead) -- this extractor must agree, or it
+            # produces a phantom `WikiLink(target='', ...)` with no
+            # corresponding visible link anywhere on the rendered page,
+            # propagating into `PageRead.links`/`get_backlinks()`/
+            # `get_link_graph()` as a nonsensical empty-string-named
+            # link/graph node.
+            continue
         links.append(
             WikiLink(
-                target=m.group("target").strip(),
-                heading=(m.group("heading") or "").strip() or None,
-                display=(m.group("display") or "").strip() or None,
-                is_embed=m.group("embed") is not None,
+                target=target,
+                heading=(m.group("heading") or "").strip(_STRIP_CHARS) or None,
+                display=(m.group("display") or "").strip(_STRIP_CHARS) or None,
+                is_embed=is_embed,
             ),
         )
     return links
 
 
 def extract_tags(content: str) -> set[str]:
-    """Best-effort `#tag` extraction from raw markdown text."""
-    return {m.group("tag") for m in _TAG_RE.finditer(content)}
+    """Best-effort `#tag` extraction, merged with any frontmatter `tags:`
+    property. Obsidian treats both as first-class, equally-weighted tags
+    (a page's tag pane doesn't distinguish where a tag came from), so the
+    tag index built on top of this (routers/views.py's `tag_view`) needs
+    both merged into one set rather than just the inline `#tag` occurrences.
+
+    Every returned tag is NFC-normalized (found auditing this in round
+    20, the same fix `resolve_target_path()` already got for wikilink
+    targets in an earlier round -- see that function's docstring on why
+    comparing differently-composed-but-visually-identical strings as
+    unequal is just a bug): without it, two pages using the same tag
+    typed in different Unicode compositions (e.g. NFC-precomposed vs.
+    NFD-decomposed Hangul -- both display identically, a real scenario
+    for this wiki's own Korean content depending on which IME/editor
+    produced them) would silently become two distinct tags to every
+    caller (`tag_view()`'s `in` check, `LocalFileStorage.get_link_graph()`'s
+    `page_tags`), instead of the one tag a user actually sees.
+
+    `%%comment%%` spans are excluded from the text scanned for inline
+    `#tag`s via `_scan_real_content()` (round 27 introduced this as a
+    blind global strip, replaced in round 28 by that boundary-aware
+    combined scan -- see its own and `extract_wikilinks()`'s docstrings
+    for the full reasoning/mechanism). Only applies to the INLINE half of
+    this function: a `tags:` frontmatter property has no `%%...%%` comment
+    syntax of its own (YAML, not markdown), so `_frontmatter_tags(frontmatter)`
+    below is unaffected.
+
+    Each real-content text run is scanned for `#tag`s via
+    `_TAG_RE.finditer(body, start, end)` -- `pos`/`endpos` bounds on the
+    ORIGINAL `body` string, not `_TAG_RE.finditer()` over an isolated
+    substring copy -- found auditing this in round 28: `_TAG_RE`'s own
+    `(?<!\\S)` lookbehind (a tag must not be glued directly onto other
+    content) needs to see the REAL character actually preceding a run's
+    start in `body` (e.g. a `]` immediately before, from an adjacent
+    wikilink match with no separating whitespace) to correctly agree with
+    what mistune's own identical lookbehind would decide there -- an
+    isolated substring's own position 0 would incorrectly look like
+    "start of string" (always satisfying the lookbehind) regardless of
+    what real character came before it.
+    """
+    frontmatter, body = split_frontmatter(content)
+    inline_tags = set()
+    for item in _scan_real_content(body):
+        if item[0] != "text":
+            continue
+        _kind, start, end = item
+        for m in _TAG_RE.finditer(body, start, end):
+            # Clamped to `end` -- a comment's own opening `%%` delimiter
+            # can never itself be mistaken for a combining mark (category
+            # Mn/Mc/Me), so this never actually fires in practice, but the
+            # clamp keeps this provably safe against ever pulling
+            # characters from INSIDE a real comment span into a tag,
+            # rather than relying on that being true today.
+            tag_end = min(extend_past_combining_marks(body, m.end("tag")), end)
+            inline_tags.add(unicodedata.normalize("NFC", body[m.start("tag") : tag_end]))
+    return inline_tags | _frontmatter_tags(frontmatter)
 
 
-def resolve_target_path(target: str, known_paths: list[str]) -> str | None:
+def _frontmatter_tags(frontmatter: dict) -> set[str]:
+    """Normalizes the `tags` frontmatter property into a flat set of tags.
+
+    Obsidian accepts either a YAML list (`tags: [a, b]`) or a single scalar,
+    and the scalar (or a list item) may itself be a comma-separated string
+    (`tags: a, b`) -- both forms show up in real vaults, so both are
+    handled. A leading `#` (some people write `tags: [#a]`) is stripped to
+    match the bare form `#a` would extract as; blank entries are dropped.
+    """
+    raw = frontmatter.get("tags")
+    if raw is None:
+        return set()
+    values = raw if isinstance(raw, list) else [raw]
+    tags: set[str] = set()
+    for value in values:
+        if value is None or isinstance(value, (list, dict)):
+            # `None`: a blank list item (`tags:\n  - a\n  -\n  - c`, valid
+            # YAML that parses to `['a', None, 'c']` -- a plausible typo,
+            # not a contrived input) used to sail through this guard
+            # (it only checked list/dict) and get handed to `str(value)`
+            # below, which turns it into the four-character literal string
+            # "None" -- a phantom tag with no relationship to anything the
+            # author wrote, silently added to the page's real tag set
+            # (found auditing this in round 11).
+            #
+            # list/dict: a `tags:` entry that's itself a list/dict (rather
+            # than a scalar) isn't a shape Obsidian's frontmatter tags
+            # actually use, and blindly str()'ing it is dangerous, not just
+            # pointless: YAML's anchor/alias syntax (`&name`/`*name`) lets
+            # a small (~500-byte) document describe an exponentially large
+            # *shared-reference* structure -- each nesting level doubles by
+            # referencing the previous level's alias twice -- that
+            # yaml.safe_load() itself builds cheaply as a DAG (no blowup
+            # there), but str() on a Python list/dict recursively
+            # re-stringifies every element with no dedup, fully
+            # materializing that exponential structure into one giant
+            # string. Found auditing this: verified directly, a ~500-byte
+            # frontmatter block took over a second at just 24 alias-nesting
+            # levels with roughly 4x growth per +2 levels -- tens of
+            # seconds to OOM well within a payload size PageWriteRequest's
+            # own 20MB content cap wouldn't even notice. Since this
+            # function runs once per page on every GET /tags/{tag} and
+            # GET /graph(-page) request (routers/views.py's tag_view,
+            # storage/local.py's get_link_graph), a single such page would
+            # poison every subsequent visit to either view. Skipping a
+            # list/dict-shaped entry here, before any str() call ever
+            # touches it, closes this off at zero cost for the legitimate
+            # case (real tag values are always scalars).
+            continue
+        for part in str(value).split(","):
+            tag = part.strip().lstrip("#")
+            if tag:
+                # NFC-normalized for the same reason extract_tags()'s own
+                # inline-#tag branch is -- see that function's docstring.
+                tags.add(unicodedata.normalize("NFC", tag))
+    return tags
+
+
+def normalize_wikilink_target(target: str) -> str:
+    """Normalizes a wikilink target's trailing `.md`: appended only if it
+    isn't already there, checked case-insensitively.
+
+    Case-insensitively, not `target.endswith(".md")`, because a target the
+    author already typed *with* the extension but in different case (e.g.
+    `[[Page.MD]]`) still "already has the extension" even though a real
+    page path can only ever end in lowercase `.md` (see
+    `LocalFileStorage._normalize_rel_path`) -- appending a second `.md`
+    onto it would be wrong, not just redundant, producing a filename
+    (`Page.MD.md`) that could never match a real page (found auditing
+    this). This does NOT attempt to *resolve* `Page.MD` against a real
+    `Page.md` case-insensitively -- that's the separate, already-deferred
+    case-insensitive-filesystem-aliasing question (see
+    `storage/local.py`'s module docstring, GPC-191); this only fixes what
+    filename an unresolved target's own href/node-id normalizes to.
+
+    Shared by `resolve_target_path` (below), `render.py`'s
+    `unresolved_page_href`, and `storage/local.py`'s `get_link_graph` --
+    three call sites that each used to carry a slightly different (or, in
+    `get_link_graph`'s case, entirely missing) copy of this exact check.
+    Missing it in `get_link_graph` specifically meant two differently-
+    spelled-but-identical unresolved targets, e.g. `[[Missing]]` and
+    `[[Missing.md]]`, showed up as two separate "not created yet" graph
+    nodes instead of collapsing into the one they actually are.
+    """
+    return target if target.lower().endswith(".md") else f"{target}.md"
+
+
+def build_target_index(known_paths: list[str]) -> dict[str, list[str]]:
+    """Precomputes the NFC-normalized lookup structure `resolve_target_path()`
+    (below) needs, from a page-path list -- once, not once per wikilink.
+
+    `resolve_target_path()` used to take the raw `known_paths` list
+    directly and re-derive this same index from scratch (re-running
+    `unicodedata.normalize()` TWICE per candidate path, plus an
+    `rsplit()`) on every single call -- and it's called once per wikilink
+    found in a page's text, from render.py's render_wikilink/render_embed
+    (once per link, per page render) and storage/local.py's
+    get_backlinks()/get_link_graph() (once per link, of EVERY OTHER page
+    being scanned -- i.e. once per link-in-page pair across the whole
+    wiki). Since `known_paths` is identical across every one of those
+    repeated calls within one render_page_html()/get_backlinks()/
+    get_link_graph() call, redoing the full O(known_paths) scan-and-
+    normalize for each link turned an already-accepted O(P) per-request
+    cost (docs/SPEC.md's own explicit "O(전체 페이지 수)... POC 규모에서는
+    문제 안 됨" sign-off) into O(P^2 x L) -- P pages times L average links
+    per page (found auditing this in round 16: measured directly against
+    a 1500-page/5-links-each fixture, a single ordinary `GET /wiki/{path}`
+    view took 0.85s, with `resolve_target_path` alone responsible for
+    22.5 million `unicodedata.normalize()` calls in that one request;
+    growth was empirically quadratic, not linear -- 3x the pages produced
+    ~24x the latency for `get_backlinks()`). Building this index once per
+    outer call and reusing it across every link fixes the actual
+    complexity bug without changing the "no persisted index, recompute on
+    the fly" design SPEC commits to -- this is still recomputed fresh on
+    every request, just once per request instead of once per link.
+
+    Keys are NFC-normalized full paths AND NFC-normalized basenames (a
+    wikilink target has no folder component, so it needs to match either
+    form -- see `resolve_target_path`'s own docstring on why NFC, not
+    plain `==`); values are the list of original, un-normalized paths
+    from `known_paths` that map to that key (usually one, but Obsidian's
+    own "same filename in more than one folder" tie case, GPC-185, can
+    produce more than one -- `resolve_target_path` still picks
+    deterministically via `min()` at lookup time, same as before).
+    """
+    index: dict[str, list[str]] = {}
+    for p in known_paths:
+        full_key = unicodedata.normalize("NFC", p)
+        index.setdefault(full_key, []).append(p)
+        base_key = unicodedata.normalize("NFC", p.rsplit("/", 1)[-1])
+        if base_key != full_key:
+            index.setdefault(base_key, []).append(p)
+    return index
+
+
+def resolve_target_path(target: str, path_index: dict[str, list[str]]) -> str | None:
     """Resolves a wikilink target (a bare page name, no folder) to a real page path.
 
     Obsidian resolves `[[Page Name]]` by filename, searching the whole
     vault. Ties (the same filename in more than one folder) resolve to
     whichever match sorts first — deterministic, but arbitrary; see the
-    open decision in docs/POC_SPEC.md §8 pending GPC-185. Returns None if
+    open decision in docs/SPEC.md §8 pending GPC-185. Returns None if
     nothing matches.
+
+    `path_index` is a precomputed lookup structure from `build_target_index()`
+    (above), not the raw page-path list -- see that function's own
+    docstring for why (a real O(P^2 x L) performance bug this signature
+    change fixes, not a style preference). Every caller builds the index
+    ONCE (e.g. per page render, per get_backlinks()/get_link_graph() call)
+    and passes the same index into every `resolve_target_path()` call that
+    follows for that same known-paths snapshot.
+
+    Compares under Unicode NFC normalization, not plain `==` -- unlike the
+    case-insensitive-filesystem-aliasing question (GPC-191, a real,
+    deliberately-deferred design tradeoff -- see storage/local.py's module
+    docstring), two differently-*composed* representations of visually
+    identical text (e.g. an NFD-normalized "café.md" some tool wrote vs.
+    the NFC form someone types in a wikilink) aren't a meaningful
+    distinction anyone would want preserved; comparing them as unequal
+    strings is just a bug, not a design choice (found auditing this: two
+    such strings can differ in Python code-point count and fail a plain
+    `==` while looking byte-for-byte identical on screen). Normalizing
+    only for the comparison -- `min(candidates)` still returns the
+    original, un-normalized string from the index's values -- keeps this a
+    pure matching fix with no risk of silently rewriting a real path.
+
+    `.strip(_STRIP_CHARS)`, not a bare `.strip()` (round 24) -- see
+    `_STRIP_CHARS`'s own module-level comment above.
     """
-    target = target.strip()
+    target = target.strip(_STRIP_CHARS)
     if not target:
         return None
-    filename = target if target.endswith(".md") else f"{target}.md"
-    candidates = [p for p in known_paths if p == filename or p.rsplit("/", 1)[-1] == filename]
+    filename = unicodedata.normalize("NFC", normalize_wikilink_target(target))
+    candidates = path_index.get(filename)
     return min(candidates) if candidates else None
 
 
-def unique_id(candidate: str, used_ids: set[str]) -> str:
+def unique_id(candidate: str, used_ids: set[str], counters: dict[str, int] | None = None) -> str:
     """Returns `candidate`, or `candidate` suffixed `_1`, `_2`, ... until the
     result isn't already in `used_ids` — then adds that result to the set.
 
@@ -121,14 +2155,36 @@ def unique_id(candidate: str, used_ids: set[str]) -> str:
     the counter approach never cross-checks, so it can itself mint a
     genuine duplicate id. Checking the literal candidate string against the
     full set of ids already used, unconditionally, closes that gap.
+
+    `counters`, if given, is an optional per-base "next suffix index to try"
+    cache -- shared and mutated across repeated calls for the SAME
+    `candidate` base string, the same way `used_ids` is. Without it (the
+    original behavior, still exactly correct, just slower), every call
+    restarts the search at `_1` and re-scans every previously-generated
+    suffix for that base string before finding a free one: n headings that
+    all slugify to the identical base string do sum(1..n) = O(n^2) total
+    lookups across the whole render, not O(n) (found auditing this in
+    round 17 -- a real, measured pathology, not theoretical: 1000 headings
+    sharing one slug took 1.45s, 8000 took 35.45s -- and this is ordinary
+    content, e.g. a changelog page with many "## Update" sections or many
+    paragraphs sharing the same `^note`-style block-id marker, not an
+    adversarial input). `counters[candidate]` remembers where the LAST
+    successful search for that base left off, so the next call resumes
+    from there instead of restarting at 1 -- collapsing the common case to
+    O(1) amortized per call. This does NOT weaken the explicit-literal-id
+    correctness guarantee above: every candidate suffix is still checked
+    against the full `used_ids` set before being accepted, `counters` only
+    picks where to START looking, never skips a real collision check.
     """
     if candidate not in used_ids:
         used_ids.add(candidate)
         return candidate
-    i = 1
+    i = counters.get(candidate, 1) if counters is not None else 1
     while True:
         attempt = f"{candidate}_{i}"
         if attempt not in used_ids:
             used_ids.add(attempt)
+            if counters is not None:
+                counters[candidate] = i + 1
             return attempt
         i += 1
