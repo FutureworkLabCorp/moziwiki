@@ -10,6 +10,16 @@ dependencies = [
     # upstream fixes; move to a tagged ref once SimpleRCS starts cutting them.
     "simple_rcs @ git+https://github.com/FutureworkLabCorp/SimpleRCS.git@9a1990f1886de656ea74f4bb2a1c245b1a483b77",
     "fastapi>=0.115",
+    # Autoescaping HTML templates. The reason this is worth a dependency in
+    # a project that otherwise refuses them (README "핵심 원칙" 2): the HTML
+    # here used to be assembled with f-strings, where escaping is opt-IN
+    # (every interpolation needs its own html.escape() call) and the failure
+    # mode is a silent XSS -- this project shipped exactly that bug at least
+    # once (see templating.json_for_script's docstring). Jinja2 inverts the
+    # default: escaped unless explicitly marked safe. No build step, no JS
+    # framework, no runtime service -- the principle it's weighed against is
+    # about weight, and this adds none of those.
+    "jinja2>=3.1",
     "mistune>=3.0",
     "pydantic-settings>=2.6",
     "pyyaml>=6.0",
