@@ -87,6 +87,9 @@ ignore = [
     "S101", # assert — required in pytest
     "T201", # print — fine in tests
 ]
+"tools/**/*.py" = [
+    "T201", # print — these are one-shot CLI scripts whose stdout IS the interface
+]
 
 [tool.pytest.ini_options]
 # Lets `import wiki_api...` resolve without installing it as a package.
