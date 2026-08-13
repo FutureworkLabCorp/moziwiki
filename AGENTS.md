@@ -26,7 +26,8 @@ WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
 | `wiki_api/markup.py` | Pure functions: frontmatter/wikilink/tag extraction, path resolution. No mistune dependency — keep it that way. |
 | `wiki_api/render.py` | Builds the mistune `Markdown` pipeline: plugin registration order matters (see its own comments — heading IDs must claim contested slugs before block references). |
 | `wiki_api/callout.py`, `wiki_api/blockref.py` | Custom mistune grammar plugins (Obsidian callouts, block references). Both required real `md.block.register()`-level work, not regex post-processing on rendered HTML — see their module docstrings for why. |
-| `wiki_api/templates.py` | HTML shell + CSS as f-strings — no template engine, deliberately (see its docstring). |
+| `wiki_api/templating.py` | Jinja2 environment: autoescape on, `StrictUndefined`, the `urlpath`/`format_date` filters, and `json_for_script`. The only four `Markup(...)` calls in the codebase live here — each one is a trust boundary with a `# noqa: S704` explaining itself. |
+| `wiki_api/templates/` | Jinja2 templates: `base.html` (shell), `_macros.html` (shared fragments), one per screen, plus `wiki.css` and `js/*.js` inlined verbatim. Views pass **data**, never HTML — if you find yourself building a tag in Python, it belongs in a template or a macro. |
 | `wiki_api/storage/base.py` | `WikiStorage` abstract interface. |
 | `wiki_api/storage/local.py` | The only implementation, and the **only place this codebase imports SimpleRCS** (`from simple_rcs.simple_rcs import SimpleRCS`). |
 | `wiki_api/routers/pages.py` | JSON CRUD API (`/pages`). |
