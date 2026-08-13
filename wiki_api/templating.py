@@ -81,8 +81,8 @@ TEMPLATE_DIR = Path(__file__).parent / "templates"
 # there's no per-request file read.
 _CSS = (TEMPLATE_DIR / "wiki.css").read_text(encoding="utf-8")
 
-# The two inline scripts, kept as real `.js` files rather than template
-# text: both are pure client-side JS with no interpolation of their own
+# The inline scripts, kept as real `.js` files rather than template
+# text: all are pure client-side JS with no interpolation of their own
 # (the values they need are declared as `const`s just above them, in the
 # templates, so they can go through `json_for_script`). Keeping them out
 # of the templates means an editor treats them as JavaScript and nothing
@@ -91,6 +91,7 @@ _CSS = (TEMPLATE_DIR / "wiki.css").read_text(encoding="utf-8")
 _EDIT_SAVE_JS = (TEMPLATE_DIR / "js" / "edit_save.js").read_text(encoding="utf-8")
 _GRAPH_JS = (TEMPLATE_DIR / "js" / "graph.js").read_text(encoding="utf-8")
 _MERMAID_JS = (TEMPLATE_DIR / "js" / "mermaid_init.js").read_text(encoding="utf-8")
+_SIDEBAR_JS = (TEMPLATE_DIR / "js" / "sidebar.js").read_text(encoding="utf-8")
 
 
 def json_for_script(value: object) -> Markup:
@@ -189,7 +190,7 @@ env = Environment(
 # this same rule is applied.
 env.filters["urlpath"] = lambda value: quote(str(value))
 env.filters["format_date"] = format_date
-# These three are Markup because they ARE markup: static asset files that
+# These are Markup because they ARE markup: static asset files that
 # ship with this package, read off disk at import, containing no request data
 # and no interpolation of any kind. Nothing user-controlled reaches them --
 # the values the two scripts need are declared as `const`s in the templates
@@ -199,6 +200,7 @@ env.globals["CSS"] = Markup(_CSS)  # noqa: S704
 env.globals["EDIT_SAVE_JS"] = Markup(_EDIT_SAVE_JS)  # noqa: S704
 env.globals["GRAPH_JS"] = Markup(_GRAPH_JS)  # noqa: S704
 env.globals["MERMAID_JS"] = Markup(_MERMAID_JS)  # noqa: S704
+env.globals["SIDEBAR_JS"] = Markup(_SIDEBAR_JS)  # noqa: S704
 env.globals["json_for_script"] = json_for_script
 
 

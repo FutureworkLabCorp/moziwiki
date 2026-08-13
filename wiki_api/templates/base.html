@@ -47,7 +47,14 @@
 </div>
 </header>
 <div class="shell-layout{% if sidebar %} has-sidebar{% endif %}{% if toc %} has-toc{% endif %}">
-{% if sidebar %}<nav class="sidebar" aria-label="Pages">{{ m.sidebar_nav(sidebar) }}</nav>{% endif %}
+{# The restore script sits immediately after the nav, inline and unconditional
+   on the sidebar being present, rather than at the end of `<body>` or behind
+   DOMContentLoaded: it runs while the rest of the document is still parsing,
+   so a folder the reader collapsed is re-collapsed before first paint. Deferred
+   to the end of the page it would instead flash open on every navigation --
+   the exact annoyance it exists to remove. -#}
+{% if sidebar %}<nav class="sidebar" aria-label="Pages">{{ m.sidebar_nav(sidebar) }}</nav>
+<script>{{ SIDEBAR_JS }}</script>{% endif %}
 <main id="main-content" class="content-group" tabindex="-1">
 <div class="page-wrap">
 {% block body %}{% endblock %}

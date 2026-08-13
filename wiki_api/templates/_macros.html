@@ -47,7 +47,7 @@
 <div class="doc-header"><span class="doc-path">{{ path }}</span>{{ badge }}</div>
 {%- endmacro %}
 
-{% macro sidebar_tree(node, current) -%}
+{% macro sidebar_tree(node, current, prefix='') -%}
 {#- Folders render as native `<details open>` (zero JS, same collapse
     affordance the callout plugin already uses) so nested pages don't need a
     click-handler to reveal; `open` by default keeps every page reachable
@@ -55,13 +55,20 @@
     very deep/wide wiki -- acceptable at the page counts this app targets
     (§6 of docs/SPEC.md).
 
+    `open` stays in the MARKUP rather than being set by script, so the no-JS
+    render is the fully-expanded one; templates/js/sidebar.js re-collapses
+    whatever the reader collapsed last, keyed by the `data-folder` path
+    below. That path is the full slash-joined one (`prefix` accumulates it
+    down the recursion), not the bare `key` shown in the summary, because two
+    folders at different depths can share a leaf name.
+
     `""` is the leaf-list key at each level (a real folder segment can never
     be empty -- LocalFileStorage._normalize_rel_path rejects empty path
     segments -- so it can't collide with one); `if key` below is what skips
     it while iterating folders. -#}
 <ul class="sidebar-tree">
 {%- for key in node.keys()|sort if key -%}
-<li><details open><summary>{{ key }}</summary>{{ sidebar_tree(node[key], current) }}</details></li>
+<li><details open data-folder="{{ prefix }}{{ key }}"><summary>{{ key }}</summary>{{ sidebar_tree(node[key], current, prefix ~ key ~ '/') }}</details></li>
 {%- endfor -%}
 {%- for path in node['']|sort -%}
 {#- `aria-current="page"` alongside the `active` CSS class -- found auditing

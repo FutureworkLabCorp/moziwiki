@@ -1424,8 +1424,67 @@ def test_sidebar_groups_nested_pages_under_collapsible_folder(client):
     client.put("/pages/notes/hello.md", json={"content": "hi\n"})
     resp = client.get("/wiki")
     sidebar = resp.text.split('class="sidebar" aria-label="Pages">', 1)[1].split("</nav>", 1)[0]
-    assert "<details open><summary>notes</summary>" in sidebar
+    assert '<details open data-folder="notes"><summary>notes</summary>' in sidebar
     assert '<a href="/wiki/notes/hello.md">hello.md</a>' in sidebar  # leaf shows filename, not full path
+
+
+def test_sidebar_folder_carries_full_path_not_just_its_own_segment(client):
+    # templates/js/sidebar.js keys the reader's saved collapse state on
+    # `data-folder`, so the same leaf name at two different depths
+    # ("notes/2026" vs "archive/2026") must NOT share a key -- collapsing one
+    # would otherwise collapse the other on the next page load.
+    client.put("/pages/notes/2026/hello.md", json={"content": "hi\n"})
+    client.put("/pages/archive/2026/old.md", json={"content": "hi\n"})
+    resp = client.get("/wiki")
+    sidebar = resp.text.split('class="sidebar" aria-label="Pages">', 1)[1].split("</nav>", 1)[0]
+    assert 'data-folder="notes"' in sidebar
+    assert 'data-folder="notes/2026"' in sidebar
+    assert 'data-folder="archive"' in sidebar
+    assert 'data-folder="archive/2026"' in sidebar
+
+
+def test_sidebar_folders_render_open_so_no_js_readers_see_every_page(client):
+    # The persistence script only ever CLOSES folders (see sidebar.js's
+    # "only collapsed paths are stored" comment); the expanded state has to
+    # stay in the server markup, or a reader with JS off gets a sidebar whose
+    # nested pages are unreachable.
+    client.put("/pages/notes/hello.md", json={"content": "hi\n"})
+    resp = client.get("/wiki")
+    sidebar = resp.text.split('class="sidebar" aria-label="Pages">', 1)[1].split("</nav>", 1)[0]
+    assert "<details open" in sidebar
+    assert "<details data-folder" not in sidebar
+
+
+def test_sidebar_collapse_state_script_ships_on_every_screen_with_a_sidebar(client):
+    # Same route list as test_sidebar_lists_every_page_on_every_screen: the
+    # script is what re-applies the saved collapse, so a screen that renders
+    # the sidebar without it is a screen where every folder springs back open
+    # -- which is the whole bug this replaced.
+    client.put("/pages/notes/hello.md", json={"content": "#demo hi\n"})
+    for url in (
+        "/wiki",
+        "/wiki/notes/hello.md",
+        "/wiki/notes/hello.md/edit",
+        "/wiki/notes/hello.md/history",
+        "/wiki/notes/hello.md/versions/1.0",
+        "/tags/demo",
+        "/recent-changes-page",
+        "/graph-page",
+    ):
+        resp = client.get(url)
+        assert resp.status_code == 200, url
+        assert "wiki:sidebar:collapsed" in resp.text, url
+
+
+def test_sidebar_collapse_script_absent_when_no_sidebar_is_rendered(client):
+    # The no-storage error degrade (see error_response's `sidebar=None`)
+    # renders no nav at all, so the script has nothing to bind to and must
+    # not ship either.
+    from wiki_api.templating import error_response
+
+    html = error_response(404, "not found").body.decode()
+    assert 'class="sidebar"' not in html
+    assert "wiki:sidebar:collapsed" not in html
 
 
 def test_sidebar_escapes_page_path_for_html_embedding(client):
