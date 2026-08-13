@@ -455,7 +455,7 @@ def _fix_missing_hunk_header_newline(diff_text: str) -> str:
     separating newline, e.g. `"@@ -1,3 +1,3 @@-# Hello\\n"` instead of the
     well-formed `"@@ -1,3 +1,3 @@\\n-# Hello\\n"`.
 
-    Downstream, `routers/views.py`'s `_render_diff_lines()` calls
+    Downstream, `routers/views.py`'s `_diff_pieces()` calls
     `diff_text.splitlines()`, which -- with no `\\n` between them --
     merges the hunk header and the first line of its body into ONE
     string. That merged line still starts with `@@`, so the WHOLE thing
@@ -470,7 +470,7 @@ def _fix_missing_hunk_header_newline(diff_text: str) -> str:
     were removed there. Reproduces on every hunk of a multi-hunk diff,
     not just the first.
 
-    Fixed here, in `diff_versions()` -- not in `_render_diff_lines()` --
+    Fixed here, in `diff_versions()` -- not in `_diff_pieces()` --
     since this project's own established pattern is to work around known
     SimpleRCS quirks at the STORAGE layer (see this class's own extensive
     handling of HEAD-detection false positives, corrupted delta blocks,
@@ -816,7 +816,7 @@ class LocalFileStorage(WikiStorage):
         # construct a filename that displays completely differently from
         # its real byte sequence in every bidi-aware surface this app
         # renders it in (`html.escape()` alone, used throughout routers/
-        # views.py and templates.py, neutralizes markup injection but does
+        # views.py and its Jinja templates, neutralizes markup injection but does
         # NOT neutralize bidi reordering) -- the well-known "Trojan
         # Source"/CVE-2021-42574 filename-spoofing technique, durable here
         # since there's no page-rename operation and `.srcs` history is
@@ -2087,7 +2087,7 @@ class LocalFileStorage(WikiStorage):
                 # non-JSON 500 (the same class of gap round 9's
                 # ResponseValidationError handler was added to close for
                 # a different trigger). Worse than a single endpoint:
-                # `templates.py`'s sidebar -- rendered on literally every
+                # the shared sidebar -- rendered on literally every
                 # HTML page -- also iterates this method's output and
                 # embeds each path into the returned HTML string, which
                 # crashes `HTMLResponse`'s own UTF-8 encoding the same
@@ -2152,7 +2152,7 @@ class LocalFileStorage(WikiStorage):
                 # concrete trigger -- this is that trigger). Filtering it
                 # out here, at the source, fixes every caller at once
                 # instead of requiring the same defensive catch at each of
-                # list_pages()/_sidebar_html()/get_backlinks()/
+                # list_pages()/_sidebar_model()/get_backlinks()/
                 # get_link_graph()/tag_view()/get_recent_changes().
                 continue
             try:

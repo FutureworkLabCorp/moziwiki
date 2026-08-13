@@ -53,6 +53,7 @@ from wiki_api.markup import (
     extend_past_combining_marks,
     normalize_wikilink_target,
     resolve_target_path,
+    split_frontmatter,
     unique_id,
 )
 
@@ -68,7 +69,7 @@ from wiki_api.markup import (
 # wrapper's own real one. This isn't a Python-side escaping bug (mistune's
 # math plugin already HTML-escapes the span correctly for `<`/`>`/`&`);
 # it's KaTeX's *client-side* auto-render extension (loaded via
-# templates.KATEX_HEAD, not code this project owns) finding delimiters by
+# templates/katex_head.html, not code this project owns) finding delimiters by
 # literal substring-scanning the rendered text, with no awareness of which
 # `\)` is the real wrapper boundary and which is just part of the math
 # source. A real fix means either switching to server-side math
@@ -155,9 +156,18 @@ _WIKILINK_PATTERN = (
     # marker) -- Python's `re` supports nesting fixed-width lookbehinds
     # of different widths, so this reads as "not preceded by an
     # (unescaped) `!`" rather than "not preceded by any `!`".
-    r"(?<!(?<!\\)!)\[\[(?P<wl_target>[^\]|#\[]+)(?:#(?P<wl_heading>[^\]|\[]*))?(?:\|(?P<wl_display>[^\]\[]*))?\]\]"
+    # `wl_target` is `*` (zero-or-more), not the `+` it used to be, so
+    # Obsidian's SAME-NOTE link forms -- `[[#Heading]]` and `[[#^block-id]]`
+    # -- match at all. Those have no target by design: they address a section
+    # of the page they are written on. An empty target is only meaningful
+    # WITH a heading, so `_parse_wikilink` still rejects a target-less,
+    # heading-less `[[]]`/`[[|display]]` back to literal text; the guard
+    # moved there rather than staying in this character class.
+    r"(?<!(?<!\\)!)\[\[(?P<wl_target>[^\]|#\[]*)(?:#(?P<wl_heading>[^\]|\[]*))?(?:\|(?P<wl_display>[^\]\[]*))?\]\]"
 )
-_EMBED_PATTERN = r"!\[\[(?P<em_target>[^\]|#\[]+)(?:#(?P<em_heading>[^\]|\[]*))?(?:\|(?P<em_display>[^\]\[]*))?\]\]"
+# Same `*`-not-`+` change, same reason: `![[#Heading]]` is Obsidian's
+# same-note section embed.
+_EMBED_PATTERN = r"!\[\[(?P<em_target>[^\]|#\[]*)(?:#(?P<em_heading>[^\]|\[]*))?(?:\|(?P<em_display>[^\]\[]*))?\]\]"
 # Kept in sync with markup.py's _TAG_RE -- see that pattern's comment for
 # why the first-char class is `[^\W\d_]` and not `[A-Za-z]` (non-ASCII
 # tags like `#버그` rendered as plain text, silently, until this fix), and
@@ -207,8 +217,8 @@ _SLUG_NONWORD_RE = re.compile(r"[^\w\s" + COMBINING_MARK_CHAR_CLASS_RANGES + r"-
 _SLUG_WS_RE = re.compile(r"[\s_-]+")
 
 # The two STATIC, structural `id` attributes every rendered page's own HTML
-# document wraps `content_html` in -- `id="main-content"` (templates.py's
-# `page_shell`, the `<main>` element wrapping literally every page this app
+# document wraps `content_html` in -- `id="main-content"` (templates/
+# base.html, the `<main>` element wrapping literally every page this app
 # serves) and `id="page-content"` (routers/views.py's `view_page`, the
 # `<article>` wrapping this specific page's own rendered markdown). Found
 # auditing this in round 41: `build_markdown()` below seeds `used_ids` (the
@@ -348,7 +358,7 @@ def _make_heading_id_hook(heading_id):
     all: silently unreachable from a `[[Page#Heading]]` wikilink (its
     `href` still resolves to a fragment matching no element in the DOM)
     and silently dropped from the "On this page" TOC (routers/views.py's
-    `_toc_html` requires the `id` attribute to even notice the heading
+    `views._toc_items` requires the `id` attribute to even notice the heading
     exists) -- found auditing this in round 12. This directly contradicted
     this codebase's own test_heading_inside_footnote_is_not_assigned_an_id
     (test_render.py), whose comment claims a missing `id` is unique to
@@ -358,7 +368,7 @@ def _make_heading_id_hook(heading_id):
     `before_render_hooks` slot) rather than layering a second pass on top
     of it: this app never reads `add_toc_hook`'s own
     `state.env["toc_items"]`/`mistune.toc.render_toc_ul` output (the "On
-    this page" nav is built a different way -- see `_toc_html` above --
+    this page" nav is built a different way -- see `_toc_items` above --
     by regex-scanning the rendered HTML for `id="..."`), so nothing this
     project actually relies on is lost by not calling it.
     """
@@ -401,6 +411,35 @@ _STRIP_CHARS = " \t\n\r\f\v"
 
 def _parse_wikilink(inline, m, state) -> int:
     target = m.group("wl_target").strip(_STRIP_CHARS)
+    heading = (m.group("wl_heading") or "").strip(_STRIP_CHARS)
+    if not target and heading:
+        # Obsidian's same-note link: `[[#Heading]]` / `[[#^block-id]]`.
+        # Deliberately kept as an ordinary "wikilink" token with an empty
+        # target rather than a new token type -- the renderer's only extra
+        # job is to skip page resolution and emit a bare `#fragment`, and a
+        # second token type would have to be threaded through every
+        # renderer/plugin that already handles this one.
+        #
+        # Note the asymmetry with markup.py's `_WIKILINK_RE`, which keeps
+        # `+` on its own target group ON PURPOSE: that regex feeds
+        # `extract_wikilinks()`, i.e. `PageRead.links`, `get_backlinks()`
+        # and `get_link_graph()`. A same-note anchor is not a relationship
+        # between two pages, so it must NOT become a graph edge or a
+        # backlink -- otherwise every page that cites its own sections
+        # would link to itself and pollute its own backlink list. Leaving
+        # that pattern alone is what keeps this feature free of that whole
+        # class of noise; don't "fix" the two regexes into agreement.
+        state.append_token(
+            {
+                "type": "wikilink",
+                "attrs": {
+                    "target": "",
+                    "heading": heading,
+                    "display": (m.group("wl_display") or "").strip(_STRIP_CHARS),
+                },
+            },
+        )
+        return m.end()
     if not target:
         # A whitespace-only target (e.g. `[[   ]]`) -- found auditing this
         # in round 30. `wl_target`'s own character class deliberately
@@ -421,6 +460,12 @@ def _parse_wikilink(inline, m, state) -> int:
         # really live" (see e.g. its own `escape`/`linebreak` rules) --
         # rendering `[[   ]]` back as ordinary, literal, HTML-escaped
         # text instead of a broken link.
+        #
+        # Since the target group became `*`, this branch also catches a
+        # genuinely empty `[[]]` / `[[|display]]` -- both reach here only
+        # when there is no heading either (the same-note branch above
+        # already returned otherwise), which is exactly the case with
+        # nothing to link to.
         state.append_token({"type": "text", "raw": m.group(0)})
         return m.end()
     state.append_token(
@@ -428,7 +473,7 @@ def _parse_wikilink(inline, m, state) -> int:
             "type": "wikilink",
             "attrs": {
                 "target": target,
-                "heading": (m.group("wl_heading") or "").strip(_STRIP_CHARS),
+                "heading": heading,
                 "display": (m.group("wl_display") or "").strip(_STRIP_CHARS),
             },
         },
@@ -438,11 +483,17 @@ def _parse_wikilink(inline, m, state) -> int:
 
 def _parse_embed(inline, m, state) -> int:
     target = m.group("em_target").strip(_STRIP_CHARS)
-    if not target:
+    heading = (m.group("em_heading") or "").strip(_STRIP_CHARS)
+    if not target and not heading:
         # Same fix, same reasoning, as _parse_wikilink's identical guard
         # just above (round 30) -- `![[   ]]` used to produce an
         # embed-note `<span>` wrapping an equally invisible, equally
-        # bogus-hrefed `<a></a>`.
+        # bogus-hrefed `<a></a>`. Now also covers a bare `![[]]`, which the
+        # `*` target group made matchable.
+        #
+        # A target-less embed WITH a heading is a real form though --
+        # `![[#Heading]]`, Obsidian's same-note section embed -- so it falls
+        # through to the token below, same as `_parse_wikilink` above.
         state.append_token({"type": "text", "raw": m.group(0)})
         return m.end()
     state.append_token(
@@ -450,12 +501,133 @@ def _parse_embed(inline, m, state) -> int:
             "type": "wikiembed",
             "attrs": {
                 "target": target,
-                "heading": (m.group("em_heading") or "").strip(_STRIP_CHARS),
+                "heading": heading,
                 "display": (m.group("em_display") or "").strip(_STRIP_CHARS),
             },
         },
     )
     return m.end()
+
+
+def _parse_embed_block(block, m, state) -> int:
+    """Block-level `![[...]]` on a line of its own -- Obsidian's block embed."""
+    target = (m.group("eb_target") or "").strip(_STRIP_CHARS)
+    heading = (m.group("eb_heading") or "").strip(_STRIP_CHARS)
+    if not target and not heading:
+        # Nothing addressable. Falls through to the inline path (which has
+        # its own literal-text guard) rather than being claimed here, so
+        # `![[]]` on its own line still renders as the literal text it is.
+        return None
+    state.append_token(
+        {
+            "type": "wikiembed_block",
+            "attrs": {
+                "target": target,
+                "heading": heading,
+                "display": (m.group("eb_display") or "").strip(_STRIP_CHARS),
+            },
+        },
+    )
+    return m.end()
+
+
+def _embed_notice(message: str, label: str) -> str:
+    return f'<div class="wiki-embed wiki-embed-missing"><p>{escape(message)}: {escape(label)}</p></div>'
+
+
+def _embed_source_body(
+    target: str,
+    heading: str,
+    label: str,
+    path_index: dict[str, list[str]],
+    ctx: _EmbedContext,
+) -> tuple[str, str, str | None]:
+    """Finds the markdown a block embed should transclude.
+
+    Returns `(source_body, cycle_key, early_html)`. A non-None `early_html` is
+    a finished replacement for the whole embed -- the target does not exist,
+    cannot be read, or there is no storage wired in to read it with -- and the
+    caller returns it as-is.
+
+    Split out of `render_embed_block` to keep both under the complexity limit
+    this project lints for, not as a speculative abstraction: the "where does
+    the content come from" question genuinely is separate from "how deep are
+    we and what do we slice out of it".
+    """
+    if not target:
+        # `![[#Heading]]` -- a section of the document being rendered.
+        return ctx.body, f"#{heading}", None
+    resolved = resolve_target_path(target, path_index)
+    if resolved is None:
+        href = escape(unresolved_page_href(target))
+        return (
+            "",
+            "",
+            f'<div class="wiki-embed wiki-embed-missing"><p>'
+            f'<a class="wikilink wikilink-new" href="{href}" title="Page not created yet">'
+            f"{escape(label)}</a></p></div>\n",
+        )
+    if ctx.source is None:
+        # No storage access wired in (any caller rendering a page in
+        # isolation -- most tests, any future non-web caller). The old
+        # link-only behaviour is the honest fallback here: it says where the
+        # content lives instead of pretending there is none.
+        href = escape(f"/wiki/{quote(resolved)}{_heading_fragment(heading)}")
+        return "", "", f'<div class="wiki-embed wiki-embed-note">↳ embeds <a href="{href}">{escape(label)}</a></div>\n'
+    raw = ctx.source(resolved)
+    if raw is None:
+        return "", "", _embed_notice("Embedded page could not be read", label) + "\n"
+    _meta, source_body = split_frontmatter(raw)
+    return source_body, f"{resolved}#{heading}", None
+
+
+def _make_embed_block_renderer(
+    path_index: dict[str, list[str]],
+    known_paths: list[str],
+    ctx: _EmbedContext,
+    used_ids: set[str],
+    id_counters: dict[str, int],
+):
+    def render_embed_block(renderer, target: str, heading: str, display: str) -> str:
+        label = display or (f"{target}#{heading}" if heading else target or f"#{heading}")
+
+        # An image on its own line is still just an image -- there is nothing
+        # to transclude, and this keeps `![[diagram.png]]` behaving exactly as
+        # it did before block embeds existed.
+        if target.lower().endswith(IMAGE_EXTENSIONS):
+            src = escape(f"/assets/{quote(unicodedata.normalize('NFC', target))}")
+            return f'<p><img class="wiki-embed-image" src="{src}" alt="{escape(display or target)}"></p>\n'
+
+        source_body, key, early = _embed_source_body(target, heading, label, path_index, ctx)
+        if early is not None:
+            return early
+
+        if key in ctx.stack:
+            return _embed_notice("Circular embed skipped", label) + "\n"
+        if len(ctx.stack) >= MAX_EMBED_DEPTH:
+            return _embed_notice(f"Embed nested deeper than {MAX_EMBED_DEPTH} levels", label) + "\n"
+
+        if heading.startswith("^"):
+            fragment = _extract_block(source_body, heading[1:])
+            missing = "No such block"
+        elif heading:
+            fragment = _extract_section(source_body, heading)
+            missing = "No such section"
+        else:
+            fragment, missing = source_body, "Embedded page is empty"
+        if not fragment:
+            return _embed_notice(missing, label) + "\n"
+
+        inner = render_page_html(
+            fragment,
+            known_paths,
+            embed=_EmbedContext(source=ctx.source, stack=(*ctx.stack, key), body=source_body),
+            used_ids=used_ids,
+            id_counters=id_counters,
+        )
+        return f'<div class="wiki-embed">{inner}</div>\n'
+
+    return render_embed_block
 
 
 def _parse_tag(inline, m, state) -> int:
@@ -597,6 +769,15 @@ def _make_wikilink_renderer(path_index: dict[str, list[str]]):
     # builds this ONCE and passes the same object to both factories.
     def render_wikilink(renderer, target: str, heading: str, display: str) -> str:
         label = escape(display) if display else escape(f"{target}#{heading}" if heading else target)
+        if not target:
+            # Same-note anchor (`[[#Heading]]` / `[[#^block-id]]`, see
+            # _parse_wikilink). No page to resolve and no page prefix on the
+            # href: it points at an id inside the document being rendered, so
+            # it can never be "not created yet" and never needs the
+            # unresolved-link treatment. `_heading_fragment` already knows
+            # both forms -- slugified heading text, or a verbatim NFC block
+            # id -- which is why this needs no fragment logic of its own.
+            return f'<a class="wikilink" href="{escape(_heading_fragment(heading))}">{label}</a>'
         resolved = resolve_target_path(target, path_index)
         if resolved is None:
             href = unresolved_page_href(target)
@@ -650,12 +831,26 @@ def _make_embed_renderer(path_index: dict[str, list[str]]):
         # list item, etc. A block-level element here would end up nested
         # inside whatever <p> (or similar) wraps it, which is invalid HTML
         # and makes browsers close the wrapper early in unexpected places.
-        resolved = resolve_target_path(target, path_index)
         # label: same "explicit display, else target#heading, else bare
         # target" fallback as render_wikilink above -- an embed's label
         # used to just drop the heading silently (`display or target`),
         # giving no visual indication a heading/block was even parsed.
         label = escape(display) if display else escape(f"{target}#{heading}" if heading else target)
+        if not target:
+            # `![[#Heading]]` -- a same-note section embed. Still not
+            # recursively rendered, for the same reason the cross-note form
+            # isn't (see the note above): this stays a labeled link. The
+            # cycle-detection argument is admittedly weaker here (a section
+            # of the current page cannot recurse through other pages), but
+            # rendering it inline would mean duplicating a chunk of the page
+            # into itself, which is its own kind of confusing -- and keeping
+            # one behaviour for both forms is what stops readers having to
+            # learn two rules.
+            return (
+                f'<span class="wiki-embed-note">↳ embeds '
+                f'<a href="{escape(_heading_fragment(heading))}">{label}</a></span>'
+            )
+        resolved = resolve_target_path(target, path_index)
         if resolved is None:
             href = unresolved_page_href(target)
         else:
@@ -773,9 +968,186 @@ def _patch_inline_fast_trigger_chars() -> None:
     _inline_parser_module._get_rule_start_chars = _patched
 
 
-def build_markdown(known_paths: list[str]) -> mistune.Markdown:
+#: The exact opening tag `WikiHTMLRenderer.block_code` emits for a mermaid
+#: fence, and the substring `routers/views.py` tests `content_html` against to
+#: decide whether that page needs the (3.5 MB) vendored mermaid bundle.
+#: Shared as a constant rather than repeated as a literal at the call site --
+#: the KaTeX gate right next to it hardcodes its own `'class="math"'` string,
+#: which is exactly the kind of pair that silently stops agreeing when one
+#: side's markup changes.
+#:
+#: A page cannot forge this string to force the bundle onto other readers:
+#: `build_markdown` constructs the renderer with `escape=True`, so raw HTML
+#: typed into a page is escaped (`&lt;pre ...`), and the same text inside a
+#: code fence has its quotes escaped to `&quot;` as well. The only way this
+#: tag reaches `content_html` is this renderer emitting it.
+MERMAID_BLOCK_MARKER = '<pre class="mermaid">'
+
+
+class WikiHTMLRenderer(BlockRefHTMLRenderer):
+    """Adds mermaid fenced-block support on top of blockref's paragraph ids.
+
+    A subclass override rather than a `renderer.register()` plugin for the
+    same reason `BlockRefHTMLRenderer.paragraph` is one -- see that class's
+    docstring: `block_code` is a name `HTMLRenderer` already defines, and
+    `BaseRenderer._get_method` always prefers the built-in method over a
+    registered callable for a name it already has, so registering would
+    silently do nothing.
+    """
+
+    def block_code(self, code: str, info: str | None = None) -> str:
+        """Renders ```mermaid fences into the container mermaid.js expects.
+
+        `<pre class="mermaid">` holding the *escaped diagram source* is
+        mermaid's own documented input shape, and it degrades correctly on
+        its own: with JavaScript off, the bundle blocked, or the diagram
+        malformed (`mermaid.run` is called with `suppressErrors`), the reader
+        still sees the diagram's source text instead of a blank gap -- the
+        same "the no-JS state is still useful" reasoning behind the graph
+        view's keyboard-accessible fallback list.
+
+        Escaping is required, not incidental: a label containing `<` or `&`
+        would otherwise break out of the element. It costs nothing at render
+        time because mermaid reads `textContent`, which decodes the entities
+        back to the original characters.
+
+        The info string is matched on its first word, lowercased, so
+        ```mermaid, ```Mermaid and ```mermaid title=x all count -- matching
+        how the base implementation derives its own `language-` class.
+        """
+        if info and info.strip().split(None, 1)[0].lower() == "mermaid":
+            return f"{MERMAID_BLOCK_MARKER}{escape(code)}</pre>\n"
+        return super().block_code(code, info)
+
+
+# -- note transclusion (Obsidian `![[Note]]` embeds) --------------------------
+#
+# Supersedes this project's earlier "embeds render as a labeled link, never
+# recursively" decision (docs/SPEC.md §5.1's Tier 2 note): the reason given
+# there was that doing it correctly needs cycle detection across the embed
+# graph, which is exactly what `_EmbedContext.stack` below provides.
+
+#: How deep `![[Note]]` chains may nest before rendering a notice instead.
+#: Not a correctness guard on its own -- `stack` already makes a true cycle
+#: impossible -- but a diamond (A embeds B and C, both embedding D...) can
+#: still fan out into a lot of rendering without ever repeating a page, and a
+#: reader has no use for a page assembled ten levels deep either way.
+MAX_EMBED_DEPTH = 3
+
+#: A single line consisting of nothing but `![[...]]`. Obsidian treats an
+#: embed alone on its line as a BLOCK embed (the note's content is spliced
+#: into the document) and an embed sitting inside a sentence as an inline
+#: one. Only the block form transcludes here; see `render_embed`'s comment on
+#: why the inline form stays a link.
+_EMBED_BLOCK_RE = re.compile(
+    r"^ {0,3}!\[\[(?P<eb_target>[^\]|#\[]*)(?:#(?P<eb_heading>[^\]|\[]*))?(?:\|(?P<eb_display>[^\]\[]*))?\]\][ \t]*$",
+    re.M,
+)
+
+
+class _EmbedContext:
+    """What the embed renderer needs beyond the markdown it is handed.
+
+    `source` is what makes transclusion possible at all: `render.py` is
+    otherwise storage-agnostic (it only ever receives `known_paths`), and
+    reading another page's markdown is a storage operation. Injecting it as a
+    callable keeps that direction of dependency -- `routers/views.py` supplies
+    one backed by `WikiStorage`, and every existing caller that passes nothing
+    keeps the old link-only behaviour, which is what lets this land without
+    touching the API surface everything else already uses.
+
+    `stack` is the cycle guard: the (path, fragment) identity of every embed
+    currently being rendered up the call chain. A page that embeds itself --
+    directly, or through any number of intermediates -- finds its own key
+    already on the stack and renders a notice instead of recursing forever.
+    """
+
+    __slots__ = ("source", "stack", "body")
+
+    def __init__(self, source=None, stack: tuple[str, ...] = (), body: str = "") -> None:
+        self.source = source
+        self.stack = stack
+        # The document currently being rendered, so a same-note embed
+        # (`![[#Heading]]`) has something to slice a section out of -- there
+        # is no page to read for that form.
+        self.body = body
+
+
+def _extract_section(body: str, heading: str) -> str | None:
+    """The markdown under `heading`, up to the next heading of the same or a
+    higher level -- what `![[Note#Heading]]` transcludes.
+
+    Matched on the SLUG, not the raw text, so a link written with different
+    spacing/punctuation than the heading still finds it, and so this agrees
+    with the `#fragment` `_heading_fragment()` builds for the same input.
+    """
+    want = slugify_heading(heading)
+    lines = body.splitlines()
+    start = level = None
+    for i, line in enumerate(lines):
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+        if m and slugify_heading(m.group(2)) == want:
+            start, level = i, len(m.group(1))
+            break
+    if start is None:
+        return None
+    out = [lines[start]]
+    for line in lines[start + 1 :]:
+        m = re.match(r"^(#{1,6})\s+", line)
+        if m and len(m.group(1)) <= level:
+            break
+        out.append(line)
+    return "\n".join(out).strip("\n")
+
+
+def _extract_block(body: str, block_id: str) -> str | None:
+    """The single block carrying a trailing `^block-id` marker -- what
+    `![[Note#^block-id]]` transcludes.
+
+    Compared under NFC for the same reason `_heading_fragment` normalizes the
+    id it puts in a fragment: a marker written in one Unicode composition and
+    a link typed in another are the same id to a reader.
+    """
+    want = unicodedata.normalize("NFC", block_id)
+    for line in body.splitlines():
+        m = re.search(r"(?:^|\s)\^([^\W_][\w-]*)[ \t]*$", line)
+        if m and unicodedata.normalize("NFC", m.group(1)) == want:
+            return line[: m.start()].rstrip()
+    return None
+
+
+def _id_state(
+    used_ids: set[str] | None,
+    id_counters: dict[str, int] | None,
+) -> tuple[set[str], dict[str, int]]:
+    """Fresh id-dedup structures for a top-level render, or the caller's own
+    for a transcluding one -- see `build_markdown`'s docstring for why they
+    have to be shared. A helper only so `build_markdown` stays under the
+    complexity limit this project lints for."""
+    return (
+        set(RESERVED_STRUCTURAL_IDS) if used_ids is None else used_ids,
+        {} if id_counters is None else id_counters,
+    )
+
+
+def build_markdown(
+    known_paths: list[str],
+    *,
+    embed: _EmbedContext | None = None,
+    used_ids: set[str] | None = None,
+    id_counters: dict[str, int] | None = None,
+) -> mistune.Markdown:
     """Builds a `mistune.Markdown` for one render call. See the module
-    docstring for why this is built fresh per call rather than cached."""
+    docstring for why this is built fresh per call rather than cached.
+
+    `used_ids`/`id_counters` are passed in (rather than created here) by a
+    transcluding render, so embedded content shares the HOST document's id
+    space. Without that, a heading in an embedded note could be assigned the
+    same `id` a heading in the host already has -- duplicate ids in one
+    document, which is invalid HTML and makes `#fragment` links ambiguous.
+    Sharing the structures `markup.unique_id` already dedupes against is the
+    fix that needs no new machinery.
+    """
     _patch_inline_fast_trigger_chars()
 
     # Built ONCE here and shared by both plugins below, rather than each
@@ -798,6 +1170,20 @@ def build_markdown(known_paths: list[str]) -> mistune.Markdown:
         if md.renderer and md.renderer.NAME == "html":
             md.renderer.register("wikiembed", _make_embed_renderer(path_index))
 
+    def embed_block_plugin(md: mistune.Markdown) -> None:
+        # A BLOCK rule, separate from the inline one above, because a
+        # transcluded note is block content (headings, paragraphs, lists) and
+        # the inline renderer is constrained to inline-safe markup -- see
+        # `render_embed`'s own comment. Registered `before="paragraph"` so a
+        # lone `![[Note]]` line is claimed here instead of becoming a
+        # paragraph that merely contains an inline embed.
+        md.block.register("wikiembed_block", _EMBED_BLOCK_RE.pattern, _parse_embed_block, before="paragraph")
+        if md.renderer and md.renderer.NAME == "html":
+            md.renderer.register(
+                "wikiembed_block",
+                _make_embed_block_renderer(path_index, known_paths, embed_ctx, used_ids, id_counters),
+            )
+
     def tag_plugin(md: mistune.Markdown) -> None:
         md.inline.register("wikitag", _TAG_PATTERN, _parse_tag, before="link")
         if md.renderer and md.renderer.NAME == "html":
@@ -817,19 +1203,24 @@ def build_markdown(known_paths: list[str]) -> mistune.Markdown:
     # auditing this in round 41, see that constant's own docstring for the
     # full finding: without this, a heading/block-ref slugifying to
     # exactly "main-content"/"page-content" silently collided with the
-    # SURROUNDING document's own structural wrapper ids (templates.py's
-    # `page_shell`/routers/views.py's `view_page`), which this function has
+    # SURROUNDING document's own structural wrapper ids (templates/
+    # base.html/routers/views.py's `view_page`), which this function has
     # no visibility into otherwise (it only ever sees `content_html`'s own
     # body, never the page shell it later gets embedded in).
-    used_ids: set[str] = set(RESERVED_STRUCTURAL_IDS)
-    id_counters: dict[str, int] = {}
+    # Seeded fresh for a top-level render; handed down by a transcluding one
+    # so host and embedded content dedupe ids against each other (see this
+    # function's docstring).
+    used_ids, id_counters = _id_state(used_ids, id_counters)
+    embed_ctx = embed or _EmbedContext()
 
     md = mistune.create_markdown(
-        # BlockRefHTMLRenderer, not the default "html" -> HTMLRenderer(escape=True)
-        # shorthand: blockref.py's paragraph-id support needs a real subclass
-        # override (see its docstring for why `renderer.register()` can't do
-        # this for a token type HTMLRenderer already has a method for).
-        renderer=BlockRefHTMLRenderer(escape=True),
+        # WikiHTMLRenderer, not the default "html" -> HTMLRenderer(escape=True)
+        # shorthand: blockref.py's paragraph-id support and this module's own
+        # mermaid block both need a real subclass override (see
+        # BlockRefHTMLRenderer's docstring for why `renderer.register()`
+        # can't do this for a token type HTMLRenderer already has a method
+        # for -- `paragraph` and `block_code` are both such names).
+        renderer=WikiHTMLRenderer(escape=True),
         plugins=[
             *_GFM_PLUGINS,
             math_in_quote,
@@ -848,6 +1239,7 @@ def build_markdown(known_paths: list[str]) -> mistune.Markdown:
             table_in_list,
             callout,
             wikilink_plugin,
+            embed_block_plugin,
             embed_plugin,
             tag_plugin,
             comment_plugin,
@@ -869,10 +1261,36 @@ def build_markdown(known_paths: list[str]) -> mistune.Markdown:
     return md
 
 
-def render_page_html(body: str, known_paths: list[str]) -> str:
+def render_page_html(
+    body: str,
+    known_paths: list[str],
+    *,
+    embed: _EmbedContext | None = None,
+    used_ids: set[str] | None = None,
+    id_counters: dict[str, int] | None = None,
+) -> str:
     """Renders a page's markdown *body* (frontmatter already split off via
     `markup.split_frontmatter`) to HTML. `known_paths` should be every page
     path in the wiki (e.g. `LocalFileStorage.list_page_paths()`), used to
-    resolve wikilink targets."""
-    md = build_markdown(known_paths)
+    resolve wikilink targets.
+
+    `embed` enables note transclusion. Omit it and a block `![[Note]]` renders
+    as a labeled link, exactly as it did before transclusion existed -- which
+    is what keeps every caller that has no storage in scope working unchanged.
+    `routers/views.py` builds one with `page_source()` wired to the request's
+    storage. The remaining keyword arguments are internal: a transcluding
+    render passes its own id structures down so embedded content cannot
+    collide with the host document's heading/block ids.
+    """
+    ctx = embed if embed is not None else _EmbedContext()
+    # `body` is what a same-note `![[#Heading]]` slices its section out of, so
+    # the context always carries the document currently being rendered.
+    ctx = _EmbedContext(source=ctx.source, stack=ctx.stack, body=ctx.body or body)
+    md = build_markdown(known_paths, embed=ctx, used_ids=used_ids, id_counters=id_counters)
     return md(body)
+
+
+def embed_context(source) -> _EmbedContext:
+    """Public constructor for the transclusion context -- `routers/views.py`
+    passes a `source(path) -> str | None` reader backed by `WikiStorage`."""
+    return _EmbedContext(source=source)

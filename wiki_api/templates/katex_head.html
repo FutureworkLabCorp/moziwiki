@@ -1,0 +1,57 @@
+{# Pinned exact version + Subresource Integrity hashes (fetched from
+   https://katex.org/docs/browser, KaTeX 0.18.1) so a compromised CDN can't
+   silently swap in malicious JS/CSS -- the browser refuses to run/apply
+   anything that doesn't hash-match. This is the one place this project
+   reaches out to an external service at *render* time (not from the
+   server -- from the viewer's own browser): a deliberate, documented
+   exception to the "no external services" principle (see docs/SPEC.md
+   §5.3.2's Tier 3 math note): rendering LaTeX server-side without a heavy
+   dependency isn't practical, and injecting these tags is genuinely a
+   single `<script>`/`<link>` pair, not a JS framework or build step.
+   Only included on pages that actually use math (see routers/views.py's
+   view_page) -- most pages pay nothing for this.
+
+   `renderMathInElement(...)` is scoped to `#page-content` (the `<article>`
+   wrapping this page's own rendered markdown, see view_page.html), NOT the
+   unscoped `document.body` this originally shipped with -- found auditing
+   this in round 28. This app has no auth (render.py's own comments: "this
+   app has no real auth"), and page-path validation
+   (storage/local.py's `_normalize_rel_path`) places essentially no
+   character restriction beyond control chars/length/`.`/`..` segments --
+   `$`, `\`, `(`, `)`, `[`, `]` (KaTeX's default delimiters: `$$...$$`,
+   `\(...\)`, `\[...\]`) are all legal in a page path. Any anonymous
+   client could therefore create a page literally named e.g. `$$oops$$.md`,
+   and `document.body` scanning would reach that page's own literal name
+   EVERYWHERE it appears verbatim in the DOM outside the actual math span
+   it's meant for -- most consequentially the sidebar's full page tree
+   (_macros.html's `sidebar_tree`, present on every screen and listing
+   every page path in the wiki), present on any OTHER page that happens to
+   load KaTeX (i.e. any page that legitimately contains real math). The
+   escaped page name is only HTML-escaped, not KaTeX-delimiter-escaped, so
+   KaTeX would attempt to parse it as LaTeX there too -- visually
+   corrupting that unrelated page's own navigation entry (garbled
+   math-styled text, or a red parse-error box) for every visitor who views
+   any math-containing page, for as long as the offending page exists.
+   Scoping to `#page-content` -- the ONE element that can ever actually
+   contain a real `class="math"` span this server itself rendered -- closes
+   this off entirely: nothing outside the article (sidebar, doc-header,
+   TOC, backlinks) is ever handed to KaTeX, matching this feature's own
+   stated intent. `document.getElementById(...)` guarded with `&&`, not
+   asserted unconditionally -- if a future call site ever reuses this
+   partial without the matching wrapper id, the safe failure mode is "math
+   doesn't render there" (silently does nothing), not "silently falls back
+   to re-scanning the whole document again".
+
+   The newline this comment leaves behind is load-bearing: a Jinja comment
+   renders as nothing, but the line break after its closing delimiter is
+   ordinary template text, and base.html interpolates this partial into an
+   extra_head block sitting on its own line -- the f-string shell this
+   replaced put a blank line in exactly that spot too. Don't collapse it. #}
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.18.1/dist/katex.min.css"
+      integrity="sha384-1vdNCNel6Tx/NQa8IR1mGOGKsbGreCkOPfbtPPnUURJ5Tu2PRVfQ/7KLZC+Pi1p1" crossorigin="anonymous">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.18.1/dist/katex.min.js"
+        integrity="sha384-ycJ6GAwiS15LoUPipwJOrWTvkUHl/YqELValBwI5I4awP1EeEQJYarj+w85ntcz7"
+        crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.18.1/dist/contrib/auto-render.min.js"
+        integrity="sha384-bjyGPfbij8/NDKJhSGZNP/khQVgtHUE5exjm4Ydllo42FwIgYsdLO2lXGmRBf5Mz" crossorigin="anonymous"
+        onload="var el=document.getElementById('page-content'); if (el) { renderMathInElement(el); }"></script>

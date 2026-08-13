@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{%- import "_macros.html" as m -%}
+{#- `content_html` is this server's OWN rendered markdown (wiki_api/render.py,
+    which escapes as part of rendering) -- the one genuinely-trusted HTML on
+    this screen, hence `|safe`. Everything else here is escaped by default.
+
+    `id="page-content"`: katex_head.html's renderMathInElement() call is scoped
+    to THIS element specifically (round 28), not the unscoped document.body it
+    originally shipped with -- see that partial's own comment for why an
+    unscoped scan is a real, anonymously-reachable content-integrity bug for
+    this app (no auth, near-unrestricted page-path characters). This is the ONE
+    element that can ever contain a real class="math" span this server itself
+    rendered, so it's the only element KaTeX should ever be pointed at. -#}
+{% block extra_head %}{% if needs_katex %}{% include "katex_head.html" %}{% endif %}{% endblock %}
+{% block body %}
+{{ m.doc_header(path, badge=m.version_badge(version, head=True)) }}
+{# This comment's OPENING delimiter deliberately omits the
+   whitespace-stripping hyphen, while its closing one keeps it: the
+   comment sits between two emitted lines, so stripping before it would
+   swallow the newline after the doc header, and stripping after it is what keeps
+   the fallback heading below on the line it has always been on. Also note that a Jinja
+   comment ends at the first closing delimiter it sees, so no comment in
+   these templates may spell one out literally.
+
+   The fallback `<h1>` is added ONLY when the page's own rendered content
+    doesn't already supply a genuine TOP-LEVEL one -- found auditing this in
+    round 24. The "On this page" nav below deliberately starts at h2 (the
+    page's own title is already shown as the article heading), but nothing
+    GUARANTEED that assumption: an ordinary page whose markdown body is just
+    paragraphs/lists (no leading "# Title") left the entire rendered document,
+    chrome included, with zero heading elements at all -- a screen-reader user
+    navigating by heading (the standard SR page-orientation technique) found
+    nothing identifying the page. routers/views.py's
+    `_content_has_a_top_level_h1()` (round 38, replacing a naive `"<h1" in
+    content_html` substring check -- a heading nested inside a blockquote,
+    callout or list item also matches "<h1" but isn't the page's own title) is
+    what actually decides this. -#}
+{% if needs_fallback_h1 %}<h1>{{ path }}</h1>{% endif %}
+<article id="page-content">{{ content_html|safe }}</article>
+{# This comment's OPENING delimiter deliberately omits the
+   whitespace-stripping hyphen, while its closing one keeps it -- see the note
+   above the fallback heading for the full reasoning.
+
+   Mermaid loads at the END of the body, not in extra_head next to KaTeX, and
+   the difference is deliberate. KaTeX has to be in the head because its
+   stylesheet does; mermaid ships no stylesheet of its own to preload, and
+   putting a 3.5 MB `<script>` in the head buys nothing while making the
+   ordering harder to reason about. Here the article is already parsed by the
+   time these run, so the init script's DOMContentLoaded listener is just a
+   guard for the `defer`ed bundle rather than load-order plumbing.
+
+   Gated on `needs_mermaid` for the same reason `needs_katex` gates KaTeX:
+   this bundle is by far the heaviest asset this app can send, and a page
+   without diagrams must not pay for it. See wiki_api/static/vendor/README.md. -#}
+{% if needs_mermaid %}
+<script defer src="/static/vendor/mermaid.min.js"></script>
+<script>document.addEventListener("DOMContentLoaded", function () {
+{{ MERMAID_JS }}});</script>
+{% endif %}
+{% endblock %}
+{#- The right-hand rail: this wiki's own addition (meta/edit-links/Backlinks)
+    stacked below the AxFlow/Nextra-shaped "on this page" TOC -- a real layout
+    column (base.html's `toc` block), not nested inside the body the way it
+    used to be (see wiki.css's .shell-layout comment for why that nesting was
+    the actual layout bug).
+
+    `item.text` is `|safe` for the same reason `content_html` above is: it's
+    already-rendered, already-escaped heading markup that routers/views.py's
+    `_toc_items()` merely strips tags out of -- re-escaping it here would
+    double-encode an `&amp;` in a heading into `&amp;amp;`. Inner markup (e.g.
+    a wikilink inside a heading) is stripped to plain text rather than
+    preserved: nesting an `<a>` inside this TOC's own `<a href="#...">` would
+    be invalid HTML, and text-only entries are the point of a TOC anyway. -#}
+{% block toc %}
+{% if toc_items %}<div class="page-toc"><h2>On this page</h2><ul class="toc-list">{% for item in toc_items %}<li{% if item.level == '3' %} class="toc-h3"{% endif %}><a href="#{{ item.id|urlpath }}">{{ item.text|safe }}</a></li>{% endfor %}</ul></div>{% endif %}
+<p>{{ m.meta_text(author, date) }}<br>
+  <a href="/wiki/{{ path|urlpath }}/edit">Edit</a>
+  · <a href="/wiki/{{ path|urlpath }}/history">History</a>
+  · <a href="/graph-page?focus={{ path|urlpath }}">Local graph</a>
+</p>
+<h2>Backlinks</h2>
+<ul class="backlinks">{% for b in backlinks %}<li>{{ m.page_link(b) }}</li>{% else %}<li class="empty-state">No backlinks.</li>{% endfor %}</ul>
+{% endblock %}

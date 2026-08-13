@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{%- import "_macros.html" as m -%}
+{#- Counts are scoped to the local neighborhood when `?focus=` is active --
+    found auditing this in round 38: the canvas, the accessible fallback list
+    and the "Local graph around X" banner were all carefully scoped across
+    many prior audit rounds, but this summary line never was, so a user
+    following a page's "Local graph" link saw a canvas/list showing a handful
+    of nodes while the text directly above it claimed the WHOLE wiki's
+    page/link/unresolved counts. routers/views.py does that scoping. -#}
+{% block body %}
+<h1>Graph</h1>
+<p class="meta">{{ pages_count }} pages · {{ edges_count }} links{% if unresolved_count %} · {{ unresolved_count }} not created yet{% endif %}</p>
+{% if focus %}
+<p class="graph-focus-banner">Local graph around <strong>{{ focus }}</strong>
+  · <a href="/graph-page">Full graph</a></p>
+{% endif %}
+<div class="graph-legend">
+  <span><i class="dot"></i> existing page</span>
+  <span><i class="dot unresolved"></i> not created yet</span>
+  <span><i class="dot tag"></i> tag</span>
+</div>
+<div class="graph-toolbar">
+  <label class="sr-only" for="graph-search">Filter graph nodes by name</label>
+  <input type="text" id="graph-search" placeholder="Filter by name…" autocomplete="off">
+  <label><input type="checkbox" id="graph-show-tags"> Show tags</label>
+  <label><input type="checkbox" id="graph-hide-orphans"> Hide orphans</label>
+  <span class="graph-slider">
+    <label for="graph-repel">Repel</label>
+    <input type="range" id="graph-repel" min="50000" max="1000000" step="25000" value="400000">
+  </span>
+  <span class="graph-slider">
+    <label for="graph-link-dist">Link distance</label>
+    <input type="range" id="graph-link-dist" min="20" max="250" step="10" value="90">
+  </span>
+  <span class="graph-slider" id="graph-depth-control" style="display: none">
+    <label id="graph-depth-label">Depth</label>
+    <button type="button" id="graph-depth-down" aria-label="Decrease depth">&minus;</button>
+    <span id="graph-depth-value" role="status" aria-live="polite" aria-labelledby="graph-depth-label"></span>
+    <button type="button" id="graph-depth-up" aria-label="Increase depth">+</button>
+  </span>
+  <button type="button" id="graph-fit">Fit</button>
+</div>
+<div id="graph-cy" class="wiki-graph" role="img"
+     aria-label="Link graph -- see the list view below for a keyboard-accessible equivalent"></div>
+{{ m.graph_fallback(graph_pages, graph_unresolved, graph_tags) }}
+{# This comment's OPENING delimiter deliberately omits the
+   whitespace-stripping hyphen, while its closing one keeps it: the
+   comment sits between two emitted lines, so stripping before it would
+   swallow the newline after the fallback list, and stripping after it is what keeps
+   the script tags below on the line it has always been on. Also note that a Jinja
+   comment ends at the first closing delimiter it sees, so no comment in
+   these templates may spell one out literally.
+
+   GRAPH_DATA goes through json_for_script for the same reason the edit
+    page's constants do: page paths, tag names and unresolved link text are
+    all attacker/author-controlled strings that can contain "</script".
+    Cytoscape.js itself is vendored (wiki_api/static/vendor/, mounted at
+    /static by main.py) rather than CDN-loaded -- see that directory's README.
+    The graph driver lives in templates/js/graph.js and is inlined here
+    verbatim; it reads GRAPH_DATA declared just above it. -#}
+<script src="/static/vendor/cytoscape.min.js"></script>
+<script>
+const GRAPH_DATA = {{ json_for_script(graph_data) }};
+</script>
+<script>{{ GRAPH_JS }}</script>
+{% endblock %}

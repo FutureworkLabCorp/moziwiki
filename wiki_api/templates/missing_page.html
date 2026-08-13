@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{%- import "_macros.html" as m -%}
+{#- A page that doesn't exist yet. Served with a 404 status, but as a real
+    screen rather than an error page: the "Create this page" button is the
+    documented way to start a new page from a red `[[wikilink]]` anywhere in
+    the wiki (see render.py's _make_wikilink_renderer, and graph.js's own
+    unresolved-node click handler, which both route here on purpose). -#}
+{% block body %}
+{{ m.doc_header(path) }}
+<h1>{{ path }}</h1>
+<p>This page doesn't exist yet.</p>
+<p><a class="button" href="/wiki/{{ path|urlpath }}/edit">Create this page</a></p>
+{% endblock %}

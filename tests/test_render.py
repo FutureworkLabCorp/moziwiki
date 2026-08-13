@@ -1269,3 +1269,240 @@ def test_build_target_index_is_called_exactly_once_per_render(monkeypatch):
     render_module.render_page_html(render_page_html_body, ["Target.md"])
 
     assert len(calls) == 1
+
+
+# -- mermaid fenced blocks (render.WikiHTMLRenderer.block_code) ----------------
+
+
+def test_mermaid_fence_renders_the_container_mermaid_js_expects():
+    # `<pre class="mermaid">` holding the escaped diagram source is mermaid's
+    # own documented input shape, and it is also what the no-JS/failed-load
+    # state degrades to: a plain code block showing the diagram's source
+    # rather than a blank gap.
+    html = render_page_html("```mermaid\nflowchart TD\n  A --> B\n```\n", [])
+    assert '<pre class="mermaid">' in html
+    assert "flowchart TD" in html
+    # Not the default fenced-code shape.
+    assert 'class="language-mermaid"' not in html
+
+
+def test_non_mermaid_fence_keeps_the_default_code_block_rendering():
+    html = render_page_html("```python\nprint('hi')\n```\n", [])
+    assert '<pre><code class="language-python">' in html
+    assert 'class="mermaid"' not in html
+
+
+def test_mermaid_fence_info_string_matching_is_case_insensitive_and_first_word_only():
+    # Mirrors how the base implementation derives its own `language-` class:
+    # first whitespace-separated word of the info string. A page written with
+    # ```Mermaid, or with a trailing attribute, is still a diagram.
+    for info in ("mermaid", "Mermaid", "MERMAID", "mermaid title=x"):
+        html = render_page_html(f"```{info}\nflowchart TD\n  A --> B\n```\n", [])
+        assert '<pre class="mermaid">' in html, info
+
+
+def test_mermaid_diagram_source_is_html_escaped():
+    # A label containing < or & would otherwise break out of the element.
+    # Escaping costs nothing at render time because mermaid reads
+    # textContent, which decodes the entities back.
+    html = render_page_html('```mermaid\nflowchart TD\n  A["<b> & </b>"] --> B\n```\n', [])
+    assert "&lt;b&gt;" in html
+    assert "&amp;" in html
+    assert "<b>" not in html
+
+
+def test_mermaid_marker_constant_matches_what_the_renderer_emits():
+    # routers/views.py gates the 3.5 MB bundle on this exact substring. The
+    # constant and the emitted tag drifting apart would silently either stop
+    # loading mermaid on diagram pages or load it on every page.
+    from wiki_api.render import MERMAID_BLOCK_MARKER
+
+    html = render_page_html("```mermaid\nflowchart TD\n  A --> B\n```\n", [])
+    assert MERMAID_BLOCK_MARKER in html
+
+
+# -- same-note links: [[#Heading]] / [[#^block-id]] / ![[#Heading]] -----------
+
+
+def test_same_note_heading_link_renders_a_bare_fragment():
+    # Obsidian's same-note form. There is no page to resolve, so the href is
+    # just the in-page anchor -- no /wiki/ prefix, and it can never take the
+    # "not created yet" style.
+    html = render_page_html("[[#Some Section]] 참고", [])
+    assert '<a class="wikilink" href="#some-section">' in html
+    assert "/wiki/" not in html
+    assert "wikilink-new" not in html
+
+
+def test_same_note_heading_link_slug_matches_the_real_heading_id():
+    # The whole point of the feature: the fragment has to equal the id the
+    # heading hook assigns, or the link scrolls nowhere.
+    html = render_page_html("## Some Section\n\n[[#Some Section]]\n", [])
+    heading_id = re.search(r'<h2 id="([^"]+)">', html).group(1)
+    assert f'href="#{heading_id}"' in html
+
+
+def test_same_note_link_accepts_a_display_alias():
+    html = render_page_html("[[#Some Section|여기]]", [])
+    assert ">여기</a>" in html
+
+
+def test_same_note_block_reference_link_uses_the_block_id_verbatim():
+    # `^block-id` is not slugified -- blockref.py assigns that exact string as
+    # the paragraph's id, so the fragment must match it byte for byte.
+    html = render_page_html("[[#^abc-123]]", [])
+    assert 'href="#abc-123"' in html
+
+
+def test_same_note_block_link_matches_a_real_block_id():
+    html = render_page_html("A paragraph. ^abc-123\n\n[[#^abc-123]]\n", [])
+    assert 'id="abc-123"' in html
+    assert 'href="#abc-123"' in html
+
+
+def test_same_note_embed_transcludes_the_section():
+    # `![[#Heading]]` on its own line pulls that section of THIS document in,
+    # the way Obsidian does. (The inline form -- an embed inside a sentence --
+    # still renders as a labeled link; see the test below.)
+    html = render_page_html("## Some Section\n\nSection body.\n\n![[#Some Section]]\n", [])
+    assert html.count("Section body.") == 2
+    assert 'class="wiki-embed"' in html
+
+
+def test_inline_embed_stays_a_link_rather_than_transcluding():
+    # Transclusion is block content (headings, paragraphs, lists) and the
+    # inline renderer can only emit inline-safe markup, so an embed sitting
+    # inside a sentence keeps the labeled-link shape.
+    html = render_page_html("text ![[#Some Section]] more", [])
+    assert 'class="wiki-embed-note"' in html
+    assert 'href="#some-section"' in html
+
+
+def test_empty_wikilink_and_embed_stay_literal_after_the_target_group_opened_up():
+    # `wl_target`/`em_target` became `*` to let the same-note forms match at
+    # all; the round-30 guarantee that a target-less, heading-less link is
+    # NOT a link has to survive that change.
+    for src in ("[[]]", "[[|display only]]", "[[   ]]", "![[]]", "![[   ]]"):
+        html = render_page_html(src, [])
+        assert "<a" not in html, src
+        assert "wiki-embed-note" not in html, src
+
+
+def test_same_note_links_are_not_page_links_for_the_graph():
+    # markup._WIKILINK_RE deliberately keeps `+` on its target group: a
+    # same-note anchor is not a relationship between two pages, so it must
+    # not become a graph edge or a backlink. If it did, every page citing its
+    # own sections would link to itself.
+    from wiki_api.markup import extract_wikilinks
+
+    links = extract_wikilinks("[[#Sec]] ![[#Sec]] [[#^blk]] [[RealPage]]")
+    assert [link.target for link in links] == ["RealPage"]
+
+
+# -- note transclusion (`![[Note]]` block embeds) ------------------------------
+
+
+def _embed_pages():
+    from wiki_api.render import embed_context
+
+    pages = {
+        "Target.md": (
+            "---\ntitle: T\n---\n\n# Target\n\nIntro text.\n\n"
+            "## Sec A\n\nSection A body.\n\n## Sec B\n\nB body. ^blk-1\n"
+        ),
+        "Outer.md": "# Outer\n\n![[Target#Sec A]]\n",
+        "Loop.md": "# Loop\n\n![[Loop]]\n",
+        "PingPong.md": "# Ping\n\n![[PongPage]]\n",
+        "PongPage.md": "# Pong\n\n![[PingPong]]\n",
+    }
+    return pages, embed_context(pages.get)
+
+
+def test_block_embed_transcludes_the_whole_note():
+    pages, ctx = _embed_pages()
+    html = render_page_html("![[Target]]", list(pages), embed=ctx)
+    assert 'class="wiki-embed"' in html
+    assert "Intro text." in html
+    assert "Section A body." in html
+    # Frontmatter is split off, not transcluded as content.
+    assert "title: T" not in html
+
+
+def test_block_embed_transcludes_only_the_named_section():
+    pages, ctx = _embed_pages()
+    html = render_page_html("![[Target#Sec A]]", list(pages), embed=ctx)
+    assert "Section A body." in html
+    assert "Intro text." not in html
+    assert "B body." not in html
+
+
+def test_block_embed_transcludes_only_the_named_block():
+    pages, ctx = _embed_pages()
+    html = render_page_html("![[Target#^blk-1]]", list(pages), embed=ctx)
+    assert "B body." in html
+    assert "Section A body." not in html
+
+
+def test_block_embed_of_a_missing_section_says_so_in_place():
+    # A silently empty gap is indistinguishable from content that isn't there.
+    pages, ctx = _embed_pages()
+    html = render_page_html("![[Target#Nope]]", list(pages), embed=ctx)
+    assert "No such section" in html
+    assert "wiki-embed-missing" in html
+
+
+def test_block_embed_of_an_unresolved_page_keeps_the_create_link():
+    pages, ctx = _embed_pages()
+    html = render_page_html("![[Nothing Here]]", list(pages), embed=ctx)
+    assert "wikilink-new" in html
+    assert "Page not created yet" in html
+
+
+def test_direct_embed_cycle_is_broken_not_recursed():
+    pages, ctx = _embed_pages()
+    html = render_page_html(pages["Loop.md"], list(pages), embed=ctx)
+    assert "Circular embed skipped" in html
+
+
+def test_indirect_embed_cycle_is_broken_too():
+    # A embeds B embeds A -- the stack has to catch this, not just self-embeds.
+    pages, ctx = _embed_pages()
+    html = render_page_html(pages["PingPong.md"], list(pages), embed=ctx)
+    assert "Circular embed skipped" in html
+
+
+def test_embed_depth_is_capped():
+    from wiki_api.render import MAX_EMBED_DEPTH, embed_context
+
+    # A chain longer than the cap, with no repeated page, so only the depth
+    # guard can stop it.
+    depth = MAX_EMBED_DEPTH + 2
+    pages = {f"P{i}.md": f"# P{i}\n\n![[P{i + 1}]]\n" for i in range(depth)}
+    pages[f"P{depth}.md"] = f"# P{depth}\n\nbottom.\n"
+    html = render_page_html(pages["P0.md"], list(pages), embed=embed_context(pages.get))
+    assert "nested deeper than" in html
+    assert "bottom." not in html
+
+
+def test_embedded_heading_ids_do_not_collide_with_the_host_document():
+    # Host and embedded content share one id space; duplicate ids in a
+    # document are invalid HTML and make #fragment links ambiguous.
+    pages, ctx = _embed_pages()
+    html = render_page_html("## Sec A\n\nhost body.\n\n![[Target#Sec A]]\n", list(pages), embed=ctx)
+    ids = re.findall(r'<h[1-6] id="([^"]+)"', html)
+    assert len(ids) == len(set(ids)), ids
+
+
+def test_embed_without_a_source_falls_back_to_the_link_shape():
+    # Every caller that renders a page in isolation (no storage in scope)
+    # keeps the pre-transclusion behaviour.
+    html = render_page_html("![[Target]]", ["Target.md"])
+    assert "wiki-embed-note" in html
+    assert "/wiki/Target.md" in html
+
+
+def test_image_embed_on_its_own_line_is_still_an_image():
+    pages, ctx = _embed_pages()
+    html = render_page_html("![[diagram.png]]", list(pages), embed=ctx)
+    assert 'class="wiki-embed-image"' in html
+    assert "/assets/diagram.png" in html

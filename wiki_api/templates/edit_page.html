@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{%- import "_macros.html" as m -%}
+{#- The lone newline right after `<textarea ...>`, before `{{ content }}`, is
+    deliberate -- found auditing this in round 44. Per the HTML spec's own
+    textarea-parsing rule, a LINE FEED that is the very first character of an
+    element's content is silently discarded by the browser; it is NOT part of
+    `.value`. Without this extra newline, a page whose OWN content starts with
+    a blank line had that leading newline eaten the same way -- confirmed live
+    (Playwright): loading a page saved as "\n\nSecond line\n" back into this
+    editor read `.value` as "\nSecond line\n", one blank line already gone
+    before the user typed anything. Hitting Save at that point -- the common
+    case for someone who opened the editor just to fix something further down
+    -- silently wrote the corrupted, one-line-shorter content back over the
+    real page. The standard fix is this extra leading newline: the browser's
+    stripping rule consumes THIS one instead (it's now the first character),
+    so whatever `content` itself starts with -- including its own leading
+    blank line(s) -- survives into `.value` untouched. Don't reflow this. -#}
+{% block body %}
+{{ m.doc_header(path) }}
+<h1>Edit</h1>
+<label class="sr-only" for="wiki-editor">Page content</label>
+<textarea id="wiki-editor" class="wiki-editor">
+{{ content }}</textarea>
+<div class="wiki-toolbar">
+  <label class="sr-only" for="wiki-message">Edit summary</label>
+  <input id="wiki-message" type="text" placeholder="Edit summary (optional)">
+  <button onclick="saveWikiPage()">Save</button>
+  <a href="/wiki/{{ path|urlpath }}">Cancel</a>
+</div>
+{# This comment's OPENING delimiter deliberately omits the
+   whitespace-stripping hyphen, while its closing one keeps it: the
+   comment sits between two emitted lines, so stripping before it would
+   swallow the newline after `</div>`, and stripping after it is what keeps
+   the `<script>` below on the line it has always been on. Also note that a Jinja
+   comment ends at the first closing delimiter it sees, so no comment in
+   these templates may spell one out literally.
+
+   json_for_script (not `|tojson`, and not a bare interpolation) is what
+    makes the two constants below safe: `path` only has to avoid control
+    characters and carry a `.md` suffix to pass page-path validation (see
+    LocalFileStorage._normalize_rel_path) -- quotes, backslashes, and
+    `</script>` are all legal in a page path, so anything less than
+    json_for_script's escaping is a script-injection bug (see its docstring
+    in templating.py -- this exact spot is the one that had it). Jinja's
+    built-in `|tojson` escapes `<`/`>`/`&` too, but this project's own helper
+    is kept because it additionally pins U+2028/U+2029 handling and is the
+    single audited definition both inline scripts share. -#}
+<script>
+const WIKI_PAGE_PATH = {{ json_for_script(path) }};
+// The version this editor loaded the page AT -- `null` if the page didn't
+// exist yet (see edit_page_view()'s own comment). Sent back as If-Match
+// (an existing page) / If-None-Match (a not-yet-created one) below, the
+// SAME RFC 7232 optimistic-concurrency protection PUT /pages/{path}
+// already offers every other caller -- found auditing this in round 31:
+// this browser editor was the one place in the whole app that never used
+// it at all, so two people editing the same page through the normal UI
+// around the same time got a silent last-write-wins outcome, with no
+// warning to either of them that the other's edit had just been discarded.
+const WIKI_PAGE_VERSION = {{ json_for_script(version) }};
+{{ EDIT_SAVE_JS }}</script>
+{% endblock %}

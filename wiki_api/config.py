@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 #: bidi-aware terminal/file manager/browser, while the real, durably
 #: persisted filename (and the literal string `html.escape()`'d -- never
 #: bidi-neutralized -- into every sidebar/breadcrumb/title/doc-header this
-#: app's own `wiki_api/routers/views.py`/`templates.py` render) is the
+#: app's own `wiki_api/routers/views.py`/`templates/` render) is the
 #: reversed-looking one. An unauthenticated client (no auth exists in this
 #: POC, GPC-188) can inflict this on every anonymous visitor to that page,
 #: permanently (there's no path-rename operation, and `.srcs` history is

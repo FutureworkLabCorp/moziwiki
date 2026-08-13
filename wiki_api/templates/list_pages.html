@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{%- import "_macros.html" as m -%}
+{#- `pages` arrives already sorted by path from routers/views.py -- ordering
+    is the route's concern, not the template's. The `{% for %}/{% else %}`
+    pair is what replaces the old `items or empty` string-truthiness idiom. -#}
+{% block body %}
+<h1>All pages ({{ pages|length }})</h1>
+<p><a class="button" href="/wiki/{{ new_page_path|urlpath }}/edit">New page</a></p>
+<ul class="page-list">{% for p in pages %}<li>{{ m.version_badge(p.version) }} {{ m.page_link(p.path) }} {{ m.meta_text(p.author, p.date) }}</li>{% else %}<li class="empty-state">No pages yet — create the first one below.</li>{% endfor %}</ul>
+{% endblock %}

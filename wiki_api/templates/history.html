@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{%- import "_macros.html" as m -%}
+{#- "Delta spine": entries render newest-first (get_history's contract), so
+    index 0 is always HEAD. Fading opacity with distance from HEAD (capped at
+    0.5 by routers/views.py, applied only to the row's decorative dot marker
+    -- see wiki.css's `.delta-node::before` comment for why it is NOT on the
+    row's real text) visualizes the actual reverse-delta storage model
+    underneath: HEAD is the one full copy, everything behind it is
+    progressively "further from the whole picture". -#}
+{% block body %}
+{{ m.doc_header(path) }}
+<h1>History</h1>
+<p>{{ m.page_link(path) }}</p>
+<ol class="delta-spine">{% for e in entries %}<li class="delta-node" style="--fade:{{ e.fade }}">{% if e.head %}<span class="head-tag">HEAD</span>{% endif %}{{ m.version_badge(e.version) }} {{ m.meta_text(e.author, e.date, e.message) }} <a href="/wiki/{{ path|urlpath }}/versions/{{ e.version|urlpath }}">view</a></li>{% else %}<li class="empty-state">No history yet.</li>{% endfor %}</ol>
+<form method="get" action="/wiki/{{ path|urlpath }}/history" class="diff-form">
+  <label>Diff <input name="a" value="{{ a }}" placeholder="from"></label>
+  <label>&rarr; To <input name="b" value="{{ b }}" placeholder="to"></label>
+  <button type="submit">Compare</button>
+</form>
+{# This comment's OPENING delimiter deliberately omits the
+   whitespace-stripping hyphen, while its closing one keeps it: the
+   comment sits between two emitted lines, so stripping before it would
+   swallow the newline after `</form>`, and stripping after it is what keeps
+   the diff section below on the line it has always been on. Also note that a Jinja
+   comment ends at the first closing delimiter it sees, so no comment in
+   these templates may spell one out literally.
+
+   The diff is a sub-section of an otherwise-successful history page, so a
+    storage failure here renders in place rather than replacing the whole
+    screen with an error page -- see routers/views.py's own except clause.
+
+    The bare line break inside the `p.sep` conditional below is emitted
+    output, not formatting: `.diff-add`/`.diff-del`/`.diff-hunk` are
+    `display: block` (needed so their background tint spans the full row
+    width, not just the text), and a block-level element already starts its
+    own new line in the flow on both sides. An explicit newline placed right
+    after one of those spans would be a SEPARATE, ADDITIONAL break that
+    `white-space: pre` faithfully renders as its own visible blank row.
+    Before this was fixed (round 15, confirmed by measuring real DOM row
+    positions in a browser), EVERY colored line got a spurious blank row
+    underneath it, turning a multi-line change into a sparse, double-spaced
+    list that reads as broken. routers/views.py's `_diff_pieces()` is what
+    decides which pieces need the separator -- only two adjacent PLAIN
+    (non-block) lines do. -#}
+{% if diff is not none %}{% if diff.error %}<p class="meta">{{ diff.error }}</p>{% else %}<h2>Diff {{ diff.a }} → {{ diff.b }}</h2><pre class="diff-view">{% if diff.pieces %}{% for p in diff.pieces %}{% if p.sep %}
+{% endif %}{% if p.cls %}<span class="{{ p.cls }}">{{ p.text }}</span>{% else %}{{ p.text }}{% endif %}{% endfor %}{% else %}(no textual difference){% endif %}</pre>{% endif %}{% endif %}
+{% endblock %}

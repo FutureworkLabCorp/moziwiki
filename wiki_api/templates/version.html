@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{%- import "_macros.html" as m -%}
+{#- The explicit `<h1>`, rather than leaning on doc_header's `<div>`/`<span>`
+    alone -- found auditing this in round 24. Unlike view_page.html (whose
+    body is the page's own MARKDOWN-rendered content, which normally supplies
+    its own `<h1>` from a "# Title" line), `content` here is shown verbatim in
+    a `<pre>`, NEVER markdown-rendered, so even a page starting with "# Title"
+    stays literal, escaped text -- there was no path to a document heading at
+    all, on every single historical-version page, regardless of content. A
+    screen-reader user navigating by heading (the standard SR page-orientation
+    technique) found nothing identifying the page here, unlike every other
+    route in this file.
+
+    The lone newline right after `<pre>`, before `{{ content }}`, is
+    deliberate -- found auditing this in round 44, same root cause and fix as
+    edit_page.html's identical one. Per the HTML spec, a LINE FEED that is the
+    very first character of a `<pre>` element's content is silently discarded
+    by the browser's parser, exactly as it is for `<textarea>` -- confirmed
+    live via Playwright: a version whose content was "\n\nSecond line\n"
+    (starting with a real blank line) rendered with
+    `document.querySelector('pre').textContent` reading back as
+    "\nSecond line\n", one blank line silently gone from the DISPLAYED
+    historical content -- lower severity than the editor's own version of this
+    bug (nothing gets written back, this route is read-only), but still a
+    wrong, silently-lossy rendering of what that version's content actually
+    was. The extra leading newline is consumed by the browser's own stripping
+    rule instead, so `content` -- including any leading blank line(s) of its
+    own -- renders untouched. Don't reflow this. -#}
+{% block body %}
+<h1>{{ path }} @ v{{ version }}</h1>
+{{ m.doc_header(path, badge=m.version_badge(version)) }}
+<p class="meta">{{ m.page_link(path) }} · <a href="/wiki/{{ path|urlpath }}/history">history</a></p>
+<pre>
+{{ content }}</pre>
+{% endblock %}

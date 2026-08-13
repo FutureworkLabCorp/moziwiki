@@ -1,0 +1,59 @@
+{#
+  The page shell every screen extends (previously templates.page_shell).
+
+  `sidebar` and `toc`, when given, render as a left and right column
+  flanking the body -- the AxFlow/Nextra docs-site structure (left page
+  tree + content + a per-page right "on this page"/backlinks rail) this
+  shell follows. Both optional, but for different reasons: `sidebar` is
+  built the same way (`_sidebar_model(storage, ...)`) at every route in
+  routers/views.py, including its own error branches, and is always
+  present as long as `storage.list_page_paths()` can run -- it stays
+  optional only so a caller with no storage in scope at all still degrades
+  to the old single-column layout instead of rendering an empty nav.
+  `toc`, on the other hand, really is view_page-only (its own headings +
+  backlinks -- no other screen has either), so every other route simply
+  never passes one.
+
+  See wiki.css's `.shell-layout`/`.content-group` comment for why
+  `page-wrap` + `toc` are wrapped in an extra `.content-group` div here
+  rather than the toc nesting inside the body (the original version of this).
+#}
+{%- import "_macros.html" as m -%}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }}</title>
+<style>{{ CSS }}</style>
+{% block extra_head %}{% endblock %}
+</head>
+<body>
+{# Standard "skip to content" pattern: off-screen until the link itself
+   receives keyboard focus (Tab from the very top of the page), then snaps
+   into view above everything else. Lets a keyboard/screen-reader user jump
+   straight past the header nav + full page-tree sidebar (potentially long)
+   to #main-content in one keystroke, instead of tabbing through every nav
+   link and sidebar entry first. -#}
+<a class="skip-link" href="#main-content">Skip to content</a>
+<header class="site-header">
+<div class="site-header-inner">
+  <a class="wordmark" href="/wiki"><span class="tag">.srcs</span> wiki</a>
+  <nav class="site-nav" aria-label="Site">
+    <a href="/wiki">All pages</a>
+    <a href="/recent-changes-page">Recent changes</a>
+    <a href="/graph-page">Graph</a>
+  </nav>
+</div>
+</header>
+<div class="shell-layout{% if sidebar %} has-sidebar{% endif %}{% if toc %} has-toc{% endif %}">
+{% if sidebar %}<nav class="sidebar" aria-label="Pages">{{ m.sidebar_nav(sidebar) }}</nav>{% endif %}
+<main id="main-content" class="content-group" tabindex="-1">
+<div class="page-wrap">
+{% block body %}{% endblock %}
+</div>
+{% if toc %}<aside class="page-aside">{% block toc %}{% endblock %}</aside>{% endif %}
+</main>
+</div>
+</body>
+</html>

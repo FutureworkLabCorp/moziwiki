@@ -877,7 +877,7 @@ def test_graph_script_hreffor_md_suffix_check_is_case_insensitive():
     # under pytest) -- verified live via Playwright against a running
     # instance during development; see this fix's own comment in views.py
     # for the full reasoning.
-    from wiki_api.routers.views import _GRAPH_SCRIPT
+    from wiki_api.templating import _GRAPH_JS as _GRAPH_SCRIPT
 
     href_for_body = _GRAPH_SCRIPT.split("function hrefFor(node) {", 1)[1].split("\n  }\n", 1)[0]
     assert "path.toLowerCase().endsWith(" in href_for_body
@@ -909,7 +909,7 @@ def test_graph_script_hide_orphans_exempts_the_focus_node():
     # visible (both on the canvas and in the fallback list) after
     # checking "Hide orphans", while the SAME toggle on the whole-graph
     # (no-focus) view still correctly hid it as a genuine orphan.
-    from wiki_api.routers.views import _GRAPH_SCRIPT
+    from wiki_api.templating import _GRAPH_JS as _GRAPH_SCRIPT
 
     refresh_visibility_body = _GRAPH_SCRIPT.split("function refreshVisibility() {", 1)[1].split("\n  }\n", 1)[0]
     assert 'n.id() !== focusRootId && n.data("linkDegree") === 0' in refresh_visibility_body
@@ -1546,14 +1546,14 @@ def test_shell_layout_content_group_wraps_page_wrap_and_page_aside(client):
 
 
 def test_shell_layout_has_no_sidebar_class_on_error_page_without_storage_context(client):
-    # error_page() itself supports omitting `sidebar` (see its signature),
-    # even though every current views.py call site does pass one -- pin
-    # the no-sidebar degrade path directly at the templates layer so a
-    # future call site that legitimately has no storage in scope doesn't
+    # error_response() itself supports omitting `sidebar` (see its
+    # signature), even though every current views.py call site does pass one
+    # -- pin the no-sidebar degrade path directly at the templating layer so
+    # a future call site that legitimately has no storage in scope doesn't
     # silently need to fake one.
-    from wiki_api.templates import error_page
+    from wiki_api.templating import error_response
 
-    html = error_page(404, "not found")
+    html = error_response(404, "not found").body.decode()
     body = _body_html(html)
     assert '<div class="shell-layout">' in body
     assert "has-sidebar" not in body
@@ -2269,21 +2269,34 @@ def test_diff_view_colors_a_removed_line_starting_with_minusminus(client):
     assert '<span class="diff-del">---minusminus content</span>' in resp.text
 
 
-def test_diff_view_has_no_spurious_blank_line_after_colored_spans():
-    # Regression test for a confirmed round-15 audit finding:
-    # _render_diff_lines() built the diff body as "\n".join(rendered),
-    # where colored lines are `display: block` <span>s -- a block-level
-    # element already starts its own new line on both sides with no
-    # whitespace needed, so the literal "\n" the join() ALSO inserted
-    # right after such a span's closing tag was a second, additional line
-    # break inside the <pre> (white-space: pre), rendering as its own
-    # visible blank row directly under every hunk header and every
-    # added/removed line -- i.e. under essentially every line that
-    # matters in a diff.
-    from wiki_api.routers.views import _render_diff_lines
-
-    diff = "--- Version 1.0\n+++ Version 1.1\n@@ -1,3 +1,3 @@\n unchanged\n-old\n+new\n more\n"
-    html = _render_diff_lines(diff)
+def test_diff_view_has_no_spurious_blank_line_after_colored_spans(client):
+    # Regression test for a confirmed round-15 audit finding: the diff body
+    # used to be built as "\n".join(rendered), where colored lines are
+    # `display: block` <span>s -- a block-level element already starts its
+    # own new line on both sides with no whitespace needed, so the literal
+    # "\n" the join() ALSO inserted right after such a span's closing tag
+    # was a second, additional line break inside the <pre> (white-space:
+    # pre), rendering as its own visible blank row directly under every
+    # hunk header and every added/removed line -- i.e. under essentially
+    # every line that matters in a diff.
+    #
+    # Asserted against the REAL rendered response rather than a helper's
+    # return value: since the Jinja port, the decision is split across
+    # views._diff_pieces() (which flags where a separator belongs) and
+    # history.html (which emits it), so only the rendered output actually
+    # covers both halves. This content pair produces exactly the diff shape
+    # the original unit test used: two plain headers, a hunk header, an
+    # unchanged line, a removed line, an added line, another unchanged line.
+    client.put("/pages/diffspacing.md", json={"content": "unchanged\nold\nmore\n"})
+    client.put("/pages/diffspacing.md", json={"content": "unchanged\nnew\nmore\n"})
+    resp = client.get("/wiki/diffspacing.md/history?a=1.0&b=1.1")
+    assert resp.status_code == 200
+    # rsplit, not split: wiki.css's own comment about these tokens quotes the
+    # literal string `<pre class="diff-view">`, and that stylesheet is inlined
+    # into every page's <head> -- so the FIRST occurrence in the response is
+    # the CSS comment, not the real element. Same unscoped-substring trap the
+    # graph-banner tests above already guard against.
+    html = resp.text.rsplit('<pre class="diff-view">', 1)[1].split("</pre>", 1)[0]
     # No line of output may be empty -- a blank "\n\n" run means a
     # spurious blank row snuck back in. A block-level <span> (the colored
     # lines) needs no surrounding "\n" at all -- its own CSS `display:
@@ -2324,7 +2337,7 @@ def test_diff_hunk_text_clears_wcag_aa_contrast_against_its_real_backdrop():
     # floor for normal text. Computed against the actual shipped CSS
     # values (extracted from templates._CSS via regex), not hardcoded
     # duplicates that could silently drift from the real tokens.
-    from wiki_api.templates import _CSS
+    from wiki_api.templating import _CSS
 
     m_light = re.search(r"--diff-hunk-text:\s*(#[0-9A-Fa-f]{6})", _CSS)
     m_bg_raised_light = re.search(r"--bg-raised:\s*(#[0-9A-Fa-f]{6})", _CSS)
@@ -2343,7 +2356,7 @@ def test_wikitag_and_wiki_embed_note_clear_wcag_aa_contrast_against_their_real_b
     # markdown, no plugin needed) or a .callout body (also --bg-raised)
     # containing a #tag or an embed of a missing page puts either class
     # directly on that backdrop, at the same failing 4.434:1 ratio.
-    from wiki_api.templates import _CSS
+    from wiki_api.templating import _CSS
 
     assert "a.wikitag {" in _CSS
     assert "var(--diff-hunk-text)" in _CSS.split("a.wikitag {", 1)[1].split("}}", 1)[0]
@@ -2368,7 +2381,7 @@ def test_wikilink_new_clears_wcag_aa_contrast_against_its_real_backdrop():
     # this backdrop (.callout-danger/-failure/-bug's icon+border) is fine
     # -- that's non-text UI, only needing the 3:1 floor, already
     # documented passing at this same ratio in round 16.
-    from wiki_api.templates import _CSS
+    from wiki_api.templating import _CSS
 
     assert "a.wikilink-new {" in _CSS
     assert "var(--diff-del-text)" in _CSS.split("a.wikilink-new {", 1)[1].split("}}", 1)[0]
@@ -2393,7 +2406,7 @@ def test_callout_tip_success_icon_and_border_clear_wcag_non_text_contrast():
     # --bg-raised backdrop requirement, for .diff-add's own use) for
     # these two selectors instead. --del's identical callout use passes
     # by coincidence (4.20:1) and was intentionally left untouched.
-    from wiki_api.templates import _CSS
+    from wiki_api.templating import _CSS
 
     assert ".callout-tip .callout-title::before" in _CSS
     assert "var(--diff-add-text)" in _CSS.split(".callout-tip .callout-title::before", 1)[1].split("}}", 1)[0]
@@ -2423,7 +2436,7 @@ def test_form_control_borders_clear_wcag_non_text_contrast_in_both_themes():
     # form-control selectors, leaving --rule's other, genuinely-decorative
     # use sites untouched. Computed against the actual shipped CSS values
     # (extracted from templates._CSS via regex), not hardcoded duplicates.
-    from wiki_api.templates import _CSS
+    from wiki_api.templating import _CSS
 
     for selector in (
         ".diff-form input",
@@ -2681,3 +2694,72 @@ def test_graph_page_fallback_sections_can_be_hidden_as_a_whole_when_empty(client
     sync_fn_body = resp.text.split("function syncFallbackListVisibility()", 1)[1].split("\n  }\n", 1)[0]
     assert "graph-fallback-section" in sync_fn_body
     assert "section.hidden = " in sync_fn_body
+
+
+# -- mermaid: the same per-page asset gate KaTeX has, for a much bigger bundle --
+
+
+def test_wiki_page_view_includes_mermaid_only_when_page_has_a_diagram(client):
+    # The vendored bundle is 3.5 MB -- ~9x cytoscape and by far the heaviest
+    # asset this app can send. A page without diagrams must not pay for it.
+    client.put("/pages/diagram.md", json={"content": "```mermaid\nflowchart TD\n  A --> B\n```\n"})
+    client.put("/pages/plain-page.md", json={"content": "no diagram here\n"})
+
+    with_diagram = client.get("/wiki/diagram.md")
+    without = client.get("/wiki/plain-page.md")
+
+    assert "vendor/mermaid.min.js" in with_diagram.text
+    assert "vendor/mermaid.min.js" not in without.text
+
+
+def test_wiki_page_view_mermaid_detection_is_not_spoofable_by_literal_text(client):
+    # Same property the KaTeX detection test above pins, for the same reason:
+    # views.py checks the rendered HTML for render.MERMAID_BLOCK_MARKER, which
+    # is only safe because escape=True escapes '"' on every text-bearing path,
+    # so prose (or a code fence) containing that literal tag can never make
+    # the unescaped substring appear.
+    client.put(
+        "/pages/mermaid-spoof.md",
+        json={"content": 'Talking about <pre class="mermaid"> in prose.\n\n```html\n<pre class="mermaid">\n```\n'},
+    )
+    resp = client.get("/wiki/mermaid-spoof.md")
+    assert "vendor/mermaid.min.js" not in resp.text
+
+
+def test_mermaid_run_is_scoped_to_page_content_not_the_whole_document(client):
+    # Same scoping requirement round 28 established for KaTeX (see the test
+    # above): this app has no auth and page paths are near-unrestricted, so
+    # anything that scans the whole document also scans the sidebar's list of
+    # every page name in the wiki. #page-content is the one element that can
+    # hold a <pre class="mermaid"> this server rendered.
+    client.put("/pages/scoped.md", json={"content": "```mermaid\nflowchart TD\n  A --> B\n```\n"})
+    resp = client.get("/wiki/scoped.md")
+    # The selector the init script actually queries with, and the fact that
+    # run() is handed that scoped node set rather than left to auto-scan.
+    assert 'querySelectorAll("#page-content pre.mermaid")' in resp.text
+    assert "mermaid.run({ nodes: nodes" in resp.text
+    assert "startOnLoad: false" in resp.text
+    # `(document.body` -- the call-site shape -- not a bare "document.body"
+    # substring: the init script's own comment explains why it does NOT scan
+    # the whole document, and that prose mentions `document.body` by name. An
+    # unscoped substring check would fail on the comment that documents the
+    # fix, which is the same trap the graph-banner tests above guard against.
+    assert "(document.body" not in resp.text
+
+
+def test_mermaid_is_initialized_with_a_pinned_security_level(client):
+    # Diagram text is author-controlled and this app has no real auth, so
+    # HTML labels and click-handler directives must stay sanitized. "strict"
+    # is mermaid's default today; pinning it means a future default change
+    # cannot quietly turn page content into markup.
+    client.put("/pages/secure-diagram.md", json={"content": "```mermaid\nflowchart TD\n  A --> B\n```\n"})
+    resp = client.get("/wiki/secure-diagram.md")
+    assert 'securityLevel: "strict"' in resp.text
+
+
+def test_mermaid_bundle_is_served_from_the_vendored_static_mount(client):
+    # The <script src> hard-codes this path; a rename would 404 silently and
+    # every diagram would degrade to source text with nothing pointing at why.
+    resp = client.get("/static/vendor/mermaid.min.js")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith(("text/javascript", "application/javascript"))

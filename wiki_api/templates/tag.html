@@ -1,0 +1,5 @@
+{% extends "base.html" %}
+{%- import "_macros.html" as m -%}
+{#- `matches` arrives already sorted from routers/views.py. Single-line body,
+    same reasoning as recent_changes.html. -#}
+{% block body %}<h1>#{{ tag }}</h1><ul class="page-list">{% for p in matches %}<li>{{ m.page_link(p) }}</li>{% else %}<li class="empty-state">No pages tagged.</li>{% endfor %}</ul>{% endblock %}

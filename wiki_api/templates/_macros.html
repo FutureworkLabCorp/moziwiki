@@ -1,0 +1,122 @@
+{#
+  Shared fragments, previously the `_page_link`/`_meta_text`/`_doc_header`/
+  `version_badge`/`_render_sidebar_tree` helpers in routers/views.py and
+  templates.py that returned hand-escaped HTML strings.
+
+  Every macro here is written on a single line between `{% macro ... -%}`
+  and `{%- endmacro %}` so its expansion contains no whitespace the old
+  f-string version didn't -- these get interpolated mid-line (inside `<li>`s,
+  next to `·` separators), where a stray newline is a real rendering change.
+#}
+{% macro version_badge(version, head=False) -%}
+{#- An empty `version` is storage/local.py's established "live file present,
+    no history yet" shape (see `meta_text` below, populated from the same
+    `PageInfo`/`_head_meta()` source) -- found auditing this in round 43:
+    before that fix this rendered as a bare, content-less
+    `<span class="version-badge">v</span>`, a single stray "v" with no
+    version number after it, on every wiki-wide listing screen and the
+    page's own header. -#}
+<span class="version-badge{% if head %} head{% endif %}">{% if not version %}unversioned{% else %}v{{ version }}{% endif %}</span>
+{%- endmacro %}
+
+{% macro page_link(path) -%}
+<a href="/wiki/{{ path|urlpath }}">{{ path }}</a>
+{%- endmacro %}
+
+{% macro meta_text(author, date, message='') -%}
+{#- `author`/`date` both empty -- storage/local.py's own established "live
+    file present, no history yet" shape (a page's `.md` file placed directly
+    on disk, bypassing write_page() entirely -- see that module's own module
+    docstring, an explicitly first-class scenario, not a contrived one) OR a
+    corrupted HEAD entry `_head_meta()` deliberately degrades to look the
+    same (see that method's own "Degrading to 'unknown metadata' here
+    instead... means a corrupted page instead reads with an empty
+    version/ETag/author/date -- matching this API's own existing 'live file
+    present, no history yet' shape" comment). `_head_meta()` returns EITHER
+    a full dict or `{}` -- never a partial one -- so `author`/`date`/
+    `message` are always empty TOGETHER for this state, never independently.
+    Found auditing this in round 43: before that fix this rendered as a
+    bare, confusing `<span class="meta"> · </span>` -- both fields empty,
+    joined by the separator with nothing readable on either side -- on every
+    wiki-wide listing screen (list_pages_view/recent_changes_view) and the
+    page's own header (view_page), instead of explaining what's going on. -#}
+{% if not author and not date %}<span class="meta">no history recorded yet</span>{% else %}<span class="meta">{{ author }} · {{ date|format_date }}{% if message %} — {{ message }}{% endif %}</span>{% endif %}
+{%- endmacro %}
+
+{% macro doc_header(path, badge='') -%}
+<div class="doc-header"><span class="doc-path">{{ path }}</span>{{ badge }}</div>
+{%- endmacro %}
+
+{% macro sidebar_tree(node, current) -%}
+{#- Folders render as native `<details open>` (zero JS, same collapse
+    affordance the callout plugin already uses) so nested pages don't need a
+    click-handler to reveal; `open` by default keeps every page reachable
+    even before any JS-free interaction, at the cost of a long list for a
+    very deep/wide wiki -- acceptable at the page counts this app targets
+    (§6 of docs/SPEC.md).
+
+    `""` is the leaf-list key at each level (a real folder segment can never
+    be empty -- LocalFileStorage._normalize_rel_path rejects empty path
+    segments -- so it can't collide with one); `if key` below is what skips
+    it while iterating folders. -#}
+<ul class="sidebar-tree">
+{%- for key in node.keys()|sort if key -%}
+<li><details open><summary>{{ key }}</summary>{{ sidebar_tree(node[key], current) }}</details></li>
+{%- endfor -%}
+{%- for path in node['']|sort -%}
+{#- `aria-current="page"` alongside the `active` CSS class -- found auditing
+    this in round 44. The `active` class is CSS-only (its visual highlight
+    means nothing to assistive tech), so a screen-reader user browsing this
+    sidebar had no way to tell which link -- if any -- was the page they were
+    already on, unlike a sighted user glancing at the highlighted row. This
+    is the standard WAI-ARIA way to expose that same "you are here" state
+    (https://www.w3.org/TR/wai-aria-1.1/#aria-current). -#}
+<li><a{% if path == current %} class="active" aria-current="page"{% endif %} href="/wiki/{{ path|urlpath }}">{{ path.rsplit('/', 1)[-1] }}</a></li>
+{%- endfor -%}
+</ul>
+{%- endmacro %}
+
+{% macro graph_fallback(pages, unresolved, tags) -%}
+{#- A plain, real-`<a>`-tag list of every page/unresolved-link/tag the graph
+    shows -- keyboard- and screen-reader-reachable alternative navigation,
+    since the Cytoscape canvas itself only responds to a mouse/touch tap
+    gesture (graph.js's `cy.on("tap", "node", ...)`) with no keyboard
+    equivalent and no tabindex on any node: a keyboard-only or screen-reader
+    user could not reach a single page/tag from this view at all. Collapsed by
+    default via `<details>` -- the same zero-JS disclosure widget
+    `sidebar_tree` uses for folders -- so it doesn't visually compete with the
+    canvas for sighted mouse users who don't need it, but (unlike
+    `display: none`, which would also hide it from assistive tech) stays fully
+    keyboard-reachable either way.
+
+    Every row is rendered even when it's outside the current local/`?focus=`
+    neighborhood -- `hidden` is set on those rather than dropping them from
+    the DOM -- so graph.js's syncFallbackListVisibility() has an `<li>` to
+    UNHIDE when the user later widens the depth with the +/- buttons; a
+    filtered-out `<li>` would leave it nothing to find. That function keeps
+    this list in sync with the canvas by reusing each row's `data-node`
+    attribute, which carries the EXACT SAME element id graph.js's own
+    cytoscape elements use (`page:`/`unresolved:`/`tag:`-prefixed) -- one
+    source of truth for visibility, rather than a second reimplementation of
+    the BFS/filtering logic in JS.
+
+    Each section is wrapped in `<section class="graph-fallback-section">` --
+    found auditing this in round 33: these `<h3>` headings are decided ONCE,
+    here, at server-render time, based on whether each category is non-empty
+    for the WHOLE graph, but syncFallbackListVisibility() only ever toggles
+    `hidden` on individual `<li>` elements, with no way to notice a whole
+    section's `<ul>` just became empty as a result. A screen-reader user
+    typing a search query that matches nothing landed on a "Pages" heading
+    followed by silence -- unlike every other list surface in this app (page
+    list, tag view, backlinks all render an explicit empty-state `<li>`
+    instead). This wrapper gives that function something to hide as a whole. -#}
+{% if pages or unresolved or tags %}<details class="graph-fallback-list"><summary>List view (keyboard-accessible alternative to the graph canvas)</summary>{% if pages %}<section class="graph-fallback-section"><h3>Pages</h3><ul>{% for p in pages %}<li data-node="page:{{ p.path }}"{% if p.hidden %} hidden{% endif %}>{{ page_link(p.path) }}</li>{% endfor %}</ul></section>{% endif %}{% if unresolved %}<section class="graph-fallback-section"><h3>Not created yet</h3><ul>{% for u in unresolved %}<li data-node="unresolved:{{ u.target }}"{% if u.hidden %} hidden{% endif %}><a class="wikilink wikilink-new" href="{{ u.href }}">{{ u.target }}</a></li>{% endfor %}</ul></section>{% endif %}{% if tags %}<section class="graph-fallback-section"><h3>Tags</h3><ul>{% for t in tags %}<li data-node="tag:{{ t.tag }}"{% if t.hidden %} hidden{% endif %}><a class="wikitag" href="/tags/{{ t.tag|urlpath }}">#{{ t.tag }}</a></li>{% endfor %}</ul></section>{% endif %}</details>{% endif %}
+{%- endmacro %}
+
+{% macro sidebar_nav(sb) -%}
+{#- `sb` is routers/views.py's `_sidebar_model()` result. The "error" state
+    is a deliberate degrade, not an oversight -- see that function's own
+    comment for why a storage failure here renders an empty-state sidebar
+    instead of propagating past the route's own error handling. -#}
+{% if sb.state == 'error' %}<div class="sidebar-section-label">Pages</div><p class="empty-state">Unable to load the page list.</p>{% elif sb.state == 'empty' %}<div class="sidebar-section-label">Pages</div><p class="empty-state">No pages yet.</p>{% else %}<div class="sidebar-section-label">Pages ({{ sb.count }})</div>{{ sidebar_tree(sb.tree, sb.current) }}{% endif %}
+{%- endmacro %}
