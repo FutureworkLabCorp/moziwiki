@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from simple_rcs.simple_rcs import SimpleRCS
 
+from wiki_api import markup
 from wiki_api.storage.base import PageInfo
 from wiki_api.storage.exceptions import (
     InvalidPagePathError,
@@ -4443,3 +4444,363 @@ def test_page_path_with_ordinary_unicode_text_is_still_accepted(storage: LocalFi
     domain cited throughout this codebase) must be completely unaffected."""
     page = storage.write_page("위키/문서.md", "hello\n", author="alice")
     assert page.content == "hello\n"
+
+
+# --- no-op writes (a write whose content already matches HEAD) -----------
+#
+# SimpleRCS.commit() has no same-content check of its own: it always appends
+# a new HEAD block and always bumps the version, even when the reverse delta
+# it computes for the old one is empty. The guard for that lives in
+# write_page(); these pin its edges.
+
+
+def test_rewriting_identical_content_creates_no_new_version(storage: LocalFileStorage) -> None:
+    first = storage.write_page("hello.md", "same\n", author="alice", message="first")
+    again = storage.write_page("hello.md", "same\n", author="bob", message="second")
+
+    assert again.version == first.version == "1.0"
+    # The unchanged write must not overwrite the real edit's authorship
+    # either -- it reports the version that IS current, not the caller who
+    # happened to re-send it.
+    assert again.author == "alice"
+    assert again.message == "first"
+    assert len(storage.get_history("hello.md")) == 1
+
+
+def test_rewriting_identical_content_keeps_it_out_of_recent_changes(storage: LocalFileStorage) -> None:
+    """The reason the guard exists at all: get_recent_changes() has no index
+    to filter phantom versions out of (docs/SPEC.md §4.3), so anything
+    write_page() commits lands in the wiki-wide activity feed a human
+    reads."""
+    storage.write_page("a.md", "a\n", author="alice")
+    storage.write_page("b.md", "b\n", author="alice")
+    before = [(p.path, p.version) for p in storage.get_recent_changes()]
+
+    storage.write_page("a.md", "a\n", author="bob")
+
+    assert [(p.path, p.version) for p in storage.get_recent_changes()] == before
+
+
+def test_rewrite_differing_only_in_trailing_newline_is_also_a_no_op(storage: LocalFileStorage) -> None:
+    """SimpleRCS.commit() appends a trailing newline to non-empty text, so
+    "same" and "same\\n" are the same stored content. Comparing the caller's
+    raw input against HEAD would miss this -- and it's the most common
+    no-op shape there is, since a client's editor or JSON layer routinely
+    strips the trailing newline off a body it otherwise round-trips
+    unchanged."""
+    first = storage.write_page("hello.md", "same\n", author="alice")
+    again = storage.write_page("hello.md", "same", author="alice")
+
+    assert again.version == first.version == "1.0"
+    assert again.content == "same\n"
+    assert len(storage.get_history("hello.md")) == 1
+
+
+def test_genuinely_changed_content_still_commits(storage: LocalFileStorage) -> None:
+    storage.write_page("hello.md", "v1\n", author="alice")
+    changed = storage.write_page("hello.md", "v2\n", author="alice")
+
+    assert changed.version == "1.1"
+    assert changed.content == "v2\n"
+    assert len(storage.get_history("hello.md")) == 2
+
+
+def test_no_op_write_still_repairs_a_live_file_that_drifted_from_history(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """The live .md file and the stored version can legitimately disagree --
+    a page edited directly on disk (Dropbox/JuiceFS sync, per
+    LocalFileStorage's own module docstring) drifts without touching
+    history. read_page() serves the .md file, not SimpleRCS.checkout(), so
+    a no-op write that returned early without writing the file would report
+    success and then hand the drifted content back on the next read: a
+    silently dropped write, not a skipped one."""
+    storage.write_page("hello.md", "stored\n", author="alice")
+    page_path = tmp_path / "wiki" / "hello.md"
+    page_path.write_text("drifted on disk\n", encoding="utf-8")
+
+    written = storage.write_page("hello.md", "stored\n", author="bob")
+
+    assert written.version == "1.0"  # still no new version
+    assert len(storage.get_history("hello.md")) == 1
+    assert page_path.read_text(encoding="utf-8") == "stored\n"
+    assert storage.read_page("hello.md").content == "stored\n"
+
+
+def test_no_op_write_with_a_stale_if_match_is_still_a_conflict(storage: LocalFileStorage) -> None:
+    """Preconditions are about the version the client believed it was
+    writing against, not about whether the bytes turned out to differ -- a
+    stale If-Match must not quietly "succeed" just because there happened
+    to be nothing to write."""
+    storage.write_page("hello.md", "same\n", author="alice")
+    storage.write_page("hello.md", "changed\n", author="alice")
+
+    with pytest.raises(PageConflictError):
+        storage.write_page("hello.md", "changed\n", author="bob", if_match="1.0")
+
+
+def test_no_op_write_with_create_only_precondition_is_still_a_conflict(storage: LocalFileStorage) -> None:
+    storage.write_page("hello.md", "same\n", author="alice")
+
+    with pytest.raises(PageConflictError):
+        storage.write_page("hello.md", "same\n", author="bob", if_none_match="*")
+
+
+def test_writing_a_disk_placed_page_unchanged_seeds_it_once_and_stops(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """A page synced in from disk with no .srcs yet gets its pre-existing
+    content seeded as a real first version. A caller that then writes that
+    same content back must not turn that into TWO versions -- and the
+    version reported must be the seed commit's, not the `""` this page's
+    current_version was before the seed ran."""
+    page_path = tmp_path / "wiki" / "synced.md"
+    page_path.parent.mkdir(parents=True, exist_ok=True)
+    page_path.write_text("from dropbox\n", encoding="utf-8")
+
+    written = storage.write_page("synced.md", "from dropbox\n", author="alice")
+
+    assert written.version == "1.0"
+    assert written.created is False
+    assert len(storage.get_history("synced.md")) == 1
+    assert storage.get_version("synced.md", "1.0").content == "from dropbox\n"
+
+
+def test_writing_a_disk_placed_page_with_changes_still_seeds_then_commits(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """The guard must not swallow the real edit on the seed path: the
+    pre-existing content is preserved as 1.0 and the caller's new content
+    lands as 1.1."""
+    page_path = tmp_path / "wiki" / "synced.md"
+    page_path.parent.mkdir(parents=True, exist_ok=True)
+    page_path.write_text("from dropbox\n", encoding="utf-8")
+
+    written = storage.write_page("synced.md", "edited\n", author="alice")
+
+    assert written.version == "1.1"
+    assert storage.get_version("synced.md", "1.0").content == "from dropbox\n"
+    assert storage.get_version("synced.md", "1.1").content == "edited\n"
+
+
+def test_recreating_a_deleted_page_with_its_old_content_still_commits(storage: LocalFileStorage) -> None:
+    """delete_page() leaves a tombstone commit whose content is empty, so
+    HEAD after a delete does not match the page's pre-delete content --
+    recreating it is a real change and must produce a real version."""
+    storage.write_page("hello.md", "back\n", author="alice")
+    storage.delete_page("hello.md", author="alice")
+
+    recreated = storage.write_page("hello.md", "back\n", author="alice")
+
+    assert recreated.created is True
+    assert recreated.content == "back\n"
+    assert storage.read_page("hello.md").content == "back\n"
+
+
+# --- frontmatter aliases (docs/SPEC.md §8) --------------------------------
+#
+# Obsidian opens `[[System Overview]]` on a page whose file is
+# `System-Overview.md` when that page declares the alias. Before this,
+# the same link rendered as a red "not created yet" link on the web --
+# the one place the two deliberately diverged.
+
+
+def _alias_wiki(storage: LocalFileStorage) -> None:
+    storage.write_page(
+        "System-Overview.md",
+        '---\naliases: ["System Overview", "시스템 개요"]\n---\n# Overview\n',
+        author="alice",
+    )
+    storage.write_page("Intro.md", "Read [[System Overview]].\n", author="alice")
+    storage.write_page("Korean.md", "Read [[시스템 개요]].\n", author="alice")
+    storage.write_page("ByFilename.md", "Read [[System-Overview.md]].\n", author="alice")
+
+
+def test_backlinks_include_pages_linking_by_alias(storage: LocalFileStorage):
+    """Regression guard for a bug the unit tests missed and an end-to-end
+    check caught: `get_backlinks()` excludes its own target page from the
+    content it reads (it scans the OTHER pages as link sources), but the
+    target is exactly the page whose `aliases:` decide whether an
+    alias-form link elsewhere points at it. The alias index had a hole
+    precisely where it mattered, and this returned []."""
+    _alias_wiki(storage)
+
+    assert storage.get_backlinks("System-Overview.md") == ["ByFilename.md", "Intro.md", "Korean.md"]
+
+
+def test_backlinks_of_a_never_created_page_still_work_with_aliases(storage: LocalFileStorage):
+    """Asking for a not-yet-created page's backlinks is supported, and the
+    alias lookup must not turn its unreadable content into a failure."""
+    storage.write_page("Intro.md", "Read [[Ghost]].\n", author="alice")
+
+    assert storage.get_backlinks("Ghost.md") == ["Intro.md"]
+
+
+def test_link_graph_resolves_alias_links_to_real_edges(storage: LocalFileStorage):
+    _alias_wiki(storage)
+
+    graph = storage.get_link_graph()
+
+    assert graph.unresolved == []
+    assert sorted((e.source, e.target) for e in graph.edges) == [
+        ("ByFilename.md", "System-Overview.md"),
+        ("Intro.md", "System-Overview.md"),
+        ("Korean.md", "System-Overview.md"),
+    ]
+
+
+def test_link_graph_still_reports_genuinely_missing_pages(storage: LocalFileStorage):
+    """The alias fallback must not swallow real link damage -- `unresolved`
+    is the check the linkBrain import used to find its 550 red links."""
+    storage.write_page("A.md", '---\naliases: ["Alpha"]\n---\nx\n', author="alice")
+    storage.write_page("B.md", "See [[Alpha]] and [[Nothing]].\n", author="alice")
+
+    assert storage.get_link_graph().unresolved == ["Nothing.md"]
+
+
+def test_a_real_filename_beats_another_pages_alias(storage: LocalFileStorage):
+    """Declaring an alias must not hijack links that already point at a real
+    page of that name."""
+    storage.write_page("Target.md", "real\n", author="alice")
+    storage.write_page("Impostor.md", '---\naliases: ["Target"]\n---\nx\n', author="alice")
+    storage.write_page("Link.md", "See [[Target]].\n", author="alice")
+
+    assert storage.get_backlinks("Target.md") == ["Link.md"]
+    assert storage.get_backlinks("Impostor.md") == []
+
+
+def test_alias_index_covers_every_page_and_is_built_once(storage: LocalFileStorage, monkeypatch):
+    """Two properties in one place because they share a fixture: the storage
+    `alias_index()` thunk sees the whole wiki, and it memoizes -- a page with
+    many unresolved links must not re-scan the wiki once per link."""
+    _alias_wiki(storage)
+    builds = []
+    real = markup.build_alias_index
+    monkeypatch.setattr(
+        markup,
+        "build_alias_index",
+        lambda pages: (builds.append(1), real(pages))[1],
+    )
+
+    thunk = storage.alias_index()
+    assert builds == [], "constructing the thunk must not read anything"
+
+    assert thunk()["System Overview"] == ["System-Overview.md"]
+    assert thunk()["시스템 개요"] == ["System-Overview.md"]
+    assert builds == [1], "repeated calls within one request must reuse the first build"
+
+
+def test_alias_index_skips_pages_it_cannot_read(storage: LocalFileStorage, tmp_path: Path):
+    """One unreadable page must not turn every alias in the wiki into a red
+    link -- it simply declares no aliases."""
+    storage.write_page("Good.md", '---\naliases: ["Alias"]\n---\nx\n', author="alice")
+    (tmp_path / "wiki" / "broken.md").write_bytes(b"\xff\xfe not utf-8")
+
+    assert storage.alias_index()() == {"Alias": ["Good.md"]}
+
+
+# --- search / unresolved_links (lifted out of the MCP layer) --------------
+#
+# Both used to live in wiki_api/mcp_server.py, which meant an AI agent could
+# search this wiki and a human with a browser could not. They belong here,
+# where the HTML views, the JSON API and the MCP tools all reach them.
+
+
+def test_search_matches_body_and_path(storage: LocalFileStorage):
+    storage.write_page("Architecture.md", "# Arch\n\nThe scheduler runs nightly.\n", author="a")
+    storage.write_page("Scheduler.md", "# Scheduler\n\nUnrelated body.\n", author="a")
+
+    by_body = storage.search("nightly")
+    assert [h.path for h in by_body] == ["Architecture.md"]
+    assert by_body[0].lines == ("The scheduler runs nightly.",)
+
+    assert sorted(h.path for h in storage.search("scheduler")) == ["Architecture.md", "Scheduler.md"]
+
+
+@pytest.mark.parametrize("query", ["distributed tracing", "DISTRIBUTED TRACING", "DiStRiBuTeD tracing"])
+def test_search_is_case_insensitive(storage: LocalFileStorage, query: str):
+    storage.write_page("a.md", "Distributed Tracing\n", author="a")
+
+    assert [h.path for h in storage.search(query)] == ["a.md"]
+
+
+def test_search_stops_at_the_limit(storage: LocalFileStorage):
+    for i in range(5):
+        storage.write_page(f"p{i}.md", "needle\n", author="a")
+
+    assert len(storage.search("needle", limit=3)) == 3
+
+
+def test_search_caps_the_lines_kept_per_page(storage: LocalFileStorage):
+    """A page mentioning the query on 400 lines must not return 400 lines --
+    the largest consumer is an agent deciding what to open next."""
+    storage.write_page("a.md", "needle\n" * 400, author="a")
+
+    assert len(storage.search("needle")[0].lines) == 5
+    assert len(storage.search("needle", context_lines=2)[0].lines) == 2
+
+
+@pytest.mark.parametrize("query", ["", "   ", "\n\t"])
+def test_search_answers_a_blank_query_with_nothing(storage: LocalFileStorage, query: str):
+    """Not an exception: `[]` is the right contract for a library call, and
+    it's what lets the HTML view render its "type something" empty state
+    without special-casing. The HTTP layer turns a blank `q` into a 422 and
+    the MCP tool raises -- each is right for its own audience."""
+    storage.write_page("a.md", "anything\n", author="a")
+
+    assert storage.search(query) == []
+
+
+def test_search_reports_an_unreadable_page_whose_name_matched(storage: LocalFileStorage, tmp_path: Path):
+    """Failing the whole search over one bad file leaves the searcher with
+    nothing; silently dropping the page leaves them unable to learn why it
+    isn't there."""
+    storage.write_page("good-needle.md", "x\n", author="a")
+    (tmp_path / "wiki" / "broken-needle.md").write_bytes(b"\xff\xfe")
+
+    hits = {h.path: h for h in storage.search("needle")}
+
+    assert hits["broken-needle.md"].unreadable is True
+    assert hits["broken-needle.md"].lines == ()
+    assert hits["good-needle.md"].unreadable is False
+
+
+def test_unresolved_links_reports_only_what_points_nowhere(storage: LocalFileStorage):
+    storage.write_page("Real.md", "x\n", author="a")
+
+    assert storage.unresolved_links("See [[Real.md]] and [[Ghost.md]].\n") == ["Ghost.md"]
+
+
+def test_unresolved_links_honours_aliases(storage: LocalFileStorage):
+    """Otherwise this cries wolf on every alias-form link -- and, wired into
+    the editor's pre-save warning, would train authors to "fix" correct
+    links into a different spelling."""
+    storage.write_page("System-Overview.md", '---\naliases: ["System Overview"]\n---\nx\n', author="a")
+
+    assert storage.unresolved_links("Read [[System Overview]].\n") == []
+
+
+def test_unresolved_links_ignores_same_document_anchors(storage: LocalFileStorage):
+    assert storage.unresolved_links("Jump to [[#Overview]] or [[#^block-id]].\n") == []
+
+
+def test_unresolved_links_resolves_a_self_link_when_given_the_path(storage: LocalFileStorage):
+    content = "This is [[Draft.md]] linking to itself.\n"
+
+    assert storage.unresolved_links(content, path="Draft.md") == []
+    assert storage.unresolved_links(content) == ["Draft.md"]
+
+
+def test_unresolved_links_normalizes_and_deduplicates(storage: LocalFileStorage):
+    assert storage.unresolved_links("[[Ghost]] then [[Ghost.md]] then [[Ghost]].\n") == ["Ghost.md"]
+
+
+def test_unresolved_links_writes_nothing(storage: LocalFileStorage):
+    """It's a dry run. Pinning this because the obvious next 'improvement' is
+    to have it create the missing pages."""
+    storage.unresolved_links("[[Ghost.md]]\n", path="New.md")
+
+    assert storage.list_page_paths() == []

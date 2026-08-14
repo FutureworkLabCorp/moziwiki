@@ -1,0 +1,403 @@
+"""MCP server exposing this wiki to AI agents (GPC-190 follow-on).
+
+**A thin adapter, on purpose.** Every tool below delegates to a
+`WikiStorage` method -- `search()`, `unresolved_links()`, `write_page()`.
+None of the logic lives here. That boundary was drawn deliberately, after
+a first version got it wrong: `search` and `check_links` were originally
+implemented *inside* this module, which meant an AI agent could search the
+wiki and a human with a browser could not (the web UI had no search at
+all). Capability belongs in the storage layer, where the HTML views, the
+JSON API and this surface all reach it. What belongs HERE is only what is
+genuinely specific to talking to a model.
+
+Which is two things, and it's worth being precise about both:
+
+1. **The writing conventions travel with the server.** `instructions`
+   below, and each tool's own docstring, are what make an agent write
+   *this* wiki's dialect -- filename-exact wikilinks, `> [!type]`
+   callouts, ```` ```mermaid ```` -- rather than generic Markdown. A REST
+   API structurally cannot push that: an OpenAPI `description` is only
+   read if the client fetches the schema, and a CLAUDE.md only works for
+   one client and has to be copied around by hand. This is the real reason
+   this module exists.
+
+2. **No tool on this surface can silently clobber.** `create_page` sends
+   `If-None-Match: *`; `update_page` requires the `version` its caller got
+   from `read_page` as `base_version` (`If-Match`). A stale read is
+   rejected rather than applied on top.
+
+   This used to be a property of THIS SURFACE only -- `PUT /pages/{path}`
+   accepted an unconditional write, so an agent reaching for curl instead
+   of MCP bypassed it entirely. It now holds wiki-wide: an unconditional
+   write or delete that would destroy an existing page is refused with 428
+   (RFC 6585 §3) -- see `Settings.require_write_preconditions`. What these
+   tools still add is that the guarantee is unavoidable HERE. There is no
+   tool to omit the header from, so a model never has to receive a 428 and
+   work out what to do about it.
+
+Mounted only when `WIKI_MCP_TOKEN` is set -- see `main.py`. That is a
+deliberate secure default: this endpoint can write, and unlike the rest of
+the app (POC-scope, `X-Wiki-Author` trusted, no auth -- GPC-188) it is new
+surface, so it does not get to be the thing that ships unauthenticated by
+accident.
+"""
+
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import anyio.to_thread
+from mcp.server.mcpserver import MCPServer
+
+from wiki_api.config import get_settings
+from wiki_api.dependencies import _local_storage
+from wiki_api.storage.base import WikiStorage
+from wiki_api.storage.exceptions import WikiStorageError
+
+INSTRUCTIONS = """\
+An Obsidian-style wiki, version-controlled per page with SimpleRCS.
+
+Before writing anything, search first. This wiki is one interlinked
+corpus, not a folder of independent documents -- the most common failure
+mode by far is adding a second page about something that already has one.
+Prefer extending an existing page over creating a neighbour.
+
+Markup conventions (this wiki, not generic Markdown):
+
+- `[[Page Name.md]]` links. Resolution is by FILENAME, exactly -- unlike
+  GitHub Wiki, `-` and a space are NOT interchangeable, so `[[System
+  Overview.md]]` and `[[System-Overview.md]]` are different targets and
+  only one of them exists. A link that resolves to nothing renders as a
+  red link and is silently wrong, so run `check_links` before you write.
+- `[[Page.md#Heading]]`, `[[#Heading]]` (same page), `[[#^block-id]]`.
+- `![[Page.md]]` embeds and actually pulls the content in (transclusion),
+  so it is not a cheap cross-reference -- use a plain `[[link]]` unless
+  you mean for the text to appear inline.
+- `> [!note]` / `> [!warning]` etc. callouts; a trailing `-` on the marker
+  (`> [!note]-`) makes it start collapsed. Do NOT put markdown in a
+  callout's TITLE line -- backticks there render literally. Put it in the
+  body.
+- `#tag` inline, or `tags:` in YAML frontmatter. Both feed the same index.
+- ```` ```mermaid ```` for diagrams, `$...$`/`$$...$$` for math.
+- `^block-id` at the end of a PARAGRAPH to make it linkable. It does not
+  work on a list item -- it renders as literal visible text there.
+- In a GFM table cell, escape a wikilink's display pipe
+  (`[[Page.md#H\\|shown]]`), or the table parser splits the cell first.
+
+Writing:
+
+- `create_page` for a page that does not exist; `update_page` for one that
+  does. Both refuse to overwrite someone else's concurrent edit, so pass
+  `update_page` the `version` you got from the `read_page` you based your
+  edit on -- do not guess it, and do not reuse one from earlier in the
+  session.
+- Writing content identical to what is already stored is a no-op: it
+  creates no version and does not appear in recent changes. You do not
+  need to avoid it, but you also gain nothing by re-sending an unchanged
+  page.
+"""
+
+mcp = MCPServer(
+    name="simplercs-wiki",
+    title="SimpleRCS Wiki",
+    instructions=INSTRUCTIONS,
+    version="0.1.0",
+)
+
+
+def _storage() -> WikiStorage:
+    """The same memoized `LocalFileStorage` every HTTP route uses.
+
+    Goes through `_local_storage`, not a fresh construction: the per-page
+    lock table that makes writes safe under concurrency lives on the
+    INSTANCE (see dependencies.py), so an MCP tool holding its own second
+    instance would be locking against nothing -- a write arriving over MCP
+    and one arriving over HTTP for the same page would not exclude each
+    other at all.
+    """
+    settings = get_settings()
+    return _local_storage(str(settings.root), settings.history_dirname)
+
+
+async def _run(fn: Callable[[], object]) -> object:
+    """Runs a blocking storage call off the event loop.
+
+    Every `WikiStorage` method is synchronous filesystem I/O (SimpleRCS
+    operates on real file handles), and MCP tools are awaited on the event
+    loop -- so calling one directly would block every other in-flight
+    session, not just this one. The HTTP side gets this for free by
+    declaring its route handlers `def` rather than `async def` (Starlette
+    offloads those to a threadpool); this is the same thing done by hand.
+    """
+    return await anyio.to_thread.run_sync(fn)
+
+
+def _as_tool_error(exc: WikiStorageError) -> RuntimeError:
+    """Maps a storage exception to the error an agent actually sees.
+
+    `errors.py` already does this for HTTP, but its output is a status code
+    plus a `{"detail": ...}` body -- an agent reading a tool result gets
+    neither, so the reason has to be in the message text itself or the
+    model is left guessing what to do differently on the retry. Deliberately
+    keeps the exception's own message rather than replacing it: those are
+    already written for a human reading an API response ("this page was
+    modified by someone else", not "412").
+    """
+    return RuntimeError(f"{type(exc).__name__}: {exc}")
+
+
+@mcp.tool()
+async def search_wiki(query: str, limit: int = 20) -> dict[str, Any]:
+    """Finds pages whose title or body contains `query` (case-insensitive).
+
+    Use this BEFORE writing anything, to find the page that should be
+    extended instead of creating a near-duplicate one.
+
+    Returns each hit's path plus the matching lines, so a result is usually
+    enough to decide whether to open the page with `read_page` at all.
+    """
+
+    def _search() -> dict[str, Any]:
+        # Storage answers an empty query with an empty result -- a fine
+        # contract for a library call, and the right one for the HTTP layer
+        # to turn into a 422. For a model it is actively misleading: an
+        # empty `hits` list reads as "nothing in this wiki matches", and the
+        # agent moves on and writes the duplicate page this tool exists to
+        # prevent. Say what actually happened instead.
+        if not query.strip():
+            raise RuntimeError("query must not be empty")
+        hits = _storage().search(query, limit=limit)
+        return {
+            "query": query,
+            "hits": [
+                {"path": h.path, "lines": list(h.lines), **({"unreadable": True} if h.unreadable else {})} for h in hits
+            ],
+            "truncated": len(hits) >= limit,
+        }
+
+    return await _run(_search)
+
+
+@mcp.tool()
+async def read_page(path: str) -> dict[str, Any]:
+    """Reads a page's raw markdown, with the `version` needed to edit it.
+
+    The returned `version` is what `update_page` wants as its
+    `base_version`. Read immediately before editing rather than reusing a
+    version from earlier in the session -- that is the whole point of it.
+    """
+
+    def _read() -> dict[str, Any]:
+        try:
+            page = _storage().read_page(path)
+        except WikiStorageError as exc:
+            raise _as_tool_error(exc) from exc
+        return {
+            "path": page.path,
+            "content": page.content,
+            "version": page.version,
+            "author": page.author,
+            "date": page.date,
+        }
+
+    return await _run(_read)
+
+
+@mcp.tool()
+async def list_pages(prefix: str = "") -> dict[str, Any]:
+    """Lists page paths, optionally limited to those under `prefix`.
+
+    Paths only -- this is the cheap "what exists" call. Use `search_wiki`
+    to find pages by what is in them.
+    """
+
+    def _list() -> dict[str, Any]:
+        paths = [p for p in _storage().list_page_paths() if p.startswith(prefix)]
+        return {"prefix": prefix, "paths": paths, "count": len(paths)}
+
+    return await _run(_list)
+
+
+@mcp.tool()
+async def get_backlinks(path: str) -> dict[str, Any]:
+    """Lists the pages that link TO `path`.
+
+    Worth checking before restructuring or renaming a page's headings:
+    these are the pages whose `[[link#Heading]]` anchors break if you do.
+    """
+
+    def _backlinks() -> dict[str, Any]:
+        try:
+            sources = _storage().get_backlinks(path)
+        except WikiStorageError as exc:
+            raise _as_tool_error(exc) from exc
+        return {"path": path, "backlinks": sources, "count": len(sources)}
+
+    return await _run(_backlinks)
+
+
+@mcp.tool()
+async def get_recent_changes(limit: int = 20) -> dict[str, Any]:
+    """Lists recently edited pages, newest first."""
+
+    def _recent() -> dict[str, Any]:
+        pages = _storage().get_recent_changes(limit=limit)
+        return {
+            "changes": [
+                {
+                    "path": p.path,
+                    "version": p.version,
+                    "author": p.author,
+                    "date": p.date,
+                    "message": p.message,
+                }
+                for p in pages
+            ],
+        }
+
+    return await _run(_recent)
+
+
+@mcp.tool()
+async def check_links(content: str, path: str = "") -> dict[str, Any]:
+    """Dry run: reports which `[[wikilinks]]` in `content` resolve to nothing.
+
+    Call this before `create_page`/`update_page`. Neither write tool
+    rejects unresolved links -- a page full of red links is still a valid
+    document, and sometimes a deliberate one (a link to a page you are
+    about to write next) -- so this is the only thing that will tell you.
+
+    `path` is the page the content is destined for, so a self-link
+    resolves. Pass it when editing an existing page.
+    """
+
+    def _check() -> dict[str, Any]:
+        unresolved = _storage().unresolved_links(content, path)
+        return {"unresolved": unresolved, "ok": not unresolved}
+
+    return await _run(_check)
+
+
+@mcp.tool()
+async def create_page(path: str, content: str, author: str, message: str = "") -> dict[str, Any]:
+    """Creates a page that does not exist yet.
+
+    Fails if the page already exists, rather than overwriting it -- use
+    `read_page` then `update_page` for that. There is deliberately no tool
+    on this surface that writes unconditionally.
+
+    `author` is recorded permanently in the page's history and shown on
+    every history/recent-changes screen. Use the name of the person you
+    are acting for, not your own model name.
+    """
+
+    def _create() -> dict[str, Any]:
+        try:
+            page = _storage().write_page(
+                path,
+                content,
+                author=author,
+                message=message,
+                # `*`, i.e. "this page must NOT currently exist" (RFC 7232
+                # §3.2). The create/update split on this surface is
+                # entirely this one argument -- without it, a `create_page`
+                # aimed at a path that already has content silently
+                # replaces it.
+                if_none_match="*",
+            )
+        except WikiStorageError as exc:
+            raise _as_tool_error(exc) from exc
+        return {"path": page.path, "version": page.version, "created": page.created}
+
+    return await _run(_create)
+
+
+@mcp.tool()
+async def update_page(path: str, content: str, base_version: str, author: str, message: str = "") -> dict[str, Any]:
+    """Replaces an existing page's content.
+
+    `base_version` is the `version` from the `read_page` this edit is based
+    on. If the page has moved on since -- someone else edited it, or you
+    are working from a stale read -- the write is REJECTED rather than
+    applied on top. Re-read, re-apply your change to the current content,
+    and call again. Do not retry with a version you invented; there is no
+    way to force the write past this check from here, by design.
+
+    Sending content identical to what is stored creates no new version.
+    """
+
+    def _update() -> dict[str, Any]:
+        try:
+            page = _storage().write_page(
+                path,
+                content,
+                author=author,
+                message=message,
+                # Required, never defaulted to None: an omitted If-Match is
+                # a last-write-wins overwrite, which is precisely the thing
+                # this surface refuses to make reachable. A caller who
+                # genuinely wants that can use the HTTP API and own the
+                # decision explicitly.
+                if_match=base_version,
+            )
+        except WikiStorageError as exc:
+            raise _as_tool_error(exc) from exc
+        return {"path": page.path, "version": page.version, "created": page.created}
+
+    return await _run(_update)
+
+
+class BearerTokenMiddleware:
+    """Pure-ASGI shared-token gate for the mounted MCP app.
+
+    A static token, not the SDK's OAuth `TokenVerifier`: this is one
+    internal deployment behind the company network, and the identity that
+    matters for the wiki is already carried per-write as `author` (the same
+    trust model the HTTP API's `X-Wiki-Author` header has -- GPC-188).
+    What this actually buys is that the write surface isn't reachable by
+    anything that merely found the port.
+
+    ASGI-level rather than a FastAPI dependency because the MCP app is
+    `Mount`ed as an opaque sub-application -- FastAPI's DI never runs for
+    anything inside it.
+    """
+
+    def __init__(self, app: object, token: str) -> None:
+        self.app = app
+        self.token = token
+
+    async def __call__(self, scope: dict, receive: object, send: object) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope.get("headers") or [])
+        presented = headers.get(b"authorization", b"").decode("latin-1")
+        expected = f"Bearer {self.token}"
+        # `secrets.compare_digest`, not `==`: the comparison is against a
+        # value an unauthenticated caller controls and can send repeatedly,
+        # which is the exact shape a timing side channel needs.
+        if not _tokens_equal(presented, expected):
+            await _send_401(send)
+            return
+        await self.app(scope, receive, send)
+
+
+def _tokens_equal(presented: str, expected: str) -> bool:
+    import secrets
+
+    return secrets.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+
+
+async def _send_401(send: Callable[[dict], Awaitable[None]]) -> None:
+    body = b'{"detail":"missing or invalid bearer token"}'
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+                (b"www-authenticate", b"Bearer"),
+            ],
+        },
+    )
+    await send({"type": "http.response.body", "body": body})

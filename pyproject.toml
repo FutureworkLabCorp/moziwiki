@@ -32,6 +32,7 @@ dependencies = [
     # keeps a bare `pip install .` (no lockfile) from being able to
     # silently resolve a vulnerable starlette.
     "starlette>=1.3.1",
+    "mcp>=2.0.0",
 ]
 
 [dependency-groups]

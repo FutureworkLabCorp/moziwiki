@@ -16,9 +16,10 @@
 ## 기능
 
 - 페이지 CRUD, 버전 히스토리, 버전 간 diff — 전부 SimpleRCS 위에서
-- 옵시디언 마크다운: `[[위키링크]]`, `[[페이지#헤딩]]`, `[[#헤딩]]`(같은 문서), `![[임베드]]`(실제 트랜스클루전), `#태그`, `%%코멘트%%`, YAML 프론트매터, `> [!type]` 콜아웃(`-`로 기본 접힘), `^블록참조`, 인라인/블록 수식(KaTeX), ` ```mermaid ` 다이어그램
-- 백링크, 최근 변경, 태그 인덱스, 링크 그래프 뷰 — 전부 인덱스 없이 온더플라이로 계산 (설계 근거는 스펙 문서 §4 참고)
-- 서버렌더 HTML UI: 페이지 목록/보기/편집/히스토리+diff/그래프
+- 옵시디언 마크다운: `[[위키링크]]`(프론트매터 `aliases:`로 선언한 별칭으로도 해석 — 스펙 문서 §8), `[[페이지#헤딩]]`, `[[#헤딩]]`(같은 문서), `![[임베드]]`(실제 트랜스클루전), `#태그`, `%%코멘트%%`, YAML 프론트매터, `> [!type]` 콜아웃(`-`로 기본 접힘), `^블록참조`, 인라인/블록 수식(KaTeX), ` ```mermaid ` 다이어그램
+- 백링크, 최근 변경, 태그 인덱스, 링크 그래프 뷰, **전문 검색** — 전부 인덱스 없이 온더플라이로 계산 (설계 근거는 스펙 문서 §4 참고)
+- **저장 전 링크 검사** — 편집기가 저장 직전에 `POST /check-links`로 해석 안 되는 `[[링크]]`를 확인하고 경고한다(막지는 않음)
+- 서버렌더 HTML UI: 페이지 목록/보기/**검색**/편집/히스토리+diff/그래프
 
 ## 로컬에서 띄우기
 
@@ -27,6 +28,56 @@ uv sync
 WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
 # http://localhost:8000/wiki
 ```
+
+## 덮어쓰기 보호 (428)
+
+**이미 존재하는 페이지**를 `If-Match`/`If-None-Match` 없이 PUT하거나 DELETE하면 **428 Precondition Required**(RFC 6585 §3)로 거부된다. 없는 페이지를 새로 만드는 건 그대로다 — 잃을 내용이 없으니까.
+
+```
+PUT /pages/new.md                       → 201   (신규 생성, 전제조건 불필요)
+PUT /pages/existing.md                  → 428   ← 남의 편집을 조용히 버릴 뻔한 요청
+PUT /pages/existing.md  If-Match: "1.0" → 200
+PUT /pages/existing.md  If-Match: "9.9" → 412   (전제조건을 말했는데 틀림 — 428과 다름)
+```
+
+기본값이 켜짐인 이유는 **이 실패가 조용하기 때문**이다. 잃어버린 갱신은 에러도, 로그도, 히스토리에 두 명이 썼다는 흔적도 남기지 않는다 — 진 쪽은 나중에 자기 작업이 사라진 걸 발견할 뿐 가리킬 대상이 없다. 브라우저 에디터는 round 31부터 전제조건을 보내고 MCP 표면은 전제조건 없이 쓸 수 없으므로, 이 배포에서 기본값 켜짐의 비용은 0이다.
+
+**대량 임포트/마이그레이션에서는 끈다** — blind upsert가 목적이고 잃을 동시 편집자가 없다(이 위키의 linkBrain 임포터가 정확히 그 형태다). 클라이언트가 헤더를 빠뜨려서 결정하는 게 아니라 설정으로 두는 이유가 이것이다:
+
+```bash
+WIKI_REQUIRE_WRITE_PRECONDITIONS=false uv run python -m uvicorn wiki_api.main:app
+```
+
+## AI 에이전트로 위키 쓰기 (MCP)
+
+에이전트가 이 위키를 읽고 쓸 수 있게 MCP 서버를 같은 프로세스에 얹는다 (`wiki_api/mcp_server.py`). **토큰을 설정해야만 마운트된다** — 안 하면 엔드포인트 자체가 없다(404).
+
+```bash
+WIKI_ROOT=./wiki_data WIKI_MCP_TOKEN=$(openssl rand -hex 32) \
+  uv run python -m uvicorn wiki_api.main:app
+# 엔드포인트: http://localhost:8000/mcp/  (Authorization: Bearer <토큰>)
+```
+
+**얇은 어댑터다.** 모든 툴이 `WikiStorage` 메서드(`search()`, `unresolved_links()`, `write_page()`)에 위임하고 로직은 여기 없다. 처음엔 `search`/`check_links`를 MCP 안에 구현했는데, 그러면 **에이전트는 위키를 검색할 수 있고 사람은 못 하는** 상태가 된다(웹 UI에 검색이 없었다). 기능은 스토리지 계층에 있어야 HTML 뷰·JSON API·MCP가 다 쓴다. MCP에 남을 건 모델과 대화하는 데 고유한 것뿐이고, 그건 둘이다.
+
+1. **작성 규약이 서버와 함께 배포된다.** 에이전트가 일반 마크다운이 아니라 *이 위키의* 방언(파일명 정확 매칭 위키링크, `> [!type]` 콜아웃, ` ```mermaid `)으로 쓰게 만드는 건 API가 아니라 프롬프트다. REST는 구조적으로 이걸 못 밀어넣는다 — OpenAPI `description`은 클라이언트가 스키마를 받아야 읽히고, CLAUDE.md는 한 클라이언트에만 통하고 사람마다 복붙해야 한다. **이게 이 모듈이 존재하는 진짜 이유다.**
+2. **이 표면에는 조용히 덮어쓸 수 있는 툴이 없다.** `create_page`는 `If-None-Match: *`(이미 있으면 실패), `update_page`는 `read_page`가 준 `version`을 `base_version`으로 요구한다(`If-Match`). 낡은 읽기에 기반한 쓰기는 적용되지 않고 **거부**된다.
+
+   2번의 범위는 정확히 말해두는 게 낫다: 이건 **이 표면의** 성질이지 위키의 성질이 아니다. `PUT /pages/{path}`는 여전히 `If-Match` 없는 쓰기를 받으므로, MCP 대신 curl을 쓰는 에이전트는 그냥 우회한다. 전역으로 만들려면 HTTP 계층에서 강제해야 하고, 그건 별도 API 결정이다.
+
+툴: `search_wiki` / `read_page` / `list_pages` / `get_backlinks` / `get_recent_changes` / `check_links` / `create_page` / `update_page`.
+
+인증은 공유 베어러 토큰 하나다. 사내망 단일 배포에 OAuth를 들일 이유가 없고, 쓰기 주체 식별은 이미 `author`가 per-write로 갖고 있다(HTTP의 `X-Wiki-Author`와 같은 신뢰 모델 — GPC-188). 토큰이 실제로 막는 건 "포트를 찾은 아무나"다.
+
+**`Host` 검사는 기본으로 꺼져 있다.** MCP SDK는 `streamable_http_app()`을 기본값으로 만들면 DNS 리바인딩 방어를 자동으로 켜고 `127.0.0.1`/`localhost`만 허용한다 — 개발자 노트북용으로는 맞지만, `wiki.example.internal`로 서비스하면 **모든 요청이 421 Misdirected Request**가 된다. 127.0.0.1로 붙는 스모크 테스트로는 안 보이는 종류의 버그라, `tests/test_mcp_server.py`의 end-to-end 테스트가 회귀 가드로 있다.
+
+방어를 다시 켜려면 호스트를 지정한다(포트를 쓰면 포트 붙은 형태도 같이):
+
+```bash
+WIKI_MCP_ALLOWED_HOSTS=wiki.example.internal,wiki.example.internal:8000
+```
+
+끈 상태가 다운그레이드는 아니다 — DNS 리바인딩은 "브라우저가 응답을 읽지 못하는 요청을 보내게 만드는" 공격인데, 이 엔드포인트는 베어러 토큰 없으면 401이고 크로스 오리진 페이지는 그 토큰을 얻을 방법이 없다. 토큰 검사가 마운트 앞에 있어서 먼저 걸린다.
 
 ## 테스트
 
@@ -41,7 +92,8 @@ uv run ruff format --check .
 ```
 wiki_api/
   main.py                  # FastAPI 앱 엔트리포인트 — get_settings() 즉시 호출(WIKI_* 설정 오류를 기동 시점에 fail-fast)
-  config.py                 # Settings(WIKI_* 환경변수) — root/history_dirname 검증
+  config.py                 # Settings(WIKI_* 환경변수) — root/history_dirname/mcp_token 검증
+  mcp_server.py              # AI 에이전트용 MCP 서버 — WIKI_MCP_TOKEN 있을 때만 /mcp 에 마운트
   dependencies.py            # get_storage/get_author 등 FastAPI 의존성
   errors.py                   # 스토리지 계층 예외 → HTTP 응답 매핑 (한 곳에 집중)
   converters.py                # 커스텀 Starlette path 컨버터(버전 문자열 등)
@@ -51,6 +103,7 @@ wiki_api/
   callout.py, blockref.py          # 옵시디언 콜아웃 / 블록 참조 — mistune 커스텀 그래머 플러그인
   templating.py                     # Jinja2 환경 + 필터/전역 (autoescape=on, StrictUndefined)
   templates/                         # Jinja2 템플릿 — 화면당 1개 + base.html/_macros.html
+    search.html                       # 검색 화면 (/search-page) — JSON은 /search
     wiki.css                          # 전체 스타일시트 (base.html이 <style>로 인라인)
     js/edit_save.js, js/graph.js,      # 인라인 <script> 본문 — 보간 없는 순수 JS
       js/mermaid_init.js
@@ -60,7 +113,7 @@ wiki_api/
     exceptions.py                      # 스토리지 계층 예외 타입 (웹 프레임워크 비의존 — errors.py가 매핑)
   routers/
     pages.py                            # JSON API (/pages)
-    wiki.py                              # 위키 전역 JSON (/recent-changes, /graph)
+    wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /search, /check-links)
     views.py                              # 서버렌더 HTML 뷰 (/wiki/*)
     assets.py                              # /assets/* — WIKI_ROOT 아래 위키 임베드 이미지 서빙
   static/vendor/

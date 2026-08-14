@@ -7,6 +7,8 @@ Point it at a specific storage root (defaults to ./wiki_data):
     WIKI_ROOT=/path/to/wiki/data uv run python -m uvicorn wiki_api.main:app --reload
 """
 
+import contextlib
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -22,10 +24,83 @@ from wiki_api.routers.wiki import router as wiki_router
 from wiki_api.routing import HeadAsGetMiddleware
 from wiki_api.storage.local import LocalFileStorage
 
+
+@contextlib.asynccontextmanager
+async def mcp_session_manager() -> AsyncIterator[None]:
+    """Runs the MCP session manager for as long as the host app lives.
+
+    Required, not optional, whenever the MCP app is mounted. A mounted
+    sub-application's own lifespan NEVER executes -- `streamable_http_app()`
+    wires `session_manager.run()` into the lifespan of the Starlette app it
+    returns, and that becomes dead code the moment it's mounted inside
+    another app. Without this the mount looks completely fine at startup
+    and every MCP request fails.
+
+    Public (no leading underscore) and separate from `mount_mcp` below so
+    `tests/test_mcp_server.py` can build a real, MCP-enabled app out of the
+    same two pieces this module uses, rather than a hand-copied imitation
+    of them that would keep passing after this file drifted.
+    """
+    from wiki_api.mcp_server import mcp
+
+    async with mcp.session_manager.run():
+        yield
+
+
+def mount_mcp(app: FastAPI, token: str, allowed_hosts: str = "") -> None:
+    """Mounts the token-gated MCP app at `/mcp`.
+
+    Split out for the same reason `mcp_session_manager` above is: it is the
+    real wiring, callable from a test. Both halves are needed together --
+    mounting without running the session manager yields an app that starts
+    cleanly and fails every request.
+    """
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    from wiki_api.mcp_server import BearerTokenMiddleware, mcp
+
+    # ALWAYS passed explicitly, never left to the SDK's default -- see
+    # Settings.mcp_allowed_hosts. Omitting it makes `streamable_http_app()`
+    # auto-enable DNS-rebinding protection scoped to localhost, which
+    # answers 421 to every request on any deployment reached by hostname.
+    hosts = [h.strip() for h in allowed_hosts.split(",") if h.strip()]
+    transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=bool(hosts),
+        allowed_hosts=hosts,
+        allowed_origins=hosts,
+    )
+    # `streamable_http_path="/"` because the mount point already supplies
+    # the `/mcp` prefix -- leaving the default would put the endpoint at
+    # `/mcp/mcp`.
+    inner = mcp.streamable_http_app(streamable_http_path="/", transport_security=transport_security)
+    app.mount("/mcp", BearerTokenMiddleware(inner, token))
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """This app's own lifespan: runs the MCP session manager iff MCP is on.
+
+    `AsyncExitStack` rather than a bare `async with`, so the not-mounted
+    case (no `WIKI_MCP_TOKEN`) doesn't start a session manager for a server
+    nothing can reach.
+    """
+    async with contextlib.AsyncExitStack() as stack:
+        # `get_settings()` rather than the module-level `_settings` below:
+        # this function is defined before that assignment runs, and while
+        # the late binding would happen to work (nothing calls this until
+        # startup, long after import), depending on that is a trap for
+        # whoever next reorders this file. It's `lru_cache`d, so this is
+        # the same object, not a second validation pass.
+        if get_settings().mcp_token:
+            await stack.enter_async_context(mcp_session_manager())
+        yield
+
+
 app = FastAPI(
     title="SimpleRCS Wiki API",
     description="File-system-backed wiki, version-controlled per page with SimpleRCS (GPC-188 POC).",
     version="0.1.0",
+    lifespan=_lifespan,
 )
 # Gives every GET route in this app (including /health, below) correct
 # HTTP HEAD support -- round 38, see routing.py's own docstring for the
@@ -70,6 +145,15 @@ _settings = get_settings()
 _storage = _local_storage(str(_settings.root), _settings.history_dirname)
 if isinstance(_storage, LocalFileStorage):
     _storage.check_usable()
+
+# Mounted only when a token is configured -- see Settings.mcp_token for why
+# this fails closed instead of inheriting the rest of the app's POC-scope
+# "no auth yet". Imported lazily, inside the branch, so a deployment that
+# doesn't use MCP doesn't pay the import (the `mcp` package pulls in its own
+# transport/validation stack) and, more usefully, so a broken MCP module
+# can't take down a wiki that isn't serving MCP at all.
+if _settings.mcp_token:
+    mount_mcp(app, _settings.mcp_token, _settings.mcp_allowed_hosts)
 
 register_exception_handlers(app)
 app.include_router(pages_router)

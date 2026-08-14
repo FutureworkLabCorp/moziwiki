@@ -157,6 +157,70 @@ class Settings(BaseSettings):
     one SimpleRCS `.srcs` history file per page. Kept out of `root` itself so
     `root` stays a clean, browsable file tree — see GPC-185 (open decision)."""
 
+    require_write_preconditions: bool = True
+    """Reject an unconditional PUT/DELETE that would destroy an existing page.
+
+    On (the default), a write to a page that ALREADY EXISTS must carry
+    `If-Match` (the version you read) or `If-None-Match` — otherwise it is
+    rejected with 428 (RFC 6585 §3) rather than silently discarding whoever
+    edited it in between. Creating a page that doesn't exist is unaffected:
+    nothing can be lost on a fresh path.
+
+    Default on, unlike the rest of this POC's permissive posture, because
+    the failure it prevents is silent. A lost update leaves no error, no log
+    line, and no trace in history that two people wrote — the loser simply
+    finds their work gone later, with nothing to point at. The browser
+    editor has sent preconditions since round 31 and the MCP surface cannot
+    write without one, so on this deployment the default costs nothing.
+
+    Turn it OFF for bulk import or migration, where blind upsert is the
+    point and there is no concurrent editor to lose (this wiki's own
+    linkBrain importer is exactly that shape). That is a deliberate,
+    temporary act — which is the whole reason it is a setting rather than
+    something a client can decide per-request by omitting a header.
+    """
+
+    mcp_allowed_hosts: str = ""
+    """Comma-separated `Host` values the MCP endpoint accepts, or empty for any.
+
+    The MCP SDK turns on DNS-rebinding protection automatically whenever
+    `streamable_http_app()` is built with its default `host="127.0.0.1"`,
+    allowing only `127.0.0.1:*` / `localhost:*` / `[::1]:*`. That default is
+    right for the case it was written for -- an MCP server on a developer's
+    laptop, where a malicious page in that developer's browser really can
+    aim requests at localhost -- and wrong for this one: served at
+    `wiki.example.internal`, EVERY request would be answered 421 Misdirected
+    Request. Found by the end-to-end test in tests/test_mcp_server.py; a
+    smoke test that connects to 127.0.0.1 cannot see it, which is precisely
+    why that test exists.
+
+    Empty (the default) turns the Host check off and leaves
+    `BearerTokenMiddleware` as the gate. That is not a downgrade for the
+    attack the check exists to stop: DNS rebinding works because a browser
+    will send a request the attacker cannot read the response to -- and this
+    endpoint answers 401 to anything without the bearer token, which a
+    cross-origin page has no way to obtain. The token is checked first, in
+    front of the mounted app.
+
+    Set it (`WIKI_MCP_ALLOWED_HOSTS=wiki.example.internal,wiki.example.internal:8000`)
+    to add the check back as defense in depth. A `:*` suffix wildcards the
+    port, matching the SDK's own pattern syntax; entries are matched exactly
+    otherwise, so list the port-bearing form too if clients use one.
+    """
+
+    mcp_token: str = ""
+    """Shared bearer token gating the MCP endpoint (`/mcp`), for AI agents
+    writing to this wiki (`wiki_api/mcp_server.py`).
+
+    Empty (the default) means the MCP app is not mounted AT ALL — not
+    mounted-but-open. That asymmetry with the rest of this app is
+    deliberate: the HTTP API is POC-scope and knowingly unauthenticated
+    (GPC-188, `X-Wiki-Author` trusted as-is), but it is also already
+    deployed and understood as such. The MCP surface is new, is reachable
+    by any agent that finds the port, and exists specifically to be
+    written to — so it fails closed rather than inheriting "no auth yet"
+    by default. Setting this is the deliberate act of turning it on."""
+
     def __init__(self, **kwargs: object) -> None:
         # Records which field names the caller explicitly passed, for
         # `_no_unrecognized_wiki_env_vars` below to read once it runs

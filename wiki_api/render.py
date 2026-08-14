@@ -49,6 +49,7 @@ from wiki_api.blockref import BlockRefHTMLRenderer, blockref
 from wiki_api.callout import callout
 from wiki_api.markup import (
     COMBINING_MARK_CHAR_CLASS_RANGES,
+    AliasIndex,
     build_target_index,
     extend_past_combining_marks,
     normalize_wikilink_target,
@@ -541,6 +542,7 @@ def _embed_source_body(
     label: str,
     path_index: dict[str, list[str]],
     ctx: _EmbedContext,
+    alias_index: AliasIndex = None,
 ) -> tuple[str, str, str | None]:
     """Finds the markdown a block embed should transclude.
 
@@ -557,7 +559,7 @@ def _embed_source_body(
     if not target:
         # `![[#Heading]]` -- a section of the document being rendered.
         return ctx.body, f"#{heading}", None
-    resolved = resolve_target_path(target, path_index)
+    resolved = resolve_target_path(target, path_index, alias_index)
     if resolved is None:
         href = escape(unresolved_page_href(target))
         return (
@@ -587,6 +589,7 @@ def _make_embed_block_renderer(
     ctx: _EmbedContext,
     used_ids: set[str],
     id_counters: dict[str, int],
+    alias_index: AliasIndex = None,
 ):
     def render_embed_block(renderer, target: str, heading: str, display: str) -> str:
         label = display or (f"{target}#{heading}" if heading else target or f"#{heading}")
@@ -598,7 +601,7 @@ def _make_embed_block_renderer(
             src = escape(f"/assets/{quote(unicodedata.normalize('NFC', target))}")
             return f'<p><img class="wiki-embed-image" src="{src}" alt="{escape(display or target)}"></p>\n'
 
-        source_body, key, early = _embed_source_body(target, heading, label, path_index, ctx)
+        source_body, key, early = _embed_source_body(target, heading, label, path_index, ctx, alias_index)
         if early is not None:
             return early
 
@@ -752,7 +755,7 @@ def _heading_fragment(heading: str) -> str:
     return f"#{quote(slugify_heading(heading))}"
 
 
-def _make_wikilink_renderer(path_index: dict[str, list[str]]):
+def _make_wikilink_renderer(path_index: dict[str, list[str]], alias_index: AliasIndex = None):
     # `path_index` -- a PRE-BUILT `build_target_index()` result, not the
     # raw `known_paths` list this factory used to take and build its own
     # index from -- found auditing this in round 27: `_make_embed_renderer`
@@ -778,7 +781,7 @@ def _make_wikilink_renderer(path_index: dict[str, list[str]]):
             # both forms -- slugified heading text, or a verbatim NFC block
             # id -- which is why this needs no fragment logic of its own.
             return f'<a class="wikilink" href="{escape(_heading_fragment(heading))}">{label}</a>'
-        resolved = resolve_target_path(target, path_index)
+        resolved = resolve_target_path(target, path_index, alias_index)
         if resolved is None:
             href = unresolved_page_href(target)
             return f'<a class="wikilink wikilink-new" href="{escape(href)}" title="Page not created yet">{label}</a>'
@@ -788,7 +791,7 @@ def _make_wikilink_renderer(path_index: dict[str, list[str]]):
     return render_wikilink
 
 
-def _make_embed_renderer(path_index: dict[str, list[str]]):
+def _make_embed_renderer(path_index: dict[str, list[str]], alias_index: AliasIndex = None):
     # `path_index` -- a PRE-BUILT `build_target_index()` result, shared
     # with `_make_wikilink_renderer` -- see that factory's identical
     # comment (round 27) for why this is no longer built here separately.
@@ -850,7 +853,7 @@ def _make_embed_renderer(path_index: dict[str, list[str]]):
                 f'<span class="wiki-embed-note">↳ embeds '
                 f'<a href="{escape(_heading_fragment(heading))}">{label}</a></span>'
             )
-        resolved = resolve_target_path(target, path_index)
+        resolved = resolve_target_path(target, path_index, alias_index)
         if resolved is None:
             href = unresolved_page_href(target)
         else:
@@ -1136,6 +1139,7 @@ def build_markdown(
     embed: _EmbedContext | None = None,
     used_ids: set[str] | None = None,
     id_counters: dict[str, int] | None = None,
+    alias_index: AliasIndex = None,
 ) -> mistune.Markdown:
     """Builds a `mistune.Markdown` for one render call. See the module
     docstring for why this is built fresh per call rather than cached.
@@ -1163,12 +1167,12 @@ def build_markdown(
     def wikilink_plugin(md: mistune.Markdown) -> None:
         md.inline.register("wikilink", _WIKILINK_PATTERN, _parse_wikilink, before="link")
         if md.renderer and md.renderer.NAME == "html":
-            md.renderer.register("wikilink", _make_wikilink_renderer(path_index))
+            md.renderer.register("wikilink", _make_wikilink_renderer(path_index, alias_index))
 
     def embed_plugin(md: mistune.Markdown) -> None:
         md.inline.register("wikiembed", _EMBED_PATTERN, _parse_embed, before="link")
         if md.renderer and md.renderer.NAME == "html":
-            md.renderer.register("wikiembed", _make_embed_renderer(path_index))
+            md.renderer.register("wikiembed", _make_embed_renderer(path_index, alias_index))
 
     def embed_block_plugin(md: mistune.Markdown) -> None:
         # A BLOCK rule, separate from the inline one above, because a
@@ -1181,7 +1185,7 @@ def build_markdown(
         if md.renderer and md.renderer.NAME == "html":
             md.renderer.register(
                 "wikiembed_block",
-                _make_embed_block_renderer(path_index, known_paths, embed_ctx, used_ids, id_counters),
+                _make_embed_block_renderer(path_index, known_paths, embed_ctx, used_ids, id_counters, alias_index),
             )
 
     def tag_plugin(md: mistune.Markdown) -> None:
@@ -1268,6 +1272,7 @@ def render_page_html(
     embed: _EmbedContext | None = None,
     used_ids: set[str] | None = None,
     id_counters: dict[str, int] | None = None,
+    alias_index: AliasIndex = None,
 ) -> str:
     """Renders a page's markdown *body* (frontmatter already split off via
     `markup.split_frontmatter`) to HTML. `known_paths` should be every page
@@ -1281,12 +1286,22 @@ def render_page_html(
     storage. The remaining keyword arguments are internal: a transcluding
     render passes its own id structures down so embedded content cannot
     collide with the host document's heading/block ids.
+
+    `alias_index` is the frontmatter-`aliases:` fallback (docs/SPEC.md §8),
+    and keeping this module storage-agnostic is exactly why it's a THUNK
+    rather than a second `known_paths`-shaped argument. Aliases live in
+    every page's frontmatter, so an eager parameter would force every
+    caller -- including the many that only have a path list -- to read the
+    whole wiki before they could render one page. A caller that can cheaply
+    supply one passes it; everyone else passes nothing and gets today's
+    filename-only resolution, unchanged. It is called at most once per
+    render, and only if some target failed to resolve by filename first.
     """
     ctx = embed if embed is not None else _EmbedContext()
     # `body` is what a same-note `![[#Heading]]` slices its section out of, so
     # the context always carries the document currently being rendered.
     ctx = _EmbedContext(source=ctx.source, stack=ctx.stack, body=ctx.body or body)
-    md = build_markdown(known_paths, embed=ctx, used_ids=used_ids, id_counters=id_counters)
+    md = build_markdown(known_paths, embed=ctx, used_ids=used_ids, id_counters=id_counters, alias_index=alias_index)
     return md(body)
 
 

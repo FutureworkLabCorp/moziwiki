@@ -20,6 +20,7 @@ from wiki_api.storage.exceptions import (
     PageConflictError,
     PageEncodingError,
     PageNotFoundError,
+    PreconditionRequiredError,
     StorageAccessError,
     StorageCorruptionError,
     StorageMisconfiguredError,
@@ -497,6 +498,23 @@ def register_exception_handlers(app: FastAPI) -> None:
         # unsafe to hand back to a client.
         logger.error("Unhandled %s for %s %s: %s", type(exc).__name__, request.method, request.url.path, exc)
         return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+    @app.exception_handler(PreconditionRequiredError)
+    async def _handle_precondition_required(request: Request, exc: PreconditionRequiredError) -> JSONResponse:
+        # 428 Precondition Required (RFC 6585 §3), not 412 and not 409. The
+        # distinction from its 412 sibling below is exactly the one RFC 6585
+        # draws: 412 is "you stated an expectation and it was false"; this is
+        # "you stated none, and this write would have destroyed something".
+        # RFC 6585 §3's own rationale text describes only this scenario --
+        # the lost-update problem -- and explicitly recommends the server
+        # reply with 428 so the client can "GET the resource's state,
+        # modify it, and PUT it back" conditionally.
+        #
+        # `Retry-After` is deliberately absent: this is not transient. The
+        # request will fail identically forever until the client adds a
+        # precondition, and hinting otherwise would invite exactly the
+        # blind retry loop this exists to prevent.
+        return JSONResponse(status_code=428, content={"detail": str(exc)})
 
     @app.exception_handler(PageConflictError)
     async def _handle_conflict(request: Request, exc: PageConflictError) -> JSONResponse:

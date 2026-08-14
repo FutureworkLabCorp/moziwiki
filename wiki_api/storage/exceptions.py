@@ -137,6 +137,35 @@ class StorageCorruptionError(WikiStorageError):
         super().__init__(f"Storage for {path!r} appears corrupted: {reason}")
 
 
+class PreconditionRequiredError(WikiStorageError):
+    """Raised when a write that would DESTROY existing content carries no
+    `If-Match` / `If-None-Match` at all.
+
+    Distinct from `PageConflictError`, which is "you told me which version
+    you expected and you were wrong" (412). This one is "you didn't say" --
+    RFC 6585 §3's 428, whose specification text describes exactly this
+    situation and nothing else: a client GETs a resource, modifies it, PUTs
+    it back, and meanwhile a third party changed it, "leading to a
+    conflict" the unconditional write silently resolves by discarding one
+    side.
+
+    Only raised for a write that overwrites or deletes something that
+    already exists. Creating a page that isn't there yet needs no
+    precondition: there is no prior content to lose, and requiring one
+    would break bulk import (this wiki's own linkBrain importer, a
+    first-class workflow per docs/SPEC.md) for a conflict that cannot
+    happen on a fresh path.
+    """
+
+    def __init__(self, path: str, operation: str = "write") -> None:
+        self.path = path
+        self.operation = operation
+        super().__init__(
+            f"{path!r} already exists -- this {operation} would discard its current content. "
+            f"Send If-Match with the version you read (or If-None-Match to create only).",
+        )
+
+
 class PageConflictError(WikiStorageError):
     """Raised when a write's `If-Match` / `If-None-Match` precondition fails."""
 

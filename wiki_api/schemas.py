@@ -238,6 +238,63 @@ class GraphRead(BaseModel):
     page_tags: dict[str, list[str]] = Field(default_factory=dict)
 
 
+class SearchHitRead(BaseModel):
+    """See `wiki_api.storage.base.SearchHit` — same shape."""
+
+    path: str
+    lines: list[str] = Field(
+        description=(
+            "The matching lines from this page, stripped, capped per page. Empty when only the "
+            "page's PATH matched the query, or when its content could not be read (see `unreadable`)."
+        ),
+    )
+    unreadable: bool = Field(
+        default=False,
+        description=(
+            "This page's path matched but its content could not be read (not valid UTF-8, "
+            "permissions, corrupted history). Reported rather than dropped so the page doesn't "
+            "silently vanish from results it genuinely belongs in."
+        ),
+    )
+
+
+class SearchRead(BaseModel):
+    query: str
+    hits: list[SearchHitRead]
+    truncated: bool = Field(
+        description=(
+            "The result was cut off at `limit` pages -- there may be more matches. Scanning stops "
+            "at the limit, so this is not a count of what was skipped."
+        ),
+    )
+
+
+class CheckLinksRequest(BaseModel):
+    """Body for `POST /check-links` — content that has not been written yet."""
+
+    content: str = Field(description="The markdown to check. Need not correspond to any saved page.")
+    path: str = Field(
+        default="",
+        description=(
+            "The page this content is destined for, so a self-link resolves. Pass it when editing "
+            "an existing page; omit it for a draft that has no home yet."
+        ),
+    )
+
+
+class CheckLinksRead(BaseModel):
+    unresolved: list[str] = Field(
+        description=(
+            "Wikilink targets that resolve to no real page, normalized (a trailing `.md` appended) "
+            "and deduplicated -- `[[Ghost]]` and `[[Ghost.md]]` report once, as the one missing "
+            "page they are. Same-document anchors (`[[#Heading]]`) are not included: they name no "
+            "target page. Frontmatter `aliases:` are honoured, so an alias-form link is NOT "
+            "reported (see docs/SPEC.md §8)."
+        ),
+    )
+    ok: bool = Field(description="`unresolved` is empty. Advisory only — nothing here blocks a write.")
+
+
 class ErrorDetail(BaseModel):
     """The actual shape of EVERY error response this API returns --
     `{"detail": "<message>"}` -- used only to correct the generated OpenAPI

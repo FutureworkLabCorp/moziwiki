@@ -190,6 +190,36 @@ its own label -- see routers/views.py's edit_page_view). */
 .site-nav { display: flex; gap: 1.3rem; font-size: 0.88rem; }
 .site-nav a { color: var(--ink-dim); text-decoration: none; }
 .site-nav a:hover { color: var(--accent); }
+/* The header is already `flex-wrap: wrap` with `justify-content:
+   space-between`, so on a narrow viewport the form drops to its own row
+   rather than crushing the wordmark -- no media query needed. `min-width:
+   0` on the input lets it actually shrink inside the flex row instead of
+   forcing that wrap earlier than necessary (flex items default to
+   `min-width: auto`, i.e. their content width). */
+.search-form { display: flex; gap: 0.4rem; align-items: center; }
+.search-form input {
+  min-width: 0; width: 12rem; padding: 0.35rem 0.6rem; font: inherit; font-size: 0.85rem;
+  color: var(--ink); background: var(--bg); border: 1px solid var(--rule); border-radius: 4px;
+}
+.search-form input:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 1px; }
+.search-form button {
+  padding: 0.35rem 0.7rem; font: inherit; font-size: 0.85rem; cursor: pointer;
+  color: var(--ink-dim); background: transparent; border: 1px solid var(--rule); border-radius: 4px;
+}
+.search-form button:hover { color: var(--accent); border-color: var(--accent-solid); }
+/* The search screen's own form is the primary control on that page, so it
+   gets room; the header copy stays compact. */
+.page-wrap .search-form { margin: 1rem 0 1.5rem; }
+.page-wrap .search-form input { width: 100%; max-width: 28rem; font-size: 0.95rem; }
+/* Matching lines under a hit. Monospace and dimmed so the page link stays
+   the thing the eye lands on -- these are context for choosing which page
+   to open, not content to read here. */
+.search-lines { list-style: none; padding-left: 0.9rem; margin: 0.35rem 0 0; border-left: 2px solid var(--rule); }
+.search-lines li {
+  color: var(--ink-dim); font-size: 0.85em; padding: 0.1rem 0;
+  font-family: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
+  overflow-wrap: anywhere;
+}
 
 /* Matches AxFlow's own actual shell (inspected directly, see
 _CSS/page_shell's other AxFlow notes): the *whole* 3-part layout is

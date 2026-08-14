@@ -32,3 +32,33 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
     finally:
         app.dependency_overrides.clear()
         _local_storage.cache_clear()
+
+
+@pytest.fixture
+def permissive_client(tmp_path: Path) -> Iterator[TestClient]:
+    """A `client` with `require_write_preconditions` turned OFF.
+
+    For the handful of tests that specifically exercise what happens on an
+    UNCONDITIONAL overwrite -- which the default configuration now rejects
+    outright with 428, so those behaviours are unreachable through the
+    normal fixture. Keeping them covered matters because the setting can be
+    turned off (bulk import), and the guarantees underneath it -- notably
+    `PageContent.created` being computed atomically, the round-39 fix --
+    still have to hold when it is.
+    """
+    _local_storage.cache_clear()
+
+    def _override_settings() -> Settings:
+        return Settings(
+            root=tmp_path / "wiki",
+            history_dirname=".srcs",
+            require_write_preconditions=False,
+        )
+
+    app.dependency_overrides[get_settings] = _override_settings
+    try:
+        with TestClient(app) as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.clear()
+        _local_storage.cache_clear()

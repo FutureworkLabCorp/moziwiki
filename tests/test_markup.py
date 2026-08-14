@@ -3,6 +3,9 @@
 import time
 import unicodedata
 
+import pytest
+
+from wiki_api import markup
 from wiki_api.markup import (
     build_target_index,
     extract_tags,
@@ -2182,3 +2185,120 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_near_miss_footnote_
     extract_tags(content)
     elapsed = time.monotonic() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+# --- frontmatter aliases (docs/SPEC.md §8) --------------------------------
+
+
+@pytest.mark.parametrize(
+    ("frontmatter", "expected"),
+    [
+        ('aliases: ["System Overview"]', ["System Overview"]),
+        ("aliases:\n  - System Overview\n  - 시스템 개요", ["System Overview", "시스템 개요"]),
+        ("aliases: System Overview", ["System Overview"]),  # bare scalar
+        ("aliases: A, B", ["A", "B"]),  # comma-separated scalar
+        ("aliases: []", []),
+        ("aliases:", []),
+        ("title: no aliases here", []),
+    ],
+)
+def test_extract_aliases_accepts_every_shape_obsidian_does(frontmatter: str, expected: list[str]):
+    """Same shape handling as `tags:` -- YAML list, bare scalar, or a
+    comma-separated string -- because real vaults contain all three."""
+    assert markup.extract_aliases(f"---\n{frontmatter}\n---\nbody\n") == expected
+
+
+def test_extract_aliases_drops_blank_entries_rather_than_inventing_none():
+    """A blank list item parses to Python `None`. Handed to `str()` it would
+    become the literal four-character alias "None" -- a name nothing in the
+    wiki declared, silently resolvable. Same guard `_frontmatter_tags` has."""
+    assert markup.extract_aliases('---\naliases:\n  - A\n  -\n  - "  "\n  - B\n---\n') == ["A", "B"]
+
+
+def test_extract_aliases_skips_list_and_dict_entries():
+    """The YAML anchor/alias blowup guard (see `_frontmatter_tags`'s comment):
+    `str()` on a nested structure is the exponential-materialization vector,
+    so a non-scalar entry is skipped before `str()` ever touches it."""
+    assert markup.extract_aliases("---\naliases:\n  - [nested, list]\n  - ok\n---\n") == ["ok"]
+
+
+def test_extract_aliases_deduplicates_but_keeps_declaration_order():
+    assert markup.extract_aliases('---\naliases: ["B", "A", "B"]\n---\n') == ["B", "A"]
+
+
+def test_extract_aliases_normalizes_to_nfc():
+    """An alias typed in one Unicode composition has to match a link typed in
+    another -- the same fix wikilink targets and tags already have. This wiki's
+    aliases are largely Korean, which is exactly where editors disagree."""
+    nfd = unicodedata.normalize("NFD", "시스템")
+    assert markup.extract_aliases(f'---\naliases: ["{nfd}"]\n---\n') == [unicodedata.normalize("NFC", "시스템")]
+
+
+def test_build_alias_index_maps_every_alias_to_its_page():
+    pages = [
+        ("docs/System-Overview.md", '---\naliases: ["System Overview", "SO"]\n---\n'),
+        ("docs/Other.md", "no frontmatter\n"),
+    ]
+    assert markup.build_alias_index(pages) == {
+        "System Overview": ["docs/System-Overview.md"],
+        "SO": ["docs/System-Overview.md"],
+    }
+
+
+def test_build_alias_index_keeps_every_page_claiming_a_shared_alias():
+    """Two pages declaring the same alias is a typo an author fixes, not a
+    corruption to reject at read time -- so both are kept and
+    `resolve_target_path` breaks the tie deterministically, the same way it
+    already does for two pages sharing a basename."""
+    pages = [("b.md", '---\naliases: ["Shared"]\n---\n'), ("a.md", '---\naliases: ["Shared"]\n---\n')]
+
+    index = markup.build_alias_index(pages)
+
+    assert sorted(index["Shared"]) == ["a.md", "b.md"]
+    assert markup.resolve_target_path("Shared", {}, lambda: index) == "a.md"  # min(), deterministic
+
+
+def test_resolve_target_path_falls_back_to_aliases():
+    path_index = markup.build_target_index(["System-Overview.md"])
+    alias_index = markup.build_alias_index([("System-Overview.md", '---\naliases: ["System Overview"]\n---\n')])
+
+    assert markup.resolve_target_path("System Overview", path_index, lambda: alias_index) == "System-Overview.md"
+    # ...and without the fallback wired in, the pre-alias behaviour is intact.
+    assert markup.resolve_target_path("System Overview", path_index) is None
+
+
+def test_resolve_target_path_prefers_a_real_filename_over_an_alias():
+    """A page whose FILENAME is the target must win over a different page that
+    merely claims it as an alias -- otherwise declaring an alias could hijack
+    links that already point somewhere real."""
+    path_index = markup.build_target_index(["Target.md", "Impostor.md"])
+    alias_index = markup.build_alias_index([("Impostor.md", '---\naliases: ["Target"]\n---\n')])
+
+    assert markup.resolve_target_path("Target", path_index, lambda: alias_index) == "Target.md"
+
+
+def test_alias_lookup_is_by_name_not_filename():
+    """An alias is a NAME, so `[[System Overview]]` matches it and
+    `[[System Overview.md]]` -- a claim about a file -- does not."""
+    alias_index = markup.build_alias_index([("x.md", '---\naliases: ["System Overview"]\n---\n')])
+
+    assert markup.resolve_target_path("System Overview", {}, lambda: alias_index) == "x.md"
+    assert markup.resolve_target_path("System Overview.md", {}, lambda: alias_index) is None
+
+
+def test_alias_index_is_not_built_when_the_filename_resolves():
+    """The whole reason `AliasIndex` is a thunk: building it means reading
+    every page in the wiki, and that must not land on the page-render path
+    for links that resolve by filename -- which is nearly all of them."""
+    calls = []
+
+    def thunk():
+        calls.append(1)
+        return {}
+
+    path_index = markup.build_target_index(["Real.md"])
+    assert markup.resolve_target_path("Real", path_index, thunk) == "Real.md"
+    assert calls == [], "filename hit must not trigger the wiki-wide alias scan"
+
+    assert markup.resolve_target_path("Missing", path_index, thunk) is None
+    assert calls == [1], "a filename miss is what pays for the scan"

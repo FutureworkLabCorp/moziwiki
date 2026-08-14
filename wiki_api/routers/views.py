@@ -836,7 +836,18 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
     try:
         _meta, body_md = markup.split_frontmatter(page.content)
         known_paths = storage.list_page_paths()
-        content_html = render.render_page_html(body_md, known_paths, embed=render.embed_context(_embed_source(storage)))
+        # `storage.alias_index()` is a THUNK -- constructing it reads
+        # nothing. The wiki-wide frontmatter scan behind it happens only if
+        # some `[[link]]` on this page fails to resolve by filename, which
+        # is what keeps the frontmatter-`aliases:` support (docs/SPEC.md
+        # §8) off the cost of the most-hit route in the app. See
+        # `markup.AliasIndex`.
+        content_html = render.render_page_html(
+            body_md,
+            known_paths,
+            embed=render.embed_context(_embed_source(storage)),
+            alias_index=storage.alias_index(),
+        )
         backlinks = storage.get_backlinks(path)
     except (StorageMisconfiguredError, StorageAccessError) as exc:
         # StorageAccessError added in round 19: list_page_paths() (called
@@ -1034,6 +1045,49 @@ def recent_changes_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -
         title="Recent changes",
         changes=changes,
         sidebar=_sidebar_model(storage),
+    )
+
+
+@router.get("/search-page")
+def search_view(
+    storage: Annotated[WikiStorage, Depends(get_storage)],
+    q: str = "",
+) -> HTMLResponse:
+    """Full-text search for humans -- the browser half of `GET /search`.
+
+    This screen is why `search()` lives on `WikiStorage` rather than in
+    `mcp_server.py`, where it was first written: with it there, an AI agent
+    could search a 100-page wiki and a person with a browser could not.
+
+    `q` is a plain `str` with an empty default, NOT `Query(min_length=1)`
+    the way the JSON endpoint declares it: arriving here with no query at
+    all is the normal way to reach this page (the header's Search button,
+    a bookmark), and answering that with a 422 error page instead of the
+    search box would be absurd. The template renders the "type something"
+    empty state for it. A blank query never reaches storage anyway --
+    `search()` answers `[]` to one by contract.
+    """
+    try:
+        hits = storage.search(q, limit=100) if q.strip() else []
+        sidebar = _sidebar_model(storage)
+    except (StorageMisconfiguredError, StorageAccessError) as exc:
+        # Same "HTML shell, not raw JSON" handling every other route in
+        # this file applies -- and the same StorageAccessError catch, which
+        # search() can raise transitively via list_page_paths() on a single
+        # unrelated page's permission blip mid-scan. No `sidebar=` here for
+        # the same reason list_pages_view omits it: building one would hit
+        # the identical failure.
+        return error_response(500, str(exc))
+    return html_response(
+        "search.html",
+        title=f"Search: {q}" if q else "Search",
+        query=q,
+        hits=hits,
+        # `>=`, matching the JSON endpoint's own `truncated` -- scanning
+        # STOPS at the limit, so a full result set means "there may be
+        # more", not "there are exactly this many".
+        truncated=len(hits) >= 100,
+        sidebar=sidebar,
     )
 
 

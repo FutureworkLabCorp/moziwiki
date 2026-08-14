@@ -10,8 +10,13 @@ interface sync means callers don't need to think about that; they just
 avoid declaring their route as `async def`.
 """
 
+import functools
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
+
+from wiki_api import markup
+from wiki_api.storage.exceptions import WikiStorageError
 
 
 @dataclass(frozen=True)
@@ -105,6 +110,28 @@ class HistoryEntry:
 
 
 @dataclass(frozen=True)
+class SearchHit:
+    """One page matching a `search()` query.
+
+    `lines` is a `tuple`, not a `list`, deliberately: `frozen=True` makes
+    dataclasses generate `__hash__`, which then blows up at runtime on a
+    list field even though the class *looks* hashable -- exactly the trap
+    `LinkGraph` below documents and sidesteps with `eq=False`. A tuple
+    makes this genuinely hashable instead of merely appearing to be, and
+    keeps `==` working (which `LinkGraph`'s way gives up).
+
+    `unreadable` marks a page whose title matched but whose content could
+    not be read (non-UTF-8, permissions, corrupted history). It is reported
+    rather than silently dropped: the page really does exist and really
+    does match, and a searcher who can't see it has no way to learn why.
+    """
+
+    path: str
+    lines: tuple[str, ...]
+    unreadable: bool = False
+
+
+@dataclass(frozen=True)
 class GraphEdge:
     """One [[wikilink]] (or ![[embed]]) from `source` to `target`.
 
@@ -193,8 +220,42 @@ class WikiStorage(ABC):
         message: str = "",
         if_match: str | None = None,
         if_none_match: str | None = None,
+        require_precondition: bool = False,
     ) -> PageContent:
         """Creates or updates a page.
+
+        A write whose `content` already matches the page's current version
+        creates NO new version -- the returned `PageContent` reports the
+        existing version, author, date and message unchanged, and the
+        page's history is left exactly as it was. Implementations must
+        compare through whatever normalization they apply on the way to
+        storage (`LocalFileStorage` commits through SimpleRCS, which
+        appends a trailing newline to non-empty text, so `"a"` and `"a\\n"`
+        are the same write), and must still write the live page content:
+        the live copy and the stored version can legitimately be out of
+        sync (a page edited directly on disk), and a caller that gets a
+        success back must be able to read that exact content straight
+        after. Preconditions are evaluated FIRST and independently -- a
+        no-op write carrying an unsatisfiable `if_match`/`if_none_match`
+        is still rejected with `PageConflictError`, since those are about
+        the version the caller believed it was writing against, not about
+        whether the bytes turned out to differ.
+
+        `require_precondition`: when true, a write that would OVERWRITE an
+        existing page and carries neither `if_match` nor `if_none_match` is
+        rejected with `PreconditionRequiredError` (RFC 6585's 428) instead
+        of silently discarding whatever was there. Creating a page that
+        doesn't exist is unaffected -- there is no prior content to lose,
+        and requiring a precondition there would break bulk import for a
+        conflict that cannot happen. Implementations must evaluate this
+        against the same atomic, under-the-lock existence check their own
+        precondition logic uses, not a separate call a caller could race.
+
+        Defaults to `False` so this interface stays a mechanism rather than
+        a policy: whether unconditional overwrites are allowed is a
+        deployment decision, and it is made once, at the HTTP layer
+        (`Settings.require_write_preconditions`), where the clients that
+        would be affected actually live.
 
         `if_match`: if given, the write is rejected with `PageConflictError`
         unless it's satisfied by the page's current version (optimistic
@@ -229,7 +290,14 @@ class WikiStorage(ABC):
         ...
 
     @abstractmethod
-    def delete_page(self, path: str, *, author: str, if_match: str | None = None) -> None:
+    def delete_page(
+        self,
+        path: str,
+        *,
+        author: str,
+        if_match: str | None = None,
+        require_precondition: bool = False,
+    ) -> None:
         """Removes the live page.
 
         Its `.srcs` history is intentionally kept (with a tombstone commit)
@@ -240,6 +308,11 @@ class WikiStorage(ABC):
         implementations should seed one real version with the page's
         current content before the tombstone, so this guarantee holds even
         then rather than leaving a "deleted" entry with nothing behind it.
+
+        `require_precondition`: as on `write_page` -- when true, deleting a
+        page that exists without an `if_match` is rejected with
+        `PreconditionRequiredError`. No `if_none_match` counterpart: "delete
+        only if absent" is not an operation.
 
         `if_match`: same RFC 7232 §3.1 grammar as `write_page`'s parameter
         of the same name -- `"*" / 1#entity-tag`. If given and the page's
@@ -280,6 +353,144 @@ class WikiStorage(ABC):
         """Wiki-wide activity feed, newest first (§4.3: `list_pages()`
         sorted by date, not a separate log store)."""
         ...
+
+    def search(self, query: str, limit: int = 20, context_lines: int = 5) -> list[SearchHit]:
+        """Pages whose path or body contains `query`, case-insensitively.
+
+        Substring matching over a full scan -- no index, no ranking, no
+        stemming. That is docs/SPEC.md §3's own explicit call ("제목/파일명
+        매칭 + 필요하면 grep 정도로 충분", with SQLite FTS/Elasticsearch
+        named as a later step), and this is the "grep" half of it made
+        reachable instead of left to the operator's shell.
+
+        Concrete, not abstract, for the same reason `alias_index()` below
+        is: it's derivable from `list_page_paths()` + `read_page()`, so a
+        new backend gets search for free rather than reimplementing it.
+        A backend that can do better (a real index, a database `LIKE`)
+        overrides it.
+
+        `limit` bounds the number of PAGES returned and `context_lines` the
+        matching lines kept per page -- both because the largest consumer
+        of this is an AI agent deciding what to open next, and an unbounded
+        answer to a two-letter query is a whole-corpus dump into its
+        context. Scanning stops as soon as `limit` hits, so a broad query
+        is also cheap, not just small.
+
+        An unreadable page is reported (if its path matched) rather than
+        failing the whole search: a wiki-wide scan will eventually meet
+        one, and a searcher left with nothing is worse off than one served
+        the other 106 pages. Same reasoning as `alias_index()`'s own skip.
+        """
+        needle = query.casefold()
+        if not needle.strip():
+            # An empty query matches every line of every page -- not a
+            # useful answer to any question, and the one shape most likely
+            # to arrive by accident (an empty search box, an agent passing
+            # through a blank variable).
+            return []
+        hits: list[SearchHit] = []
+        for path in self.list_page_paths():
+            if len(hits) >= limit:
+                break
+            title_hit = needle in path.casefold()
+            try:
+                content = self.read_page(path).content
+            except WikiStorageError:
+                if title_hit:
+                    hits.append(SearchHit(path=path, lines=(), unreadable=True))
+                continue
+            matching = tuple(line.strip() for line in content.splitlines() if needle in line.casefold())
+            if matching or title_hit:
+                hits.append(SearchHit(path=path, lines=matching[:context_lines]))
+        return hits
+
+    def unresolved_links(self, content: str, path: str = "") -> list[str]:
+        """The `[[wikilinks]]` in `content` that resolve to no real page.
+
+        A dry run for content that has not been written yet -- which is why
+        it takes `content` rather than a path. Writing is not blocked on it:
+        a page full of red links is a valid document and sometimes a
+        deliberate one (links to pages about to be written next), so this
+        reports rather than rejects. What it prevents is the failure this
+        wiki has actually had -- the linkBrain import turned 550 links red
+        in one pass, and nothing at the HTTP layer noticed, because at that
+        layer the document was perfectly valid.
+
+        `path` is the page the content is destined for, so a self-link
+        resolves. Pass it when editing an existing page; omit it for a
+        draft that has no home yet.
+
+        Targets are returned normalized (`markup.normalize_wikilink_target`)
+        and deduplicated, so `[[Ghost]]` and `[[Ghost.md]]` report as the
+        one missing page they actually are, matching what the graph view's
+        `unresolved` already does. Same-document anchors (`[[#Heading]]`)
+        are skipped -- they name no target page, so calling them broken
+        would flag every page that cites its own sections, which is most of
+        them.
+        """
+        known = self.list_page_paths()
+        if path and path not in known:
+            known = [*known, path]
+        index = markup.build_target_index(known)
+        alias_index = self.alias_index()
+        unresolved: list[str] = []
+        seen: set[str] = set()
+        for link in markup.extract_wikilinks(content):
+            if not link.target:
+                continue
+            if markup.resolve_target_path(link.target, index, alias_index) is None:
+                normalized = markup.normalize_wikilink_target(link.target)
+                if normalized not in seen:
+                    seen.add(normalized)
+                    unresolved.append(normalized)
+        return unresolved
+
+    def alias_index(self) -> Callable[[], dict[str, list[str]]]:
+        """A deferred, memoized `alias -> paths` index over the whole wiki.
+
+        The frontmatter-`aliases:` fallback for wikilink resolution
+        (docs/SPEC.md §8): Obsidian opens `[[System Overview]]` on a page
+        whose file is `System-Overview.md` when that page declares the
+        alias, and without this the same link renders as a red
+        "not created yet" link on the web -- the one place the two
+        deliberately diverged.
+
+        Concrete, not abstract: it's derivable from `list_page_paths()` +
+        `read_page()`, which every implementation already has to provide,
+        so a new backend gets alias resolution for free rather than having
+        to reimplement it. `LocalFileStorage` overrides nothing here --
+        its own `get_backlinks`/`get_link_graph` instead build the index
+        from content they have ALREADY read (see `_alias_index_thunk`
+        there), which is strictly cheaper than this generic path and the
+        reason this one is only ever reached from the routers.
+
+        Returns a thunk rather than the index because building it means
+        reading every page, and the callers that want it (page render, the
+        `links` field of `GET /pages/{path}`) resolve almost everything by
+        filename first -- see `markup.AliasIndex`. Call it at most once per
+        request and pass it down; it memoizes, so repeated calls within one
+        request are free.
+
+        A page that can't be read is skipped rather than failing the whole
+        index: it stays a perfectly good resolution target by filename, and
+        one unreadable page shouldn't turn every alias in the wiki into a
+        red link. Unlike `get_link_graph()`, this has no aggregate byte
+        budget -- at POC scale (~100 pages) it doesn't need one, and adding
+        a second budget mechanism before anything has hit the first is
+        exactly the speculative work docs/SPEC.md §4.1 argues against.
+        """
+
+        @functools.cache
+        def build() -> dict[str, list[str]]:
+            pages = []
+            for path in self.list_page_paths():
+                try:
+                    pages.append((path, self.read_page(path).content))
+                except WikiStorageError:
+                    continue
+            return markup.build_alias_index(pages)
+
+        return build
 
     @abstractmethod
     def get_link_graph(self) -> LinkGraph:

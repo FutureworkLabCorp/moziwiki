@@ -479,7 +479,7 @@ def test_wiki_edit_view_save_handles_a_network_level_fetch_failure(client):
 
 def test_wiki_history_view_and_diff(client):
     client.put("/pages/hello.md", json={"content": "v1\n"})
-    client.put("/pages/hello.md", json={"content": "v1\nv2\n"})
+    client.put("/pages/hello.md", json={"content": "v1\nv2\n"}, headers={"If-Match": "*"})
     resp = client.get("/wiki/hello.md/history", params={"a": "1.0", "b": "1.1"})
     assert resp.status_code == 200
     assert "v2" in resp.text
@@ -498,7 +498,7 @@ def test_wiki_history_view_colors_a_removed_first_hunk_line_using_real_diff_outp
     # test_diff_view_colors_a_removed_line_starting_with_minusminus below
     # uses and which never exercised this bug).
     client.put("/pages/hello.md", json={"content": "# Hello\n\nbody\n"})
-    client.put("/pages/hello.md", json={"content": "# Hello v2\n\nbody\n"})
+    client.put("/pages/hello.md", json={"content": "# Hello v2\n\nbody\n"}, headers={"If-Match": "*"})
 
     resp = client.get("/wiki/hello.md/history", params={"a": "1.0", "b": "1.1"})
     assert resp.status_code == 200
@@ -601,8 +601,8 @@ def test_wiki_version_view_of_corrupted_history_is_html_500(client, tmp_path):
     # PageNotFoundError) already exist to prevent, round 7's storage-layer
     # fix just wasn't threaded through to every HTML view calling into it.
     client.put("/pages/a.md", json={"content": "v1\n"})
-    client.put("/pages/a.md", json={"content": "v1\nv2\n"})
-    client.put("/pages/a.md", json={"content": "v1\nv2\nv3\n"})
+    client.put("/pages/a.md", json={"content": "v1\nv2\n"}, headers={"If-Match": "*"})
+    client.put("/pages/a.md", json={"content": "v1\nv2\nv3\n"}, headers={"If-Match": "*"})
     _corrupt_history_file(tmp_path)
 
     resp = client.get("/wiki/a.md/versions/1.0")
@@ -620,8 +620,8 @@ def test_wiki_history_view_diff_of_corrupted_history_degrades_in_place(client, t
     # degrades the same way VersionNotFoundError already does: an inline
     # message in place of the diff, not a 500.
     client.put("/pages/a.md", json={"content": "v1\n"})
-    client.put("/pages/a.md", json={"content": "v1\nv2\n"})
-    client.put("/pages/a.md", json={"content": "v1\nv2\nv3\n"})
+    client.put("/pages/a.md", json={"content": "v1\nv2\n"}, headers={"If-Match": "*"})
+    client.put("/pages/a.md", json={"content": "v1\nv2\nv3\n"}, headers={"If-Match": "*"})
     _corrupt_history_file(tmp_path)
 
     resp = client.get("/wiki/a.md/history", params={"a": "1.0", "b": "1.2"})
@@ -675,6 +675,26 @@ def _body_html(html):
     # false-positive on the stylesheet even when the element itself is
     # correctly absent from the actual markup.
     return html.split("</style>", 1)[1]
+
+
+def _page_wrap(html):
+    # For screens other than the page view: those render into `.page-wrap`
+    # and have no `<article id="page-content">` for _page_content below to
+    # find. Same purpose -- exclude the inlined stylesheet and the sidebar
+    # (which lists every page in the wiki) so a substring assertion means
+    # what it says.
+    return html.split('<div class="page-wrap">', 1)[1].rsplit("</div>", 1)[0]
+
+
+def _page_content(html):
+    # Narrower than _body_html above, and needed for the same class of
+    # false positive one step further in: the rendered page's own markup,
+    # with the stylesheet AND the sidebar (which lists every page in the
+    # wiki, see views.py's _sidebar_html) both excluded. A check like
+    # `"wikilink-new" not in html` false-positives on the inlined CSS's
+    # own `.wikilink-new` rule; scoping to the <article> the page body is
+    # rendered into is what makes such an assertion mean what it says.
+    return html.split('<article id="page-content">', 1)[1].split("</article>", 1)[0]
 
 
 def _page_list_html(resp_text):
@@ -2313,7 +2333,7 @@ def test_diff_view_colors_an_added_line_starting_with_plusplus(client):
     # two lines by POSITION (always the real headers for a non-empty
     # diff) instead of by content prefix.
     client.put("/pages/test.md", json={"content": "hello\nworld\n"})
-    client.put("/pages/test.md", json={"content": "hello\n++plusplus content\nworld\n"})
+    client.put("/pages/test.md", json={"content": "hello\n++plusplus content\nworld\n"}, headers={"If-Match": "*"})
     resp = client.get("/wiki/test.md/history?a=1.0&b=1.1")
     assert '<span class="diff-add">+++plusplus content</span>' in resp.text
     # The real headers must still render unstyled, not as diff-add/diff-del.
@@ -2323,7 +2343,7 @@ def test_diff_view_colors_an_added_line_starting_with_plusplus(client):
 def test_diff_view_colors_a_removed_line_starting_with_minusminus(client):
     # Same fix, the symmetric REMOVED-line case ("--" content -> "---<rest>").
     client.put("/pages/test2.md", json={"content": "hello\n--minusminus content\nworld\n"})
-    client.put("/pages/test2.md", json={"content": "hello\nworld\n"})
+    client.put("/pages/test2.md", json={"content": "hello\nworld\n"}, headers={"If-Match": "*"})
     resp = client.get("/wiki/test2.md/history?a=1.0&b=1.1")
     assert '<span class="diff-del">---minusminus content</span>' in resp.text
 
@@ -2347,7 +2367,7 @@ def test_diff_view_has_no_spurious_blank_line_after_colored_spans(client):
     # the original unit test used: two plain headers, a hunk header, an
     # unchanged line, a removed line, an added line, another unchanged line.
     client.put("/pages/diffspacing.md", json={"content": "unchanged\nold\nmore\n"})
-    client.put("/pages/diffspacing.md", json={"content": "unchanged\nnew\nmore\n"})
+    client.put("/pages/diffspacing.md", json={"content": "unchanged\nnew\nmore\n"}, headers={"If-Match": "*"})
     resp = client.get("/wiki/diffspacing.md/history?a=1.0&b=1.1")
     assert resp.status_code == 200
     # rsplit, not split: wiki.css's own comment about these tokens quotes the
@@ -2822,3 +2842,166 @@ def test_mermaid_bundle_is_served_from_the_vendored_static_mount(client):
     resp = client.get("/static/vendor/mermaid.min.js")
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith(("text/javascript", "application/javascript"))
+
+
+# --- frontmatter aliases in the rendered page (docs/SPEC.md §8) -----------
+
+
+def _write(client, path: str, content: str) -> None:
+    assert client.put(f"/pages/{path}", json={"content": content}).status_code in (200, 201)
+
+
+def test_alias_link_renders_as_a_real_link_not_a_red_one(client):
+    """The gap this closes: `[[System Overview]]` opened fine in Obsidian and
+    rendered as "Page not created yet" on the web. That divergence is the
+    whole of docs/SPEC.md §8."""
+    _write(client, "System-Overview.md", '---\naliases: ["System Overview"]\n---\n# Overview\n')
+    _write(client, "Intro.md", "Read [[System Overview]].\n")
+
+    html = client.get("/wiki/Intro.md").text
+
+    assert '<a class="wikilink" href="/wiki/System-Overview.md">System Overview</a>' in html
+    assert "wikilink-new" not in _page_content(html)
+
+
+def test_korean_alias_link_renders_as_a_real_link(client):
+    """This deployment's aliases are largely Korean (the linkBrain import),
+    which is also where NFC/NFD divergence between editors is real."""
+    _write(client, "System-Overview.md", '---\naliases: ["시스템 개요"]\n---\n# Overview\n')
+    _write(client, "Intro.md", "Read [[시스템 개요]].\n")
+
+    assert '<a class="wikilink" href="/wiki/System-Overview.md">시스템 개요</a>' in client.get("/wiki/Intro.md").text
+
+
+def test_a_genuinely_missing_page_is_still_a_red_link(client):
+    """The alias fallback must not make every unresolved link look resolved."""
+    _write(client, "Real.md", '---\naliases: ["Alias"]\n---\nx\n')
+    _write(client, "Intro.md", "See [[Alias]] and [[Ghost]].\n")
+
+    content = _page_content(client.get("/wiki/Intro.md").text)
+
+    assert 'title="Page not created yet"' in content
+    assert content.count("wikilink-new") == 1
+
+
+def test_alias_embed_transcludes_the_aliased_page(client):
+    """`![[...]]` resolves through the same path, so an alias-form embed has
+    to pull real content in rather than rendering the missing-embed box."""
+    _write(client, "Note.md", '---\naliases: ["The Note"]\n---\nembedded body text\n')
+    _write(client, "Host.md", "![[The Note]]\n")
+
+    content = _page_content(client.get("/wiki/Host.md").text)
+
+    assert "embedded body text" in content
+    assert "wiki-embed-missing" not in content
+
+
+def test_page_links_field_resolves_aliases(client):
+    _write(client, "System-Overview.md", '---\naliases: ["System Overview"]\n---\nx\n')
+    _write(client, "Intro.md", "Read [[System Overview]].\n")
+
+    assert client.get("/pages/Intro.md").json()["links"] == ["System-Overview.md"]
+
+
+# --- search: the JSON endpoint and the screen it exists for ---------------
+
+
+def test_search_endpoint_returns_hits_with_matching_lines(client):
+    client.put("/pages/Arch.md", json={"content": "# Arch\n\nThe scheduler runs nightly.\n"})
+    client.put("/pages/Other.md", json={"content": "unrelated\n"})
+
+    body = client.get("/search?q=nightly").json()
+
+    assert body["query"] == "nightly"
+    assert body["hits"] == [{"path": "Arch.md", "lines": ["The scheduler runs nightly."], "unreadable": False}]
+    assert body["truncated"] is False
+
+
+def test_search_endpoint_reports_truncation(client):
+    for i in range(5):
+        client.put(f"/pages/p{i}.md", json={"content": "needle\n"})
+
+    body = client.get("/search?q=needle&limit=3").json()
+
+    assert len(body["hits"]) == 3
+    assert body["truncated"] is True
+
+
+@pytest.mark.parametrize("qs", ["q=", "", "q=x&limit=0"])
+def test_search_endpoint_rejects_a_blank_or_nonsense_query(client, qs):
+    """A blank `q` matches every line of every page. Storage answers `[]`;
+    the HTTP layer's job is to say the request was wrong."""
+    assert client.get(f"/search?{qs}").status_code == 422
+
+
+def test_search_page_renders_the_three_distinct_empty_states(client):
+    """ "You haven't searched yet" and "your search found nothing" are
+    different situations for a reader -- collapsing them into one "No
+    results" makes an untouched page look like a failed search."""
+    client.put("/pages/Arch.md", json={"content": "The scheduler runs nightly.\n"})
+
+    no_query = _page_wrap(client.get("/search-page").text)
+    assert "Type a word or phrase" in no_query
+
+    no_hits = _page_wrap(client.get("/search-page?q=zzzz").text)
+    assert "No pages match" in no_hits
+
+    hits = _page_wrap(client.get("/search-page?q=nightly").text)
+    assert "1 page matching" in hits
+    assert "The scheduler runs nightly." in hits
+    assert 'href="/wiki/Arch.md"' in hits
+
+
+def test_search_page_with_no_query_is_not_an_error(client):
+    """Reaching this screen with no query is the normal way to arrive (the
+    header's Search button, a bookmark) -- answering it with the JSON
+    endpoint's 422 instead of a search box would be absurd."""
+    assert client.get("/search-page").status_code == 200
+
+
+def test_search_page_shows_a_name_only_match_without_pretending_it_had_lines(client):
+    client.put("/pages/scheduler.md", json={"content": "unrelated body\n"})
+
+    assert "matched by name" in _page_wrap(client.get("/search-page?q=scheduler").text)
+
+
+def test_every_screen_carries_the_search_form(client):
+    """The point of lifting search out of the MCP layer: it has to be
+    reachable by a person, from anywhere, not just by an agent."""
+    client.put("/pages/Arch.md", json={"content": "x\n"})
+    for url in ("/wiki", "/wiki/Arch.md", "/wiki/Arch.md/edit", "/recent-changes-page", "/graph-page", "/tags/x"):
+        assert 'action="/search-page"' in client.get(url).text, url
+
+
+def test_search_form_ids_do_not_collide_on_the_search_screen(client):
+    """The screen renders its own form while the header renders another --
+    two elements with one id is invalid HTML and breaks the <label for=>
+    association for screen readers."""
+    assert client.get("/search-page").text.count('id="site-search"') == 1
+
+
+# --- check-links ----------------------------------------------------------
+
+
+def test_check_links_endpoint_reports_unresolved_targets(client):
+    client.put("/pages/Real.md", json={"content": "x\n"})
+
+    body = client.post("/check-links", json={"content": "[[Real.md]] and [[Ghost]].\n"}).json()
+
+    assert body == {"unresolved": ["Ghost.md"], "ok": False}
+
+
+def test_check_links_endpoint_honours_aliases_and_self_links(client):
+    client.put("/pages/System-Overview.md", json={"content": '---\naliases: ["System Overview"]\n---\nx\n'})
+
+    alias = client.post("/check-links", json={"content": "[[System Overview]]\n"}).json()
+    self_link = client.post("/check-links", json={"content": "[[Draft.md]]\n", "path": "Draft.md"}).json()
+
+    assert alias == {"unresolved": [], "ok": True}
+    assert self_link == {"unresolved": [], "ok": True}
+
+
+def test_check_links_endpoint_never_writes_anything(client):
+    client.post("/check-links", json={"content": "[[Ghost]]\n", "path": "Draft.md"})
+
+    assert client.get("/pages/Draft.md").status_code == 404

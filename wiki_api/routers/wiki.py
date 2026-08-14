@@ -6,7 +6,16 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query
 
 from wiki_api.dependencies import get_storage
-from wiki_api.schemas import ErrorDetail, GraphEdgeRead, GraphRead, PageSummary
+from wiki_api.schemas import (
+    CheckLinksRead,
+    CheckLinksRequest,
+    ErrorDetail,
+    GraphEdgeRead,
+    GraphRead,
+    PageSummary,
+    SearchHitRead,
+    SearchRead,
+)
 from wiki_api.storage.base import WikiStorage
 
 # `responses={422: {"model": ErrorDetail}}` -- same fix and reasoning as
@@ -67,3 +76,54 @@ def link_graph(storage: Annotated[WikiStorage, Depends(get_storage)]) -> GraphRe
         edges=[GraphEdgeRead(**asdict(edge)) for edge in graph.edges],
         page_tags=graph.page_tags,
     )
+
+
+@router.get("/search")
+def search(
+    storage: Annotated[WikiStorage, Depends(get_storage)],
+    # `min_length=1` -- an empty query matches every line of every page,
+    # which is not a useful answer to any question and is the shape most
+    # likely to arrive by accident (an empty search box submitted, a client
+    # passing through a blank variable). `storage.search()` itself answers
+    # `[]` to one rather than raising, which is the right contract for a
+    # library call; turning it into a 422 is this layer's job.
+    q: Annotated[str, Query(min_length=1, description="Substring to look for, case-insensitive.")],
+    limit: Annotated[int, Query(ge=1, le=200)] = 20,
+) -> SearchRead:
+    """§3: full-text search, done as a scan -- no index, no ranking.
+
+    docs/SPEC.md scoped this out of the POC as "제목/파일명 매칭 + 필요하면
+    grep 정도로 충분", naming SQLite FTS/Elasticsearch as the later step.
+    This is the grep half made reachable rather than left to the operator's
+    shell -- same cost model as `/graph` and `/recent-changes` (O(pages) per
+    request, §4.1), and it stops at `limit` so a broad query is cheap too.
+    """
+    hits = storage.search(q, limit=limit)
+    return SearchRead(
+        query=q,
+        hits=[SearchHitRead(path=h.path, lines=list(h.lines), unreadable=h.unreadable) for h in hits],
+        truncated=len(hits) >= limit,
+    )
+
+
+@router.post("/check-links")
+def check_links(
+    body: CheckLinksRequest,
+    storage: Annotated[WikiStorage, Depends(get_storage)],
+) -> CheckLinksRead:
+    """Reports which `[[wikilinks]]` in the given content resolve to nothing.
+
+    POST, and content-in-body rather than a page path, because the point is
+    to check markdown that has NOT been written yet -- the browser editor
+    before saving, an agent before `PUT`. It reports; it never rejects. A
+    page full of red links is a valid document and sometimes a deliberate
+    one (links to pages about to be written next), so the decision stays
+    with the author.
+
+    The failure this exists for is real, not hypothetical: the linkBrain
+    import turned 550 links red in a single pass and nothing at the HTTP
+    layer noticed, because at that layer every one of those documents was
+    perfectly valid.
+    """
+    unresolved = storage.unresolved_links(body.content, body.path)
+    return CheckLinksRead(unresolved=unresolved, ok=not unresolved)

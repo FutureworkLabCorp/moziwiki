@@ -46,6 +46,7 @@ Known, deliberately-not-fixed-here limitations (proportionate to POC scope):
 """
 
 import contextlib
+import functools
 import logging
 import os
 import re
@@ -55,6 +56,7 @@ import threading
 import unicodedata
 import uuid
 import weakref
+from collections.abc import Callable
 from pathlib import Path
 
 from simple_rcs.simple_rcs import SimpleRCS, SimpleRCSCorruptionError
@@ -67,10 +69,12 @@ from wiki_api.storage.exceptions import (
     PageConflictError,
     PageEncodingError,
     PageNotFoundError,
+    PreconditionRequiredError,
     StorageAccessError,
     StorageCorruptionError,
     StorageMisconfiguredError,
     VersionNotFoundError,
+    WikiStorageError,
 )
 
 logger = logging.getLogger(__name__)
@@ -479,6 +483,75 @@ def _fix_missing_hunk_header_newline(diff_text: str) -> str:
     only whichever caller happens to render it.
     """
     return _HUNK_HEADER_WITHOUT_NEWLINE_RE.sub(r"\1\n", diff_text)
+
+
+def _with_simple_rcs_eol(content: str) -> str:
+    """Applies SimpleRCS's own commit-time EOL policy to `content`.
+
+    `SimpleRCS.commit()` appends a trailing newline to any non-empty text
+    it is handed that doesn't already end in one (verified directly
+    against the installed simple_rcs package, same as every other
+    SimpleRCS-quirk note in this module -- not speculation). So the
+    content a caller hands `write_page()` is NOT always the content that
+    ends up in history: `"a"` and `"a\\n"` both commit as `"a\\n"`, which
+    is exactly why `write_page()` already reads HEAD back via
+    `checkout()` after committing rather than trusting its own input.
+
+    `write_page()`'s no-op guard has to compare the caller's input against
+    stored HEAD *through* this policy, not raw. Comparing raw reports a
+    spurious difference for the single most common no-op shape there is --
+    a client that GETs a page whose stored content ends in a newline,
+    changes nothing, and PUTs back a body its own editor/JSON layer
+    stripped the trailing newline from -- committing a phantom version
+    whose diff against its parent is empty.
+    """
+    return content + "\n" if content and not content.endswith("\n") else content
+
+
+def _alias_index_thunk(
+    page_content: dict[str, str | None],
+    also: Callable[[], list[tuple[str, str]]] | None = None,
+) -> Callable[[], dict[str, list[str]]]:
+    """A deferred, memoized alias index over already-read page content.
+
+    Shared by `get_backlinks()` and `get_link_graph()` -- both already hold
+    every page's text (that wiki-wide read IS their cost model, see
+    docs/SPEC.md §4.1), so alias resolution adds no I/O to either. That is
+    the opposite of the page-render path, where the same feature is what
+    would force a scan -- which is why `markup.AliasIndex` is a thunk
+    everywhere rather than a plain dict.
+
+    Deferred and `functools.cache`d rather than built eagerly even here,
+    for two separate reasons: the build runs `yaml.safe_load()` once per
+    page (via `split_frontmatter`) and is skipped entirely in the common
+    case where every link resolves by filename; and memoizing means a page
+    with several alias-form links pays for one build rather than one per
+    link -- the same once-per-call-not-once-per-link discipline
+    `markup.build_target_index` exists to enforce on the path side.
+
+    Pages whose content couldn't be read are skipped: they stay valid
+    resolution TARGETS by filename (they're in the path index), there is
+    simply no frontmatter available to learn their aliases from.
+
+    `also` supplies pages that aren't in `page_content` at all, and exists
+    for exactly one caller: `get_backlinks()` deliberately excludes its own
+    TARGET page from `page_content` (it scans the OTHER pages as link
+    sources), but the target is precisely the page whose `aliases:` decide
+    whether an alias-form link elsewhere points AT it. Without this the
+    index has a hole exactly where it matters and alias-form backlinks come
+    back empty -- caught by an end-to-end check, not by the unit tests,
+    which is why there is now one pinning it. Called inside the cached
+    build, so it stays as deferred as everything else here.
+    """
+
+    @functools.cache
+    def alias_index() -> dict[str, list[str]]:
+        pages = [(p, c) for p, c in page_content.items() if c is not None]
+        if also is not None:
+            pages.extend(also())
+        return markup.build_alias_index(pages)
+
+    return alias_index
 
 
 class LocalFileStorage(WikiStorage):
@@ -2402,6 +2475,7 @@ class LocalFileStorage(WikiStorage):
         message: str = "",
         if_match: str | None = None,
         if_none_match: str | None = None,
+        require_precondition: bool = False,
     ) -> PageContent:
         rel_path = self._normalize_rel_path(path)
         history_path = self._history_fs_path(rel_path)
@@ -2471,6 +2545,21 @@ class LocalFileStorage(WikiStorage):
                 # own extensive docstring (found auditing this in round
                 # 23).
                 self._refuse_if_hard_linked(page_path, rel_path)
+                # RFC 6585 §3: an unconditional overwrite of content that
+                # already exists is the lost-update problem, full stop.
+                # Gated on `page_exists_live` -- the SAME atomic,
+                # under-the-lock check every precondition branch below
+                # uses, not a separate `page_exists()` call a caller could
+                # race -- so this can't be defeated by the page appearing
+                # between a check and this write.
+                #
+                # Deliberately NOT applied to creating a page that isn't
+                # there: nothing can be lost on a fresh path, and requiring
+                # a precondition there would break bulk import (the
+                # linkBrain importer, docs/SPEC.md) for a conflict that
+                # cannot occur.
+                if require_precondition and if_match is None and if_none_match is None:
+                    raise PreconditionRequiredError(rel_path)
             if not history_exists:
                 # A page with no .srcs history yet can still have a real
                 # live .md file with real content -- the "directly placed
@@ -2719,6 +2808,17 @@ class LocalFileStorage(WikiStorage):
                 ):
                     raise PageConflictError(rel_path, expected_version=None, current_version=current_version)
 
+                # Whether the seed branch just below committed the
+                # pre-existing live content as this page's first real
+                # version. Together with `existing` (a HEAD that was
+                # already there on entry) this is what tells the no-op
+                # guard further down whether there is any HEAD to compare
+                # against at all -- neither flag alone covers both cases,
+                # and `history_exists` covers neither: a `.srcs` file can
+                # exist with zero commits (see the `current_version = ""`
+                # branch above), and in that state there is no HEAD even
+                # though the file is right there on disk.
+                seeded = False
                 if not history_exists and page_exists_live:
                     # A page whose .md file was placed directly under
                     # WIKI_ROOT -- never went through write_page, e.g.
@@ -2790,6 +2890,7 @@ class LocalFileStorage(WikiStorage):
                         raise StorageAccessError(rel_path) from exc
                     if live_content is not None:
                         rcs.commit(live_content, author=author, log="")
+                        seeded = True
                         # Same defense as the final content.strip()/
                         # stored_content.strip() check further below, applied
                         # to THIS seed commit specifically: SimpleRCS's HEAD-
@@ -2866,14 +2967,70 @@ class LocalFileStorage(WikiStorage):
                 # false-positive source for the (vanishingly rare) case
                 # where neither branch above ever created the file at all.
                 self._refuse_if_hard_linked(history_path, rel_path, what="history (.srcs) file")
-                new_version = rcs.commit(content, author=author, log=message)
-                # SimpleRCS may normalize content (e.g. appends a trailing
-                # newline for text — see SimpleRCS.commit's EOL policy), so
-                # read HEAD back rather than trusting the input we sent it:
-                # the .md file on disk must match exactly what history says
-                # version `new_version` is.
-                stored_content = rcs.checkout()
-                meta = rcs.log(limit=1)[0]
+                # No-op guard: a write whose content already matches HEAD
+                # byte-for-byte commits nothing and leaves the version
+                # number where it is.
+                #
+                # SimpleRCS itself has no such check -- `commit()` always
+                # appends a new HEAD block and always bumps the version,
+                # even when the reverse delta it computes for the old one
+                # is empty (verified directly against the installed
+                # simple_rcs package). So without this, a read-then-write
+                # round trip that changed nothing produces a real version
+                # whose diff against its parent is empty, and that phantom
+                # is not cosmetic: it lands in `get_history()`, and -- via
+                # `get_recent_changes()`, which has no index to filter it
+                # out of and reports whatever the history says -- in the
+                # wiki-wide activity feed a human reads. A handful of those
+                # make "what changed recently" useless, which is the one
+                # question that view exists to answer.
+                #
+                # The trigger this is actually for is agents: read the
+                # page, decide nothing needs changing, PUT the body back
+                # unmodified. Humans rarely hit Save on an untouched page;
+                # an API client doing read-decide-write does it constantly.
+                #
+                # Compared against `checkout()` (what history says HEAD
+                # is), NOT against the live .md file: those two can
+                # legitimately disagree -- a page edited directly on disk
+                # (Dropbox/JuiceFS sync, this module's own documented
+                # workflow) drifts without touching history. Which is also
+                # why this skips only the COMMIT and still falls through to
+                # the `_atomic_write()` below: `read_page()` serves the .md
+                # file, not `checkout()`, so returning early here would make
+                # a PUT that reported success followed by a GET hand back
+                # the drifted content instead of what was just written.
+                # Skipping the commit is the whole point; skipping the file
+                # write would be a silently-dropped write.
+                #
+                # Deliberately placed AFTER both precondition gates above:
+                # If-Match/If-None-Match are about the version the client
+                # believed it was writing against, not about whether the
+                # bytes ended up differing, so a no-op write carrying a
+                # stale If-Match must still be rejected as a conflict
+                # rather than quietly "succeeding" because there happened
+                # to be nothing to write.
+                head_content = rcs.checkout() if (existing or seeded) else None
+                if head_content is not None and head_content == _with_simple_rcs_eol(content):
+                    # `log(limit=1)`, not the `current_version` computed
+                    # further up: on the seed branch that value predates
+                    # the seed commit (it is `""` there, since `existing`
+                    # was empty), so reusing it would report a version this
+                    # page no longer has. Reading HEAD back covers both
+                    # cases with one code path, and hands the return value
+                    # below the same `meta` shape the commit branch builds.
+                    meta = rcs.log(limit=1)[0]
+                    new_version = meta["ver"]
+                    stored_content = head_content
+                else:
+                    new_version = rcs.commit(content, author=author, log=message)
+                    # SimpleRCS may normalize content (e.g. appends a trailing
+                    # newline for text — see SimpleRCS.commit's EOL policy), so
+                    # read HEAD back rather than trusting the input we sent it:
+                    # the .md file on disk must match exactly what history says
+                    # version `new_version` is.
+                    stored_content = rcs.checkout()
+                    meta = rcs.log(limit=1)[0]
             except SimpleRCSCorruptionError as exc:
                 logger.error("write_page: SimpleRCS reported corrupted history for %r: %s", rel_path, exc)
                 raise StorageCorruptionError(rel_path, str(exc)) from exc
@@ -3053,7 +3210,14 @@ class LocalFileStorage(WikiStorage):
     # smaller methods would scatter a single, already-carefully-reasoned-
     # about critical section (held under one `with self._lock_for(rel_path):`)
     # across multiple call boundaries for no real readability gain.
-    def delete_page(self, path: str, *, author: str, if_match: str | None = None) -> None:  # noqa: C901
+    def delete_page(  # noqa: C901
+        self,
+        path: str,
+        *,
+        author: str,
+        if_match: str | None = None,
+        require_precondition: bool = False,
+    ) -> None:
         rel_path = self._normalize_rel_path(path)
         page_path = self._page_fs_path(rel_path)
         history_path = self._history_fs_path(rel_path)
@@ -3118,6 +3282,16 @@ class LocalFileStorage(WikiStorage):
                 # succeed, when the real problem is unrelated to
                 # versioning at all.
                 self._refuse_if_hard_linked(page_path, rel_path)
+                # Same RFC 6585 §3 gate write_page() applies, for the same
+                # reason and against the same atomic under-the-lock
+                # existence check. Deleting a page you never read discards
+                # someone else's work exactly as thoroughly as overwriting
+                # it -- more so, since there is no new content left behind
+                # for anyone to notice the loss from. No `if_none_match`
+                # counterpart here: "delete only if it does not exist" is
+                # not an operation.
+                if require_precondition and if_match is None:
+                    raise PreconditionRequiredError(rel_path, operation="delete")
 
             # history_path.exists() checked *before* constructing SimpleRCS
             # -- same reason write_page does (see its own comment): the
@@ -4159,6 +4333,20 @@ class LocalFileStorage(WikiStorage):
             return None, total_bytes_read, False
         return content, total_bytes_read + len(content.encode("utf-8")), False
 
+    def _own_content_for_alias_index(self, rel_path: str) -> list[tuple[str, str]]:
+        """`get_backlinks`'s target page as one `(path, content)` pair, or `[]`.
+
+        Empty for a page that doesn't exist (asking for the backlinks of a
+        not-yet-created page is a supported, documented case -- see
+        `get_backlinks`) or whose content can't be read: a page with no
+        readable frontmatter declares no aliases, which is not an error and
+        must not fail the surrounding call.
+        """
+        try:
+            return [(rel_path, self.read_page(rel_path).content)]
+        except WikiStorageError:
+            return []
+
     def get_backlinks(self, path: str) -> list[str]:
         rel_path = self._normalize_rel_path(path)
         all_paths = self.list_page_paths()
@@ -4339,6 +4527,13 @@ class LocalFileStorage(WikiStorage):
         all_paths_index = markup.build_target_index(index_paths)
         rel_path_index = markup.build_target_index([rel_path])
 
+        # `also=` -- `page_content` above skips `rel_path` itself (it's
+        # scanned as a backlink TARGET, not as a link source), but that is
+        # the very page whose `aliases:` an alias-form link elsewhere would
+        # be resolving to. Read lazily, inside the cached build, so a call
+        # where every link resolves by filename never touches it.
+        alias_index = _alias_index_thunk(page_content, also=lambda: self._own_content_for_alias_index(rel_path))
+
         backlinks = []
         for other in confirmed_paths:
             content = page_content[other]
@@ -4362,9 +4557,17 @@ class LocalFileStorage(WikiStorage):
                 # where injecting rel_path into the *whole* candidate pool
                 # could flip an unrelated real ambiguous match (e.g. two
                 # existing pages sharing a basename) onto rel_path instead.
+                #
+                # `alias_index` rides on the FIRST call, not the second:
+                # that makes the precedence real-page-by-filename >
+                # real-page-by-alias > hypothetical-rel_path-by-filename.
+                # A page that genuinely exists and answers to this name
+                # has to win over a page that doesn't exist at all,
+                # whichever way each was matched.
                 resolved = markup.resolve_target_path(
                     link.target,
                     all_paths_index,
+                    alias_index,
                 ) or markup.resolve_target_path(link.target, rel_path_index)
                 # NFC-normalized comparison, not plain `==` -- `resolved`
                 # (when it comes from the `all_paths` branch above) is
@@ -4474,6 +4677,16 @@ class LocalFileStorage(WikiStorage):
         # latency scaling) as get_backlinks()'s identical fix just above;
         # see markup.build_target_index's own docstring.
         all_paths_index = markup.build_target_index(confirmed_paths)
+
+        # Keeping the graph alias-aware matters beyond the correctness of
+        # its edges: `unresolved` below is what the graph view draws as
+        # "not created yet" nodes, and it is the check the linkBrain import
+        # used to find its 550 red links. Without aliases here, every
+        # alias-form link would keep showing up in that report as a missing
+        # page -- making the one tool available for spotting real link
+        # damage cry wolf.
+        alias_index = _alias_index_thunk(page_content)
+
         unresolved: set[str] = set()
         edges: list[GraphEdge] = []
         seen_edges: set[tuple[str, str]] = set()
@@ -4488,7 +4701,7 @@ class LocalFileStorage(WikiStorage):
                 page_tags[path] = sorted(tags)
 
             for link in markup.extract_wikilinks(content):
-                resolved = markup.resolve_target_path(link.target, all_paths_index)
+                resolved = markup.resolve_target_path(link.target, all_paths_index, alias_index)
                 # NFC-normalized BEFORE normalize_wikilink_target() (which
                 # only ever appends/case-fixes the trailing ".md" -- it
                 # never touches Unicode composition), on the unresolved

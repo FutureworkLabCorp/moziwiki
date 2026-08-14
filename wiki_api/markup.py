@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 import sys
 import unicodedata
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import yaml
@@ -2018,6 +2019,103 @@ def _frontmatter_tags(frontmatter: dict) -> set[str]:
     return tags
 
 
+def extract_aliases(content: str) -> list[str]:
+    """The page's frontmatter `aliases:` — extra names it answers to.
+
+    NOT the same feature as `[[target|display text]]` (docs/SPEC.md §8 is
+    explicit about this confusion, so it's worth repeating here): that one
+    changes what a SINGLE link shows, and is a property of the link.
+    `aliases:` is a property of the TARGET page — it declares another name
+    under which every link in the wiki can reach it. Obsidian opens
+    `[[System Overview]]` on a page whose file is `System-Overview.md` when
+    that page declares `aliases: ["System Overview"]`.
+
+    Shape handling is deliberately identical to `_frontmatter_tags()`
+    above -- YAML list, bare scalar, or comma-separated string -- and so
+    are its two guards, for the same reasons documented there at length:
+    `None` entries (a blank list item) would otherwise become the literal
+    four-character alias "None", and a list/dict-shaped entry would be
+    handed to `str()`, which is the YAML anchor/alias exponential-blowup
+    vector that docstring describes. Do not simplify either away.
+
+    Returned in declaration order with duplicates dropped, rather than as
+    a set: `build_alias_index()` below resolves ties by `min()` on the
+    PATH, so the alias order never decides anything -- but a stable order
+    keeps this function's own output reproducible for tests and for any
+    future "what does this page answer to" display.
+    """
+    frontmatter, _body = split_frontmatter(content)
+    raw = frontmatter.get("aliases")
+    if raw is None:
+        return []
+    values = raw if isinstance(raw, list) else [raw]
+    aliases: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        # See `_frontmatter_tags`'s own extensive comment on this exact
+        # guard -- both failure modes (phantom "None" entries, and the
+        # YAML-anchor str() blowup) apply here unchanged.
+        if value is None or isinstance(value, (list, dict)):
+            continue
+        for part in str(value).split(","):
+            alias = part.strip()
+            if not alias:
+                continue
+            # NFC-normalized for the same reason `resolve_target_path()`
+            # normalizes wikilink targets and `extract_tags()` normalizes
+            # tags: an alias typed in one Unicode composition must match a
+            # link typed in another. This matters more here than almost
+            # anywhere else in this file -- the aliases in this wiki are
+            # predominantly Korean (see the linkBrain import), which is
+            # exactly where NFC/NFD divergence between editors is real.
+            normalized = unicodedata.normalize("NFC", alias)
+            if normalized not in seen:
+                seen.add(normalized)
+                aliases.append(normalized)
+    return aliases
+
+
+AliasIndex = Callable[[], dict[str, list[str]]] | None
+"""A deferred `build_alias_index()` result, or `None` for "don't resolve aliases".
+
+A thunk rather than the dict itself, everywhere it's threaded (see
+`resolve_target_path`, and `render.render_page_html`'s own parameter of
+this type): building the index requires reading every page's frontmatter,
+so passing it eagerly would put a wiki-wide scan on the page-render path
+for a fallback that, in practice, almost never fires. `None` is the
+zero-cost default that reproduces the pre-alias behaviour exactly.
+"""
+
+
+def build_alias_index(pages: Iterable[tuple[str, str]]) -> dict[str, list[str]]:
+    """Builds the `alias -> paths` lookup `resolve_target_path()` falls back to.
+
+    `pages` is `(path, content)` pairs. Unlike `build_target_index()`,
+    which needs only a path LIST, this needs every page's text -- aliases
+    live in frontmatter, which is why this gap outlived every other
+    Obsidian-syntax feature (docs/SPEC.md §8: the rest were solvable
+    inside `render.py`, this one is not).
+
+    Keys are NFC-normalized alias strings exactly as declared -- no `.md`
+    is appended, because an alias is a NAME, not a filename. `[[System
+    Overview]]` matches `aliases: ["System Overview"]`; `[[System
+    Overview.md]]` does not, and shouldn't -- that spelling is a claim
+    about a file, and it's `build_target_index()`'s job to answer it.
+
+    Values are lists for the same reason `build_target_index()`'s are:
+    two pages can legitimately declare the same alias (nothing prevents
+    it, and nothing should -- it's a typo an author fixes, not a
+    corruption to reject at read time), and `resolve_target_path()` breaks
+    the tie the same deterministic `min()` way it already does for
+    same-basename pages.
+    """
+    index: dict[str, list[str]] = {}
+    for path, content in pages:
+        for alias in extract_aliases(content):
+            index.setdefault(alias, []).append(path)
+    return index
+
+
 def normalize_wikilink_target(target: str) -> str:
     """Normalizes a wikilink target's trailing `.md`: appended only if it
     isn't already there, checked case-insensitively.
@@ -2095,7 +2193,11 @@ def build_target_index(known_paths: list[str]) -> dict[str, list[str]]:
     return index
 
 
-def resolve_target_path(target: str, path_index: dict[str, list[str]]) -> str | None:
+def resolve_target_path(
+    target: str,
+    path_index: dict[str, list[str]],
+    alias_index: AliasIndex = None,
+) -> str | None:
     """Resolves a wikilink target (a bare page name, no folder) to a real page path.
 
     Obsidian resolves `[[Page Name]]` by filename, searching the whole
@@ -2128,13 +2230,42 @@ def resolve_target_path(target: str, path_index: dict[str, list[str]]) -> str | 
 
     `.strip(_STRIP_CHARS)`, not a bare `.strip()` (round 24) -- see
     `_STRIP_CHARS`'s own module-level comment above.
+
+    `alias_index` is the frontmatter-`aliases:` fallback (docs/SPEC.md §8),
+    and it is a CALLABLE returning the index rather than the index itself
+    -- that indirection is the whole design, not a style choice. Building
+    an alias index means reading every page's frontmatter, whereas
+    `path_index` needs only a path listing; making page rendering pay that
+    unconditionally would be a real cost on the most-hit route in the app.
+    Passing a thunk instead means the filename lookup above stays the fast
+    path and the scan happens only for a target that filename resolution
+    actually FAILED on -- which, for this wiki today, is close to never
+    (the linkBrain import rewrote all 550 links into filename form). That
+    is also what let this ship without settling the "should the index be
+    cached?" question SPEC left open: there is nothing to cache, because
+    in the common case nothing is built.
+
+    Callers are expected to memoize the thunk across one request (see
+    `render.build_markdown` / `LocalFileStorage.get_backlinks`), so a page
+    with several unresolved targets scans once, not once per link -- the
+    same once-per-request-not-once-per-link discipline `build_target_index`
+    exists to enforce for the path side.
+
+    Looked up by the alias string as declared, NOT via
+    `normalize_wikilink_target()`: an alias is a name, not a filename. See
+    `build_alias_index`.
     """
     target = target.strip(_STRIP_CHARS)
     if not target:
         return None
     filename = unicodedata.normalize("NFC", normalize_wikilink_target(target))
     candidates = path_index.get(filename)
-    return min(candidates) if candidates else None
+    if candidates:
+        return min(candidates)
+    if alias_index is None:
+        return None
+    alias_candidates = alias_index().get(unicodedata.normalize("NFC", target))
+    return min(alias_candidates) if alias_candidates else None
 
 
 def unique_id(candidate: str, used_ids: set[str], counters: dict[str, int] | None = None) -> str:

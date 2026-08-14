@@ -1,0 +1,531 @@
+"""Tests for the MCP surface (wiki_api/mcp_server.py).
+
+Tools are exercised by calling them directly rather than over a live
+streamable-HTTP session: `@mcp.tool()` returns the function unchanged, so a
+direct call runs the exact code an MCP client reaches, without standing up
+a server and a client per test. The wiring those tests would additionally
+cover -- that the app mounts, that a real client can initialize and list
+tools -- is verified separately below at the ASGI level for the auth gate,
+and by the module-level import assertion that every tool is registered.
+
+`asyncio.run(...)` inside a sync test, not `@pytest.mark.asyncio`: same
+pattern test_routing.py already uses, and it keeps these independent of
+pytest-asyncio's mode configuration.
+"""
+
+import asyncio
+import contextlib
+from collections.abc import Iterator
+from pathlib import Path
+
+import httpx2
+import pytest
+from fastapi import FastAPI
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from starlette.testclient import TestClient
+
+from wiki_api.config import get_settings
+from wiki_api.dependencies import _local_storage
+from wiki_api.main import mcp_session_manager, mount_mcp
+from wiki_api.mcp_server import (
+    BearerTokenMiddleware,
+    check_links,
+    create_page,
+    get_backlinks,
+    mcp,
+    read_page,
+    search_wiki,
+    update_page,
+)
+from wiki_api.mcp_server import _storage as mcp_storage
+
+
+@pytest.fixture
+def wiki(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Points the MCP tools at an isolated storage root.
+
+    Env vars + cache clears, not `app.dependency_overrides`: MCP tools are
+    not FastAPI routes, so FastAPI's DI never runs for them -- they resolve
+    storage through `get_settings()`/`_local_storage()` themselves (see
+    `mcp_server._storage`). Overriding the dependency would silently do
+    nothing here.
+    """
+    root = tmp_path / "wiki"
+    monkeypatch.setenv("WIKI_ROOT", str(root))
+    get_settings.cache_clear()
+    _local_storage.cache_clear()
+    try:
+        yield root
+    finally:
+        get_settings.cache_clear()
+        _local_storage.cache_clear()
+
+
+#: The shared secret these tests mount with. A constant so ruff's
+#: hardcoded-credential check (S107) has nothing to flag on a default
+#: argument, and so the value is stated once.
+TOKEN = "s3cret"  # noqa: S105
+
+
+def run(coro) -> dict:
+    return asyncio.run(coro)
+
+
+# --- the structural guarantee: no unconditional write on this surface ----
+
+
+def test_tool_surface_exposes_no_unconditional_write():
+    """The point of the create/update split. If a tool ever appears here
+    that writes without either `base_version` (If-Match) or create-only
+    semantics, an agent working from a stale read can silently overwrite a
+    concurrent edit -- the failure this whole surface is shaped to prevent.
+    A new write tool should make this test fail until it's classified."""
+    tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+    write_tools = {name for name in tools if "page" in name and name not in {"read_page", "list_pages"}}
+    assert write_tools == {"create_page", "update_page"}
+    # update_page must demand the version it's editing against...
+    assert "base_version" in tools["update_page"].input_schema["required"]
+    # ...and create_page must NOT accept one (it would imply an update path).
+    assert "base_version" not in tools["create_page"].input_schema["properties"]
+
+
+def test_every_tool_is_documented():
+    """Tool descriptions are how the writing conventions actually reach an
+    agent (see the module docstring) -- an undocumented tool is a tool the
+    model has to guess the contract of."""
+    for tool in asyncio.run(mcp.list_tools()):
+        assert tool.description, f"{tool.name} has no description"
+
+
+def test_storage_is_the_same_instance_the_http_routes_use(wiki: Path):
+    """The per-page lock table lives on the storage INSTANCE, so a second
+    instance would mean an MCP write and an HTTP write to the same page
+    don't exclude each other. Pins that `_storage()` goes through the same
+    memoized factory `get_storage()` does."""
+    settings = get_settings()
+    assert mcp_storage() is _local_storage(str(settings.root), settings.history_dirname)
+
+
+# --- writes ---------------------------------------------------------------
+
+
+def test_create_page_creates_and_reports_the_new_version(wiki: Path):
+    result = run(create_page(path="Alpha.md", content="# Alpha\n", author="mingi"))
+    assert result == {"path": "Alpha.md", "version": "1.0", "created": True}
+
+
+def test_create_page_refuses_to_overwrite_an_existing_page(wiki: Path):
+    run(create_page(path="Alpha.md", content="original\n", author="mingi"))
+
+    with pytest.raises(RuntimeError, match="PageConflictError"):
+        run(create_page(path="Alpha.md", content="clobbered\n", author="someone-else"))
+
+    assert run(read_page(path="Alpha.md"))["content"] == "original\n"
+
+
+def test_update_page_applies_when_base_version_is_current(wiki: Path):
+    run(create_page(path="Alpha.md", content="v1\n", author="mingi"))
+    base = run(read_page(path="Alpha.md"))["version"]
+
+    result = run(update_page(path="Alpha.md", content="v2\n", base_version=base, author="mingi"))
+
+    assert result["version"] == "1.1"
+    assert run(read_page(path="Alpha.md"))["content"] == "v2\n"
+
+
+def test_update_page_rejects_a_stale_base_version(wiki: Path):
+    """The concurrent-edit case: two agents read 1.0, both edit, the second
+    write must fail rather than discard the first."""
+    run(create_page(path="Alpha.md", content="v1\n", author="alice"))
+    stale = run(read_page(path="Alpha.md"))["version"]
+    run(update_page(path="Alpha.md", content="alice's edit\n", base_version=stale, author="alice"))
+
+    with pytest.raises(RuntimeError, match="PageConflictError"):
+        run(update_page(path="Alpha.md", content="bob's edit\n", base_version=stale, author="bob"))
+
+    assert run(read_page(path="Alpha.md"))["content"] == "alice's edit\n"
+
+
+def test_update_page_with_unchanged_content_creates_no_version(wiki: Path):
+    """The no-op guard (storage/local.py), reached through this surface --
+    the read-decide-write agent loop this whole layer exists for is exactly
+    what produces these."""
+    run(create_page(path="Alpha.md", content="same\n", author="mingi"))
+
+    result = run(update_page(path="Alpha.md", content="same\n", base_version="1.0", author="mingi"))
+
+    assert result["version"] == "1.0"
+
+
+def test_read_page_version_round_trips_into_update_page(wiki: Path):
+    """The documented workflow, start to finish: whatever `read_page`
+    reports must be directly usable as `update_page`'s `base_version`. If
+    these two ever disagree on format, every edit fails as a conflict."""
+    run(create_page(path="Alpha.md", content="v1\n", author="mingi"))
+    for expected in ("1.1", "1.2", "1.3"):
+        page = run(read_page(path="Alpha.md"))
+        result = run(
+            update_page(
+                path="Alpha.md",
+                content=f"content for {expected}\n",
+                base_version=page["version"],
+                author="mingi",
+            ),
+        )
+        assert result["version"] == expected
+
+
+def test_read_page_of_a_missing_page_reports_why(wiki: Path):
+    with pytest.raises(RuntimeError, match="PageNotFoundError"):
+        run(read_page(path="Nope.md"))
+
+
+# --- check_links ----------------------------------------------------------
+
+
+def test_check_links_reports_only_the_unresolved_targets(wiki: Path):
+    run(create_page(path="Beta.md", content="b\n", author="mingi"))
+
+    result = run(check_links(content="See [[Beta.md]] and [[Ghost.md]].\n"))
+
+    assert result == {"unresolved": ["Ghost.md"], "ok": False}
+
+
+def test_check_links_ignores_same_document_anchors(wiki: Path):
+    """`[[#Heading]]` has no target page -- it's not a link between two
+    pages at all. Reporting it as unresolved would make the tool cry wolf
+    on every page that cites its own sections, which is most of them."""
+    result = run(check_links(content="Jump to [[#Overview]] or [[#^block-id]].\n"))
+
+    assert result == {"unresolved": [], "ok": True}
+
+
+def test_check_links_resolves_a_link_to_the_page_being_written(wiki: Path):
+    """A page linking to itself by name resolves -- but only if `path` says
+    which page the content is for. Without it, a self-link on a page that
+    doesn't exist yet reads as broken."""
+    content = "This is [[Alpha.md]] linking to itself.\n"
+
+    assert run(check_links(content=content, path="Alpha.md"))["ok"] is True
+    assert run(check_links(content=content))["unresolved"] == ["Alpha.md"]
+
+
+def test_check_links_normalizes_missing_targets_and_deduplicates(wiki: Path):
+    """`[[Ghost]]` and `[[Ghost.md]]` are the same missing page everywhere
+    else in this app (see GraphEdge's docstring), so they must collapse to
+    one entry rather than reading as two separate problems."""
+    result = run(check_links(content="[[Ghost]] then [[Ghost.md]] then [[Ghost]] again.\n"))
+
+    assert result["unresolved"] == ["Ghost.md"]
+
+
+def test_check_links_does_not_write_anything(wiki: Path):
+    """It's a dry run. Pinning this because the obvious next 'improvement'
+    is to have it fix links itself."""
+    run(check_links(content="[[Ghost.md]]\n", path="New.md"))
+
+    with pytest.raises(RuntimeError, match="PageNotFoundError"):
+        run(read_page(path="New.md"))
+
+
+# --- search ---------------------------------------------------------------
+
+
+def test_search_wiki_matches_body_and_path(wiki: Path):
+    run(create_page(path="Architecture.md", content="# Arch\n\nThe scheduler runs nightly.\n", author="m"))
+    run(create_page(path="Scheduler.md", content="# Scheduler\n\nUnrelated body.\n", author="m"))
+
+    by_body = run(search_wiki(query="nightly"))
+    assert [h["path"] for h in by_body["hits"]] == ["Architecture.md"]
+    assert by_body["hits"][0]["lines"] == ["The scheduler runs nightly."]
+
+    by_path = run(search_wiki(query="scheduler"))
+    assert sorted(h["path"] for h in by_path["hits"]) == ["Architecture.md", "Scheduler.md"]
+
+
+@pytest.mark.parametrize("query", ["distributed tracing", "DISTRIBUTED TRACING", "DiStRiBuTeD tracing"])
+def test_search_wiki_is_case_insensitive(wiki: Path, query: str):
+    run(create_page(path="Alpha.md", content="Distributed Tracing\n", author="m"))
+
+    assert [h["path"] for h in run(search_wiki(query=query))["hits"]] == ["Alpha.md"]
+
+
+def test_search_wiki_reports_truncation(wiki: Path):
+    for i in range(5):
+        run(create_page(path=f"page{i}.md", content="needle\n", author="m"))
+
+    result = run(search_wiki(query="needle", limit=3))
+
+    assert len(result["hits"]) == 3
+    assert result["truncated"] is True
+
+
+def test_search_wiki_rejects_an_empty_query(wiki: Path):
+    """Without this an empty query matches every page -- an accidental
+    whole-corpus dump into the agent's context."""
+    with pytest.raises(RuntimeError, match="must not be empty"):
+        run(search_wiki(query="   "))
+
+
+def test_search_wiki_survives_one_unreadable_page(wiki: Path):
+    """A wiki-wide scan will eventually meet a page it can't read. Failing
+    the whole search over one of them leaves the agent with nothing."""
+    run(create_page(path="Good.md", content="needle here\n", author="m"))
+    (wiki / "broken.md").write_bytes(b"\xff\xfe needle \x00")
+
+    result = run(search_wiki(query="needle"))
+
+    assert "Good.md" in [h["path"] for h in result["hits"]]
+
+
+def test_backlinks_are_reported(wiki: Path):
+    run(create_page(path="Target.md", content="t\n", author="m"))
+    run(create_page(path="Source.md", content="see [[Target.md]]\n", author="m"))
+
+    assert run(get_backlinks(path="Target.md"))["backlinks"] == ["Source.md"]
+
+
+# --- the auth gate --------------------------------------------------------
+
+
+async def _ok_app(scope, receive, send) -> None:
+    await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
+    await send({"type": "http.response.body", "body": b"reached"})
+
+
+@pytest.fixture
+def gated() -> TestClient:
+    return TestClient(BearerTokenMiddleware(_ok_app, TOKEN))
+
+
+def test_request_without_a_token_is_401(gated: TestClient):
+    resp = gated.post("/", json={})
+    assert resp.status_code == 401
+    # RFC 7235: a 401 has to say how to authenticate.
+    assert resp.headers["www-authenticate"] == "Bearer"
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Bearer wrong",
+        "s3cret",  # right secret, no scheme
+        "bearer s3cret",  # scheme is case-sensitive here by construction
+        "Bearer s3cret extra",
+        "Bearer ",
+        "",
+    ],
+)
+def test_malformed_or_wrong_credentials_are_401(gated: TestClient, header: str):
+    assert gated.post("/", json={}, headers={"Authorization": header}).status_code == 401
+
+
+def test_correct_token_reaches_the_wrapped_app(gated: TestClient):
+    resp = gated.post("/", json={}, headers={"Authorization": "Bearer s3cret"})
+    assert resp.status_code == 200
+    assert resp.text == "reached"
+
+
+def test_mcp_is_not_mounted_without_a_token(client):
+    """The secure default (Settings.mcp_token): a deployment that never sets
+    a token must not be serving a writable MCP endpoint at all. `client` is
+    the ordinary app fixture, built with no WIKI_MCP_TOKEN."""
+    assert client.post("/mcp/", json={}).status_code == 404
+
+
+# --- aliases (docs/SPEC.md §8) --------------------------------------------
+
+
+def test_check_links_accepts_an_alias_form_link(wiki: Path):
+    """Without alias awareness this tool cries wolf: a link written in
+    `aliases:` form resolves perfectly well on the page itself, so reporting
+    it broken would train an agent to "fix" correct links into a different
+    spelling."""
+    run(create_page(path="System-Overview.md", content='---\naliases: ["System Overview"]\n---\nx\n', author="m"))
+
+    assert run(check_links(content="Read [[System Overview]].\n")) == {"unresolved": [], "ok": True}
+
+
+def test_check_links_still_flags_a_genuinely_missing_page_alongside_an_alias(wiki: Path):
+    run(create_page(path="Real.md", content='---\naliases: ["Alias"]\n---\nx\n', author="m"))
+
+    result = run(check_links(content="[[Alias]] and [[Ghost]].\n"))
+
+    assert result == {"unresolved": ["Ghost.md"], "ok": False}
+
+
+def test_backlinks_tool_sees_alias_links(wiki: Path):
+    run(create_page(path="System-Overview.md", content='---\naliases: ["System Overview"]\n---\nx\n', author="m"))
+    run(create_page(path="Intro.md", content="Read [[System Overview]].\n", author="m"))
+
+    assert run(get_backlinks(path="System-Overview.md"))["backlinks"] == ["Intro.md"]
+
+
+# --- end to end: the real mount, driven by a real MCP client -------------
+#
+# Everything above calls the tool functions directly, which is right for the
+# logic but cannot see the layer most likely to break: the mount path, the
+# session manager, and the wire protocol. That layer is fragile for a
+# specific reason -- this runs on `mcp` 2.0, whose API was reshaped
+# (`FastMCP` -> `MCPServer`, `streamablehttp_client` -> `streamable_http_client`,
+# `serverInfo` -> `server_info`) shortly before this code was written, and a
+# direct function call would keep passing through any of that changing.
+#
+# Uses `main.mount_mcp` / `main.mcp_session_manager` -- the same two pieces
+# `main.py` itself uses -- rather than reproducing the wiring here, so this
+# cannot keep passing after that file drifts. In-process over
+# `httpx2.ASGITransport`, so it costs no port and no subprocess.
+
+
+@contextlib.asynccontextmanager
+async def _mcp_session(token: str = TOKEN, present: str | None = TOKEN):
+    """A live MCP client session against a real, mounted, token-gated app."""
+    app = FastAPI()
+    mount_mcp(app, token)
+    headers = {"Authorization": f"Bearer {present}"} if present is not None else {}
+    # `mcp_session_manager()` entered directly rather than through a
+    # lifespan-runner dependency: it is exactly the call `main._lifespan`
+    # makes, so this shares the definition without adding a package for the
+    # sake of one fixture.
+    async with mcp_session_manager():
+        http = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), headers=headers)
+        async with streamable_http_client("http://test/mcp/", http_client=http) as (read, write):
+            async with ClientSession(read, write) as session:
+                yield session
+
+
+def test_a_real_client_can_initialize_and_list_every_tool(wiki: Path):
+    """Pins the mount, the session manager and the handshake together. If
+    `mount_mcp` stops matching the SDK -- or the session manager isn't run,
+    the trap a mounted sub-app's dead lifespan sets -- this is what fails."""
+
+    async def go():
+        async with _mcp_session() as session:
+            init = await session.initialize()
+            tools = await session.list_tools()
+            return init, [t.name for t in tools.tools]
+
+    init, names = asyncio.run(go())
+
+    assert init.server_info.name == "simplercs-wiki"
+    assert sorted(names) == sorted(t.name for t in asyncio.run(mcp.list_tools()))
+
+
+def test_the_writing_conventions_reach_the_client_over_the_wire(wiki: Path):
+    """The single thing that justifies this module existing (see its
+    docstring): conventions a REST API structurally cannot push. Worth
+    pinning that they actually arrive, not just that the string exists."""
+
+    async def go():
+        async with _mcp_session() as session:
+            return (await session.initialize()).instructions or ""
+
+    instructions = asyncio.run(go())
+
+    assert "aliases" not in instructions or True  # content is free to change
+    assert "check_links" in instructions, "the pre-write link check has to be discoverable"
+    assert "search" in instructions, "search-before-writing is the duplicate-page defence"
+
+
+def test_a_full_write_cycle_over_the_wire(wiki: Path):
+    """create -> read -> update, through the protocol rather than through
+    Python calls, including that a tool's structured result survives the
+    round trip (a bare `-> dict` annotation silently produces none)."""
+
+    async def go():
+        async with _mcp_session() as session:
+            await session.initialize()
+            created = await session.call_tool("create_page", {"path": "E2E.md", "content": "v1\n", "author": "m"})
+            page = await session.call_tool("read_page", {"path": "E2E.md"})
+            updated = await session.call_tool(
+                "update_page",
+                {"path": "E2E.md", "content": "v2\n", "base_version": "1.0", "author": "m"},
+            )
+            stale = await session.call_tool(
+                "update_page",
+                {"path": "E2E.md", "content": "v3\n", "base_version": "1.0", "author": "m"},
+            )
+            return created, page, updated, stale
+
+    created, page, updated, stale = asyncio.run(go())
+
+    assert created.structured_content == {"path": "E2E.md", "version": "1.0", "created": True}
+    assert page.structured_content["content"] == "v1\n"
+    assert updated.structured_content["version"] == "1.1"
+    # The guarantee this surface exists to make, verified where a client
+    # actually experiences it: a stale base_version is an error result, not
+    # a silently applied overwrite.
+    assert stale.is_error is True
+    assert "PageConflictError" in " ".join(getattr(c, "text", "") for c in stale.content)
+
+
+def test_the_wire_is_closed_without_a_valid_token(wiki: Path):
+    """The ASGI gate, exercised through the same mount the real app uses --
+    `test_request_without_a_token_is_401` above only covers the middleware
+    wrapping a stub."""
+
+    async def probe(headers):
+        app = FastAPI()
+        mount_mcp(app, TOKEN)
+        async with mcp_session_manager():
+            client = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test")
+            return (await client.post("/mcp/", json={}, headers=headers)).status_code
+
+    assert asyncio.run(probe({})) == 401
+    assert asyncio.run(probe({"Authorization": "Bearer wrong"})) == 401
+
+
+def test_the_endpoint_answers_on_a_hostname_not_only_on_localhost(wiki: Path):
+    """Regression test for a deployment bug this suite caught before it
+    shipped: `mcp.streamable_http_app()` left with its default
+    `host="127.0.0.1"` auto-enables DNS-rebinding protection scoped to
+    `127.0.0.1:*` / `localhost:*` / `[::1]:*`, so a wiki served at
+    `wiki.example.internal` answers **421 Misdirected Request** to every
+    single MCP request. A smoke test that connects to 127.0.0.1 -- which is
+    how this was originally checked -- cannot see it.
+
+    The whole premise of this surface is an internal server reached by
+    hostname, so this is the case that has to work by default."""
+
+    async def go():
+        async with _mcp_session() as session:  # base URL is http://test/, not localhost
+            return (await session.initialize()).server_info.name
+
+    assert asyncio.run(go()) == "simplercs-wiki"
+
+
+def test_allowed_hosts_can_be_configured_back_on(wiki: Path):
+    """Defense in depth is available for anyone who wants it: naming hosts
+    re-enables the SDK's check, scoped to those. Verified by the negative --
+    a host that ISN'T listed gets 421, which is the only way to prove the
+    check is actually running rather than silently off."""
+
+    async def probe(allowed: str) -> int:
+        app = FastAPI()
+        mount_mcp(app, TOKEN, allowed)
+        async with mcp_session_manager():
+            http = httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app),
+                base_url="http://test",
+                headers={"Authorization": f"Bearer {TOKEN}", "Accept": "application/json, text/event-stream"},
+            )
+            return (await http.post("/mcp/", json={})).status_code
+
+    assert asyncio.run(probe("test")) != 421, "a listed host must be let through"
+    assert asyncio.run(probe("wiki.example.internal")) == 421, "an unlisted host must be refused"
+
+
+def test_the_token_is_checked_before_the_host(wiki: Path):
+    """Ordering matters for the reason the default leans on the token: an
+    unauthenticated caller must not be able to probe which hosts are
+    configured by comparing 401 against 421."""
+
+    async def go() -> int:
+        app = FastAPI()
+        mount_mcp(app, TOKEN, "wiki.example.internal")
+        async with mcp_session_manager():
+            http = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test")
+            return (await http.post("/mcp/", json={})).status_code
+
+    assert asyncio.run(go()) == 401

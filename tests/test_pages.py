@@ -290,12 +290,12 @@ def test_create_page_returns_201_with_etag(client):
 
 def test_update_existing_page_returns_200_and_bumps_version(client):
     client.put("/pages/hello.md", json={"content": "v1\n"})
-    resp = client.put("/pages/hello.md", json={"content": "v2\n"})
+    resp = client.put("/pages/hello.md", json={"content": "v2\n"}, headers={"If-Match": "*"})
     assert resp.status_code == 200
     assert resp.json()["version"] == "1.1"
 
 
-def test_two_concurrent_unconditional_creates_do_not_both_report_201(client, monkeypatch):
+def test_two_concurrent_unconditional_creates_do_not_both_report_201(permissive_client, monkeypatch):
     # Regression test for a confirmed MEDIUM round-39 audit finding: this
     # route used to derive created-vs-updated via a SEPARATE
     # storage.page_exists(path) call made BEFORE storage.write_page(...)
@@ -323,7 +323,7 @@ def test_two_concurrent_unconditional_creates_do_not_both_report_201(client, mon
     results = {}
 
     def do_put(name, content):
-        r = client.put("/pages/race.md", json={"content": content}, headers={"X-Wiki-Author": name})
+        r = permissive_client.put("/pages/race.md", json={"content": content}, headers={"X-Wiki-Author": name})
         results[name] = r.status_code
 
     t1 = threading.Thread(target=do_put, args=("A", "content-from-A\n"))
@@ -338,6 +338,21 @@ def test_two_concurrent_unconditional_creates_do_not_both_report_201(client, mon
     # correctly report 200, since by the time its write ran, the page
     # already existed.
     assert sorted(results.values()) == [200, 201], results
+
+
+def test_a_second_unconditional_write_is_refused_outright_by_default(client):
+    """The round-39 fix above made the SECOND writer's status code honest
+    (200, not a lying 201) but it still overwrote the first writer's page.
+    With `require_write_preconditions` on -- the default since -- that
+    write does not happen at all: 428, and the first writer's content is
+    still there. `permissive_client` above keeps the older guarantee
+    pinned for deployments that turn the setting off (bulk import)."""
+    assert client.put("/pages/race.md", json={"content": "from-A\n"}).status_code == 201
+
+    second = client.put("/pages/race.md", json={"content": "from-B\n"})
+
+    assert second.status_code == 428
+    assert client.get("/pages/race.md").json()["content"] == "from-A\n"
 
 
 def test_read_page(client):
@@ -364,7 +379,7 @@ def test_list_pages(client):
 
 def test_history_is_newest_first(client):
     client.put("/pages/hello.md", json={"content": "v1\n", "message": "first"})
-    client.put("/pages/hello.md", json={"content": "v2\n", "message": "second"})
+    client.put("/pages/hello.md", json={"content": "v2\n", "message": "second"}, headers={"If-Match": "*"})
     resp = client.get("/pages/hello.md/history")
     assert resp.status_code == 200
     assert [h["version"] for h in resp.json()] == ["1.1", "1.0"]
@@ -372,7 +387,14 @@ def test_history_is_newest_first(client):
 
 def test_history_limit_respects_positive_values(client):
     for i in range(5):
-        client.put("/pages/hello.md", json={"content": f"v{i}\n"})
+        # Only the first call creates the page; the four after it are
+        # updates, and an update carries a precondition (see
+        # Settings.require_write_preconditions).
+        client.put(
+            "/pages/hello.md",
+            json={"content": f"v{i}\n"},
+            headers={"If-Match": "*"} if i else None,
+        )
     resp = client.get("/pages/hello.md/history", params={"limit": 2})
     assert resp.status_code == 200
     assert len(resp.json()) == 2
@@ -440,7 +462,7 @@ def test_get_specific_version_has_an_etag_matching_that_version(client):
     # build a conditional If-Match/If-None-Match request from without a
     # SEPARATE GET /pages/{path} call against the LIVE page instead.
     client.put("/pages/hello.md", json={"content": "v1\n"})
-    client.put("/pages/hello.md", json={"content": "v2\n"})
+    client.put("/pages/hello.md", json={"content": "v2\n"}, headers={"If-Match": "*"})
 
     resp = client.get("/pages/hello.md/versions/1.0")
     assert resp.status_code == 200
@@ -467,7 +489,7 @@ def test_get_version_of_never_created_page_is_404(client):
 
 def test_diff_between_versions(client):
     client.put("/pages/hello.md", json={"content": "line1\n"})
-    client.put("/pages/hello.md", json={"content": "line1\nline2\n"})
+    client.put("/pages/hello.md", json={"content": "line1\nline2\n"}, headers={"If-Match": "*"})
     resp = client.get("/pages/hello.md/diff", params={"a": "1.0", "b": "1.1"})
     assert resp.status_code == 200
     assert "line2" in resp.json()["diff"]
@@ -490,7 +512,7 @@ def test_diff_hunk_header_has_a_newline_before_the_first_body_line(client):
     existing _render_diff_lines unit tests use and which masks this exact
     bug)."""
     client.put("/pages/hello.md", json={"content": "# Hello\n\nSome [[World]] link and a #tag/sub tag.\n"})
-    client.put("/pages/hello.md", json={"content": "# Hello v2\n\nUpdated body.\n"})
+    client.put("/pages/hello.md", json={"content": "# Hello v2\n\nUpdated body.\n"}, headers={"If-Match": "*"})
 
     resp = client.get("/pages/hello.md/diff", params={"a": "1.0", "b": "1.1"})
     assert resp.status_code == 200
@@ -511,7 +533,7 @@ def test_diff_single_line_hunk_header_also_has_a_newline(client):
     ("@@ -N +N @@", no comma-separated line COUNT) must be fixed
     identically to the multi-line form."""
     client.put("/pages/abc.md", json={"content": "abc\n"})
-    client.put("/pages/abc.md", json={"content": "abcd\n"})
+    client.put("/pages/abc.md", json={"content": "abcd\n"}, headers={"If-Match": "*"})
 
     resp = client.get("/pages/abc.md/diff", params={"a": "1.0", "b": "1.1"})
     diff = resp.json()["diff"]
@@ -537,7 +559,7 @@ def test_diff_reports_the_canonical_path_not_a_symlink_alias(client, tmp_path: P
     # every sibling endpoint for the identical physical page reported the
     # canonical one.
     client.put("/pages/notes/foo.md", json={"content": "hello world", "message": "init"})
-    client.put("/pages/notes/foo.md", json={"content": "hello world v2", "message": "edit"})
+    client.put("/pages/notes/foo.md", json={"content": "hello world v2", "message": "edit"}, headers={"If-Match": "*"})
 
     root = tmp_path / "wiki"
     (root / "mirror.md").symlink_to(root / "notes" / "foo.md")
@@ -580,7 +602,7 @@ def test_diff_calls_storage_diff_versions_exactly_once_not_twice_independently(c
     from wiki_api.dependencies import _local_storage
 
     client.put("/pages/notes/foo.md", json={"content": "hello world", "message": "init"})
-    client.put("/pages/notes/foo.md", json={"content": "hello world v2", "message": "edit"})
+    client.put("/pages/notes/foo.md", json={"content": "hello world v2", "message": "edit"}, headers={"If-Match": "*"})
 
     root = tmp_path / "wiki"
     (root / "mirror.md").symlink_to(root / "notes" / "foo.md")
@@ -629,7 +651,7 @@ def test_pages_path_405_allow_header_lists_get_put_and_delete(client):
 
 def test_delete_then_read_is_404_but_history_survives(client):
     client.put("/pages/hello.md", json={"content": "v1\n"})
-    resp = client.delete("/pages/hello.md", headers={"X-Wiki-Author": "alice"})
+    resp = client.delete("/pages/hello.md", headers={"X-Wiki-Author": "alice", "If-Match": "*"})
     assert resp.status_code == 204
     assert client.get("/pages/hello.md").status_code == 404
 
@@ -652,7 +674,7 @@ def test_delete_204_response_has_no_content_type_header(client):
     # route's own generated OpenAPI schema (which correctly documents no
     # `content`/media-type at all for this 204).
     client.put("/pages/hello.md", json={"content": "v1\n"})
-    resp = client.delete("/pages/hello.md")
+    resp = client.delete("/pages/hello.md", headers={"If-Match": "*"})
     assert resp.status_code == 204
     assert resp.content == b""
     assert "content-type" not in resp.headers
@@ -690,10 +712,25 @@ def test_delete_with_if_match_wildcard_succeeds(client):
     assert resp.status_code == 204
 
 
-def test_delete_without_if_match_is_still_unconditional(client):
-    # Regression guard: the fix above must not change the overwhelmingly
-    # common case -- a DELETE with no If-Match header at all still
-    # deletes unconditionally, exactly as before this round.
+def test_delete_without_if_match_is_refused_by_default(client):
+    """Deleting a page you never read discards someone else's work exactly as
+    thoroughly as overwriting it -- more so, since there is no new content
+    left behind for anyone to notice the loss from. 428, page survives."""
+    client.put("/pages/hello.md", json={"content": "v1\n"})
+
+    resp = client.delete("/pages/hello.md")
+
+    assert resp.status_code == 428
+    assert client.get("/pages/hello.md").status_code == 200
+
+
+def test_delete_without_if_match_is_still_unconditional(permissive_client):
+    """The pre-428 behaviour, pinned for deployments that turn the setting
+    off (bulk import). `permissive_client`, not `client` -- see conftest.
+
+    Regression guard from round 21, still valid under that configuration:
+    the If-Match work must not have changed the unconditional case."""
+    client = permissive_client
     client.put("/pages/hello.md", json={"content": "v1\n"})
     resp = client.delete("/pages/hello.md")
     assert resp.status_code == 204
@@ -719,7 +756,8 @@ def test_delete_with_if_match_against_a_soft_deleted_page_is_412_not_404(client)
     # case -- mirrors test_if_match_wildcard_rejects_a_soft_deleted_page's
     # already-correct PUT behavior for the identical resource state.
     client.put("/pages/hello.md", json={"content": "v1\n"})
-    client.delete("/pages/hello.md")  # soft-delete: live file gone, tombstone in history
+    # soft-delete: live file gone, tombstone in history
+    client.delete("/pages/hello.md", headers={"If-Match": "*"})
 
     resp = client.delete("/pages/hello.md", headers={"If-Match": "*"})
     assert resp.status_code == 412
@@ -764,7 +802,7 @@ def test_if_match_wildcard_rejects_a_soft_deleted_page(client):
     # resurrecting it) since current_version came from history HEAD
     # (delete_page's tombstone), not live-file existence.
     client.put("/pages/hello.md", json={"content": "v1\n"})
-    client.delete("/pages/hello.md")
+    client.delete("/pages/hello.md", headers={"If-Match": "*"})
     assert client.get("/pages/hello.md").status_code == 404
 
     resp = client.put("/pages/hello.md", json={"content": "resurrected!\n"}, headers={"If-Match": "*"})
@@ -950,7 +988,7 @@ def test_recreate_page_after_delete_succeeds_with_if_none_match(client):
     recreating the page afterwards must be treated as a fresh create, not
     blocked as 'already exists' just because history is non-empty."""
     client.put("/pages/hello.md", json={"content": "v1\n"})
-    client.delete("/pages/hello.md")
+    client.delete("/pages/hello.md", headers={"If-Match": "*"})
     assert client.get("/pages/hello.md").status_code == 404
 
     resp = client.put("/pages/hello.md", json={"content": "reborn\n"}, headers={"If-None-Match": "*"})
@@ -1351,3 +1389,123 @@ def test_delete_if_match_repeated_as_separate_header_lines_matches_any_listed_ta
     resp = client.delete("/pages/baz.md", headers=[("If-Match", '"0.9"'), ("If-Match", '"1.0"')])
     assert resp.status_code == 204
     assert client.get("/pages/baz.md").status_code == 404
+
+
+def test_put_with_unchanged_content_returns_200_and_the_same_etag(client):
+    """A PUT that changes nothing commits no version, and its ETag stays the
+    one the caller already held -- the property a read-modify-write client
+    depends on: it can keep using the ETag it has as its next If-Match
+    instead of having to re-GET after every write it turned out not to
+    make. See LocalFileStorage.write_page's no-op guard."""
+    created = client.put("/pages/hello.md", json={"content": "same\n", "message": "initial"})
+    assert created.status_code == 201
+
+    again = client.put("/pages/hello.md", json={"content": "same\n", "message": "no change"}, headers={"If-Match": "*"})
+
+    assert again.status_code == 200
+    assert again.headers["etag"] == created.headers["etag"] == '"1.0"'
+    assert again.json()["version"] == "1.0"
+    # The real edit's message survives -- the no-op reports the version that
+    # IS current, it doesn't restamp it with the caller's metadata.
+    assert again.json()["message"] == "initial"
+    assert [entry["version"] for entry in client.get("/pages/hello.md/history").json()] == ["1.0"]
+
+
+def test_put_with_unchanged_content_still_honours_if_match(client):
+    """The no-op guard runs after the precondition gate, so a stale If-Match
+    is still a 412 even when there would have been nothing to write."""
+    client.put("/pages/hello.md", json={"content": "v1\n"})
+    client.put("/pages/hello.md", json={"content": "v2\n"}, headers={"If-Match": "*"})
+
+    resp = client.put("/pages/hello.md", json={"content": "v2\n"}, headers={"If-Match": '"1.0"'})
+
+    assert resp.status_code == 412
+
+
+# --- 428: unconditional writes that would destroy something --------------
+#
+# The guarantee the MCP surface always had, moved down to where it holds for
+# every client rather than only for the one that opted into MCP.
+
+
+def test_creating_a_new_page_needs_no_precondition(client):
+    """The rule is about DESTROYING content, not about writing. Nothing can
+    be lost on a path that doesn't exist yet, and requiring a precondition
+    there would break bulk import for a conflict that cannot happen."""
+    resp = client.put("/pages/brand-new.md", json={"content": "hello\n"})
+
+    assert resp.status_code == 201
+
+
+def test_unconditional_overwrite_of_an_existing_page_is_428(client):
+    client.put("/pages/hello.md", json={"content": "original\n"})
+
+    resp = client.put("/pages/hello.md", json={"content": "clobbered\n"})
+
+    assert resp.status_code == 428
+    assert client.get("/pages/hello.md").json()["content"] == "original\n"
+    assert client.get("/pages/hello.md").json()["version"] == "1.0"
+
+
+def test_428_says_what_to_send_instead(client):
+    """A 428 that doesn't name the fix is just a wall. RFC 6585 §3 exists so
+    the client can retry conditionally -- the body has to say so."""
+    client.put("/pages/hello.md", json={"content": "v1\n"})
+
+    detail = client.put("/pages/hello.md", json={"content": "v2\n"}).json()["detail"]
+
+    assert "If-Match" in detail
+    assert "If-None-Match" in detail
+
+
+def test_428_is_not_412(client):
+    """Different situations, deliberately different codes: 412 is "you told
+    me which version you expected and you were wrong"; 428 is "you didn't
+    say". Collapsing them would tell a client to re-read and retry when the
+    real fix is to send a header at all."""
+    client.put("/pages/hello.md", json={"content": "v1\n"})
+
+    assert client.put("/pages/hello.md", json={"content": "v2\n"}).status_code == 428
+    assert client.put("/pages/hello.md", json={"content": "v2\n"}, headers={"If-Match": '"9.9"'}).status_code == 412
+
+
+@pytest.mark.parametrize("header", ["If-Match", "If-None-Match"])
+def test_either_precondition_satisfies_the_requirement(client, header):
+    """It asks for a precondition, not for a specific one -- `If-None-Match`
+    is the create-only client's honest statement of intent, and it fails
+    loudly (412) rather than clobbering, which is all this rule wants."""
+    client.put("/pages/hello.md", json={"content": "v1\n"})
+
+    resp = client.put("/pages/hello.md", json={"content": "v2\n"}, headers={header: "*"})
+
+    assert resp.status_code in (200, 412)  # satisfied, or honestly refused -- never 428
+
+
+def test_the_requirement_can_be_turned_off_for_bulk_import(permissive_client):
+    """Blind upsert is the point of an importer, and there is no concurrent
+    editor to lose -- this wiki's own linkBrain importer is exactly that
+    shape. It is a deliberate, temporary act, which is why it's a setting
+    rather than something a client decides per-request by omitting a header."""
+    permissive_client.put("/pages/hello.md", json={"content": "v1\n"})
+
+    resp = permissive_client.put("/pages/hello.md", json={"content": "v2\n"})
+
+    assert resp.status_code == 200
+    assert permissive_client.get("/pages/hello.md").json()["content"] == "v2\n"
+
+
+def test_the_browser_editor_already_satisfies_the_requirement(client):
+    """Not a claim about the JS -- an assertion that the exact headers
+    `templates/js/edit_save.js` sends are accepted. The editor has sent
+    these since round 31, which is why turning this on by default costs
+    this deployment nothing."""
+    created = client.put("/pages/hello.md", json={"content": "v1\n"}, headers={"If-None-Match": "*"})
+    assert created.status_code == 201
+
+    updated = client.put(
+        "/pages/hello.md",
+        json={"content": "v2\n"},
+        headers={"If-Match": created.headers["etag"]},
+    )
+
+    assert updated.status_code == 200

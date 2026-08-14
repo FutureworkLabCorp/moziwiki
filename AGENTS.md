@@ -23,7 +23,7 @@ WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
 
 | Path | Role |
 |---|---|
-| `wiki_api/markup.py` | Pure functions: frontmatter/wikilink/tag extraction, path resolution. No mistune dependency — keep it that way. |
+| `wiki_api/markup.py` | Pure functions: frontmatter/wikilink/tag/alias extraction, path resolution. No mistune dependency — keep it that way. |
 | `wiki_api/render.py` | Builds the mistune `Markdown` pipeline: plugin registration order matters (see its own comments — heading IDs must claim contested slugs before block references). |
 | `wiki_api/callout.py`, `wiki_api/blockref.py` | Custom mistune grammar plugins (Obsidian callouts, block references). Both required real `md.block.register()`-level work, not regex post-processing on rendered HTML — see their module docstrings for why. |
 | `wiki_api/templating.py` | Jinja2 environment: autoescape on, `StrictUndefined`, the `urlpath`/`format_date` filters, and `json_for_script`. The only four `Markup(...)` calls in the codebase live here — each one is a trust boundary with a `# noqa: S704` explaining itself. |
@@ -31,8 +31,9 @@ WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
 | `wiki_api/storage/base.py` | `WikiStorage` abstract interface. |
 | `wiki_api/storage/local.py` | The only implementation, and the **only place this codebase imports SimpleRCS** (`from simple_rcs.simple_rcs import SimpleRCS`). |
 | `wiki_api/routers/pages.py` | JSON CRUD API (`/pages`). |
-| `wiki_api/routers/wiki.py` | Wiki-wide JSON (`/recent-changes`, `/graph`). |
+| `wiki_api/routers/wiki.py` | Wiki-wide JSON (`/recent-changes`, `/graph`, `/search`, `/check-links`). |
 | `wiki_api/routers/views.py` | Server-rendered HTML (`/wiki/*`). Route registration order matters — see its module docstring (suffix routes before the greedy bare route). |
+| `wiki_api/mcp_server.py` | MCP surface for AI agents, mounted at `/mcp` **only** when `WIKI_MCP_TOKEN` is set. A **thin adapter** — every tool delegates to a `WikiStorage` method. Its writing conventions (`INSTRUCTIONS`) are the deployed copy of this wiki's markup rules; keep them in sync with `docs/SPEC.md` §5.3.2. The mount itself lives in `main.mount_mcp` so the end-to-end tests drive the real wiring, not a copy of it. |
 | `docs/SPEC.md` | Design rationale — why no persisted index for backlinks/recent-changes/graph, tier breakdown for Obsidian markdown features, non-functional requirements. |
 
 ## Conventions
@@ -44,6 +45,11 @@ WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
   cache/index without discussing the tradeoff first.
 - **SimpleRCS is the only version-control mechanism.** Don't add a second log
   format (DB table, jsonl, etc.) for anything history-shaped.
+- **No unconditional write on the MCP surface.** Every write tool is either
+  create-only (`If-None-Match: *`) or requires the caller's `base_version`
+  (`If-Match`). A tool that writes without one lets an agent working from a
+  stale read silently discard someone else's edit — `tests/test_mcp_server.py`
+  has a test that fails if a new write tool appears without being classified.
 - **Lightweight by construction.** No JS framework, no build step, no extra
   DB/cache server. New Python dependencies need a real reason (see
   `docs/SPEC.md` for the research trail behind existing choices — mistune vs
@@ -78,3 +84,38 @@ WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
   `templates.json_for_script()`, not `json.dumps()` alone — a raw `</script>`
   substring in user content (e.g. a page path) closes the script tag early
   regardless of JS string-escaping. See that function's docstring.
+- **`markup.AliasIndex` is a thunk, and that is load-bearing.** Frontmatter
+  `aliases:` resolution needs every page's frontmatter, so passing the index
+  eagerly would put a wiki-wide read on the page-render path for a fallback
+  that almost never fires (`resolve_target_path` tries the filename index
+  first). Callers pass a memoized zero-arg callable; `None` means
+  "filename-only", the exact pre-alias behaviour. Don't "simplify" it to a
+  plain dict — see `docs/SPEC.md` §8 for why that also settles the caching
+  question that entry left open.
+- **`get_backlinks()` excludes its own target page from the content it
+  scans**, so anything that needs the target's *own* frontmatter (aliases,
+  today) has to read it separately — see `_own_content_for_alias_index`.
+  Unit tests missed this; an end-to-end check caught it.
+- **Capability goes in the storage layer, not in `mcp_server.py`.** `search`
+  and `unresolved_links` were first written inside the MCP module, which
+  meant an AI agent could search this wiki and a person with a browser could
+  not — the web UI had no search at all. `WikiStorage` is where the HTML
+  views, the JSON API and the MCP tools all reach it. What legitimately
+  belongs in the MCP module is only what is specific to talking to a model:
+  `INSTRUCTIONS`, tool descriptions, and the create/update split. If a new
+  tool there contains logic rather than a delegation, it is in the wrong file.
+- **A write that would destroy existing content needs a precondition.**
+  `PUT`/`DELETE` on a page that already exists returns **428** (RFC 6585 §3)
+  without `If-Match`/`If-None-Match`; creating a page that doesn't exist is
+  unaffected. Enforced in `write_page`/`delete_page` against the same atomic
+  under-the-lock existence check the precondition logic already uses — not in
+  the router, where it would be a TOCTOU. Policy (`require_write_preconditions`,
+  default on) lives in `Settings`; storage defaults it off and stays a
+  mechanism. Tests that specifically exercise unconditional writes use the
+  `permissive_client` fixture.
+- **Never build `mcp.streamable_http_app()` without passing
+  `transport_security`.** Left to its default (`host="127.0.0.1"`) the SDK
+  auto-enables DNS-rebinding protection scoped to localhost, and every
+  request to a wiki served on a real hostname is answered **421**. A smoke
+  test against 127.0.0.1 cannot see this — `main.mount_mcp` always passes
+  explicit settings, and `tests/test_mcp_server.py` pins the hostname case.

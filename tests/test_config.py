@@ -370,10 +370,22 @@ def test_explicit_kwargs_skip_actually_fires_even_for_a_near_typo_env_var(
     means construction no longer fails either way -- a bare "did it
     raise" assertion would no longer actually distinguish "skip branch
     fired" from "skip branch is dead code again", silently losing this
-    test's whole diagnostic point."""
+    test's whole diagnostic point.
+
+    EVERY field `Settings` declares has to be passed here. The skip branch
+    fires only when the caller covered all of them, so adding a new setting
+    without adding it to this call turns the test red -- which is correct,
+    not noise: it's the same signal, arriving as "this construction is no
+    longer fully explicit" rather than as a silent loss of coverage."""
     monkeypatch.setenv("WIKI_ROOT_DIR", "/some/other/path")  # a near-typo of WIKI_ROOT
     with caplog.at_level("WARNING"):
-        s = Settings(root=tmp_path / "wiki", history_dirname=".srcs")
+        s = Settings(
+            root=tmp_path / "wiki",
+            history_dirname=".srcs",
+            mcp_token="",
+            mcp_allowed_hosts="",
+            require_write_preconditions=True,
+        )
     assert s.root == tmp_path / "wiki"
     assert caplog.records == [], "skip branch should have prevented any warning for a fully-explicit construction"
 

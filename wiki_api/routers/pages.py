@@ -38,6 +38,7 @@ from wiki_api import (
     converters,
     markup,
 )
+from wiki_api.config import Settings, get_settings
 from wiki_api.dependencies import get_author, get_storage
 from wiki_api.schemas import (
     ConflictErrorDetail,
@@ -228,11 +229,15 @@ def _page_read(storage: WikiStorage, page: PageContent) -> PageRead:
         # markup.build_target_index's own docstring for why that distinction
         # is a real O(P^2) performance bug this class of call site can hit).
         path_index = markup.build_target_index(known_paths)
+        # Built once per call, same as `path_index` -- and, being a thunk,
+        # it stays free unless some link actually fails filename
+        # resolution. See markup.AliasIndex / WikiStorage.alias_index.
+        alias_index = storage.alias_index()
         links = sorted(
             {
                 resolved
                 for link in markup.extract_wikilinks(page.content)
-                if (resolved := markup.resolve_target_path(link.target, path_index)) is not None
+                if (resolved := markup.resolve_target_path(link.target, path_index, alias_index)) is not None
             },
         )
     except (StorageAccessError, StorageMisconfiguredError) as exc:
@@ -395,6 +400,15 @@ def read_page(
         200: {"headers": _ETAG_RESPONSE_HEADER},
         201: {"model": PageRead, "description": "Page created", "headers": _ETAG_RESPONSE_HEADER},
         412: {"model": ConflictErrorDetail, "description": "Precondition Failed (If-Match/If-None-Match)"},
+        428: {
+            "model": ErrorDetail,
+            "description": (
+                "Precondition Required (RFC 6585 §3) -- this page already exists and the request "
+                "carried no If-Match/If-None-Match, so the write would have silently discarded "
+                "whatever is currently there. Creating a page that does not exist is unaffected. "
+                "Disabled by setting WIKI_REQUIRE_WRITE_PRECONDITIONS=false."
+            ),
+        },
     },
 )
 def write_page(
@@ -402,6 +416,7 @@ def write_page(
     body: PageWriteRequest,
     response: Response,
     storage: Annotated[WikiStorage, Depends(get_storage)],
+    settings: Annotated[Settings, Depends(get_settings)],
     author: Annotated[str, Depends(get_author)],
     if_match: Annotated[
         list[str] | None,
@@ -457,6 +472,11 @@ def write_page(
         message=body.message,
         if_match=_join_repeated_header(if_match),
         if_none_match=_join_repeated_header(if_none_match),
+        # Policy lives here, at the HTTP layer, not in storage (which
+        # defaults it off and stays a mechanism) -- this is the layer whose
+        # clients are actually affected by it. See
+        # Settings.require_write_preconditions.
+        require_precondition=settings.require_write_preconditions,
     )
     # `page.created`, not a separate `storage.page_exists(path)` call made
     # BEFORE storage.write_page() (this route's own previous approach,
@@ -489,11 +509,22 @@ def write_page(
     # addition just above (found auditing this in round 23): DELETE is the
     # other route built around RFC 7232 If-Match semantics (round 19/21),
     # and routinely returns this same richer ConflictErrorDetail body.
-    responses={412: {"model": ConflictErrorDetail, "description": "Precondition Failed (If-Match)"}},
+    responses={
+        412: {"model": ConflictErrorDetail, "description": "Precondition Failed (If-Match)"},
+        428: {
+            "model": ErrorDetail,
+            "description": (
+                "Precondition Required (RFC 6585 §3) -- this page exists and the request carried "
+                "no If-Match, so the delete would have discarded content the caller never read. "
+                "Disabled by setting WIKI_REQUIRE_WRITE_PRECONDITIONS=false."
+            ),
+        },
+    },
 )
 def delete_page(
     path: str,
     storage: Annotated[WikiStorage, Depends(get_storage)],
+    settings: Annotated[Settings, Depends(get_settings)],
     author: Annotated[str, Depends(get_author)],
     # write_page (PUT) above accepts If-Match/If-None-Match specifically
     # so a client can refuse to write over a version it hasn't seen --
@@ -520,7 +551,12 @@ def delete_page(
         ),
     ] = None,
 ) -> Response:
-    storage.delete_page(path, author=author, if_match=_join_repeated_header(if_match))
+    storage.delete_page(
+        path,
+        author=author,
+        if_match=_join_repeated_header(if_match),
+        require_precondition=settings.require_write_preconditions,
+    )
     # A bare `Response(status_code=204)`, not the implicit `None` return
     # this used to end with -- found auditing this in round 39: with no
     # `response_class=` override and a `-> None` return, FastAPI falls
