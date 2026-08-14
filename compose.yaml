@@ -41,15 +41,38 @@ services:
       # WIKI_MCP_ALLOWED_HOSTS: wiki.example.internal,wiki.example.internal:8000
 
     volumes:
-      # A NAMED volume, not a bind mount, by default: Docker seeds it from
-      # the image, so it inherits the `wiki` user's ownership and works with
-      # no host-side chown. Swap in a bind mount (`./wiki_data:/data`) when
-      # you want the pages editable from the host -- an explicitly supported
-      # workflow for this project (Obsidian, Dropbox/JuiceFS sync; see
-      # storage/local.py) -- but then the host directory has to be readable
-      # and writable by UID 10001, or run this service with
-      # `user: "${UID}:${GID}"`.
-      - wiki-data:/data
+      # A BIND MOUNT to the repo's own ./wiki_data, so the container serves
+      # the wiki that is already there rather than a second copy of it.
+      #
+      # That is the whole reason to prefer it over a named volume here: this
+      # project explicitly supports editing the pages outside the app --
+      # Obsidian, an editor, Dropbox/JuiceFS sync (see storage/local.py's
+      # module docstring, and write_page's seed-before-write branch, which
+      # exists for exactly that case). With a named volume the container's
+      # copy and ./wiki_data are two wikis that agree only until the first
+      # edit, and nothing announces the divergence.
+      #
+      # `./wiki_data` is gitignored -- the data is not image content and not
+      # repository content. It has to exist before `up`; the app fail-fasts
+      # at startup on an unusable WIKI_ROOT (main.py) rather than quietly
+      # serving an empty wiki.
+      #
+      # OWNERSHIP: the image runs as UID 10001 and a bind mount keeps the
+      # host's ownership, which the container cannot change. On Docker
+      # Desktop (macOS/Windows) the file sharing layer maps this away and it
+      # just works -- verified against this wiki's own 107 pages. On Linux,
+      # where the UID is real, either `sudo chown -R 10001:10001 wiki_data`
+      # or run this service as yourself:
+      #
+      #   docker compose run --user "$(id -u):$(id -g)" wiki
+      #
+      # To keep the data inside Docker instead -- a deliberate copy, with
+      # the divergence above accepted -- swap this line for `wiki-data:/data`,
+      # re-enable the `volumes:` block at the bottom, and seed it once:
+      #
+      #   docker run --rm -v "$PWD/wiki_data":/from -v wiki-data:/to \
+      #     alpine sh -c 'cp -a /from/. /to/'
+      - ./wiki_data:/data
 
     healthcheck:
       # Inherited from the image; restated only to give compose a start
@@ -74,6 +97,7 @@ services:
     # lock table is per-process (wiki_api/dependencies.py), so a second
     # process sharing this volume has no lock against the first. Scale by
     # running separate wikis, not separate workers over one WIKI_ROOT.
-
-volumes:
-  wiki-data:
+    #
+    # The same reasoning reaches outside the container: with the bind mount
+    # above, `uvicorn` running on the host against ./wiki_data is a second
+    # process over the same files. Run one or the other, not both.

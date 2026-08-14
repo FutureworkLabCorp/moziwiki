@@ -111,7 +111,11 @@ docker compose up -d --build
 알아둘 것 몇 가지:
 
 - **워커는 하나다.** `LocalFileStorage`의 페이지별 락 테이블이 프로세스마다 따로 있어서(`dependencies.py`), `--workers N`이나 `replicas`를 쓰면 같은 `WIKI_ROOT`에 대한 동시 쓰기가 락 없이 경합한다. 늘리려면 워커가 아니라 **위키를 따로** 띄워야 한다.
-- **볼륨은 기본이 named volume**(`/data`). 도커가 이미지에서 시드하므로 소유권(UID 10001)이 자동으로 맞는다. 호스트에서 파일을 직접 편집하고 싶으면(옵시디언, Dropbox/JuiceFS — 이 프로젝트가 지원하는 워크플로) bind mount로 바꾸되, 호스트 디렉토리를 UID 10001이 읽고 쓸 수 있어야 한다.
+- **`./wiki_data`를 bind mount로 쓴다**(`/data`). 컨테이너가 이미 있는 위키를 그대로 서빙하고, 컨테이너에서 쓴 내용이 호스트 파일에 그대로 남는다. named volume이 아니라 이걸 기본으로 둔 이유는 이 프로젝트가 **앱 밖에서의 편집을 명시적으로 지원**하기 때문이다(옵시디언, 에디터, Dropbox/JuiceFS — `storage/local.py` 참고). named volume이면 컨테이너 안의 사본과 `./wiki_data`가 첫 편집 이후로 갈라지고, 갈라졌다는 걸 아무것도 알려주지 않는다.
+  - `./wiki_data`가 **먼저 있어야 한다.** 없으면 기동 시점에 fail-fast한다(빈 위키를 조용히 서빙하지 않는다).
+  - 소유권: 이미지는 UID 10001로 돌고 bind mount는 호스트 소유권을 유지한다. Docker Desktop(macOS/Windows)은 파일 공유 계층이 이걸 매핑해줘서 그냥 된다(이 위키 107편으로 확인). Linux는 UID가 실제라 `chown -R 10001:10001 wiki_data` 하거나 `docker compose run --user "$(id -u):$(id -g)" wiki`로 띄운다.
+  - 데이터를 도커 안에 두고 싶으면(사본이 생기고 위 divergence를 감수하는 선택) `compose.yaml`의 해당 줄에 시드 명령까지 적어뒀다.
+- **호스트에서 `uvicorn`을 같이 띄우지 말 것.** bind mount면 같은 파일에 대한 두 번째 프로세스고, 락은 프로세스 안에서만 유효하다.
 - **루트 파일시스템이 read-only다.** 이 앱은 `/data`에만 쓴다. 그 밖에 뭔가 쓰이면 조용히 사라지는 대신 바로 에러가 난다.
 - **호스트명으로 서비스하면** `WIKI_MCP_ALLOWED_HOSTS`를 검토할 것 (`compose.yaml`에 주석으로 있다). 비워두는 게 기본이고, 그게 맞다 — SDK 기본값은 localhost로 제한돼서 모든 MCP 요청이 421이 된다.
 
