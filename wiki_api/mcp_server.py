@@ -302,6 +302,67 @@ async def get_recent_changes(limit: int = 20) -> dict[str, Any]:
 
 
 @mcp.tool()
+async def move_page(
+    path: str,
+    new_path: str,
+    author: str,
+    rewrite_links: bool = False,
+    base_version: str = "",
+) -> dict[str, Any]:
+    """Renames or moves a page, keeping its version history.
+
+    Use this instead of `create_page` at the new name followed by a delete
+    of the old one. That sequence looks equivalent and is not: it restarts
+    the page's history at version 1.0 and strands everything the page used
+    to be under a name nothing points to. This carries the history across
+    and leaves a `[moved to ...]` marker at the old path so an old link
+    still leads somewhere.
+
+    Fails rather than overwrites if `new_path` is taken -- including by a
+    DELETED page whose history still lives there. Read that error rather
+    than retrying: a deleted page is invisible to `read_page`, so the name
+    can look free while moving onto it would destroy that page's past.
+
+    `rewrite_links` points every `[[wikilink]]` that named the old path at
+    the new one. Off by default because it edits OTHER pages. Either way
+    the affected pages come back in `backlinks`, so with it off you can
+    see exactly which pages now have a red link and decide per page. Links
+    written using a page's frontmatter `aliases:` name are never rewritten
+    -- the alias moves with the page and keeps working.
+
+    `base_version` is optional here, unlike `update_page`'s, because a move
+    cannot discard anyone's work: it refuses rather than overwrite if the
+    destination is taken, and an unrecorded edit at the source is captured
+    before the move rather than lost. Pass it (the `version` from
+    `read_page`) when the RENAME ITSELF depends on what the page currently
+    says -- you read a page, concluded from its content that it should be
+    called something else, and want the move to fail rather than apply if
+    someone rewrote it in the meantime.
+    """
+
+    def _move() -> dict[str, Any]:
+        try:
+            result = _storage().move_page(
+                path,
+                new_path,
+                author=author,
+                if_match=f'"{base_version}"' if base_version else None,
+                rewrite_links=rewrite_links,
+            )
+        except WikiStorageError as exc:
+            raise _as_tool_error(exc) from exc
+        return {
+            "path": result.path,
+            "old_path": result.old_path,
+            "version": result.version,
+            "backlinks": result.backlinks,
+            "rewritten": result.rewritten,
+        }
+
+    return await _run(_move)
+
+
+@mcp.tool()
 async def reconcile() -> dict[str, Any]:
     """Records any edit made to this wiki OUTSIDE the API as a real version.
 
@@ -324,7 +385,10 @@ async def reconcile() -> dict[str, Any]:
     """
 
     def _reconcile() -> dict[str, Any]:
-        report = _storage().reconcile()
+        try:
+            report = _storage().reconcile()
+        except WikiStorageError as exc:
+            raise _as_tool_error(exc) from exc
         return {
             "scanned": report.scanned,
             "captured": [

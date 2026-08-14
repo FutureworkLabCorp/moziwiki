@@ -3053,3 +3053,117 @@ def test_reconcile_endpoint_does_not_require_a_write_precondition(client, tmp_pa
 
     assert response.status_code == 200
     assert [p["path"] for p in response.json()["captured"]] == ["P.md"]
+
+
+# --- move -----------------------------------------------------------------
+
+
+def test_move_endpoint_carries_history_and_leaves_a_tombstone(client):
+    client.put("/pages/Old.md", json={"content": "v1\n"})
+    client.put("/pages/Old.md", json={"content": "v2\n"}, headers={"If-Match": '"1.0"'})
+
+    body = client.post("/pages/Old.md/move", json={"to": "docs/New.md"}).json()
+
+    assert body["path"] == "docs/New.md"
+    assert body["old_path"] == "Old.md"
+    assert body["version"] == "1.1", "the history came with it, so numbering continues"
+    assert client.get("/pages/docs/New.md").json()["content"] == "v2\n"
+    assert len(client.get("/pages/docs/New.md/history").json()) == 2
+    # the old path reports the page as gone, but says where it went
+    assert client.get("/pages/Old.md").status_code == 404
+    assert client.get("/pages/Old.md/history").json()[0]["message"] == "[moved to docs/New.md]"
+
+
+def test_move_endpoint_reports_backlinks_and_can_rewrite_them(client):
+    client.put("/pages/Old.md", json={"content": "x\n"})
+    client.put("/pages/Hub.md", json={"content": "See [[Old]].\n"})
+
+    reported = client.post("/pages/Old.md/move", json={"to": "A.md"}).json()
+    assert reported["backlinks"] == ["Hub.md"]
+    assert reported["rewritten"] == []
+    assert client.get("/pages/Hub.md").json()["content"] == "See [[Old]].\n"
+
+    rewritten = client.post("/pages/A.md/move", json={"to": "B.md", "rewrite_links": True}).json()
+    assert rewritten["rewritten"] == []
+    assert client.get("/pages/Hub.md").json()["content"] == "See [[Old]].\n", "the link was already red"
+
+
+def test_move_endpoint_rewrites_a_live_backlink_when_asked(client):
+    client.put("/pages/Old.md", json={"content": "x\n"})
+    client.put("/pages/Hub.md", json={"content": "See [[Old]] and [[Old.md|옛 이름]].\n"})
+
+    body = client.post("/pages/Old.md/move", json={"to": "New.md", "rewrite_links": True}).json()
+
+    assert body["rewritten"] == ["Hub.md"]
+    assert client.get("/pages/Hub.md").json()["content"] == "See [[New]] and [[New.md|옛 이름]].\n"
+
+
+def test_move_endpoint_onto_an_existing_page_is_409_not_412(client):
+    """409 is a conflict the server found on its own; 412 is reserved for a
+    client precondition that turned out false (see errors.py)."""
+    client.put("/pages/Source.md", json={"content": "a\n"})
+    client.put("/pages/Taken.md", json={"content": "b\n"})
+
+    response = client.post("/pages/Source.md/move", json={"to": "Taken.md"})
+
+    assert response.status_code == 409
+    assert client.get("/pages/Taken.md").json()["content"] == "b\n"
+    assert client.get("/pages/Source.md").status_code == 200, "a refused move moves nothing"
+
+
+def test_move_endpoint_onto_a_deleted_pages_path_is_409_and_says_why(client):
+    """The dangerous case: `GET` 404s there, so the name looks free."""
+    client.put("/pages/Source.md", json={"content": "a\n"})
+    client.put("/pages/Gone.md", json={"content": "the deleted page\n"})
+    client.delete("/pages/Gone.md", headers={"If-Match": '"1.0"'})
+    assert client.get("/pages/Gone.md").status_code == 404
+
+    response = client.post("/pages/Source.md/move", json={"to": "Gone.md"})
+
+    assert response.status_code == 409
+    assert "deleted page" in response.json()["detail"]
+    assert client.get("/pages/Gone.md/versions/1.0").json()["content"] == "the deleted page\n"
+
+
+def test_move_endpoint_honours_if_match_on_the_source(client):
+    client.put("/pages/Page.md", json={"content": "v1\n"})
+
+    stale = client.post("/pages/Page.md/move", json={"to": "X.md"}, headers={"If-Match": '"9.9"'})
+    assert stale.status_code == 412
+    assert client.get("/pages/Page.md").status_code == 200
+
+    assert client.post("/pages/Page.md/move", json={"to": "X.md"}, headers={"If-Match": '"1.0"'}).status_code == 200
+
+
+def test_move_endpoint_of_a_missing_page_is_404(client):
+    assert client.post("/pages/Nothing.md/move", json={"to": "Somewhere.md"}).status_code == 404
+
+
+def test_move_endpoint_needs_no_precondition_by_default(client):
+    """WIKI_REQUIRE_WRITE_PRECONDITIONS guards against silently discarding
+    content a caller never read. A move discards nothing -- it refuses
+    rather than overwrite -- so requiring one here would protect nothing."""
+    client.put("/pages/Page.md", json={"content": "x\n"})
+
+    assert client.post("/pages/Page.md/move", json={"to": "Moved.md"}).status_code == 200
+
+
+def test_move_route_is_declared_before_the_catch_all_page_route(client):
+    """Regression guard for a real bug this route shipped with for about a
+    minute: `/pages/{path:path}` uses a GREEDY path converter, so it also
+    matches `/pages/Page.md/move` (with `path="Page.md/move"`). Starlette
+    takes the first route whose PATH matches and then rejects the method,
+    so declaring the move route after it produced a flat 405 for every
+    move -- the route existed, was correct, and was unreachable.
+
+    Asserted on the router's own ordering rather than only through a
+    request, so a future sub-path route added at the bottom of the file
+    fails HERE, with this explanation, instead of as a puzzling 405.
+    """
+    from wiki_api.routers.pages import router  # noqa: PLC0415
+
+    paths = [route.path for route in router.routes]
+    assert paths.index("/pages/{path:path}/move") < paths.index("/pages/{path:path}")
+    # and the behaviour that ordering exists for
+    client.put("/pages/P.md", json={"content": "x\n"})
+    assert client.post("/pages/P.md/move", json={"to": "Q.md"}).status_code == 200

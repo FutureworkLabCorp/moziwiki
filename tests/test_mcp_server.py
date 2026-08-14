@@ -35,6 +35,7 @@ from wiki_api.mcp_server import (
     get_backlinks,
     get_recent_changes,
     mcp,
+    move_page,
     read_page,
     reconcile,
     search_wiki,
@@ -84,11 +85,22 @@ def test_tool_surface_exposes_no_unconditional_write():
     A new write tool should make this test fail until it's classified."""
     tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
     write_tools = {name for name in tools if "page" in name and name not in {"read_page", "list_pages"}}
-    assert write_tools == {"create_page", "update_page"}
+    assert write_tools == {"create_page", "update_page", "move_page"}
     # update_page must demand the version it's editing against...
     assert "base_version" in tools["update_page"].input_schema["required"]
     # ...and create_page must NOT accept one (it would imply an update path).
     assert "base_version" not in tools["create_page"].input_schema["properties"]
+
+    # `move_page` writes, and takes `base_version` OPTIONALLY rather than
+    # requiring it -- classified here rather than left to read as an
+    # oversight. It cannot discard anyone's work, which is the failure
+    # this rule exists to prevent: it refuses rather than overwrites when
+    # the destination is taken, and an unrecorded edit at the source is
+    # captured before the move rather than lost. The optional precondition
+    # is for a different question -- whether the rename still makes sense
+    # given what the page currently says -- not for lost updates.
+    assert "base_version" in tools["move_page"].input_schema["properties"]
+    assert "base_version" not in tools["move_page"].input_schema.get("required", [])
 
     # `reconcile` writes too, and the `"page" in name` filter above does not
     # catch it -- classified here explicitly rather than left to slip
@@ -649,3 +661,66 @@ def test_reconcile_tool_is_safe_to_rerun(wiki: Path):
 
     assert second["captured"] == []
     assert second["in_sync"] == 1
+
+
+# --- move_page ------------------------------------------------------------
+
+
+def test_move_page_tool_keeps_the_history(wiki: Path):
+    """The reason this tool exists at all: an agent that instead did
+    `create_page` at the new name plus a delete of the old one would
+    restart the page's history at 1.0 and strand everything it used to be
+    under a name nothing points to."""
+    run(create_page(path="Old.md", content="v1\n", author="m"))
+    run(update_page(path="Old.md", content="v2\n", base_version="1.0", author="m"))
+
+    result = run(move_page(path="Old.md", new_path="docs/New.md", author="m"))
+
+    assert result["path"] == "docs/New.md"
+    assert result["version"] == "1.1"
+    assert run(read_page(path="docs/New.md"))["content"] == "v2\n"
+
+
+def test_move_page_tool_reports_backlinks_and_leaves_them_alone_by_default(wiki: Path):
+    run(create_page(path="Old.md", content="x\n", author="m"))
+    run(create_page(path="Hub.md", content="See [[Old]].\n", author="m"))
+
+    result = run(move_page(path="Old.md", new_path="New.md", author="m"))
+
+    assert result["backlinks"] == ["Hub.md"]
+    assert result["rewritten"] == []
+    assert run(read_page(path="Hub.md"))["content"] == "See [[Old]].\n"
+
+
+def test_move_page_tool_rewrites_backlinks_when_asked(wiki: Path):
+    run(create_page(path="Old.md", content="x\n", author="m"))
+    run(create_page(path="Hub.md", content="See [[Old]].\n", author="m"))
+
+    result = run(move_page(path="Old.md", new_path="New.md", author="m", rewrite_links=True))
+
+    assert result["rewritten"] == ["Hub.md"]
+    assert run(read_page(path="Hub.md"))["content"] == "See [[New]].\n"
+
+
+def test_move_page_tool_refuses_a_taken_destination(wiki: Path):
+    run(create_page(path="Old.md", content="a\n", author="m"))
+    run(create_page(path="Taken.md", content="b\n", author="m"))
+
+    with pytest.raises(RuntimeError, match="DestinationExistsError"):
+        run(move_page(path="Old.md", new_path="Taken.md", author="m"))
+
+    assert run(read_page(path="Taken.md"))["content"] == "b\n"
+
+
+def test_move_page_tool_honours_an_optional_base_version(wiki: Path):
+    """Optional, unlike update_page's: a move cannot discard anyone's work.
+    It is there for when the RENAME depends on what the page currently
+    says."""
+    run(create_page(path="Old.md", content="v1\n", author="m"))
+    run(update_page(path="Old.md", content="v2\n", base_version="1.0", author="m"))
+
+    with pytest.raises(RuntimeError, match="PageConflictError"):
+        run(move_page(path="Old.md", new_path="New.md", author="m", base_version="1.0"))
+
+    run(move_page(path="Old.md", new_path="New.md", author="m", base_version="1.1"))
+    assert run(read_page(path="New.md"))["content"] == "v2\n"

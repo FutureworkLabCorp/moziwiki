@@ -295,6 +295,58 @@ class CheckLinksRead(BaseModel):
     ok: bool = Field(description="`unresolved` is empty. Advisory only — nothing here blocks a write.")
 
 
+class MoveRequest(BaseModel):
+    """Body of `POST /pages/{path}/move`."""
+
+    to: str = Field(description="The page's new path, relative to WIKI_ROOT (e.g. `docs/New-Name.md`).")
+    rewrite_links: bool = Field(
+        default=False,
+        description=(
+            "Point every `[[wikilink]]` that named the old path at the new one, each as its own "
+            "ordinary commit. Off by default: the affected pages are reported either way, and "
+            "rewriting other people's pages is a decision worth making explicitly. Links written "
+            "as a frontmatter `aliases:` name are never rewritten -- the alias travels with the "
+            "page and keeps working."
+        ),
+    )
+
+
+class MoveRead(BaseModel):
+    """What `POST /pages/{path}/move` did."""
+
+    path: str = Field(description="The page's new path.")
+    old_path: str = Field(description="Where it was.")
+    version: str = Field(
+        description=(
+            "The moved page's current version at its new path. The history came with it, so this "
+            "continues the page's existing numbering rather than restarting at 1.0."
+        ),
+    )
+    tombstone_version: str = Field(
+        description=(
+            "Version of the `[moved to ...]` commit left at the old path, so following an old "
+            "link leads somewhere. Empty if the tombstone could not be written -- the move itself "
+            "still succeeded."
+        ),
+    )
+    backlinks: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Pages that linked to the old name. Reported whether or not they were rewritten: with "
+            "`rewrite_links` off these are the pages whose links just went red."
+        ),
+    )
+    rewritten: list[str] = Field(
+        default_factory=list,
+        description=(
+            "The subset of `backlinks` whose content actually changed. A page can be a backlink "
+            "and not be rewritten -- it links via an alias, its only mention is inside a code "
+            "block, or the link text was already correct (moving between folders without "
+            "renaming changes nothing, since resolution keys on filename)."
+        ),
+    )
+
+
 class ReconcileFailureRead(BaseModel):
     path: str
     reason: str = Field(description="The storage error's own client-facing message.")

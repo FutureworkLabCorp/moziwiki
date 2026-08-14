@@ -45,6 +45,8 @@ from wiki_api.schemas import (
     DiffRead,
     ErrorDetail,
     HistoryEntryRead,
+    MoveRead,
+    MoveRequest,
     PageRead,
     PageSummary,
     PageWriteRequest,
@@ -350,6 +352,69 @@ def get_backlinks(
 
 
 # -- bare page routes -------------------------------------------------------
+
+
+@router.post(
+    "/{path:path}/move",
+    responses={
+        404: {"model": ErrorDetail, "description": "No such page."},
+        409: {
+            "model": ErrorDetail,
+            "description": (
+                "The destination is taken -- either by a live page, or by a DELETED page whose "
+                "history still lives there. The second case is the one worth reading the message "
+                "for: a soft-deleted page has no live file, so `GET` 404s on that path and the "
+                "name looks free, but moving onto it would destroy that page's past."
+            ),
+        },
+        412: {"model": ConflictErrorDetail, "description": "The If-Match precondition on the SOURCE page failed."},
+    },
+)
+def move_page(
+    path: str,
+    body: MoveRequest,
+    storage: Annotated[WikiStorage, Depends(get_storage)],
+    author: Annotated[str, Depends(get_author)],
+    if_match: Annotated[
+        list[str] | None,
+        Header(
+            description=(
+                "RFC 7232 precondition applied to the SOURCE page's current version -- so a "
+                "caller can decline to move a page that changed since they read it. Evaluated "
+                "before any out-of-band content at the source is captured, i.e. against the "
+                "version you actually saw."
+            ),
+        ),
+    ] = None,
+) -> MoveRead:
+    """Renames or moves a page, carrying its version history with it.
+
+    A page's history belongs to the page, not to the path it sits at, so
+    the whole history moves and the version numbering continues. The old
+    path keeps a `[moved to ...]` tombstone: `GET` there still reports the
+    page as gone, but anyone arriving from an old link or bookmark can see
+    where it went instead of finding a hole.
+
+    POST rather than a WebDAV-style `MOVE`, and a body rather than a
+    header, because this is not a pure relocation: `rewrite_links` makes it
+    edit OTHER pages too, which is a request parameter with real
+    consequences and belongs somewhere a reader of the request can see it.
+
+    Deliberately NOT gated by `WIKI_REQUIRE_WRITE_PRECONDITIONS`. That
+    setting exists to stop a write from silently discarding content the
+    caller never read; a move discards nothing -- it refuses outright
+    rather than overwrite anything at the destination -- so requiring a
+    precondition here would add a step that protects against nothing.
+    `If-Match` is still honoured for callers who want it.
+    """
+    result = storage.move_page(
+        path,
+        body.to,
+        author=author,
+        if_match=_join_repeated_header(if_match),
+        rewrite_links=body.rewrite_links,
+    )
+    return MoveRead(**asdict(result))
 
 
 @router.get("/{path:path}", responses={200: {"headers": _ETAG_RESPONSE_HEADER}})
