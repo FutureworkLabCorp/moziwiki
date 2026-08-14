@@ -7,10 +7,31 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
+from dotenv import dotenv_values
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
+
+
+def _dotenv_keys(env_file: object) -> list[str]:
+    """The variable names declared in `env_file`, or `[]` if unreadable.
+
+    Best-effort on purpose: this feeds a typo WARNING, so a missing,
+    unreadable or malformed `.env` must never be able to fail startup --
+    the real configuration load has already succeeded by the time this is
+    called, and an app that boots correctly must not then die trying to
+    tell you about a possible typo.
+
+    `python-dotenv` is not a new dependency: `pydantic-settings` is what
+    parses `env_file` in the first place and already requires it.
+    """
+    if not isinstance(env_file, str) or not env_file:
+        return []
+    try:
+        return [key for key in dotenv_values(env_file) if key]
+    except OSError:
+        return []
 
 
 #: The 9 Unicode "explicit bidirectional formatting" and "isolate" control
@@ -147,7 +168,34 @@ class Settings(BaseSettings):
         WIKI_ROOT=/data/wiki uv run python -m uvicorn wiki_api.main:app
     """
 
-    model_config = SettingsConfigDict(env_prefix="WIKI_")
+    model_config = SettingsConfigDict(
+        env_prefix="WIKI_",
+        # A `.env` beside the process's working directory, for the one
+        # setting nobody wants in shell history: `WIKI_MCP_TOKEN`. Real
+        # environment variables still win over it (pydantic-settings'
+        # documented precedence), so a systemd `EnvironmentFile=` or a
+        # container's `--env-file` keeps overriding a stale local file
+        # rather than being shadowed by it.
+        env_file=".env",
+        env_file_encoding="utf-8",
+        # REQUIRED, not a preference. pydantic-settings defaults to
+        # `extra="forbid"`, and while that only ever filtered *environment
+        # variables* by `env_prefix` (unprefixed ones were never seen at
+        # all), every key in a `.env` file is parsed and offered to the
+        # model. One `.env` shared with anything else -- a DATABASE_URL, a
+        # colleague's API key, the shape most `.env` files actually have --
+        # would then crash this app at import with `extra_forbidden` on a
+        # variable that has nothing to do with it. Verified directly before
+        # adding `env_file`, which is why both landed together.
+        #
+        # This does NOT weaken typo detection: that never came from
+        # `extra` (see `_no_unrecognized_wiki_env_vars` below, which exists
+        # precisely because unrecognized `WIKI_*` variables were always
+        # silently ignored) and that validator now reads the `.env` file
+        # too, so a typo there is flagged exactly like one in the
+        # environment.
+        extra="ignore",
+    )
 
     root: Path = Path("./wiki_data")
     """Directory holding the live `.md` pages that make up the wiki tree."""
@@ -651,7 +699,15 @@ class Settings(BaseSettings):
         # what might just as easily be a legitimate, unrelated variable.
         if known <= {(prefix + name).upper() for name in _explicit_init_fields.get()}:
             return self  # every field was explicitly supplied -- env was never consulted
-        candidates = sorted(key for key in os.environ if key.upper().startswith(prefix.upper()))
+        # `os.environ` UNION the `.env` file -- a typo is a typo wherever
+        # it was written, and `.env` is the more likely place for one
+        # (nothing echoes it back, and a shell at least tab-completes).
+        # Read here rather than reusing pydantic-settings' own parse: by
+        # the time a validator runs, that machinery has already discarded
+        # every key it didn't recognize, which is exactly the set this
+        # wants to look at.
+        candidates = sorted(set(os.environ) | set(_dotenv_keys(self.model_config.get("env_file"))))
+        candidates = sorted(key for key in candidates if key.upper().startswith(prefix.upper()))
         likely_typos = sorted(
             key
             for key in candidates

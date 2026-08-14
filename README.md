@@ -29,6 +29,19 @@ WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
 # http://localhost:8000/wiki
 ```
 
+### 설정 (`.env`)
+
+모든 설정은 `WIKI_` 접두사 환경변수이고, 작업 디렉토리의 `.env`도 읽는다. `.env.example`을 복사해서 쓰면 된다:
+
+```bash
+cp .env.example .env
+# WIKI_MCP_TOKEN 등을 편집
+```
+
+- **`.env`는 gitignore 대상이다** (`.env.example`만 추적). MCP 토큰이 여기 들어가므로 커밋되면 안 된다.
+- **실제 환경변수가 `.env`보다 우선한다** — systemd `EnvironmentFile=`이나 컨테이너 `--env-file`이 오래된 로컬 `.env`에 가려지지 않는다.
+- `.env`에 이 앱과 무관한 키가 있어도 죽지 않는다(여러 도구가 `.env` 하나를 공유하는 흔한 형태). 다만 `WIKI_`로 시작하는 **오타는 경고로 잡아준다** — 환경변수든 `.env`든 동일하게.
+
 ## 덮어쓰기 보호 (428)
 
 **이미 존재하는 페이지**를 `If-Match`/`If-None-Match` 없이 PUT하거나 DELETE하면 **428 Precondition Required**(RFC 6585 §3)로 거부된다. 없는 페이지를 새로 만드는 건 그대로다 — 잃을 내용이 없으니까.
@@ -53,6 +66,11 @@ WIKI_REQUIRE_WRITE_PRECONDITIONS=false uv run python -m uvicorn wiki_api.main:ap
 에이전트가 이 위키를 읽고 쓸 수 있게 MCP 서버를 같은 프로세스에 얹는다 (`wiki_api/mcp_server.py`). **토큰을 설정해야만 마운트된다** — 안 하면 엔드포인트 자체가 없다(404).
 
 ```bash
+# .env 에 넣거나 (권장 — 셸 히스토리에 안 남는다)
+echo "WIKI_MCP_TOKEN=$(openssl rand -hex 32)" >> .env
+uv run python -m uvicorn wiki_api.main:app
+
+# 환경변수로 직접
 WIKI_ROOT=./wiki_data WIKI_MCP_TOKEN=$(openssl rand -hex 32) \
   uv run python -m uvicorn wiki_api.main:app
 # 엔드포인트: http://localhost:8000/mcp/  (Authorization: Bearer <토큰>)

@@ -16,3 +16,9 @@ venv/
 /wiki_data/
 .playwright-mcp
 .coverage
+
+# Local configuration -- WIKI_MCP_TOKEN lives here, so it must never be
+# committed. `.env.example` is the tracked template; this is the real one.
+.env
+.env.*
+!.env.example

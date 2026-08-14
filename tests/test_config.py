@@ -548,3 +548,100 @@ def test_root_and_history_dirname_still_allow_ordinary_unicode_text() -> None:
     s = Settings(root="/data/위키", history_dirname=".소스")
     assert s.root == Path("/data/위키")
     assert s.history_dirname == ".소스"
+
+
+# -- .env file support ----------------------------------------------------
+
+
+@pytest.fixture
+def in_tmp_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Runs the test from an empty directory, so `env_file=".env"` (a
+    RELATIVE path, resolved against the process's cwd) picks up this test's
+    file and never the repo's own."""
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+def test_settings_are_read_from_a_dotenv_file(in_tmp_cwd: Path) -> None:
+    (in_tmp_cwd / ".env").write_text("WIKI_MCP_TOKEN=from-dotenv\n", encoding="utf-8")
+
+    assert Settings().mcp_token == "from-dotenv"
+
+
+def test_a_real_environment_variable_wins_over_the_dotenv_file(
+    in_tmp_cwd: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The precedence a deployment depends on: systemd's `EnvironmentFile=`
+    or a container's `--env-file` must override a stale `.env` someone left
+    in the working directory, not be shadowed by it."""
+    (in_tmp_cwd / ".env").write_text("WIKI_MCP_TOKEN=from-dotenv\n", encoding="utf-8")
+    monkeypatch.setenv("WIKI_MCP_TOKEN", "from-real-env")
+
+    assert Settings().mcp_token == "from-real-env"
+
+
+def test_a_dotenv_file_shared_with_other_tools_does_not_break_startup(in_tmp_cwd: Path) -> None:
+    """Regression guard for the reason `extra="ignore"` is not optional.
+    pydantic-settings defaults to `extra="forbid"`, and unlike environment
+    variables (filtered by `env_prefix` before the model ever sees them)
+    EVERY key in a `.env` is parsed and offered -- so one shared `.env`, the
+    shape most of them actually have, crashed this app at import on a
+    variable that has nothing to do with it."""
+    (in_tmp_cwd / ".env").write_text(
+        "DATABASE_URL=postgres://localhost/other\nSOME_OTHER_TOOL_KEY=xyz\nWIKI_MCP_TOKEN=mine\n",
+        encoding="utf-8",
+    )
+
+    assert Settings().mcp_token == "mine"
+
+
+def test_a_typo_in_the_dotenv_file_is_flagged_the_same_as_one_in_the_environment(
+    in_tmp_cwd: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Adding `.env` support must not create a blind spot: `.env` is the
+    MORE likely place for a typo (nothing echoes it back, and a shell at
+    least tab-completes), so the warning has to reach there too."""
+    (in_tmp_cwd / ".env").write_text("WIKI_MCP_TOEKN=oops\n", encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        Settings()
+
+    assert "WIKI_MCP_TOEKN" in caplog.text
+
+
+def test_an_unrelated_dotenv_key_is_not_flagged_as_a_typo(
+    in_tmp_cwd: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The same fuzzy-match discipline the environment scan already uses --
+    a genuinely unrelated variable must stay quiet, or the warning becomes
+    noise everyone learns to ignore."""
+    (in_tmp_cwd / ".env").write_text("DATABASE_URL=x\nSOME_OTHER_TOOL_KEY=y\n", encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        Settings()
+
+    assert caplog.records == []
+
+
+def test_a_missing_or_unreadable_dotenv_file_is_not_an_error(in_tmp_cwd: Path) -> None:
+    """No `.env` at all is the normal case, and it must stay silent -- the
+    typo scan is best-effort by construction (see `_dotenv_keys`): an app
+    that boots correctly must not then die trying to warn about one."""
+    assert Settings().mcp_token == ""
+
+    (in_tmp_cwd / ".env").mkdir()  # a DIRECTORY where a file is expected
+    assert Settings().mcp_token == ""
+
+
+def test_the_example_file_only_names_real_settings() -> None:
+    """`.env.example` is the tracked template people copy. Every `WIKI_*` it
+    mentions has to be a field that exists, or it teaches the typo this
+    module's own validator exists to catch."""
+    example = (Path(__file__).resolve().parent.parent / ".env.example").read_text(encoding="utf-8")
+    named = {line.lstrip("#").split("=", 1)[0].strip() for line in example.splitlines() if "WIKI_" in line}
+    known = {f"WIKI_{name}".upper() for name in Settings.model_fields}
+
+    assert {n for n in named if n.startswith("WIKI_")} <= known

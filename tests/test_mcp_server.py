@@ -62,10 +62,9 @@ def wiki(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         _local_storage.cache_clear()
 
 
-#: The shared secret these tests mount with. A constant so ruff's
-#: hardcoded-credential check (S107) has nothing to flag on a default
-#: argument, and so the value is stated once.
-TOKEN = "s3cret"  # noqa: S105
+#: The shared secret these tests mount with -- stated once rather than
+#: repeated at every call site.
+TOKEN = "s3cret"
 
 
 def run(coro) -> dict:

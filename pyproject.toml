@@ -87,6 +87,14 @@ ignore = [
 "tests/**/*.py" = [
     "S101", # assert — required in pytest
     "T201", # print — fine in tests
+    # S105/S106 flag any literal near a name like `token`/`password`. Every
+    # such literal in this suite is a fixture value for a shared secret the
+    # tests themselves mint (see tests/test_mcp_server.py's TOKEN, and the
+    # .env-precedence tests); silencing them per-line would mean a `noqa` on
+    # roughly every assertion about a token, which reads as noise rather
+    # than as a considered exemption.
+    "S105", # hardcoded password string
+    "S106", # hardcoded password function argument
 ]
 "tools/**/*.py" = [
     "T201", # print — these are one-shot CLI scripts whose stdout IS the interface
