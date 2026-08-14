@@ -53,6 +53,12 @@ from wiki_api.dependencies import _local_storage
 from wiki_api.storage.base import WikiStorage
 from wiki_api.storage.exceptions import WikiStorageError
 
+#: The same bounds `routers/wiki.py` declares as `Query(ge=1, le=200)` /
+#: `Query(ge=1)` on the HTTP surface. Restated here because this surface
+#: gets its arguments from a MODEL, and nothing between the model and the
+#: storage call validates them -- see `_checked_limit`.
+_MAX_SEARCH_LIMIT = 200
+
 INSTRUCTIONS = """\
 An Obsidian-style wiki, version-controlled per page with SimpleRCS.
 
@@ -131,6 +137,34 @@ async def _run(fn: Callable[[], object]) -> object:
     return await anyio.to_thread.run_sync(fn)
 
 
+def _checked_limit(limit: int, *, maximum: int | None = None) -> int:
+    """Validates a model-supplied `limit` the way FastAPI's `Query(ge=1)`
+    validates the HTTP one.
+
+    Both `search()` and `get_recent_changes()` apply `limit` as a plain
+    Python slice/counter, where a non-positive value is silently
+    MEANINGFUL rather than invalid: `[:0]` is "nothing", `[:-1]` is
+    "everything except the oldest entry", and `search()`'s own
+    `len(hits) >= limit` guard exits before the first page is even read.
+    `routers/wiki.py` declares `Query(ge=1)` (and `le=200` for search) so
+    the HTTP surface rejects those with a 422 -- its own comment spells
+    out exactly this reasoning -- but this surface passed the model's
+    integer straight through, so the same call returned a confidently
+    wrong answer instead of an error.
+
+    That matters more here than it does over HTTP. An agent that gets an
+    empty `hits` list reads it as "nothing in this wiki matches" and
+    writes the duplicate page `INSTRUCTIONS` calls the most common
+    failure mode by far -- a silently wrong answer is precisely the shape
+    a model cannot recover from, where an explicit error is one it can.
+    """
+    if limit < 1:
+        raise RuntimeError(f"limit must be at least 1 (got {limit})")
+    if maximum is not None and limit > maximum:
+        raise RuntimeError(f"limit must be at most {maximum} (got {limit})")
+    return limit
+
+
 def _as_tool_error(exc: WikiStorageError) -> RuntimeError:
     """Maps a storage exception to the error an agent actually sees.
 
@@ -165,13 +199,23 @@ async def search_wiki(query: str, limit: int = 20) -> dict[str, Any]:
         # prevent. Say what actually happened instead.
         if not query.strip():
             raise RuntimeError("query must not be empty")
-        hits = _storage().search(query, limit=limit)
+        checked = _checked_limit(limit, maximum=_MAX_SEARCH_LIMIT)
+        # One MORE than asked for, then trimmed back: `truncated` is
+        # otherwise `len(hits) >= limit`, which cannot tell "there are
+        # more" from "there are exactly this many" and so reports every
+        # exactly-full result set as truncated. An agent reading that
+        # goes looking for a page after the last one, and there isn't
+        # one. `search()` stops scanning as soon as it has enough, so
+        # asking for one extra costs one extra page read at most.
+        hits = _storage().search(query, limit=checked + 1)
+        truncated = len(hits) > checked
         return {
             "query": query,
             "hits": [
-                {"path": h.path, "lines": list(h.lines), **({"unreadable": True} if h.unreadable else {})} for h in hits
+                {"path": h.path, "lines": list(h.lines), **({"unreadable": True} if h.unreadable else {})}
+                for h in hits[:checked]
             ],
-            "truncated": len(hits) >= limit,
+            "truncated": truncated,
         }
 
     return await _run(_search)
@@ -240,7 +284,7 @@ async def get_recent_changes(limit: int = 20) -> dict[str, Any]:
     """Lists recently edited pages, newest first."""
 
     def _recent() -> dict[str, Any]:
-        pages = _storage().get_recent_changes(limit=limit)
+        pages = _storage().get_recent_changes(limit=_checked_limit(limit))
         return {
             "changes": [
                 {
