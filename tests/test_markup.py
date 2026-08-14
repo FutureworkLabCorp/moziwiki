@@ -2409,3 +2409,180 @@ def test_slugify_reduces_a_wikilink_to_what_a_reader_sees(heading: str, expected
     from wiki_api.render import slugify_heading
 
     assert slugify_heading(heading) == expected
+
+
+# -- round 45: the extractor/renderer code agreement, four gaps -------------
+#
+# Every test below asserts the SAME invariant from a different angle: what
+# `extract_wikilinks()`/`extract_tags()` report has to match what
+# `render.py` actually emits. A mismatch in the "extractor sees more"
+# direction is a phantom node in the wiki-wide graph; in the "extractor
+# sees less" direction it silently deletes a real link from
+# `PageRead.links`/`get_backlinks()`/`get_link_graph()`, which this module
+# treats as the strictly worse of the two.
+
+
+def _rendered_link_targets(content: str, known: list[str]) -> list[str]:
+    """The page-to-page wikilinks `render.py` really emits for `content`.
+
+    Same-note anchors (`href` starting with "#") are excluded on purpose:
+    `_WIKILINK_RE` deliberately does not extract those (they are not a
+    relationship between two pages -- see its own comment), so counting
+    them here would compare two things that are meant to differ.
+    """
+    import re as _re
+
+    from wiki_api.render import render_page_html
+
+    hrefs = _re.findall(r'<a class="wikilink[^"]*" href="([^"]*)"', render_page_html(content, known))
+    return [h for h in hrefs if not h.startswith("#")]
+
+
+def test_wikilink_heading_may_contain_brackets():
+    """A heading containing bracketed prose is a real link, not literal text.
+
+    Round 13 excluded `[` from all three of target/heading/display to kill
+    a ReDoS, but only `target`'s exclusion is what makes the unterminated
+    `[[` case fail fast -- and the blanket version silently killed a shape
+    this wiki's own content uses (wiki_data/linkbrain/Agent-Slug-Naming.md:
+    ``[[Project-Goal#2.1 제품 문서의 `[확인됨]` 표기 전수 대조|§2.1]]``).
+    Neither the extractor nor the renderer matched it, so the link was
+    absent from the graph AND the reader was shown raw `[[...]]` source.
+    """
+    content = "see [[Page#a `[x]` b|shown]] here"
+
+    links = extract_wikilinks(content)
+    assert len(links) == 1
+    assert links[0].target == "Page"
+    assert links[0].heading == "a `[x]` b"
+    assert links[0].display == "shown"
+    assert _rendered_link_targets(content, ["Page.md"]) == ["/wiki/Page.md#a-x-b"]
+
+
+def test_wikilink_heading_still_ends_at_the_first_double_bracket():
+    """The tempered classes admit a LONE bracket, never `]]` -- that is
+    still the terminator, so `[[Budget#]]`'s empty heading and a trailing
+    `]` outside the link both keep behaving exactly as before."""
+    assert extract_wikilinks("[[Budget#]]")[0].heading is None
+    assert extract_wikilinks("[[a]]]")[0].target == "a"
+
+
+def test_code_span_does_not_reach_across_a_block_boundary():
+    """An unpaired backtick must not pair with one in a different block.
+
+    `_CODE_SPAN_RE` refused only to cross a BLANK line, but a heading, a
+    blockquote, a list item and a thematic break all end a paragraph too --
+    and mistune runs its inline parser once per block, so a backtick can
+    never pair across one. Two stray backticks (ordinary in prose that
+    mentions the ` character) used to blank every link between them.
+    """
+    for interrupter in ("# Head", "> quote", "- item", "---"):
+        content = f"`\n{interrupter}\n[[Target]]\n`\n"
+        assert [link.target for link in extract_wikilinks(content)] == ["Target"], interrupter
+        assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target.md"], interrupter
+
+
+def test_code_span_closer_must_be_a_run_of_exactly_the_same_length():
+    """CommonMark §6.1: a one-backtick opener cannot close on the second
+    backtick of a ``` `` ``` pair. Without the matching lookbehinds, it did
+    -- and swallowed a real link on the way there."""
+    content = "a`b then [[Target]] then ``x``\n"
+    assert [link.target for link in extract_wikilinks(content)] == ["Target"]
+    assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target.md"]
+
+
+def test_backslash_escaped_backtick_does_not_open_a_code_span():
+    r"""`\`` is literal text, so it cannot pair with a later stray backtick
+    -- a real shape in a wiki that documents its own markup."""
+    content = "type \\` then [[Target]] then ` alone\n"
+    assert [link.target for link in extract_wikilinks(content)] == ["Target"]
+    assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target.md"]
+
+
+def test_escaped_link_and_tag_markers_are_not_extracted():
+    r"""An escaped delimiter is literal text to the renderer, so it must not
+    be a link/tag here either. `\\[[Target]]` (an escaped BACKSLASH, then a
+    real link) still is one -- the odd/even rule the neighbouring
+    even-backslash test already pins."""
+    assert extract_wikilinks("\\[[Target]]") == []
+    assert extract_tags("\\#tag") == set()
+    assert [link.target for link in extract_wikilinks("\\\\[[Target]]")] == ["Target"]
+
+
+def test_fenced_code_is_masked_when_opened_on_a_list_marker_line():
+    """```` - ```py ```` opens a fence CommonMark-legally, but the old
+    `^ {0,3}` anchor skipped the opener and then matched the block's own
+    CLOSING fence as one -- leaving the code between them scannable."""
+    content = "- ```\n  [[Target]] #tag\n  ```\n"
+    assert extract_wikilinks(content) == []
+    assert extract_tags(content) == set()
+    assert _rendered_link_targets(content, ["Target.md"]) == []
+
+
+def test_fenced_code_is_masked_inside_a_nested_blockquote():
+    """Fences nest inside blockquotes and callouts at any depth. Single-level
+    used to be covered only by ACCIDENT (the whole-document code-span pass
+    happened to pair the two fence lines); confining that pass to one block
+    removed the accident, so this coverage has to be real."""
+    for quoted in ("> ```\n> [[Target]] #tag\n> ```\n", "> > ```\n> > [[Target]] #tag\n> > ```\n"):
+        assert extract_wikilinks(quoted) == [], quoted
+        assert extract_tags(quoted) == set(), quoted
+        assert _rendered_link_targets(quoted, ["Target.md"]) == [], quoted
+
+
+def test_a_list_fence_masks_only_when_it_is_properly_closed():
+    """The list-fence bound errs toward masking too LITTLE, on purpose.
+
+    Where a list-opened fence actually ends in mistune follows no single
+    simple rule (a column-0 line lazily continues it; a blank line or a
+    thematic break ends it), and every run-to-EOF model of that traded the
+    phantom this fixes for the strictly worse DROP. So an unclosed or
+    dedented one is left unmasked -- and the link after a properly closed
+    one, which mistune really does render, survives either way.
+    """
+    closed = "- ```\n  code\n  ```\ntext [[Target]] here\n"
+    assert [link.target for link in extract_wikilinks(closed)] == ["Target"]
+    assert _rendered_link_targets(closed, ["Target.md"]) == ["/wiki/Target.md"]
+
+    ended = "- ```\ncode\n\ntext [[Target]] here\n"
+    assert [link.target for link in extract_wikilinks(ended)] == ["Target"]
+    assert _rendered_link_targets(ended, ["Target.md"]) == ["/wiki/Target.md"]
+
+
+def test_leaving_a_blockquote_ends_its_fence():
+    """A fence opened inside `>` ends when the quote does, so the
+    un-quoted line after it is ordinary content carrying a real link."""
+    content = "> ```\n> code\nplain [[Target]] here\n"
+    assert [link.target for link in extract_wikilinks(content)] == ["Target"]
+    assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target.md"]
+
+
+def test_wikilink_keeps_its_own_backticks_rather_than_being_masked_as_code():
+    """mistune's inline scan is LEFTMOST-match: `[[` comes before the
+    backtick, so the wikilink rule claims the whole span and its backticks
+    stay literal. Masking inside it mangled the heading -- and, once
+    brackets were allowed there, invented a link the renderer never made."""
+    links = extract_wikilinks("[[Page#a `b` c]]")
+    assert len(links) == 1
+    assert links[0].heading == "a `b` c"
+
+
+def test_raw_html_block_content_is_not_scanned():
+    """A block-level HTML tag's content is raw HTML, never inline markdown,
+    so mistune renders `[[Target]]` inside one as literal escaped text. An
+    INLINE tag (`<span>`) is not a block and its content still is markdown
+    -- the distinction comes from mistune's own BLOCK_TAGS."""
+    assert extract_wikilinks("<div>\n[[Target]]\n</div>\n") == []
+    assert [link.target for link in extract_wikilinks("<span>[[Target]]</span>\n")] == ["Target"]
+
+
+def test_code_masking_stays_length_preserving():
+    """Every masking pass feeds `_scan_range()`, which indexes the masked
+    copy with offsets computed from the REAL text -- so a pass that changed
+    the length would silently misreport every span after it."""
+    for content in (
+        "`a`\n# Head\n- ```\n  x\n  ```\n> ```\n> y\n> ```\n\\`\n<div>\nz\n</div>\n[[T]]\n",
+        "```\nunclosed\n",
+        "~~~\ntilde\n~~~\n",
+    ):
+        assert len(markup._mask_code(content)) == len(content), repr(content)

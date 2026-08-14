@@ -49,6 +49,8 @@ from wiki_api.blockref import BlockRefHTMLRenderer, blockref
 from wiki_api.callout import callout
 from wiki_api.markup import (
     COMBINING_MARK_CHAR_CLASS_RANGES,
+    WIKILINK_TEXT_DISPLAY,
+    WIKILINK_TEXT_HEADING,
     AliasIndex,
     build_target_index,
     extend_past_combining_marks,
@@ -164,11 +166,27 @@ _WIKILINK_PATTERN = (
     # WITH a heading, so `_parse_wikilink` still rejects a target-less,
     # heading-less `[[]]`/`[[|display]]` back to literal text; the guard
     # moved there rather than staying in this character class.
-    r"(?<!(?<!\\)!)\[\[(?P<wl_target>[^\]|#\[]*)(?:#(?P<wl_heading>[^\]|\[]*))?(?:\|(?P<wl_display>[^\]\[]*))?\]\]"
+    # The heading/display groups admit a single `[`/`]` through the
+    # TEMPERED classes imported from markup.py (round 45) -- see
+    # `WIKILINK_TEXT_HEADING`'s own comment there for the full finding.
+    # In short: round 13's blanket `[` exclusion was only ever load-bearing
+    # on `wl_target`, and applying it to the other two groups meant a
+    # heading containing bracketed prose (real content in this wiki, see
+    # that comment) matched NEITHER this pattern nor markup.py's -- so the
+    # reader was shown raw `[[...]]` source text where a link belonged.
+    # `wl_target` deliberately keeps the strict class; that is the one the
+    # ReDoS regression test exercises.
+    r"(?<!(?<!\\)!)\[\[(?P<wl_target>[^\]|#\[]*)"
+    r"(?:#(?P<wl_heading>" + WIKILINK_TEXT_HEADING + r"*))?"
+    r"(?:\|(?P<wl_display>" + WIKILINK_TEXT_DISPLAY + r"*))?\]\]"
 )
 # Same `*`-not-`+` change, same reason: `![[#Heading]]` is Obsidian's
-# same-note section embed.
-_EMBED_PATTERN = r"!\[\[(?P<em_target>[^\]|#\[]*)(?:#(?P<em_heading>[^\]|\[]*))?(?:\|(?P<em_display>[^\]\[]*))?\]\]"
+# same-note section embed. Same tempered heading/display classes, too.
+_EMBED_PATTERN = (
+    r"!\[\[(?P<em_target>[^\]|#\[]*)"
+    r"(?:#(?P<em_heading>" + WIKILINK_TEXT_HEADING + r"*))?"
+    r"(?:\|(?P<em_display>" + WIKILINK_TEXT_DISPLAY + r"*))?\]\]"
+)
 # Kept in sync with markup.py's _TAG_RE -- see that pattern's comment for
 # why the first-char class is `[^\W\d_]` and not `[A-Za-z]` (non-ASCII
 # tags like `#버그` rendered as plain text, silently, until this fix), and
@@ -1067,8 +1085,14 @@ MAX_EMBED_DEPTH = 3
 #: into the document) and an embed sitting inside a sentence as an inline
 #: one. Only the block form transcludes here; see `render_embed`'s comment on
 #: why the inline form stays a link.
+#: Same tempered heading/display classes as `_WIKILINK_PATTERN`/
+#: `_EMBED_PATTERN` above -- a block embed has to accept exactly the link
+#: shapes the inline forms do, or `![[Page#a [b] c]]` alone on its line
+#: silently stops transcluding and falls through as literal text.
 _EMBED_BLOCK_RE = re.compile(
-    r"^ {0,3}!\[\[(?P<eb_target>[^\]|#\[]*)(?:#(?P<eb_heading>[^\]|\[]*))?(?:\|(?P<eb_display>[^\]\[]*))?\]\][ \t]*$",
+    r"^ {0,3}!\[\[(?P<eb_target>[^\]|#\[]*)"
+    r"(?:#(?P<eb_heading>" + WIKILINK_TEXT_HEADING + r"*))?"
+    r"(?:\|(?P<eb_display>" + WIKILINK_TEXT_DISPLAY + r"*))?\]\][ \t]*$",
     re.M,
 )
 

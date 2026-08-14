@@ -25,6 +25,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import yaml
+from mistune.block_parser import BLOCK_TAGS, PRE_TAGS
 from mistune.plugins.math import INLINE_MATH_PATTERN
 
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(?P<yaml>.*?)\r?\n(?:---|\.\.\.)[ \t]*\r?\n?", re.DOTALL)
@@ -47,8 +48,40 @@ _FRONTMATTER_RE = re.compile(r"\A---\r?\n(?P<yaml>.*?)\r?\n(?:---|\.\.\.)[ \t]*\
 # _WIKILINK_PATTERN/_EMBED_PATTERN comment for why (round 18: `[[Page|]]`/
 # `[[Page#]]`, a real trailing-empty-segment input, used to fail this
 # regex entirely instead of matching with an empty captured group).
+#
+# ...and the HEADING/DISPLAY groups (only those -- see below) now admit a
+# single `[`/`]`, via the TEMPERED alternations shared from
+# `WIKILINK_TEXT_*` -- found auditing this in round 45. The blanket `[`
+# exclusion was round 13's ReDoS fix, but it was applied to all three
+# groups when only `target`'s exclusion is what actually makes the
+# unterminated-`[[` blowup fail fast, and it silently killed a real,
+# ordinary link shape this wiki's own content uses: a heading containing
+# bracketed prose, e.g.
+# ``[[Project-Goal#2.1 제품 문서의 `[확인됨]` 표기 전수 대조|§2.1]]``
+# (wiki_data/linkbrain/Agent-Slug-Naming.md). Neither this regex nor
+# render.py's matched it, so the link never became an edge AND the reader
+# was shown the raw `[[...]]` source text mid-sentence. Obsidian links it.
+# Public (no leading underscore) for the same reason
+# `COMBINING_MARK_CHAR_CLASS_RANGES` below is: render.py builds the mistune
+# side of these same three groups and MUST stay byte-identical to this
+# module's own scan, so the classes are shared as one definition rather
+# than hand-copied into a second file that can drift.
+WIKILINK_TEXT_HEADING = r"(?:[^\]\[|]|\](?!\])|\[(?!\[))"
+WIKILINK_TEXT_DISPLAY = r"(?:[^\]\[]|\](?!\])|\[(?!\[))"
+# `target` keeps the strict `[^\]|#\[]+` class ON PURPOSE: it is the group
+# the ReDoS test (`'[['*8000 + 'x'`) actually exercises -- a `[` right
+# after `[[` has to fail the match IMMEDIATELY at every candidate start
+# position, not after an O(n) backtrack. The tempered classes above are
+# safe for the other two because their alternatives are mutually
+# exclusive (exactly one branch can match any given character), so there
+# is no ambiguity to backtrack through, and `\[(?!\[)` still refuses to
+# run past the next `[[` -- which bounds each start position's scan to
+# the gap before the next one, keeping the whole scan linear. A page path
+# cannot contain a bracket anyway, so `target` loses nothing.
 _WIKILINK_RE = re.compile(
-    r"(?P<embed>!)?\[\[(?P<target>[^\]|#\[]+)(?:#(?P<heading>[^\]|\[]*))?(?:\|(?P<display>[^\]\[]*))?\]\]",
+    r"(?P<embed>!)?\[\[(?P<target>[^\]|#\[]+)"
+    r"(?:#(?P<heading>" + WIKILINK_TEXT_HEADING + r"*))?"
+    r"(?:\|(?P<display>" + WIKILINK_TEXT_DISPLAY + r"*))?\]\]",
 )
 
 # Kept in sync with render.py's own identical `_COMMENT_PATTERN` -- can't
@@ -1283,18 +1316,132 @@ _REF_FOOTNOTE_RE = re.compile(
 )
 
 
-#: A fenced code block. Opening fence is 3+ backticks or tildes indented at
-#: most 3 spaces; the closer is the same character, at least as long. `\Z`
-#: as the alternative closer is deliberate -- an UNCLOSED fence runs to end
-#: of document in CommonMark, and mistune renders it that way, so anything
-#: after it is code too.
-_FENCE_RE = re.compile(
-    r"(?m)^ {0,3}(?P<fence>`{3,}|~{3,})[^\n]*(?:\n(?P<body>.*?))??(?:^ {0,3}(?P=fence)`*~*[ \t]*$|\Z)",
-    re.DOTALL,
+#: A fenced code block's OPENING line, after any blockquote markers have
+#: been stripped: 3+ backticks or tildes indented at most 3 spaces.
+#:
+#: A fence opened on a LIST-ITEM MARKER line is deliberately NOT handled
+#: here -- see `_LIST_FENCE_RE` below for why it needs the stricter,
+#: closer-required treatment instead of this scanner's run-to-EOF one.
+#:
+#: For a BACKTICK fence the info string may not itself contain a backtick
+#: (CommonMark §4.5) -- without that, ```` ```x``` ```` alone on a line, an
+#: ordinary inline code span, would be misread as a fence opener and blank
+#: everything after it.
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?:(?P<btick>`{3,})[^`\n]*|(?P<tilde>~{3,})[^\n]*)$")
+
+#: A fenced code block opened on a LIST-ITEM MARKER line (```` - ```py ````,
+#: ```` 1. ```py ````) -- round 45. `_FENCE_OPEN_RE`'s `^ {0,3}` anchor
+#: never saw one, and the line scanner then matched the block's own CLOSING
+#: fence as if it were an opener, leaving the code between them scannable
+#: and a ``[[Link]]``/``#tag`` inside it a phantom edge in the graph.
+#:
+#: Matched as a WHOLE, closer required, rather than being folded into the
+#: line scanner: where a list-opened fence actually ENDS in mistune turns
+#: out not to follow one simple rule (a column-0 line lazily continues it,
+#: a blank line ends it, a thematic break ends the list and it with it),
+#: and every attempt to model that in the scanner's run-to-EOF style
+#: traded this phantom for the strictly worse DROP -- masking real links
+#: that follow. Requiring an explicit closer, and an indented body, keeps
+#: the failure on the safe side: an unclosed or dedented list fence simply
+#: goes unmasked, exactly as it did before this pattern existed.
+_LIST_FENCE_RE = re.compile(
+    r"(?m)^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+(?P<fence>`{3,}|~{3,})[^\n]*"
+    r"(?:\n(?:[ \t][^\n]*)?)*?"
+    r"\n[ \t]{1,9}(?P=fence)`*~*[ \t]*$",
 )
 
-#: An inline code span. CommonMark matches a backtick RUN against a closer
-#: of the same length, which `(?P=ticks)(?!`)` approximates.
+#: A fenced code block's CLOSING line: the same character, at least as long
+#: as the opener, and nothing else on the line.
+_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*$")
+
+
+def _mask_fenced_blocks(text: str) -> str:
+    """Blanks every fenced code block, same length, blockquote- and
+    list-aware -- round 45, replacing two regexes that between them got
+    three contexts wrong.
+
+    A single `(?m)^ {0,3}...` pattern cannot see a fence that is nested
+    inside anything, and this module needs all three nestings because a
+    ``[[Link]]``/``#tag`` written inside ANY of them renders as literal
+    code while an unmasked scan counts it as real -- the phantom-edge
+    failure `_mask_code` exists to prevent:
+
+    - inside a BLOCKQUOTE or callout, at any nesting depth. Single-level
+      `> ``` ` used to be covered only by ACCIDENT -- the inline
+      code-span pass, scanning the whole document at once, happened to
+      pair the two fence lines as one giant span. Confining that pass to
+      one block (see `_mask_code`) is required to stop it deleting real
+      links, and removed the accident with it, so the coverage has to be
+      real here instead.
+
+    Blanking preserves each line's blockquote prefix rather than wiping
+    the whole line: `>` markers are what every downstream block-shape
+    check in this module reads, and the masked copy is indexed by offsets
+    computed against the real text.
+
+    An unclosed fence runs to end of document, which is what CommonMark
+    says and what mistune does. List-opened fences are handled separately
+    and more conservatively -- see `_LIST_FENCE_RE`.
+    """
+    out: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    fence_depth = 0
+    for line in text.split("\n"):
+        depth, rest = _blockquote_nesting_depth_and_rest(line)
+        prefix = line[: len(line) - len(rest)]
+        if fence_char is not None:
+            # Dropping OUT of the blockquote ends the fence with it, and
+            # the line that did so is ordinary content again -- checked
+            # against the real renderer, which is the oracle this has to
+            # agree with: ``> ``` `` / ``> code`` / ``plain [[T]]`` really
+            # does render that last line as a paragraph carrying a link.
+            #
+            # Clearing the state and FALLING THROUGH (rather than consuming
+            # the line here) is deliberate: the line that closed the
+            # container can itself be the next fence's opener, and
+            # returning early would leave the following block unmasked.
+            if depth < fence_depth:
+                fence_char = None
+            else:
+                closer = _FENCE_CLOSE_RE.match(rest) if depth == fence_depth else None
+                out.append(prefix + " " * len(rest))
+                if closer is not None and closer.group("fence")[0] == fence_char and len(closer["fence"]) >= fence_len:
+                    fence_char = None
+                continue
+        m = _FENCE_OPEN_RE.match(rest)
+        if m is None:
+            out.append(line)
+            continue
+        run = m.group("btick") or m.group("tilde")
+        fence_char, fence_len, fence_depth = run[0], len(run), depth
+        out.append(prefix + " " * len(rest))
+    return "\n".join(out)
+
+
+#: An inline code span. CommonMark (§6.1) matches a backtick RUN only
+#: against a closing run of EXACTLY the same length -- hence `(?<!`)` on
+#: BOTH sides of the closer, not just `(?!`)` on the right (round 45).
+#: With the left-hand guard missing, a single-backtick opener happily
+#: closed on the SECOND backtick of a later ` `` ` pair, which CommonMark
+#: says cannot close it at all: `` "a`b ... [[Link]] ... ``x``" `` blanked
+#: a link mistune really renders. Same class of drop as the block-boundary
+#: one `_mask_code` fixes, one level down.
+#:
+#: The OPENER carries `(?<![\\`])`, one lookbehind doing two jobs. The
+#: backtick half is the mirror of the closer's: a run of two backticks
+#: cannot be opened on its SECOND one, or a `` `` `` pair opens a
+#: one-backtick span that then closes on any stray backtick later in the
+#: paragraph -- blanking everything between, links included.
+#:
+#: The backslash half: a backslash-escaped backtick is literal text
+#: and cannot open a span. `\`` is ordinary in a wiki that documents its
+#: own markup, and without this guard one of them paired with an unrelated
+#: stray backtick further down the same paragraph and blanked everything
+#: between. `_mask_escapes()` (below) has already blanked genuine escape
+#: PAIRS by the time this runs, so this lookbehind is the belt to that
+#: braces -- it also covers a backslash this module chose not to treat as
+#: an escape.
 #:
 #: The body may cross a line but NOT a blank one: a blank line ends the
 #: paragraph, so an unterminated backtick cannot swallow the rest of the
@@ -1304,7 +1451,37 @@ _FENCE_RE = re.compile(
 #: render, turning this fix's phantom-link problem into the strictly worse
 #: dropped-link one. `\n(?![ \t]*\n)` is the whole guard: a newline is only
 #: consumed when the next line has something on it.
-_CODE_SPAN_RE = re.compile(r"(?P<ticks>`+)(?!`)(?:[^\n]|\n(?![ \t]*\n))+?(?P=ticks)(?!`)")
+_CODE_SPAN_RE = re.compile(r"(?<![\\`])(?P<ticks>`+)(?!`)(?:[^\n]|\n(?![ \t]*\n))+?(?<!`)(?P=ticks)(?!`)")
+
+#: A backslash escape: a backslash plus one ASCII-punctuation character,
+#: the exact set CommonMark §2.4 says may be escaped. Blanked (as a PAIR,
+#: same length) before code spans and before this module's own wikilink/
+#: tag scan, because an escaped delimiter is literal text to the renderer:
+#: `\[[Target]]` is not a link, `\#tag` is not a tag, and `` \` `` cannot
+#: open a code span. Blanking the pair also gets the odd/even backslash
+#: rule right for free -- in `\\[[Target]]` the leading `\\` is consumed as
+#: one escaped BACKSLASH, leaving `[[Target]]` intact as the real link it
+#: is (pinned by
+#: `test_extract_wikilinks_even_backslash_count_before_bracket_is_still_a_real_link`).
+_ESCAPE_RE = re.compile(r"\\[!-/:-@\[-`{-~]")
+
+
+#: The opening line of a CommonMark §4.6 type-6 raw HTML block. The tag
+#: names come from mistune's OWN `BLOCK_TAGS`/`PRE_TAGS` rather than a
+#: hand-copied list, the same reuse-don't-duplicate reasoning behind
+#: importing `INLINE_MATH_PATTERN` above: this has to agree with the
+#: renderer about which tags are block-level, and `<span>`/`<br>` (inline,
+#: absent from that list -- markdown inside them IS parsed) are exactly
+#: the distinction a hand-maintained copy would eventually get wrong.
+_HTML_BLOCK_OPEN_RE = re.compile(
+    r"^ {0,3}</?(?:" + "|".join(sorted(BLOCK_TAGS + PRE_TAGS)) + r")(?:[ \t/>]|$)",
+    re.IGNORECASE,
+)
+
+
+def _blank_text(text: str) -> str:
+    """`_blank_span`'s plain-string twin -- same length, newlines kept."""
+    return "".join(ch if ch == "\n" else " " for ch in text)
 
 
 def _blank_span(match: re.Match[str]) -> str:
@@ -1319,7 +1496,49 @@ def _blank_span(match: re.Match[str]) -> str:
     return "".join(ch if ch == "\n" else " " for ch in match.group(0))
 
 
-def _mask_code(text: str) -> str:
+def _mask_code_spans(segment: str) -> str:
+    """Blanks the inline code spans in ONE block's text, skipping any that
+    a wikilink already claims.
+
+    Models mistune's actual inline scan, which is LEFTMOST-match across all
+    registered rules: at each position the earliest-starting rule wins, and
+    `wikilink`/`wikiembed` start on `[`/`!` while a code span starts on a
+    backtick, so the two can never tie -- whichever comes first consumes
+    its whole span and the other never sees inside it.
+
+    Round 45 found `_mask_code` had only half of that: it blanked code
+    spans unconditionally, including ones sitting INSIDE a wikilink that
+    mistune resolves first. Verified directly against the renderer,
+    ``[[Page#a `b` c]]`` renders as a live link whose heading keeps its
+    backticks literally -- but the masking blanked them, so
+    `extract_wikilinks()` reported a link with a mangled heading, and (with
+    the tempered-class fix above) could even report one the renderer never
+    produced. Walking the two rules in leftmost order instead makes this
+    agree with the renderer in both directions.
+    """
+    out: list[str] = []
+    pos = 0
+    while True:
+        span = _CODE_SPAN_RE.search(segment, pos)
+        if span is None:
+            break
+        link = _WIKILINK_RE.search(segment, pos)
+        if link is not None and link.start() < span.start():
+            # The wikilink is claimed first, so everything up to its end --
+            # backticks included -- is link text, not code. Resume after it
+            # rather than at its start, so a code span the link happens to
+            # contain can't be re-found on the next iteration.
+            out.append(segment[pos : link.end()])
+            pos = link.end()
+            continue
+        out.append(segment[pos : span.start()])
+        out.append(_blank_span(span))
+        pos = span.end()
+    out.append(segment[pos:])
+    return "".join(out)
+
+
+def _mask_code(text: str, chunks: list[tuple[int, int]] | None = None) -> str:
     """Blanks fenced code blocks and inline code spans, same length.
 
     Without this, `extract_wikilinks()` and `extract_tags()` disagree with
@@ -1341,8 +1560,58 @@ def _mask_code(text: str) -> str:
     from list continuation needs the block context this module does not
     have, and guessing wrong would silently DROP a real link -- a strictly
     worse failure than the phantom one this fixes.
+
+    Code SPANS are masked one block at a time, not across the whole
+    document -- round 45, and this is the "strictly worse" failure above
+    actually happening. `_CODE_SPAN_RE` only refuses to cross a BLANK
+    line, but a heading, a blockquote, a list item and a thematic break
+    all end a paragraph in CommonMark too, and mistune's inline parser is
+    invoked once per block, so a backtick can never pair with one in a
+    different block. Unpaired backticks are ordinary in prose (``the ` character``),
+    and two of them straddling a heading used to blank everything
+    between -- deleting real, rendered links from `PageRead.links`,
+    `get_backlinks()` and the wiki-wide graph with nothing to notice it.
+    Reusing `_split_into_scan_chunks()` (which already approximates
+    exactly these boundaries, and which `_scan_real_content()` already
+    trusts for the same purpose) confines each search to one block.
+
+    `chunks` lets a caller that has ALREADY computed those boundaries pass
+    them in. `_scan_real_content()` does, and must: it hands this function
+    a footnote-MASKED copy while splitting the REAL text, and recomputing
+    here from the masked copy would land on different boundaries (a blanked
+    footnote definition reads as blank lines).
+
+    Fences are masked before spans and outside the per-block loop, since a
+    fenced block is block-level and legitimately spans many chunks.
+
+    A raw HTML BLOCK is blanked wholesale, for the same reason and in the
+    same pass: its content is raw HTML, never inline markdown, so mistune
+    renders a `[[Link]]` inside one as literal text (escaped, since this
+    app builds its renderer with `escape=True`) while an unmasked scan
+    counted it as a real link. Recognized only when a chunk STARTS with
+    the opening tag, which is what makes this safe: chunk boundaries are
+    already at least as fine as the blank line that ends a CommonMark
+    type-6 HTML block, so the worst this can do is mask too LITTLE.
     """
-    return _CODE_SPAN_RE.sub(_blank_span, _FENCE_RE.sub(_blank_span, text))
+    # Escapes are blanked AFTER fences and BEFORE spans: a backslash inside
+    # a fenced block is literal code (already blanked either way), whereas
+    # an escaped backtick outside one must not open a span.
+    # List-opened fences first (they need a whole-block match, see
+    # `_LIST_FENCE_RE`), so the line scanner cannot mistake such a block's
+    # own closing fence for an opener.
+    masked = _ESCAPE_RE.sub(_blank_span, _mask_fenced_blocks(_LIST_FENCE_RE.sub(_blank_span, text)))
+    if chunks is None:
+        chunks = _split_into_scan_chunks(text)
+    out: list[str] = []
+    prev = 0
+    for start, end in chunks:
+        segment = masked[start:end]
+        out.append(masked[prev:start])
+        _depth, first = _blockquote_nesting_depth_and_rest(segment.split("\n", 1)[0])
+        out.append(_blank_text(segment) if _HTML_BLOCK_OPEN_RE.match(first) else _mask_code_spans(segment))
+        prev = end
+    out.append(masked[prev:])
+    return "".join(out)
 
 
 def _mask_footnote_definitions(text: str) -> str:
@@ -1512,8 +1781,13 @@ def _scan_real_content(text: str) -> list[tuple]:
     own `has_closer_at_or_after` math-block lookahead).
     """
     items: list[tuple] = []
-    masked_text = _mask_code(_mask_footnote_definitions(text))
-    for start, end in _split_into_scan_chunks(text):
+    # Computed ONCE and handed to `_mask_code` as well -- it needs the same
+    # boundaries to confine each code-span search to a single block, and it
+    # cannot derive them itself here because the copy it receives has
+    # footnote definitions already blanked (see its own `chunks` docstring).
+    chunks = _split_into_scan_chunks(text)
+    masked_text = _mask_code(_mask_footnote_definitions(text), chunks)
+    for start, end in chunks:
         items.extend(_scan_range(masked_text, start, end))
     return items
 
