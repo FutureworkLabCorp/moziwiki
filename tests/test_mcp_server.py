@@ -35,6 +35,7 @@ from wiki_api.mcp_server import (
     get_backlinks,
     mcp,
     read_page,
+    reconcile,
     search_wiki,
     update_page,
 )
@@ -87,6 +88,16 @@ def test_tool_surface_exposes_no_unconditional_write():
     assert "base_version" in tools["update_page"].input_schema["required"]
     # ...and create_page must NOT accept one (it would imply an update path).
     assert "base_version" not in tools["create_page"].input_schema["properties"]
+
+    # `reconcile` writes too, and the `"page" in name` filter above does not
+    # catch it -- classified here explicitly rather than left to slip
+    # through that gap silently. It is exempt from the precondition rule
+    # rather than violating it: the only thing it ever commits is content
+    # that is ALREADY the live file, so there is no version a caller could
+    # be stale about and nothing it can overwrite. It takes no arguments at
+    # all, which is what that exemption looks like from the outside -- if
+    # it ever grows one, this assertion should be the thing that stops it.
+    assert tools["reconcile"].input_schema.get("properties", {}) == {}
 
 
 def test_every_tool_is_documented():
@@ -528,3 +539,44 @@ def test_the_token_is_checked_before_the_host(wiki: Path):
             return (await http.post("/mcp/", json={})).status_code
 
     assert asyncio.run(go()) == 401
+
+
+# --- reconcile ------------------------------------------------------------
+
+
+def test_reconcile_tool_captures_an_out_of_band_edit(wiki: Path):
+    """The gap capture-on-write leaves: an agent reading this wiki sees the
+    file's true content, but until this runs there is no version recording
+    the edit, so `get_recent_changes` and the page's history both omit it."""
+    run(create_page(path="Notes.md", content="before\n", author="alice"))
+    (wiki / "Notes.md").write_text("edited outside the api\n", encoding="utf-8")
+
+    result = run(reconcile())
+
+    assert result["scanned"] == 1
+    assert result["in_sync"] == 0
+    assert [p["path"] for p in result["captured"]] == ["Notes.md"]
+    assert result["captured"][0]["author"] == "(external edit)"
+
+
+def test_reconcile_tool_does_not_change_page_content(wiki: Path):
+    """It writes history, never pages. An agent must be able to run it
+    without wondering whether it rewrote anything."""
+    run(create_page(path="Notes.md", content="before\n", author="alice"))
+    (wiki / "Notes.md").write_text("edited outside the api\n", encoding="utf-8")
+
+    run(reconcile())
+
+    assert (wiki / "Notes.md").read_text(encoding="utf-8") == "edited outside the api\n"
+    assert run(read_page(path="Notes.md"))["content"] == "edited outside the api\n"
+
+
+def test_reconcile_tool_is_safe_to_rerun(wiki: Path):
+    run(create_page(path="Notes.md", content="before\n", author="alice"))
+    (wiki / "Notes.md").write_text("drifted\n", encoding="utf-8")
+
+    run(reconcile())
+    second = run(reconcile())
+
+    assert second["captured"] == []
+    assert second["in_sync"] == 1

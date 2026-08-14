@@ -302,6 +302,44 @@ async def get_recent_changes(limit: int = 20) -> dict[str, Any]:
 
 
 @mcp.tool()
+async def reconcile() -> dict[str, Any]:
+    """Records any edit made to this wiki OUTSIDE the API as a real version.
+
+    These pages are plain `.md` files in a directory people open directly
+    (Obsidian, an editor, a synced folder), so edits arrive that never
+    passed through any write tool. Reads always show the file's true
+    current content, but until this runs, such an edit has no version:
+    it is absent from `get_recent_changes` and from the page's history,
+    and there is nothing to diff or restore it against.
+
+    Run this when the history looks like it is missing something -- a page
+    whose content is plainly newer than its last recorded version, or a
+    `get_recent_changes` feed that doesn't mention work you know happened.
+    It is safe to re-run and does nothing when everything is already
+    recorded.
+
+    It never changes any page's content. It only writes history, and the
+    versions it creates are attributed to `(external edit)`, not to you --
+    you are not the author of the edits it is recording.
+    """
+
+    def _reconcile() -> dict[str, Any]:
+        report = _storage().reconcile()
+        return {
+            "scanned": report.scanned,
+            "captured": [
+                {"path": p.path, "version": p.version, "author": p.author, "date": p.date, "message": p.message}
+                for p in report.captured
+            ],
+            "skipped": report.skipped,
+            "failed": [{"path": f.path, "reason": f.reason} for f in report.failed],
+            "in_sync": report.scanned - len(report.captured) - len(report.skipped) - len(report.failed),
+        }
+
+    return await _run(_reconcile)
+
+
+@mcp.tool()
 async def check_links(content: str, path: str = "") -> dict[str, Any]:
     """Dry run: reports which `[[wikilinks]]` in `content` resolve to nothing.
 
