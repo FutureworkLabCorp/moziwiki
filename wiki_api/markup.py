@@ -1283,6 +1283,68 @@ _REF_FOOTNOTE_RE = re.compile(
 )
 
 
+#: A fenced code block. Opening fence is 3+ backticks or tildes indented at
+#: most 3 spaces; the closer is the same character, at least as long. `\Z`
+#: as the alternative closer is deliberate -- an UNCLOSED fence runs to end
+#: of document in CommonMark, and mistune renders it that way, so anything
+#: after it is code too.
+_FENCE_RE = re.compile(
+    r"(?m)^ {0,3}(?P<fence>`{3,}|~{3,})[^\n]*(?:\n(?P<body>.*?))??(?:^ {0,3}(?P=fence)`*~*[ \t]*$|\Z)",
+    re.DOTALL,
+)
+
+#: An inline code span. CommonMark matches a backtick RUN against a closer
+#: of the same length, which `(?P=ticks)(?!`)` approximates.
+#:
+#: The body may cross a line but NOT a blank one: a blank line ends the
+#: paragraph, so an unterminated backtick cannot swallow the rest of the
+#: document as code. Caught by an existing regression test
+#: (`test_extract_tags_finds_a_tag_hidden_by_multiline_math_that_never_completes`)
+#: -- a plain `.+?` under DOTALL masked a tag that mistune really does
+#: render, turning this fix's phantom-link problem into the strictly worse
+#: dropped-link one. `\n(?![ \t]*\n)` is the whole guard: a newline is only
+#: consumed when the next line has something on it.
+_CODE_SPAN_RE = re.compile(r"(?P<ticks>`+)(?!`)(?:[^\n]|\n(?![ \t]*\n))+?(?P=ticks)(?!`)")
+
+
+def _blank_span(match: re.Match[str]) -> str:
+    r"""The matched text with every character replaced by a space, newlines kept.
+
+    Same-length by construction, which is the whole contract: every masking
+    pass here feeds `_scan_range()`, which indexes the masked copy with
+    offsets computed from the REAL text. Newlines survive because line-
+    anchored patterns downstream (`_TAG_RE`'s own `(?<!\S)` lookbehind, the
+    chunk splitter's block signals) would otherwise see one enormous line.
+    """
+    return "".join(ch if ch == "\n" else " " for ch in match.group(0))
+
+
+def _mask_code(text: str) -> str:
+    """Blanks fenced code blocks and inline code spans, same length.
+
+    Without this, `extract_wikilinks()` and `extract_tags()` disagree with
+    the renderer about the one place documentation most needs them to
+    agree: a page DESCRIBING this wiki's syntax. mistune gives inline code
+    precedence over every inline rule, so a wikilink in backticks renders
+    as literal `<code>` text -- but these extractors are a raw regex scan
+    that never knew about code, so the same span was counted as a real
+    link. It reached the link graph as an unresolved target and the page
+    looked broken while rendering perfectly. Found by writing exactly such
+    a page: four phantom "missing pages" appeared in the wiki-wide graph.
+    `%%comments%%` and math were already excluded here; code was the gap.
+
+    Fences are masked BEFORE spans, matching CommonMark precedence -- a
+    backtick inside a ``` block is code content, not a span delimiter, and
+    masking spans first would let one consume text across the fence.
+
+    Indented (4-space) code blocks are deliberately NOT masked. Telling one
+    from list continuation needs the block context this module does not
+    have, and guessing wrong would silently DROP a real link -- a strictly
+    worse failure than the phantom one this fixes.
+    """
+    return _CODE_SPAN_RE.sub(_blank_span, _FENCE_RE.sub(_blank_span, text))
+
+
 def _mask_footnote_definitions(text: str) -> str:
     """Returns a copy of `text`, the SAME length, with every footnote
     DEFINITION's own span (`_REF_FOOTNOTE_RE`, see that pattern's own
@@ -1450,7 +1512,7 @@ def _scan_real_content(text: str) -> list[tuple]:
     own `has_closer_at_or_after` math-block lookahead).
     """
     items: list[tuple] = []
-    masked_text = _mask_footnote_definitions(text)
+    masked_text = _mask_code(_mask_footnote_definitions(text))
     for start, end in _split_into_scan_chunks(text):
         items.extend(_scan_range(masked_text, start, end))
     return items
@@ -1944,20 +2006,34 @@ def extract_tags(content: str) -> set[str]:
     what real character came before it.
     """
     frontmatter, body = split_frontmatter(content)
+    # Scanned against the CODE-MASKED copy, not `body` itself. Everything
+    # `_scan_real_content()` resolves is already computed against that view
+    # (see `_mask_code`), but what it hands back for a fenced block is an
+    # ordinary "text" span -- a code fence is not a comment or a wikilink --
+    # so a `#tag` inside one still matched here while the renderer showed it
+    # as literal code. Wikilinks never had this gap because they come
+    # straight out of that scan; tags re-scan, so they have to re-scan the
+    # same view of the document.
+    #
+    # `_blank_span` is length-preserving, so every offset below stays valid,
+    # and this function's own lookbehind reasoning is untouched: only code
+    # CONTENT becomes spaces, so a tag sitting right after a wikilink's `]`
+    # still sees that real character.
+    body_scanned = _mask_code(body)
     inline_tags = set()
     for item in _scan_real_content(body):
         if item[0] != "text":
             continue
         _kind, start, end = item
-        for m in _TAG_RE.finditer(body, start, end):
+        for m in _TAG_RE.finditer(body_scanned, start, end):
             # Clamped to `end` -- a comment's own opening `%%` delimiter
             # can never itself be mistaken for a combining mark (category
             # Mn/Mc/Me), so this never actually fires in practice, but the
             # clamp keeps this provably safe against ever pulling
             # characters from INSIDE a real comment span into a tag,
             # rather than relying on that being true today.
-            tag_end = min(extend_past_combining_marks(body, m.end("tag")), end)
-            inline_tags.add(unicodedata.normalize("NFC", body[m.start("tag") : tag_end]))
+            tag_end = min(extend_past_combining_marks(body_scanned, m.end("tag")), end)
+            inline_tags.add(unicodedata.normalize("NFC", body_scanned[m.start("tag") : tag_end]))
     return inline_tags | _frontmatter_tags(frontmatter)
 
 

@@ -202,6 +202,13 @@ _COMMENT_PATTERN = r"%%(?P<comment_text>(?s:.*?))%%"
 #: not just this renderer).
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif")
 
+#: A wikilink as it appears inside a HEADING, reduced to the text a reader
+#: actually sees. `[[Page#Heading|Display]]` shows "Display"; without a
+#: display pipe, `[[Page#Heading]]` shows "Page#Heading" and `[[#Heading]]`
+#: shows "Heading". Applied before `_SLUG_STRIP_RE` below, which would
+#: otherwise merely delete the brackets and leave BOTH halves in the slug.
+_SLUG_WIKILINK_RE = re.compile(r"!?\[\[(?P<target>[^\]|]*?)(?:\|(?P<display>[^\]]*?))?\]\]")
+
 _SLUG_STRIP_RE = re.compile(r"[*_`~\[\]()#]")
 # `COMBINING_MARK_CHAR_CLASS_RANGES` baked directly into the ALLOWED
 # (negated) set -- round 27, see slugify_heading()'s own docstring for the
@@ -299,6 +306,24 @@ def slugify_heading(text: str) -> str:
     already uses (see this docstring's own round-22 paragraph above).
     """
     text = unicodedata.normalize("NFC", text)
+    # Wikilinks reduced to their VISIBLE text first -- found by writing
+    # documentation in this wiki and finding every anchor dead. A heading
+    # written in this wiki's own established style,
+    # `### [[#D1. Title|D1]]. Title`, reaches here as raw markdown (see the
+    # `add_toc_hook` timing note above), and `_SLUG_STRIP_RE` only removes
+    # the brackets and pipe -- leaving BOTH the link target and its display
+    # text in the slug, so the id came out as `d1-titled1-title` while a
+    # `[[Page#D1. Title]]` link pointing at it slugified to `d1-title`. The
+    # id and the link disagreed, silently, on every such heading in the
+    # wiki (~110 pages of imported content used exactly this pattern).
+    #
+    # Fixing it HERE rather than in the content is what makes those pages
+    # work untouched: this one function is deliberately shared by both
+    # sides (heading ids and `[[Page#Heading]]` targets, see the docstring
+    # above), and a link's own heading text never contains wikilink syntax,
+    # so the reduction is a no-op on that side and cannot desynchronize
+    # them.
+    text = _SLUG_WIKILINK_RE.sub(lambda m: m.group("display") or m.group("target"), text)
     text = _SLUG_STRIP_RE.sub("", text)
     text = _SLUG_NONWORD_RE.sub("", text).strip().lower()
     return _SLUG_WS_RE.sub("-", text).strip("-")

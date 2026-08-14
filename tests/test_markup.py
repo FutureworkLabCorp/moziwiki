@@ -2302,3 +2302,110 @@ def test_alias_index_is_not_built_when_the_filename_resolves():
 
     assert markup.resolve_target_path("Missing", path_index, thunk) is None
     assert calls == [1], "a filename miss is what pays for the scan"
+
+
+# --- code is not content: the extractors must agree with the renderer ----
+#
+# mistune gives code precedence over every inline rule, so a wikilink or a
+# tag in backticks renders as literal `<code>` text. These extractors are a
+# raw regex scan that did not know about code, so the same span counted as a
+# real link -- it reached the wiki-wide link graph as an unresolved target
+# while the page rendered perfectly. Found by writing a page that documents
+# this wiki's own syntax: four phantom "missing pages" appeared in /graph.
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "`[[InCode]]`",
+        "``[[InCode]]``",  # a doubled backtick run
+        "text `[[InCode]]` text",
+        "```\n[[InCode]]\n```",
+        "~~~\n[[InCode]]\n~~~",
+        "```python\n[[InCode]]\n```",  # info string on the fence
+        "unclosed fence below\n```\n[[InCode]]",  # runs to end of document
+    ],
+)
+def test_a_wikilink_inside_code_is_not_extracted(content: str):
+    assert markup.extract_wikilinks(content) == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "`#in_code` and #real",
+        "```\n#in_code\n```\n\n#real",
+        "~~~\n#in_code\n~~~\n\n#real",
+    ],
+)
+def test_a_tag_inside_code_is_not_extracted(content: str):
+    """`extract_tags` re-scans the document rather than reading spans out of
+    `_scan_real_content`, so it needs the masked view explicitly -- fixing
+    only the wikilink side would have left this half broken."""
+    assert markup.extract_tags(content) == {"real"}
+
+
+def test_real_links_and_tags_around_code_still_survive():
+    """The failure mode to fear here is the opposite one: masking too much
+    and silently DROPPING a real link, which no one would notice."""
+    content = "`code` [[Real]] `code` #real\n\n```\n[[Hidden]] #hidden\n```\n\n[[Real2]]"
+
+    assert [link.target for link in markup.extract_wikilinks(content)] == ["Real", "Real2"]
+    assert markup.extract_tags(content) == {"real"}
+
+
+def test_a_backtick_run_does_not_swallow_across_a_blank_line():
+    """CommonMark ends a paragraph at a blank line, so an unterminated
+    backtick cannot turn the rest of the document into code. Caught by an
+    existing math regression test when the first version of this masking
+    used a plain DOTALL `.+?`."""
+    content = "`open [[Link]]\n\nclose` [[After]]"
+
+    assert [link.target for link in markup.extract_wikilinks(content)] == ["Link", "After"]
+
+
+def test_masking_preserves_offsets_so_neighbouring_spans_still_resolve():
+    """The masks are length-preserving by contract -- `_scan_real_content`
+    indexes the masked copy with offsets computed from the real text. A
+    mask that changed length would corrupt every span after it rather than
+    fail visibly."""
+    content = "%%comment%% `code` [[Target#Heading|shown]] $x$ #tag"
+
+    links = markup.extract_wikilinks(content)
+
+    assert [(link.target, link.heading, link.display) for link in links] == [("Target", "Heading", "shown")]
+    assert markup.extract_tags(content) == {"tag"}
+
+
+# --- heading ids must match what a [[Page#Heading]] link slugifies to ----
+
+
+def test_a_heading_containing_a_wikilink_slugifies_to_its_visible_text():
+    """This wiki's own imported content writes decision headings as
+    `### [[#D1. Title|D1]]. Title` -- a self-link plus the title. Stripping
+    only the brackets left BOTH the link target and its display text in the
+    slug (`d1-titled1-title`), while a `[[Page#D1. Title]]` link pointing at
+    it slugified to `d1-title`. Every such anchor was dead, across ~110
+    pages, silently."""
+    from wiki_api.render import slugify_heading
+
+    heading = "[[#D1. Only Once|D1]]. Only Once"
+
+    assert slugify_heading(heading) == slugify_heading("D1. Only Once")
+    assert slugify_heading(heading) == "d1-only-once"
+
+
+@pytest.mark.parametrize(
+    ("heading", "expected"),
+    [
+        ("[[Page|Shown]]", "shown"),  # display wins
+        ("[[Page]]", "page"),  # no display: the target is what's shown
+        ("[[#Section]]", "section"),  # same-document anchor
+        ("![[Embed]] after", "embed-after"),
+        ("plain heading", "plain-heading"),  # unchanged
+    ],
+)
+def test_slugify_reduces_a_wikilink_to_what_a_reader_sees(heading: str, expected: str):
+    from wiki_api.render import slugify_heading
+
+    assert slugify_heading(heading) == expected

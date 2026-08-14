@@ -129,3 +129,17 @@ docker compose up -d --build                   # containerised; see compose.yaml
 - **`.dockerignore` is a whitelist** (`*` then `!`-allow). A blacklist is how
   `.env` gets baked into a layer the next time someone adds a secret file and
   doesn't think to come back to it.
+- **The extractors must agree with the renderer about code.** mistune gives
+  code precedence over every inline rule, so `` `[[Link]]` `` renders as
+  literal text — `markup._mask_code()` is what keeps `extract_wikilinks()`
+  and `extract_tags()` from counting it as a real link/tag anyway. Before
+  it, a page documenting this wiki's own syntax injected phantom "missing
+  pages" into the link graph. Indented 4-space code blocks are deliberately
+  NOT masked: telling one from list continuation needs block context this
+  module doesn't have, and guessing wrong drops a real link, which is worse.
+- **`slugify_heading()` is shared by heading ids and `[[Page#Heading]]`
+  targets on purpose** — change one behaviour and you change both, which is
+  the point. It reduces a wikilink to its visible text first; without that,
+  `### [[#D1. Title|D1]]. Title` (this wiki's own house style) produced
+  `d1-titled1-title` while links to it slugified to `d1-title`, silently
+  killing every such anchor across ~110 imported pages.
