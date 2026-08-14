@@ -224,6 +224,28 @@ class WikiStorage(ABC):
     ) -> PageContent:
         """Creates or updates a page.
 
+        Content that reached the live page WITHOUT going through this
+        interface -- a page edited straight in an editor/Obsidian, synced
+        in via Dropbox/JuiceFS, restored by an importer or `git checkout`;
+        all supported workflows for a storage whose live copy is a plain
+        file -- must be committed as a version of ITS OWN before this
+        write is applied, whenever it differs from what history records as
+        current. Implementations must attribute that capture commit to
+        something OTHER than this call's `author`: the caller did not make
+        that edit, and folding it into their commit is precisely what
+        makes a page's history stop describing what happened to it (the
+        resulting single commit's diff contains both edits mixed together,
+        and the intermediate state is recoverable from nowhere). The same
+        requirement applies to `delete_page` below, more urgently -- it
+        unlinks the live file, so an uncaptured out-of-band edit is not
+        merely misattributed but destroyed.
+
+        This capture is best-effort in exactly one direction: content that
+        cannot be read as text (a non-UTF-8 live file) may be skipped, but
+        content that merely could not be read right now (an I/O or
+        permission error) must abort the call rather than proceed to
+        overwrite it.
+
         A write whose `content` already matches the page's current version
         creates NO new version -- the returned `PageContent` reports the
         existing version, author, date and message unchanged, and the

@@ -11,6 +11,26 @@ The history tree mirrors the page tree under a single hidden directory
 being opened directly in an editor, synced via Dropbox/JuiceFS, etc. This
 is a POC-time decision, not yet confirmed with the team (GPC-185).
 
+Out-of-band edits: because the live copy of a page is a plain `.md` file in
+a directory anyone can open, content routinely arrives WITHOUT going
+through this class -- someone edits the page in Obsidian, Dropbox/JuiceFS
+syncs a copy in, an importer or `git checkout` rewrites it. `read_page()`
+serves that file (never `checkout()`), so such an edit is immediately
+visible; what it is NOT, on its own, is a version. The next
+`write_page()`/`delete_page()` therefore CAPTURES it first: if the live
+file disagrees with what history says HEAD is, its content is committed as
+a version of its own -- authored `_CAPTURE_AUTHOR`, logged `_CAPTURE_LOG`,
+never the author of the write that happens to notice it -- before the
+caller's own change is applied. Without that, an Obsidian edit was silently
+absorbed into whoever next hit Save, and `delete_page()` destroyed it
+outright.
+
+That capture is driven by the next write, not by watching the filesystem:
+until a page is written or deleted through this API, an out-of-band edit
+to it is readable but still absent from `get_history()`/
+`get_recent_changes()`. Closing that gap needs a sweep over the whole
+tree, which is a separate piece of work.
+
 Delete semantics: `delete_page()` removes the live `.md` file but leaves its
 `.srcs` history in place, with one last tombstone commit (`log="[deleted]"`)
 appended. This is a deliberate soft-delete: nothing in a reverse-delta
@@ -63,7 +83,15 @@ from simple_rcs.simple_rcs import SimpleRCS, SimpleRCSCorruptionError
 
 from wiki_api import markup
 from wiki_api.config import _has_control_character
-from wiki_api.storage.base import Diff, GraphEdge, HistoryEntry, LinkGraph, PageContent, PageInfo, WikiStorage
+from wiki_api.storage.base import (
+    Diff,
+    GraphEdge,
+    HistoryEntry,
+    LinkGraph,
+    PageContent,
+    PageInfo,
+    WikiStorage,
+)
 from wiki_api.storage.exceptions import (
     InvalidPagePathError,
     PageConflictError,
@@ -139,6 +167,35 @@ _MAX_PATH_BYTES = 400
 # from a still-unread page are missing" rather than a 500 that breaks the
 # feature for the ENTIRE wiki over one oversized corpus.
 _MAX_AGGREGATE_SCAN_BYTES = 500_000_000
+
+# Attribution for a capture commit -- the commit `write_page()`/
+# `delete_page()` make on their caller's behalf to record content that
+# reached the live `.md` file WITHOUT going through this API (a page
+# edited straight in Obsidian/an editor, synced in via Dropbox/JuiceFS,
+# `git checkout`, an importer -- all workflows this module's own docstring
+# explicitly supports).
+#
+# A distinct author, NOT the `author` of the write that happens to be
+# capturing it (which is what this originally shipped with): the person
+# making THIS edit did not make the edit being captured, and the whole
+# point of capturing it is that history should stop lying about what
+# happened to a page. Attributing someone else's out-of-band edit to
+# whoever next hit Save in the browser is exactly the lie -- it shows up
+# under their name in `get_history()` and in the wiki-wide
+# `get_recent_changes()` feed a human reads.
+#
+# `_CAPTURE_LOG` deliberately mirrors `delete_page()`'s existing
+# `log="[deleted]"` tombstone convention: a bracketed, machine-recognizable
+# marker in the log field is already how this storage records "this commit
+# was made by the system, not typed by a person".
+#
+# Neither value may be blank: this class treats a commit whose author AND
+# date both come back blank as SimpleRCS's documented corrupted-parse
+# shape (see `get_version()`/`write_page()`'s own checks), so a
+# blank-authored capture commit would be indistinguishable from real
+# corruption on every subsequent read.
+_CAPTURE_AUTHOR = "(external edit)"
+_CAPTURE_LOG = "[external edit]"
 
 
 def _unquote_etag(value: str) -> str:
@@ -1598,6 +1655,166 @@ class LocalFileStorage(WikiStorage):
                 cleanup_exc,
             )
 
+    def _capture_out_of_band_content(
+        self,
+        rcs: SimpleRCS,
+        *,
+        rel_path: str,
+        page_path: Path,
+        history_path: Path,
+        existing: list,
+        history_exists: bool,
+        page_exists_live: bool,
+        caller: str,
+        corruption_detail: str,
+    ) -> str:
+        """Commits the live `.md` file's content as a version of its own,
+        if history doesn't already know about it.
+
+        Returns `"captured"` if it committed one, `"clean"` if history
+        already had this exact content (or there is no live file), and
+        `"unreadable"` if the live file exists but isn't valid UTF-8, so
+        there was nothing commitable to capture. Callers that only need
+        "did anything get written" can test `== "captured"`. The third case
+        is kept distinct because a page skipped for being unreadable is a
+        page still carrying an uncaptured edit, not one in sync.
+
+        This is the one implementation of the out-of-band-edit rule, shared
+        by `write_page()` and `delete_page()`. The caller
+        must already hold the page's write lock and own an open `rcs` for
+        it; this method only ever appends a commit, and never touches the
+        live file.
+
+        The live copy of a page is a plain file in a directory anyone can
+        open, so content routinely arrives without going through this class
+        -- someone edits the page in Obsidian, Dropbox/JuiceFS syncs a copy
+        in, an importer or `git checkout` rewrites it. `read_page()` serves
+        that file (never `checkout()`), so the edit is immediately visible;
+        what it is not, on its own, is a version. Committing it here, before
+        the caller does whatever it came to do, is what keeps a page's
+        history a description of what actually happened to it.
+
+        Three distinct states reach this method, and all three are the same
+        question -- "does history know this content?" -- which is why the
+        decision below is made by COMPARING, not by inspecting
+        `history_exists`:
+
+        1. NO `.srcs` AT ALL. The original seed case: a page placed
+           directly under WIKI_ROOT. Without a capture, the caller's own
+           `commit()` would be SimpleRCS's "First Commit Case" -- seeding a
+           brand-new history out of nothing but the caller's new content,
+           destroying what was on disk with zero trace.
+
+        2. `.srcs` EXISTS WITH ZERO COMMITS. A real file with a valid v2
+           header and no commits -- what SimpleRCS's own constructor
+           produces the moment it opens a not-yet-existing path, and a
+           state this class documents surviving on disk (see
+           `_remove_stray_zero_commit_history_file`). `history_exists` is
+           True here, so the pre-widening `not history_exists` gate skipped
+           the capture and case 1's data loss happened anyway.
+
+        3. `.srcs` HAS A HEAD THE LIVE FILE HAS DRIFTED FROM. The ordinary
+           Obsidian case. Before this, the caller committed straight on top
+           of a HEAD that no longer matched disk, so the out-of-band edit
+           was absorbed into their commit: one version, attributed to
+           whoever hit Save, whose diff against its parent contained both
+           edits mixed together, with the intermediate state recoverable
+           from nowhere.
+
+        `_CAPTURE_AUTHOR`/`_CAPTURE_LOG`, never the calling write's own
+        `author` (which is what the pre-widening seed commit used): the
+        caller did not make the edit being captured. See those constants.
+
+        Unreadable live files are split deliberately: non-UTF-8 content is
+        SKIPPED (there is no way to commit it as a text version, and
+        blocking the caller over an encoding issue in content they aren't
+        touching helps nobody), while an OSError ABORTS (the content does
+        exist and would be readable under normal conditions -- proceeding
+        would overwrite or unlink genuinely recoverable content, which is
+        the exact data loss this whole mechanism exists to prevent).
+        """
+        if not page_exists_live:
+            return "clean"
+        try:
+            live_content = page_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return "unreadable"
+        except OSError as exc:
+            logger.error("%s: permission/OS error reading pre-existing content for %r: %s", caller, rel_path, exc)
+            # Gated on `not history_exists`, unlike the read above (which
+            # runs for an existing-history page too, to detect drift).
+            # This is NOT a symmetry oversight: despite its name,
+            # `_remove_stray_zero_commit_history_file()` unlink()s
+            # `history_path` UNCONDITIONALLY -- it never checks the commit
+            # count itself, because its only caller could previously only
+            # reach it on a path where SimpleRCS's constructor had just
+            # created that file moments earlier. Calling it once real
+            # history exists would delete the page's entire commit history
+            # to clean up a file this method never created --
+            # catastrophically worse than the stray header-only file it
+            # exists to remove.
+            #
+            # When it does run, it also undoes SimpleRCS's own side effect
+            # of physically creating `history_path` the moment it was
+            # constructed. Without that, the stray header-only file makes
+            # `history_exists` report True on this page's NEXT call (a
+            # natural retry after a transient error), silently skipping
+            # the capture on the retry and losing the original content
+            # anyway -- the identical data-loss bug this abort exists to
+            # prevent, just moved one call later (round 16).
+            if not history_exists:
+                self._remove_stray_zero_commit_history_file(rcs, history_path, rel_path)
+            raise StorageAccessError(rel_path) from exc
+
+        # `checkout()` only when `existing` is non-empty -- `rcs.log(limit=1)`
+        # is the caller's already-validated answer to "does this history
+        # have a HEAD at all". Calling `checkout()` on a zero-commit
+        # `.srcs` is not a state SimpleRCS is documented to define a return
+        # value for, and this must not depend on guessing one: `None` here
+        # means "history knows nothing about this page's content", which is
+        # precisely cases 1 and 2 above.
+        head = rcs.checkout() if existing else None
+        # `_with_simple_rcs_eol(live_content)`, not `live_content` --
+        # SimpleRCS appends a trailing newline to any non-empty text it
+        # commits (see that helper's own docstring), so HEAD as
+        # `checkout()` returns it always carries one while a file written
+        # by an outside tool may not. Comparing raw would report every such
+        # page as drifted on EVERY call, each one committing a capture
+        # whose diff against its parent is empty -- the same phantom-version
+        # pollution of `get_recent_changes()` that `write_page()`'s no-op
+        # guard exists to prevent, reintroduced here.
+        if head is not None and head == _with_simple_rcs_eol(live_content):
+            return "clean"
+
+        rcs.commit(live_content, author=_CAPTURE_AUTHOR, log=_CAPTURE_LOG)
+        # Same defense as `write_page()`'s own post-commit check, applied
+        # to THIS commit: SimpleRCS's HEAD-detection bug (see that check's
+        # extensive comment) can silently corrupt a commit whenever the
+        # committed text contains a word ending in "...ver" immediately
+        # followed by an "@mention" -- and this commit's content is the
+        # PRE-EXISTING file content, not the caller's new input, so the
+        # caller's own final check (which only ever compares its own
+        # commit's round trip) cannot catch a corrupted capture at all. It
+        # would proceed to overwrite (or unlink) the live file while the
+        # "preserve what was there before" guarantee this whole mechanism
+        # exists for had quietly failed, with the call still reporting
+        # success (round 15). Failing loudly here, before the caller's own
+        # commit and before the live file is touched, leaves that file at
+        # its original content -- the corrupted capture commit itself
+        # can't be rolled back (SimpleRCS has no such operation, the same
+        # limitation the sibling checks document), but nothing else is lost
+        # or silently misreported.
+        if live_content.strip() and not rcs.checkout().strip():
+            logger.error(
+                "%s: capture commit for %r returned empty content from checkout() despite "
+                "non-empty pre-existing input -- looks like SimpleRCS's HEAD-detection "
+                "false-positive bug, aborting before the caller's own change is applied",
+                caller,
+                rel_path,
+            )
+            raise StorageCorruptionError(rel_path, corruption_detail)
+        return "captured"
+
     def _head_meta(self, history_path: Path) -> dict:
         """Reads just the HEAD metadata. Caller must hold `_lock_for(rel_path)`."""
         try:
@@ -2808,128 +3025,43 @@ class LocalFileStorage(WikiStorage):
                 ):
                     raise PageConflictError(rel_path, expected_version=None, current_version=current_version)
 
-                # Whether the seed branch just below committed the
-                # pre-existing live content as this page's first real
-                # version. Together with `existing` (a HEAD that was
-                # already there on entry) this is what tells the no-op
-                # guard further down whether there is any HEAD to compare
-                # against at all -- neither flag alone covers both cases,
-                # and `history_exists` covers neither: a `.srcs` file can
-                # exist with zero commits (see the `current_version = ""`
-                # branch above), and in that state there is no HEAD even
-                # though the file is right there on disk.
-                seeded = False
-                if not history_exists and page_exists_live:
-                    # A page whose .md file was placed directly under
-                    # WIKI_ROOT -- never went through write_page, e.g.
-                    # synced in via Dropbox/JuiceFS, a workflow this
-                    # module's own docstring explicitly supports ("friendly
-                    # to being opened directly in an editor, synced via
-                    # Dropbox/JuiceFS") -- has no .srcs history at all yet.
-                    # Without first capturing its current content as a real
-                    # version, the commit() call right below this would be
-                    # SimpleRCS's "First Commit Case" (seeds a brand-new
-                    # history out of nothing but the caller's NEW content),
-                    # permanently destroying whatever was on disk a moment
-                    # ago with zero trace in history -- contradicting this
-                    # class's own stated intent that "nothing in a
-                    # reverse-delta history should be silently destroyed"
-                    # (module docstring). Mirrors delete_page()'s identical
-                    # seed-before-write handling of this exact precondition
-                    # shape (found auditing this in round 12: delete_page
-                    # already closed this gap for the delete path, but the
-                    # edit path -- what a user actually hits first, via the
-                    # built-in Edit-and-Save button, which sends no
-                    # If-Match/If-None-Match headers at all -- still had it).
-                    try:
-                        live_content = page_path.read_text(encoding="utf-8")
-                    except UnicodeDecodeError:
-                        # Same fallback as delete_page(): can't meaningfully
-                        # commit non-UTF-8 bytes as a text version -- proceed
-                        # with just the caller's write rather than blocking
-                        # it outright over an encoding issue on content this
-                        # write isn't even touching.
-                        live_content = None
-                    except OSError as exc:
-                        # NOT the same "proceed without seeding" fallback as
-                        # UnicodeDecodeError above: that case can't
-                        # meaningfully read the content either way, so
-                        # skipping the seed loses nothing new. An OSError
-                        # here (permissions restricted on the file itself,
-                        # a transient I/O error from a network/FUSE mount)
-                        # means the pre-existing content DOES exist and
-                        # would be perfectly readable under normal
-                        # conditions -- silently proceeding to overwrite the
-                        # live file with just the caller's new content
-                        # would be exactly the silent-data-loss bug this
-                        # whole seeding mechanism exists to prevent (found
-                        # auditing this in round 15; same reasoning as
-                        # read_page()'s own identical fix). Abort instead,
-                        # before the real edit is ever committed or the
-                        # live file touched.
-                        #
-                        # `_remove_stray_zero_commit_history_file` also
-                        # undoes SimpleRCS's own side effect of physically
-                        # creating `history_path` the moment it was
-                        # constructed a few lines above (before this
-                        # seed-read ever ran) -- without this, that stray
-                        # header-only file makes `history_exists` report
-                        # True on this page's NEXT write_page() call (a
-                        # natural retry after seeing this exact transient
-                        # error), silently skipping this whole seed branch
-                        # on the retry and permanently losing the original
-                        # content anyway -- the identical data-loss bug
-                        # this abort itself exists to prevent, just moved
-                        # one call later (found auditing this in round 16).
-                        logger.error(
-                            "write_page: permission/OS error reading pre-existing content for %r: %s",
-                            rel_path,
-                            exc,
-                        )
-                        self._remove_stray_zero_commit_history_file(rcs, history_path, rel_path)
-                        raise StorageAccessError(rel_path) from exc
-                    if live_content is not None:
-                        rcs.commit(live_content, author=author, log="")
-                        seeded = True
-                        # Same defense as the final content.strip()/
-                        # stored_content.strip() check further below, applied
-                        # to THIS seed commit specifically: SimpleRCS's HEAD-
-                        # detection bug (see that check's own extensive
-                        # comment) can silently corrupt a commit whenever the
-                        # committed text contains a word ending in "...ver"
-                        # immediately followed by an "@mention" -- and the
-                        # seed commit's content is the PRE-EXISTING file
-                        # content, not the caller's new input, so the
-                        # existing final check (which only ever compares the
-                        # new commit's own round-trip) can't catch a
-                        # corrupted seed at all -- it would silently proceed
-                        # to overwrite the live file with the caller's new
-                        # content while the "preserve what was there before"
-                        # guarantee this whole seeding mechanism exists for
-                        # quietly failed, with the write still reporting
-                        # success (found auditing this in round 15). Failing
-                        # loudly here, before ever reaching the real content
-                        # commit or touching the live file, keeps the live
-                        # file at its original, unmodified content -- the
-                        # corrupted seed commit itself can't be rolled back
-                        # (SimpleRCS has no such operation, same limitation
-                        # the sibling checks document), but nothing else is
-                        # lost or silently misreported.
-                        if live_content.strip() and not rcs.checkout().strip():
-                            logger.error(
-                                "write_page: seed commit for %r returned empty content from "
-                                "checkout() despite non-empty pre-existing input -- looks like "
-                                "SimpleRCS's HEAD-detection false-positive bug, aborting before "
-                                "the real edit is committed",
-                                rel_path,
-                            )
-                            raise StorageCorruptionError(
-                                rel_path,
-                                "the page's pre-existing content appears to trigger a storage "
-                                "engine bug and could not be safely preserved -- this edit was "
-                                "not applied; contact an administrator to recover the original "
-                                "content directly from disk before retrying",
-                            )
+                # `captured` says whether the call below committed the live
+                # file's own content as a version of its own -- either as
+                # this page's first real version, or as a record of an
+                # out-of-band edit history didn't know about.
+                #
+                # Together with `existing` (a HEAD that was already there
+                # on entry) this is what tells the no-op guard further down
+                # whether there is any HEAD to compare against at all --
+                # neither flag alone covers both cases, and `history_exists`
+                # covers neither: a `.srcs` file can exist with zero commits
+                # (see the `current_version = ""` branch above), and in that
+                # state there is no HEAD even though the file is right there
+                # on disk.
+                #
+                # The whole out-of-band-capture rule lives in
+                # `_capture_out_of_band_content()`, shared verbatim with
+                # `delete_page()` -- see that method for
+                # what it does and why. Three copies of a rule about not
+                # losing data is three chances for one of them to drift
+                # from the other two.
+                capture_status = self._capture_out_of_band_content(
+                    rcs,
+                    rel_path=rel_path,
+                    page_path=page_path,
+                    history_path=history_path,
+                    existing=existing,
+                    history_exists=history_exists,
+                    page_exists_live=page_exists_live,
+                    caller="write_page",
+                    corruption_detail=(
+                        "the page's pre-existing content appears to trigger a storage "
+                        "engine bug and could not be safely preserved -- this edit was "
+                        "not applied; contact an administrator to recover the original "
+                        "content directly from disk before retrying"
+                    ),
+                )
+                captured = capture_status == "captured"
 
                 # Re-checked here, immediately before the actual mutating
                 # commit -- same reasoning as `_atomic_write()`'s own
@@ -2991,17 +3123,27 @@ class LocalFileStorage(WikiStorage):
                 # an API client doing read-decide-write does it constantly.
                 #
                 # Compared against `checkout()` (what history says HEAD
-                # is), NOT against the live .md file: those two can
-                # legitimately disagree -- a page edited directly on disk
-                # (Dropbox/JuiceFS sync, this module's own documented
-                # workflow) drifts without touching history. Which is also
-                # why this skips only the COMMIT and still falls through to
-                # the `_atomic_write()` below: `read_page()` serves the .md
-                # file, not `checkout()`, so returning early here would make
-                # a PUT that reported success followed by a GET hand back
-                # the drifted content instead of what was just written.
-                # Skipping the commit is the whole point; skipping the file
-                # write would be a silently-dropped write.
+                # is), NOT against the live .md file. The capture branch
+                # above now commits any drift between those two BEFORE
+                # this point, so in the common case they agree by the time
+                # this runs -- but "in the common case" is not "always",
+                # and this must stay correct in the gaps that branch
+                # deliberately leaves: a live file that isn't valid UTF-8
+                # (captured as nothing, by design), and a page with no
+                # live file at all (a soft-deleted page being rewritten,
+                # where the capture branch never runs). Comparing against
+                # HEAD is the definition of "would this commit change
+                # anything"; comparing against the file would be a
+                # different question that happens to coincide.
+                #
+                # This is also why this skips only the COMMIT and still
+                # falls through to the `_atomic_write()` below:
+                # `read_page()` serves the .md file, not `checkout()`, so
+                # returning early here would make a PUT that reported
+                # success followed by a GET hand back the old file content
+                # instead of what was just written. Skipping the commit is
+                # the whole point; skipping the file write would be a
+                # silently-dropped write.
                 #
                 # Deliberately placed AFTER both precondition gates above:
                 # If-Match/If-None-Match are about the version the client
@@ -3010,13 +3152,13 @@ class LocalFileStorage(WikiStorage):
                 # stale If-Match must still be rejected as a conflict
                 # rather than quietly "succeeding" because there happened
                 # to be nothing to write.
-                head_content = rcs.checkout() if (existing or seeded) else None
+                head_content = rcs.checkout() if (existing or captured) else None
                 if head_content is not None and head_content == _with_simple_rcs_eol(content):
                     # `log(limit=1)`, not the `current_version` computed
-                    # further up: on the seed branch that value predates
-                    # the seed commit (it is `""` there, since `existing`
-                    # was empty), so reusing it would report a version this
-                    # page no longer has. Reading HEAD back covers both
+                    # further up: on the capture branch that value predates
+                    # the capture commit, so reusing it would report a
+                    # version this page no longer has. Reading HEAD back
+                    # covers both
                     # cases with one code path, and hands the return value
                     # below the same `meta` shape the commit branch builds.
                     meta = rcs.log(limit=1)[0]
@@ -3380,6 +3522,13 @@ class LocalFileStorage(WikiStorage):
                 # then remove all trace of it with a plain DELETE that
                 # returned a clean success, leaving an unreadable
                 # corrupted entry under a tombstone forever.
+                # Initialized before the branch, not inside it: the capture
+                # branch further down needs "does this history have a HEAD
+                # to compare the live file against" for a page whose
+                # `.srcs` did NOT exist on entry too -- a case where this
+                # block never runs at all and the name would otherwise be
+                # unbound.
+                existing: list[dict] = []
                 if history_existed:
                     existing = rcs.log(limit=1)
                     if existing and not (existing[0].get("author") or existing[0].get("date")):
@@ -3505,105 +3654,33 @@ class LocalFileStorage(WikiStorage):
                     if not history_existed:
                         self._remove_stray_zero_commit_history_file(rcs, history_path, rel_path)
                     raise PageNotFoundError(rel_path)
-                if not history_existed:
-                    # A page whose .md file was placed directly under
-                    # WIKI_ROOT -- never went through write_page, e.g.
-                    # synced in via Dropbox/JuiceFS, a workflow this
-                    # module's own docstring explicitly supports ("friendly
-                    # to being opened directly in an editor, synced via
-                    # Dropbox/JuiceFS") -- has no .srcs history at all.
-                    # Without first capturing its current content as a real
-                    # version, the tombstone commit below would be the
-                    # page's ONLY history entry ("deleted", with nothing to
-                    # diff/restore against) and the actual content that
-                    # existed a moment ago would be gone with no trace --
-                    # contradicting this class's own stated intent that
-                    # "nothing in a reverse-delta history should be
-                    # silently destroyed" (module docstring). Seed one real
-                    # commit with the live content before the tombstone, so
-                    # this case gets the same guarantee every other page's
-                    # deletion already has (found auditing this in round 9
-                    # -- this base's own ABC docstring in storage/base.py
-                    # unconditionally promised the tombstone, which this
-                    # one case didn't actually deliver on).
-                    try:
-                        live_content = page_path.read_text(encoding="utf-8")
-                    except UnicodeDecodeError:
-                        # Can't meaningfully commit non-UTF-8 bytes as a
-                        # text version (SimpleRCS, like the rest of this
-                        # class, operates on decoded text) -- fall back to
-                        # tombstone-only rather than blocking the deletion
-                        # outright over an encoding issue; still strictly
-                        # better than the old "no history at all" outcome.
-                        live_content = None
-                    except OSError as exc:
-                        # NOT the same "proceed tombstone-only" fallback as
-                        # UnicodeDecodeError above: that case can't
-                        # meaningfully read the content either way, so
-                        # skipping the seed loses nothing new. An OSError
-                        # here (permissions restricted on the file itself,
-                        # a transient I/O error from a network/FUSE mount)
-                        # means the pre-existing content DOES exist and
-                        # would be perfectly readable under normal
-                        # conditions -- silently proceeding to a tombstone-
-                        # only history (and then unlinking the live file a
-                        # few lines below) would destroy content that was
-                        # genuinely recoverable, exactly the silent-data-
-                        # loss shape this seeding mechanism exists to
-                        # prevent (found auditing this in round 15; same
-                        # reasoning as write_page()'s own identical fix).
-                        # Abort instead, before the tombstone is ever
-                        # committed or the live file ever unlinked.
-                        #
-                        # `_remove_stray_zero_commit_history_file` also
-                        # undoes SimpleRCS's own side effect of physically
-                        # creating `history_path` a few lines above -- same
-                        # reasoning as write_page()'s identical cleanup
-                        # (see that call's own comment): without it, the
-                        # stray header-only file makes this page's NEXT
-                        # delete_page() call skip the seed branch entirely
-                        # on retry, permanently losing the content anyway
-                        # (found auditing this in round 16).
-                        logger.error(
-                            "delete_page: permission/OS error reading pre-existing content for %r: %s",
-                            rel_path,
-                            exc,
-                        )
-                        self._remove_stray_zero_commit_history_file(rcs, history_path, rel_path)
-                        raise StorageAccessError(rel_path) from exc
-                    if live_content is not None:
-                        rcs.commit(live_content, author=author, log="")
-                        # Same defense write_page()'s own seed commit got
-                        # (see that check's extensive comment): SimpleRCS's
-                        # HEAD-detection bug can silently corrupt a commit
-                        # whose text contains a word ending in "...ver"
-                        # immediately followed by an "@mention". Left
-                        # unchecked here, a corrupted seed commit collides
-                        # its version number with the tombstone committed
-                        # right below (both "1.0" in testing), and since
-                        # this method also unlinks the live .md file a few
-                        # lines further down, that corrupted, unrecoverable
-                        # seed would be the ONLY copy of the page's content
-                        # left anywhere -- true, silent, permanent data
-                        # loss, with the DELETE still returning a normal
-                        # success (found auditing this in round 15).
-                        # Failing loudly here, before the tombstone is ever
-                        # committed or the live file ever unlinked, keeps
-                        # the live file at its original, untouched content.
-                        if live_content.strip() and not rcs.checkout().strip():
-                            logger.error(
-                                "delete_page: seed commit for %r returned empty content from "
-                                "checkout() despite non-empty pre-existing input -- looks like "
-                                "SimpleRCS's HEAD-detection false-positive bug, aborting before "
-                                "the tombstone is committed or the live file is unlinked",
-                                rel_path,
-                            )
-                            raise StorageCorruptionError(
-                                rel_path,
-                                "the page's content appears to trigger a storage engine bug and "
-                                "could not be safely preserved -- this page was NOT deleted; "
-                                "contact an administrator if this persists",
-                            )
+                # Same shared capture rule `write_page()` uses -- see
+                # `_capture_out_of_band_content()`. The stakes are strictly
+                # higher on this path: a few lines below, this method
+                # UNLINKS the live file, so an out-of-band edit history
+                # never captured is not merely misattributed, it is the
+                # only copy and it is about to be destroyed.
+                #
+                # `page_exists_live` is always True by this point (this
+                # method already raised `PageNotFoundError` above for a
+                # page with no live file); it is passed through anyway so
+                # the shared helper states its own precondition rather
+                # than depending on a guard 140 lines up.
+                self._capture_out_of_band_content(
+                    rcs,
+                    rel_path=rel_path,
+                    page_path=page_path,
+                    history_path=history_path,
+                    existing=existing,
+                    history_exists=history_existed,
+                    page_exists_live=page_exists_live,
+                    caller="delete_page",
+                    corruption_detail=(
+                        "the page's content appears to trigger a storage engine bug and "
+                        "could not be safely preserved -- this page was NOT deleted; "
+                        "contact an administrator if this persists"
+                    ),
+                )
                 # Re-checked here, immediately before the actual mutating
                 # tombstone commit -- same reasoning as this method's own
                 # unlink-time recheck a few lines below (round 24),

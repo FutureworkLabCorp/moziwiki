@@ -4505,27 +4505,169 @@ def test_genuinely_changed_content_still_commits(storage: LocalFileStorage) -> N
     assert len(storage.get_history("hello.md")) == 2
 
 
-def test_no_op_write_still_repairs_a_live_file_that_drifted_from_history(
+def test_a_write_over_a_live_file_that_drifted_from_history_repairs_it_and_records_the_drift(
     storage: LocalFileStorage,
     tmp_path: Path,
 ) -> None:
-    """The live .md file and the stored version can legitimately disagree --
-    a page edited directly on disk (Dropbox/JuiceFS sync, per
+    """The live .md file and the stored version can disagree -- a page
+    edited directly on disk (Obsidian, Dropbox/JuiceFS sync, per
     LocalFileStorage's own module docstring) drifts without touching
     history. read_page() serves the .md file, not SimpleRCS.checkout(), so
-    a no-op write that returned early without writing the file would report
+    a write that returned early without writing the file would report
     success and then hand the drifted content back on the next read: a
-    silently dropped write, not a skipped one."""
+    silently dropped write, not a skipped one. That part is unchanged.
+
+    What changed: the drifted content is now CAPTURED as its own version
+    before the caller's write is applied, instead of being discarded. This
+    test previously asserted the discarding behaviour (`version == "1.0"`,
+    one history entry) -- the out-of-band edit vanished with no trace, and
+    the only reason this specific case looked harmless is that the caller
+    happened to be writing back exactly what history already had. Write
+    something *different* over a drifted page and the old behaviour folded
+    the two edits into one commit attributed to whoever hit Save (see
+    test_a_write_over_an_externally_edited_page_does_not_attribute_it_to_the_writer).
+    """
     storage.write_page("hello.md", "stored\n", author="alice")
     page_path = tmp_path / "wiki" / "hello.md"
     page_path.write_text("drifted on disk\n", encoding="utf-8")
 
     written = storage.write_page("hello.md", "stored\n", author="bob")
 
-    assert written.version == "1.0"  # still no new version
-    assert len(storage.get_history("hello.md")) == 1
+    # 1.0 stored -> 1.1 the captured drift -> 1.2 bob's revert back to it
+    assert written.version == "1.2"
+    history = storage.get_history("hello.md")
+    assert len(history) == 3
+    assert storage.get_version("hello.md", history[1].version).content == "drifted on disk\n"
+    # the live file is still repaired to what the caller actually wrote
     assert page_path.read_text(encoding="utf-8") == "stored\n"
     assert storage.read_page("hello.md").content == "stored\n"
+
+
+def test_a_write_over_an_externally_edited_page_does_not_attribute_it_to_the_writer(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """The core of the out-of-band-edit fix, in the shape it actually
+    happens: someone edits a page in Obsidian (the vault is a plain
+    directory of .md files -- that is the whole storage design), then
+    someone else edits the same page through the API.
+
+    Before, the Obsidian edit had no version of its own: write_page()
+    committed the API author's content straight on top of a HEAD that no
+    longer matched the disk, so history showed ONE commit, by the API
+    author, whose diff against its parent contained BOTH edits mixed
+    together, and the intermediate state was recoverable from nowhere.
+    """
+    storage.write_page("notes.md", "first line\n", author="alice")
+    page_path = tmp_path / "wiki" / "notes.md"
+    page_path.write_text("first line\nadded in obsidian\n", encoding="utf-8")
+
+    written = storage.write_page("notes.md", "first line\nadded in obsidian\nadded via api\n", author="bob")
+
+    history = storage.get_history("notes.md")
+    assert len(history) == 3, "the Obsidian edit must be a version of its own, not folded into bob's"
+    assert written.version == "1.2"
+    assert written.author == "bob"
+
+    captured = history[1]
+    assert storage.get_version("notes.md", captured.version).content == "first line\nadded in obsidian\n"
+    assert captured.author != "bob", "bob did not make the Obsidian edit and must not be credited with it"
+    assert captured.author == "(external edit)"
+    assert captured.message == "[external edit]"
+
+
+def test_an_externally_edited_page_is_captured_before_it_is_deleted(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """delete_page() unlinks the live file, so an uncaptured out-of-band
+    edit isn't merely mis-attributed there -- it is the only copy of that
+    content and it is about to be destroyed. The soft-delete's whole
+    promise ("nothing in a reverse-delta history is silently destroyed",
+    module docstring) requires capturing it first."""
+    storage.write_page("doomed.md", "original\n", author="alice")
+    page_path = tmp_path / "wiki" / "doomed.md"
+    page_path.write_text("edited in obsidian, never saved via the api\n", encoding="utf-8")
+
+    storage.delete_page("doomed.md", author="bob")
+
+    history = storage.get_history("doomed.md")
+    # 1.0 original -> 1.1 the captured drift -> 1.2 tombstone
+    assert len(history) == 3
+    recovered = storage.get_version("doomed.md", history[1].version)
+    assert recovered.content == "edited in obsidian, never saved via the api\n"
+    assert history[1].author == "(external edit)"
+
+
+def test_a_write_to_an_undrifted_page_captures_nothing(storage: LocalFileStorage) -> None:
+    """Guard for the fix above: capture must fire only on a live file that
+    genuinely disagrees with HEAD. An ordinary edit-through-the-API cycle
+    -- by far the common path -- must still produce exactly one version per
+    write, with no phantom '(external edit)' commits polluting
+    get_history()/get_recent_changes()."""
+    storage.write_page("plain.md", "one\n", author="alice")
+    storage.write_page("plain.md", "two\n", author="alice")
+    storage.write_page("plain.md", "three\n", author="alice")
+
+    history = storage.get_history("plain.md")
+    assert len(history) == 3
+    assert [entry.author for entry in history] == ["alice", "alice", "alice"]
+
+
+def test_a_disk_placed_file_without_a_trailing_newline_is_not_captured_twice(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """SimpleRCS appends a trailing newline to everything it commits, so a
+    file written by an outside tool without one does NOT compare equal to
+    HEAD as checkout() returns it. Comparing raw would mark such a page
+    'drifted' on every single write forever, each one committing a capture
+    whose diff against its parent is empty -- exactly the phantom-version
+    pollution of the recent-changes feed the no-op guard exists to
+    prevent."""
+    page_path = tmp_path / "wiki" / "no-eol.md"
+    page_path.parent.mkdir(parents=True, exist_ok=True)
+    page_path.write_text("no trailing newline", encoding="utf-8")
+
+    # first write captures the disk content (1.0), then commits alice's (1.1)
+    storage.write_page("no-eol.md", "alice's edit\n", author="alice")
+    assert len(storage.get_history("no-eol.md")) == 2
+
+    # the live file now carries SimpleRCS's normalized EOL; subsequent
+    # writes must see no drift at all
+    storage.write_page("no-eol.md", "alice's second edit\n", author="alice")
+    history = storage.get_history("no-eol.md")
+    assert len(history) == 3
+    assert [entry.author for entry in history[:2]] == ["alice", "alice"]
+
+
+def test_a_zero_commit_history_file_does_not_lose_the_live_content(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """A `.srcs` file can exist with a valid v2 header and zero commits --
+    SimpleRCS's own constructor produces exactly that, and this class
+    documents that state surviving on disk. The seed branch used to be
+    gated on `not history_exists`, which is True-negative here: the file
+    exists, so the seed was skipped, and the commit below it fell into
+    SimpleRCS's "First Commit Case" anyway -- destroying the live content
+    with no trace, the exact bug seeding exists to prevent."""
+    page_path = tmp_path / "wiki" / "headerless.md"
+    page_path.parent.mkdir(parents=True, exist_ok=True)
+    page_path.write_text("content that must survive\n", encoding="utf-8")
+    history_path = tmp_path / "wiki" / ".srcs" / "headerless.md.srcs"
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    # a real zero-commit history file, produced the way SimpleRCS itself
+    # produces one: by merely opening a path that doesn't exist yet
+    LocalFileStorage._close(SimpleRCS(str(history_path)), "headerless.md")
+    assert history_path.exists()
+    assert storage.get_history("headerless.md") == []
+
+    storage.write_page("headerless.md", "replaced\n", author="alice")
+
+    history = storage.get_history("headerless.md")
+    assert len(history) == 2, "the pre-existing live content must not be destroyed by the first write"
+    assert storage.get_version("headerless.md", history[-1].version).content == "content that must survive\n"
 
 
 def test_no_op_write_with_a_stale_if_match_is_still_a_conflict(storage: LocalFileStorage) -> None:
