@@ -1,17 +1,29 @@
 """Shared fixtures for wiki_api tests."""
 
-# BEFORE importing anything from `wiki_api`: the suite must not read a `.env`
-# from the working directory. A developer's real one sets `WIKI_MCP_TOKEN`,
-# which makes `wiki_api.main` mount the MCP app at import time, after which
-# the second `TestClient` in the session dies on "StreamableHTTPSessionManager
-# .run() can only be called once per instance". Tests would then pass or fail
-# depending on an untracked file nobody thinks about -- and pass on CI while
-# failing on the machine that has a token configured.
+# BEFORE importing anything from `wiki_api`: the suite runs against DEFAULT
+# configuration, and nothing a developer has set for their own machine may
+# reach it.
+#
+# The failure this prevents is specific and loud. A configured
+# `WIKI_MCP_TOKEN` makes `wiki_api.main` mount the MCP app at import time,
+# after which the second `TestClient` in the session dies on
+# "StreamableHTTPSessionManager .run() can only be called once per instance"
+# -- ~300 errors. Tests would pass on CI and fail on the machine that has a
+# token, which is the worst version of a test suite.
+#
+# BOTH sources have to go, and clearing the file alone is not enough: an
+# earlier version of this cleared only `WIKI_ENV_FILE` and the suite broke
+# again the moment the variable was exported for real -- which is exactly
+# what README tells people to do before launching an MCP client
+# (`set -a; . ./.env; set +a`). Environment variables outrank the `.env`
+# file, so the file guard never saw them.
 #
 # `os.environ`, not `monkeypatch`: this has to be in place before the import
 # below, which happens at module load, long before any fixture runs.
-import os  # noqa: E402
+import os
 
+for _key in [k for k in os.environ if k.upper().startswith("WIKI_")]:
+    del os.environ[_key]
 os.environ["WIKI_ENV_FILE"] = ""
 
 from collections.abc import Iterator

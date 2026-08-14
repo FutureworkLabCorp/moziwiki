@@ -96,6 +96,13 @@ ignore = [
     "S105", # hardcoded password string
     "S106", # hardcoded password function argument
 ]
+# The whole point of this file is that it scrubs `WIKI_*` from the
+# environment BEFORE importing `wiki_api` -- an import-time side effect that
+# has to happen first. E402 is exactly the rule that forbids that ordering,
+# so it is off here rather than pinned with a `noqa` on every import line
+# below the scrub.
+"tests/conftest.py" = ["E402"]
+
 "tools/**/*.py" = [
     "T201", # print — these are one-shot CLI scripts whose stdout IS the interface
 ]
