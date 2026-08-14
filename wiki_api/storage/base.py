@@ -187,6 +187,37 @@ class LinkGraph:
     page_tags: dict[str, list[str]]
 
 
+@dataclass(frozen=True, eq=False)
+class MoveResult:
+    """What `move_page()` did, and what it left for someone to deal with.
+
+    `version` is the moved page's current version at its NEW path -- the
+    history came with it, so this continues the page's existing numbering
+    rather than restarting.
+
+    `tombstone_version` is the version of the `[moved to ...]` commit left
+    at the OLD path, so "where did this page go" has an answer for anyone
+    who follows an old link or an old bookmark.
+
+    `backlinks` are the pages that linked to the page under its old name.
+    They are reported ALWAYS, whether or not they were rewritten: with
+    `rewrite_links` off they are the pages whose links just went red, and
+    with it on they are what was touched. `rewritten` is the subset that
+    actually changed -- a page can be a backlink and still not be rewritten
+    (it links via an alias, or its only mention is inside a code block).
+
+    `eq=False` for the same reason `LinkGraph` documents: list fields make
+    the `__hash__` that `frozen=True` generates a runtime trap.
+    """
+
+    path: str
+    old_path: str
+    version: str
+    tombstone_version: str
+    backlinks: list[str]
+    rewritten: list[str]
+
+
 @dataclass(frozen=True)
 class ReconcileFailure:
     """One page `reconcile()` could not finish, and why.
@@ -414,6 +445,57 @@ class WikiStorage(ABC):
     def get_recent_changes(self, limit: int | None = None) -> list[PageInfo]:
         """Wiki-wide activity feed, newest first (§4.3: `list_pages()`
         sorted by date, not a separate log store)."""
+        ...
+
+    @abstractmethod
+    def move_page(
+        self,
+        path: str,
+        new_path: str,
+        *,
+        author: str,
+        if_match: str | None = None,
+        rewrite_links: bool = False,
+    ) -> MoveResult:
+        """Renames or moves a page, carrying its history with it.
+
+        A page's history belongs to the PAGE, not to the path it happens to
+        sit at, so the whole `.srcs` moves and the page's version numbering
+        continues uninterrupted at its new name. Without this operation a
+        rename means starting over from version 1 with the old history
+        orphaned at a path nothing points to -- and renaming is not an
+        exotic act on a wiki whose pages are files in a folder people tidy.
+
+        The old path keeps a tombstone: one commit whose log is
+        `[moved to <new path>]`, mirroring `delete_page`'s `[deleted]`
+        convention. `GET` on the old path still reports the page as gone
+        (there is no live file), but "where did it go" now has an answer
+        for anyone arriving from an old link or bookmark, and nothing about
+        the page's past is silently unreachable.
+
+        Out-of-band content at the source is captured first, exactly as
+        `write_page` does (see its contract) -- an edit made in an editor
+        and not yet recorded must not be lost to a rename.
+
+        Refuses rather than overwrites when the destination already exists,
+        including when it exists only as history (a soft-deleted page):
+        moving onto it would destroy that page's past to make room, which
+        is the one thing this storage does not do.
+
+        `if_match`, when given, applies to the SOURCE page's current
+        version, so a caller can decline to move a page that changed since
+        they looked at it.
+
+        `rewrite_links` is off by default. When off, implementations report
+        the pages that linked to the old name and change nothing else --
+        those links are now red, and this reports it rather than deciding
+        for the author. When on, implementations rewrite them, each as its
+        own ordinary commit attributed to `author`, and report which ones
+        actually changed. Rewriting must not be all-or-nothing across
+        pages: the move has already happened by then, and a failure to
+        rewrite one page is not a reason to leave the rest pointing at a
+        name that no longer exists.
+        """
         ...
 
     @abstractmethod

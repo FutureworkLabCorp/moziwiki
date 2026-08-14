@@ -16,6 +16,7 @@ from starlette.responses import Response
 from starlette.routing import BaseRoute, Match
 
 from wiki_api.storage.exceptions import (
+    DestinationExistsError,
     InvalidPagePathError,
     PageConflictError,
     PageEncodingError,
@@ -44,6 +45,11 @@ _SIMPLE_DETAIL_HANDLERS: tuple[tuple[type[Exception], int], ...] = (
     (PageNotFoundError, 404),
     (VersionNotFoundError, 404),
     (InvalidPagePathError, 400),
+    # 409, NOT 412: a conflict the server discovered on its own, with no
+    # client expectation to have been wrong about -- see
+    # `_handle_conflict` below, whose own comment draws exactly this line
+    # for PageConflictError.
+    (DestinationExistsError, 409),
     # 422: a real resource, but its current on-disk representation can't be processed.
     (PageEncodingError, 422),
     # 500s: never the client's fault -- str(exc) is safe to expose for all

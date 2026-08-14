@@ -90,6 +90,7 @@ from wiki_api.storage.base import (
     GraphEdge,
     HistoryEntry,
     LinkGraph,
+    MoveResult,
     PageContent,
     PageInfo,
     ReconcileFailure,
@@ -97,6 +98,7 @@ from wiki_api.storage.base import (
     WikiStorage,
 )
 from wiki_api.storage.exceptions import (
+    DestinationExistsError,
     InvalidPagePathError,
     PageConflictError,
     PageEncodingError,
@@ -1175,10 +1177,49 @@ class LocalFileStorage(WikiStorage):
         to the wider lock once `_check_no_directory_collision()` itself
         finds a live candidate to worry about).
         """
-        parts = Path(rel_path).parts
-        prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+        with self._locked_for_write_all(rel_path):
+            yield
+
+    @contextlib.contextmanager
+    def _locked_for_write_all(self, *rel_paths: str):
+        """`_locked_for_write()` for SEVERAL paths at once, held together.
+
+        `move_page()` needs this: it mutates two paths, and taking the two
+        single-path acquisitions one inside the other would deadlock
+        outright. `_locked_for_write()`'s freedom from deadlock rests
+        entirely on it being the ONLY place that acquires more than one of
+        these locks (see its own docstring), and nesting it inside itself
+        breaks exactly that -- one thread moving `A -> B` while another
+        moves `B -> A` takes A-then-B and B-then-A, which is the textbook
+        cycle. There is nothing subtle to get right afterwards; there is
+        only not creating the cycle in the first place.
+
+        So this is now the single acquisition point, and it takes the
+        union of every path's prefixes in ONE globally sorted pass. Sorting
+        is what removes the cycle: every thread that wants any two of these
+        locks attempts them in the same order, so contention always
+        resolves at whichever lock sorts first rather than forming a ring.
+
+        Sorted order is also exactly what `_locked_for_write()` already
+        did, which is why routing it through here changes nothing for it: a
+        single path's prefixes are each a string prefix of the next
+        (`"a"`, `"a/b"`, `"a/b/c"`), and a proper string prefix always
+        sorts before what extends it -- so "shortest prefix first" and
+        "lexicographically sorted" are the same sequence, not two orders
+        that happen to agree on the cases tested so far.
+
+        Deduplicated because two paths under one directory share prefixes
+        (`a/x.md` and `a/y.md` both want `"a"`), and `_lock_for()` hands
+        back the same non-reentrant `threading.Lock` object for a given
+        prefix -- taking it twice in one thread is a guaranteed self-
+        deadlock, not a slow path.
+        """
+        prefixes = set()
+        for rel_path in rel_paths:
+            parts = Path(rel_path).parts
+            prefixes.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
         with contextlib.ExitStack() as stack:
-            for prefix in prefixes:
+            for prefix in sorted(prefixes):
                 stack.enter_context(self._lock_for(prefix))
             yield
 
@@ -4667,6 +4708,288 @@ class LocalFileStorage(WikiStorage):
     def get_recent_changes(self, limit: int | None = None) -> list[PageInfo]:
         changes = sorted(self.list_pages(), key=lambda page: page.date, reverse=True)
         return changes[:limit] if limit is not None else changes
+
+    def move_page(  # noqa: C901 -- the same precondition-gate branching write_page's own noqa covers
+        self,
+        path: str,
+        new_path: str,
+        *,
+        author: str,
+        if_match: str | None = None,
+        rewrite_links: bool = False,
+    ) -> MoveResult:
+        """See `WikiStorage.move_page`'s contract.
+
+        Three things happen here, in this order and NOT all under one lock,
+        which is the part worth understanding before changing anything:
+
+        1. BACKLINKS ARE COMPUTED FIRST, before any lock is taken and
+           before anything moves. Not a style choice: `get_backlinks()`
+           resolves `[[links]]` against the pages that currently exist, so
+           once the source path is gone a link to its old name resolves to
+           nothing and the answer is unconditionally `[]`. Asking
+           afterwards would always report "nothing linked here".
+
+        2. THE MOVE ITSELF runs under `_locked_for_write_all(source, dest)`
+           -- both paths' full prefix sets, taken together in one sorted
+           acquisition. See that method for why nesting two single-path
+           acquisitions instead would deadlock.
+
+        3. LINK REWRITING happens after that lock is RELEASED, because each
+           rewrite is an ordinary `write_page()` that takes its own locks.
+           Doing it while still holding the move's locks self-deadlocks the
+           moment a rewritten page shares a directory prefix with either
+           path (`notes/a.md` moving, `notes/b.md` being rewritten -- both
+           want `_lock_for("notes")`, which is not reentrant).
+
+        The cost of 1 and 3 sitting outside the critical section is a
+        window in which someone adds a link to the old name and it is not
+        reported or rewritten. That is the correct trade: the alternative
+        is a lock held across a full wiki scan plus N page writes, i.e. the
+        whole wiki stalled for the duration of one rename.
+
+        The move is two `rename()` calls, each atomic on its own, with no
+        transaction across the pair -- SimpleRCS offers no rollback and
+        this class documents that limitation everywhere else too. The live
+        `.md` moves FIRST, deliberately: a crash between the two leaves the
+        page readable at its new name with its history still under the old
+        one (recoverable, and `reconcile()` will at least capture the
+        content), whereas the other order would leave content at the old
+        name with its history already gone from under it, where the next
+        write seeds a NEW history and splits the page permanently.
+        """
+        source = self._normalize_rel_path(path)
+        dest = self._normalize_rel_path(new_path)
+        if source == dest:
+            raise InvalidPagePathError(new_path, "a page cannot be moved onto itself")
+
+        backlinks = self.get_backlinks(source)
+
+        source_page, dest_page = self._page_fs_path(source), self._page_fs_path(dest)
+        source_hist, dest_hist = self._history_fs_path(source), self._history_fs_path(dest)
+
+        with self._locked_for_write_all(source, dest):
+            # The destination's own collision gates, same two `write_page()`
+            # runs before opening SimpleRCS and for the same reason.
+            self._check_no_directory_collision(dest, dest_page)
+            self._check_no_history_directory_collision(dest)
+
+            if not self._safe_exists(source_page, source):
+                raise PageNotFoundError(source)
+            if self._safe_exists(dest_page, dest):
+                raise DestinationExistsError(dest)
+            if self._safe_exists(dest_hist, dest):
+                # No live file but real history: a soft-deleted page. It is
+                # invisible to GET, so a caller can reasonably think this
+                # name is free -- and moving onto it would overwrite that
+                # page's entire past, the one thing this storage's
+                # never-destroy-history rule forbids.
+                raise DestinationExistsError(dest, occupied_by_history=True)
+
+            self._refuse_if_hard_linked(source_page, source)
+            history_exists = self._safe_exists(source_hist, source)
+            if history_exists:
+                self._refuse_if_hard_linked(source_hist, source, what="history (.srcs) file")
+
+            try:
+                source_hist.parent.mkdir(parents=True, exist_ok=True)
+                rcs = SimpleRCS(str(source_hist))
+            except OSError as exc:
+                logger.error("move_page: filesystem rejected history path for %r: %s", source, exc)
+                raise InvalidPagePathError(source, "filesystem rejected this path (see server logs)") from exc
+            except ValueError as exc:
+                logger.error("move_page: SimpleRCS raised ValueError opening history for %r: %s", source, exc)
+                raise StorageCorruptionError(source, str(exc)) from exc
+
+            try:
+                existing = rcs.log(limit=1) if history_exists else []
+                if existing and not (existing[0].get("author") or existing[0].get("date")):
+                    logger.error(
+                        "move_page: HEAD entry for %r looks corrupted (blank author and date) -- "
+                        "likely SimpleRCS's HEAD-detection false-positive bug, refusing to move it",
+                        source,
+                    )
+                    raise StorageCorruptionError(
+                        source,
+                        "the page's current history entry appears corrupted and cannot be safely "
+                        "moved -- contact an administrator if this persists",
+                    )
+                # Evaluated BEFORE the capture below, against the version
+                # the caller actually saw. Capturing first would let a
+                # drifted page bump its own version and then fail the
+                # caller's perfectly accurate If-Match.
+                current_version = existing[0]["ver"] if existing else ""
+                if if_match is not None and not _if_match_satisfied(if_match, current_version):
+                    raise PageConflictError(
+                        source,
+                        expected_version=_normalized_expected_version(if_match),
+                        current_version=current_version,
+                    )
+                # An edit made in an editor and not yet recorded must not be
+                # lost to a rename -- same rule, same implementation, as
+                # write_page's.
+                status = self._capture_out_of_band_content(
+                    rcs,
+                    rel_path=source,
+                    page_path=source_page,
+                    history_path=source_hist,
+                    existing=existing,
+                    history_exists=history_exists,
+                    page_exists_live=True,
+                    caller="move_page",
+                    corruption_detail=(
+                        "the page's content appears to trigger a storage engine bug and could not "
+                        "be safely preserved -- the page was NOT moved; contact an administrator"
+                    ),
+                )
+                head = rcs.log(limit=1) if (existing or status == "captured") else []
+                version = head[0]["ver"] if head else ""
+            except SimpleRCSCorruptionError as exc:
+                logger.error("move_page: SimpleRCS reported corrupted history for %r: %s", source, exc)
+                raise StorageCorruptionError(source, str(exc)) from exc
+            except OSError as exc:
+                logger.error("move_page: OS error reading history for %r: %s", source, exc)
+                raise StorageAccessError(source) from exc
+            finally:
+                self._close_in_finally(rcs, source)
+
+            # A history file with no commits is not history -- it is the
+            # empty file SimpleRCS's constructor just created, and the only
+            # way to still have one here is a live file that isn't UTF-8
+            # (so the capture had nothing to commit). Moving it would hand
+            # the destination a zero-commit `.srcs`, a state this class
+            # otherwise goes out of its way to clean up.
+            has_history = bool(version)
+            if not has_history:
+                self._remove_stray_zero_commit_history_file(rcs, source_hist, source)
+
+            try:
+                dest_page.parent.mkdir(parents=True, exist_ok=True)
+                source_page.rename(dest_page)
+            except OSError as exc:
+                logger.error("move_page: could not move the live file %r -> %r: %s", source, dest, exc)
+                raise InvalidPagePathError(new_path, "filesystem rejected this path (see server logs)") from exc
+
+            if has_history:
+                try:
+                    dest_hist.parent.mkdir(parents=True, exist_ok=True)
+                    source_hist.rename(dest_hist)
+                except OSError as exc:
+                    # The live file has already moved and there is no
+                    # rollback (see this method's docstring). Say so loudly
+                    # rather than reporting a clean move over a split page.
+                    logger.error(
+                        "move_page: moved the live file %r -> %r but could NOT move its history "
+                        "(%s) -- the page's content is at its new path while its history is still "
+                        "under the old one",
+                        source,
+                        dest,
+                        exc,
+                    )
+                    raise StorageAccessError(source) from exc
+
+            tombstone_version = self._commit_move_tombstone(source, source_hist, dest, author=author)
+
+        rewritten = self._rewrite_backlinks(backlinks, source, dest, author=author) if rewrite_links else []
+        return MoveResult(
+            path=dest,
+            old_path=source,
+            version=version,
+            tombstone_version=tombstone_version,
+            backlinks=backlinks,
+            rewritten=rewritten,
+        )
+
+    def _commit_move_tombstone(self, source: str, source_hist: Path, dest: str, *, author: str) -> str:
+        """Leaves `[moved to <dest>]` at the path the page just left.
+
+        Mirrors `delete_page()`'s `[deleted]` tombstone: a bracketed,
+        machine-recognizable marker in the log field is already how this
+        storage records "the system did this, a person did not type it".
+        `GET` on the old path still reports the page as gone -- there is no
+        live file -- but "where did it go" now has an answer for anyone
+        following an old link or bookmark.
+
+        The history file this writes is BRAND NEW: the page's real `.srcs`
+        was just renamed out from under this path, so there is nothing here
+        to append to and nothing that can be overwritten.
+
+        Failures are logged and swallowed rather than raised. By this point
+        the page has already moved, successfully and durably; refusing to
+        report that because a signpost could not be written would tell the
+        caller their move failed when it did not. An empty
+        `tombstone_version` in the result is how that shows up.
+        """
+        try:
+            source_hist.parent.mkdir(parents=True, exist_ok=True)
+            rcs = SimpleRCS(str(source_hist))
+        except (OSError, ValueError) as exc:
+            logger.error("move_page: could not open a history file to record the move of %r: %s", source, exc)
+            return ""
+        try:
+            rcs.commit("", author=author, log=f"[moved to {dest}]")
+            return rcs.log(limit=1)[0]["ver"]
+        except (SimpleRCSCorruptionError, OSError, KeyError, IndexError) as exc:
+            logger.error("move_page: could not record a move tombstone at %r: %s", source, exc)
+            return ""
+        finally:
+            self._close_in_finally(rcs, source)
+
+    def _rewrite_backlinks(self, backlinks: list[str], source: str, dest: str, *, author: str) -> list[str]:
+        """Points every `[[link]]` that named `source` at `dest` instead.
+
+        Runs with NO move lock held -- each rewrite is an ordinary
+        `write_page()` taking its own locks, and doing this inside the
+        move's critical section deadlocks (see `move_page`'s docstring).
+
+        Per-page, not all-or-nothing: the move has already happened, so a
+        page that cannot be rewritten is not a reason to leave every OTHER
+        page pointing at a name that no longer exists. Each failure is
+        logged and that page simply stays in `backlinks` without appearing
+        in `rewritten`, which is exactly what the caller needs to know.
+
+        The path index is built ONCE, from the post-move page list, so
+        `retarget_wikilinks()` resolves against the wiki as it now is.
+        `source` is deliberately still passed as the old path it matches
+        on: the links being rewritten are precisely the ones that no longer
+        resolve to anything.
+        """
+        rewritten = []
+        # `source` is gone from the listing by now, so it is added back for
+        # resolution purposes only -- without it, no link matches and this
+        # silently rewrites nothing.
+        path_index = markup.build_target_index([*self.list_page_paths(), source])
+        for other in backlinks:
+            try:
+                page = self.read_page(other)
+                content, _count = markup.retarget_wikilinks(
+                    page.content,
+                    old_path=source,
+                    new_path=dest,
+                    path_index=path_index,
+                )
+                if content == page.content:
+                    # Compared on CONTENT, not on the match count the
+                    # rewriter returns. Two different pages land here:
+                    # one whose only mentions live somewhere the rewriter
+                    # will not touch (an alias link, a code block), and one
+                    # whose links matched but did not need to change --
+                    # moving a page between folders WITHOUT renaming it
+                    # leaves every `[[link]]` already correct, since
+                    # resolution keys on filename. Reporting either as
+                    # "rewritten" would claim an edit that never happened.
+                    continue
+                self.write_page(
+                    other,
+                    content,
+                    author=author,
+                    message=f"[link] {source} -> {dest}",
+                    if_match=page.version,
+                )
+                rewritten.append(other)
+            except (WikiStorageError, ValueError) as exc:
+                logger.error("move_page: could not rewrite links in %r after moving %r: %s", other, source, exc)
+        return rewritten
 
     def reconcile(self) -> ReconcileReport:
         """Sweeps every page, capturing any live file history doesn't know.

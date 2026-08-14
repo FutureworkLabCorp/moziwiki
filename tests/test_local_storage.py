@@ -19,6 +19,7 @@ from simple_rcs.simple_rcs import SimpleRCS
 from wiki_api import markup
 from wiki_api.storage.base import PageInfo
 from wiki_api.storage.exceptions import (
+    DestinationExistsError,
     InvalidPagePathError,
     PageConflictError,
     PageEncodingError,
@@ -27,6 +28,7 @@ from wiki_api.storage.exceptions import (
     StorageCorruptionError,
     StorageMisconfiguredError,
     VersionNotFoundError,
+    WikiStorageError,
 )
 from wiki_api.storage.local import LocalFileStorage
 
@@ -5109,3 +5111,274 @@ def test_reconcile_does_not_credit_the_caller_for_edits_they_did_not_make(
     storage.reconcile()
 
     assert storage.get_history("p.md")[0].author == "(external edit)"
+
+
+# -- move_page() ----------------------------------------------------------
+
+
+def test_move_page_carries_the_history_and_continues_its_numbering(storage: LocalFileStorage) -> None:
+    """A page's history belongs to the PAGE, not to the path it happens to
+    sit at. Without this, renaming means starting over at version 1 with
+    the old history orphaned under a name nothing points to -- and renaming
+    is not exotic on a wiki whose pages are files in a folder people tidy."""
+    storage.write_page("Old-Name.md", "v1\n", author="mingi", message="draft")
+    storage.write_page("Old-Name.md", "v2\n", author="mingi", message="expand")
+
+    result = storage.move_page("Old-Name.md", "docs/New-Name.md", author="mingi")
+
+    assert result.path == "docs/New-Name.md"
+    assert result.version == "1.1"
+    assert storage.read_page("docs/New-Name.md").content == "v2\n"
+    assert [(h.version, h.message) for h in storage.get_history("docs/New-Name.md")] == [
+        ("1.1", "expand"),
+        ("1.0", "draft"),
+    ]
+    assert storage.get_version("docs/New-Name.md", "1.0").content == "v1\n"
+
+
+def test_move_page_leaves_a_tombstone_saying_where_the_page_went(storage: LocalFileStorage) -> None:
+    """`GET` on the old path still reports the page as gone, but "where did
+    it go" now has an answer for anyone arriving from an old link or
+    bookmark. Mirrors delete_page's `[deleted]` convention."""
+    storage.write_page("Old-Name.md", "x\n", author="mingi")
+
+    result = storage.move_page("Old-Name.md", "New-Name.md", author="mingi")
+
+    tombstone = storage.get_history("Old-Name.md")
+    assert [(h.version, h.author, h.message) for h in tombstone] == [
+        (result.tombstone_version, "mingi", "[moved to New-Name.md]"),
+    ]
+    with pytest.raises(PageNotFoundError):
+        storage.read_page("Old-Name.md")
+
+
+def test_move_page_refuses_a_destination_that_already_exists(storage: LocalFileStorage) -> None:
+    storage.write_page("Source.md", "source\n", author="m")
+    storage.write_page("Taken.md", "do not lose me\n", author="m")
+
+    with pytest.raises(DestinationExistsError) as caught:
+        storage.move_page("Source.md", "Taken.md", author="m")
+
+    assert caught.value.occupied_by_history is False
+    assert storage.read_page("Taken.md").content == "do not lose me\n"
+    assert storage.read_page("Source.md").content == "source\n", "a refused move must not move anything"
+
+
+def test_move_page_refuses_a_destination_holding_only_a_deleted_pages_history(storage: LocalFileStorage) -> None:
+    """A soft-deleted page has no live file, so it is invisible to GET and a
+    caller can reasonably believe the name is free. Moving onto it would
+    overwrite that page's entire past -- the one thing this storage's
+    never-destroy-history rule forbids."""
+    storage.write_page("Source.md", "source\n", author="m")
+    storage.write_page("Deleted.md", "the deleted page's content\n", author="m")
+    storage.delete_page("Deleted.md", author="m")
+
+    with pytest.raises(DestinationExistsError) as caught:
+        storage.move_page("Source.md", "Deleted.md", author="m")
+
+    assert caught.value.occupied_by_history is True
+    assert storage.get_version("Deleted.md", "1.0").content == "the deleted page's content\n"
+
+
+def test_move_page_of_a_missing_page_is_a_404(storage: LocalFileStorage) -> None:
+    with pytest.raises(PageNotFoundError):
+        storage.move_page("Nothing.md", "Somewhere.md", author="m")
+
+
+def test_move_page_onto_itself_is_rejected(storage: LocalFileStorage) -> None:
+    storage.write_page("Same.md", "x\n", author="m")
+
+    with pytest.raises(InvalidPagePathError):
+        storage.move_page("Same.md", "Same.md", author="m")
+
+
+def test_move_page_honours_if_match_on_the_source(storage: LocalFileStorage) -> None:
+    """So a caller can decline to move a page that changed since they read
+    it -- the same protection a write gets."""
+    storage.write_page("Page.md", "v1\n", author="m")
+    storage.write_page("Page.md", "v2\n", author="m")
+
+    with pytest.raises(PageConflictError):
+        storage.move_page("Page.md", "Moved.md", author="m", if_match='"1.0"')
+    assert storage.page_exists("Page.md"), "a refused move must not move anything"
+
+    storage.move_page("Page.md", "Moved.md", author="m", if_match='"1.1"')
+    assert storage.page_exists("Moved.md")
+
+
+def test_move_page_captures_an_out_of_band_edit_before_moving(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """An edit made in Obsidian and not yet recorded must not be lost to a
+    rename. Same rule, same implementation, as write_page's."""
+    storage.write_page("Page.md", "recorded\n", author="alice")
+    (tmp_path / "wiki" / "Page.md").write_text("edited in obsidian\n", encoding="utf-8")
+
+    storage.move_page("Page.md", "Renamed.md", author="bob")
+
+    history = storage.get_history("Renamed.md")
+    assert len(history) == 2
+    assert history[0].author == "(external edit)"
+    assert storage.read_page("Renamed.md").content == "edited in obsidian\n"
+
+
+def test_move_page_seeds_a_page_that_only_ever_existed_on_disk(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """A page copied into the vault has no `.srcs` at all. It still has
+    content, and that content must arrive at the new path as real history
+    rather than as the first thing nobody recorded."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "Placed.md").write_text("from dropbox\n", encoding="utf-8")
+
+    storage.move_page("Placed.md", "Filed.md", author="m")
+
+    assert storage.read_page("Filed.md").content == "from dropbox\n"
+    assert storage.get_version("Filed.md", "1.0").content == "from dropbox\n"
+
+
+def test_move_page_reports_backlinks_without_touching_them_by_default(storage: LocalFileStorage) -> None:
+    """Off by default: those links are now red, and this reports it rather
+    than deciding for the author -- the same "report, never block" posture
+    check-links already takes."""
+    storage.write_page("Old.md", "x\n", author="m")
+    storage.write_page("Hub.md", "See [[Old]].\n", author="alice")
+
+    result = storage.move_page("Old.md", "New.md", author="m")
+
+    assert result.backlinks == ["Hub.md"]
+    assert result.rewritten == []
+    assert storage.read_page("Hub.md").content == "See [[Old]].\n"
+    assert len(storage.get_history("Hub.md")) == 1, "an untouched page must not gain a version"
+
+
+def test_move_page_rewrites_backlinks_when_asked(storage: LocalFileStorage) -> None:
+    storage.write_page("Old.md", "x\n", author="m")
+    storage.write_page("Hub.md", "See [[Old]] and [[Old.md#Intro|옛 이름]].\n", author="alice")
+
+    result = storage.move_page("Old.md", "docs/New.md", author="mingi", rewrite_links=True)
+
+    assert result.rewritten == ["Hub.md"]
+    assert storage.read_page("Hub.md").content == "See [[New]] and [[New.md#Intro|옛 이름]].\n"
+    head = storage.get_history("Hub.md")[0]
+    assert head.author == "mingi"
+    assert head.message == "[link] Old.md -> docs/New.md"
+
+
+def test_move_page_link_rewriting_does_not_touch_code_spans(storage: LocalFileStorage) -> None:
+    """A page that DOCUMENTS a link is the page most likely to mention a
+    name being moved. Rewriting its examples would be silent corruption."""
+    storage.write_page("Old.md", "x\n", author="m")
+    storage.write_page("Doc.md", "Write `[[Old]]` to link. Real one: [[Old]].\n", author="alice")
+
+    storage.move_page("Old.md", "New.md", author="m", rewrite_links=True)
+
+    assert storage.read_page("Doc.md").content == "Write `[[Old]]` to link. Real one: [[New]].\n"
+
+
+def test_move_page_rewrites_the_other_pages_even_when_one_cannot_be_rewritten(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """The move has already happened by then, so one page failing is not a
+    reason to leave every OTHER page pointing at a name that is gone.
+
+    The failing page is made unwritable but still READABLE -- its directory
+    loses write permission, so `_atomic_write`'s rename cannot land while
+    the scan that produced the backlink list still succeeds. An outright
+    unreadable page would not reach this code path at all: `get_backlinks`
+    does not scan a page it cannot read as a link SOURCE, so it never
+    becomes a backlink in the first place.
+    """
+    storage.write_page("Old.md", "x\n", author="m")
+    storage.write_page("Good.md", "[[Old]]\n", author="alice")
+    storage.write_page("locked/Bad.md", "[[Old]]\n", author="alice")
+    locked_dir = tmp_path / "wiki" / "locked"
+    os.chmod(locked_dir, 0o500)  # r-x: listable and readable, not writable
+    try:
+        result = storage.move_page("Old.md", "New.md", author="m", rewrite_links=True)
+    finally:
+        os.chmod(locked_dir, 0o755)  # noqa: S103
+
+    assert result.rewritten == ["Good.md"]
+    assert sorted(result.backlinks) == ["Good.md", "locked/Bad.md"], "the failure stays visible as a backlink"
+    assert storage.read_page("Good.md").content == "[[New]]\n"
+    assert storage.read_page("locked/Bad.md").content == "[[Old]]\n", "the page that failed is untouched"
+
+
+def test_move_page_between_folders_needs_no_link_edits(storage: LocalFileStorage) -> None:
+    """Wikilink resolution keys on filename, so a page that moves without
+    being renamed keeps every link working -- and must not churn a version
+    onto other people's pages to prove it."""
+    storage.write_page("Page.md", "x\n", author="m")
+    storage.write_page("Hub.md", "See [[Page]].\n", author="alice")
+
+    result = storage.move_page("Page.md", "archive/2026/Page.md", author="m", rewrite_links=True)
+
+    assert result.rewritten == [], "the link text is already correct"
+    assert len(storage.get_history("Hub.md")) == 1
+    assert storage.get_backlinks("archive/2026/Page.md") == ["Hub.md"]
+
+
+def test_move_page_does_not_deadlock_against_a_move_in_the_opposite_direction(
+    storage: LocalFileStorage,
+) -> None:
+    """The reason `_locked_for_write_all()` exists. `A -> B` and `B -> A`
+    running at once take the same two locks in opposite orders unless
+    something imposes a global order -- the textbook deadlock cycle, and
+    one that would hang a worker thread permanently rather than fail
+    loudly. Acquiring the union of both paths' prefixes in sorted order is
+    what removes it.
+
+    A timeout, not a bare join: a deadlocked thread never returns, so
+    without one this test would hang the whole suite instead of failing.
+    """
+    storage.write_page("A.md", "a\n", author="m")
+    storage.write_page("B.md", "b\n", author="m")
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def move(source: str, dest: str) -> None:
+        barrier.wait()
+        try:
+            storage.move_page(source, dest, author="m")
+        except WikiStorageError as exc:
+            # One of the two necessarily loses -- its destination is
+            # occupied, or its source already moved. That is a correct
+            # outcome; hanging is not.
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=move, args=("A.md", "B.md")),
+        threading.Thread(target=move, args=("B.md", "A.md")),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive(), "move_page deadlocked"
+
+
+def test_move_page_does_not_deadlock_when_both_paths_share_a_directory(
+    storage: LocalFileStorage,
+) -> None:
+    """Sibling paths share every prefix above them, so the union of their
+    prefix sets contains duplicates. `_lock_for()` hands back the SAME
+    non-reentrant lock for a given prefix, so taking it twice in one thread
+    is an instant self-deadlock -- deduplication is load-bearing, not
+    tidiness."""
+    storage.write_page("notes/a.md", "a\n", author="m")
+
+    done = threading.Event()
+
+    def move() -> None:
+        storage.move_page("notes/a.md", "notes/b.md", author="m")
+        done.set()
+
+    thread = threading.Thread(target=move)
+    thread.start()
+    thread.join(timeout=10)
+    assert done.is_set(), "move_page self-deadlocked on a shared directory prefix"
+    assert storage.read_page("notes/b.md").content == "a\n"

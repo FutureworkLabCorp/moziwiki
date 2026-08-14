@@ -176,3 +176,34 @@ class PageConflictError(WikiStorageError):
         super().__init__(
             f"Version conflict on {path!r}: expected {expected_version!r}, found {current_version!r}",
         )
+
+
+class DestinationExistsError(WikiStorageError):
+    """Raised when `move_page()`'s destination is already taken.
+
+    A distinct type from `PageConflictError`, not a reuse of it, because
+    the two are different HTTP answers and `errors.py`'s own conflict
+    handler says so: `PageConflictError` is always 412, because it always
+    means the CLIENT stated an expectation (`If-Match`/`If-None-Match`)
+    that turned out to be false; this one is 409, a conflict the server
+    discovered on its own with nothing for the client to have predicted.
+
+    `occupied_by_history` distinguishes the two ways a destination can be
+    taken. A live page there is obvious. A path with only `.srcs` and no
+    live file is a SOFT-DELETED page -- invisible to `GET`, so a caller can
+    reasonably believe the name is free -- and moving onto it would
+    overwrite that page's entire past to make room. Saying which one it is
+    is the difference between "pick another name" and "that name is
+    haunted, here is why".
+    """
+
+    def __init__(self, path: str, *, occupied_by_history: bool = False) -> None:
+        self.path = path
+        self.occupied_by_history = occupied_by_history
+        detail = (
+            "a deleted page still holds that path's history -- moving onto it would destroy that "
+            "page's past"
+            if occupied_by_history
+            else "a page already exists there"
+        )
+        super().__init__(f"Cannot move to {path!r}: {detail}.")
