@@ -33,6 +33,7 @@ from wiki_api.mcp_server import (
     check_links,
     create_page,
     get_backlinks,
+    get_recent_changes,
     mcp,
     read_page,
     reconcile,
@@ -276,6 +277,74 @@ def test_search_wiki_rejects_an_empty_query(wiki: Path):
     whole-corpus dump into the agent's context."""
     with pytest.raises(RuntimeError, match="must not be empty"):
         run(search_wiki(query="   "))
+
+
+def test_search_wiki_does_not_call_an_exactly_full_result_set_truncated(wiki: Path):
+    """`truncated` used to be `len(hits) >= limit`, which cannot tell
+    "there are more" from "there are exactly this many" -- so a search
+    that found precisely `limit` pages, with nothing after them, reported
+    as truncated. An agent reading that goes looking for a page that does
+    not exist. Fetching one more than asked and trimming back is what
+    makes the flag answer the question it claims to."""
+    for i in range(3):
+        run(create_page(path=f"page{i}.md", content="needle\n", author="m"))
+
+    result = run(search_wiki(query="needle", limit=3))
+
+    assert len(result["hits"]) == 3
+    assert result["truncated"] is False
+
+
+@pytest.mark.parametrize("limit", [0, -1, -20])
+def test_search_wiki_rejects_a_non_positive_limit(wiki: Path, limit: int):
+    """A non-positive limit is silently MEANINGFUL to the storage call
+    (`search()` exits before reading a single page), so this used to
+    return `hits: []` for a query that matches -- and an agent reads an
+    empty hit list as "nothing in this wiki matches" and writes the
+    duplicate page the whole surface exists to prevent. A silently wrong
+    answer is the one shape a model cannot recover from; an explicit
+    error is one it can."""
+    run(create_page(path="Alpha.md", content="needle\n", author="m"))
+
+    with pytest.raises(RuntimeError, match="at least 1"):
+        run(search_wiki(query="needle", limit=limit))
+
+
+def test_search_wiki_rejects_a_limit_over_the_maximum(wiki: Path):
+    """Mirrors the HTTP surface's own `Query(ge=1, le=200)`. The bound has
+    to be restated here because this surface gets its arguments from a
+    model, and nothing between the model and the storage call validates
+    them."""
+    with pytest.raises(RuntimeError, match="at most 200"):
+        run(search_wiki(query="needle", limit=201))
+
+
+def test_search_wiki_accepts_the_maximum_itself(wiki: Path):
+    """Guard for the bound above being exclusive by accident."""
+    run(create_page(path="Alpha.md", content="needle\n", author="m"))
+
+    assert [h["path"] for h in run(search_wiki(query="needle", limit=200))["hits"]] == ["Alpha.md"]
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_get_recent_changes_rejects_a_non_positive_limit(wiki: Path, limit: int):
+    """Same failure as search's, through a plain slice: `[:0]` is "nothing"
+    and `[:-1]` is "everything except the oldest entry" -- both silently
+    meaningful, neither what a caller passing them could mean."""
+    run(create_page(path="Alpha.md", content="x\n", author="m"))
+
+    with pytest.raises(RuntimeError, match="at least 1"):
+        run(get_recent_changes(limit=limit))
+
+
+def test_get_recent_changes_has_no_upper_bound(wiki: Path):
+    """Deliberately unlike `search_wiki`: the HTTP route for this one
+    declares `Query(ge=1)` with no `le`, and this surface mirrors it. A
+    large limit here is a bounded read of a wiki the caller already has
+    full access to, not an unbounded scan."""
+    run(create_page(path="Alpha.md", content="x\n", author="m"))
+
+    assert len(run(get_recent_changes(limit=100_000))["changes"]) == 1
 
 
 def test_search_wiki_survives_one_unreadable_page(wiki: Path):
