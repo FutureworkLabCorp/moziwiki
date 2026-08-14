@@ -19,6 +19,7 @@
 - 옵시디언 마크다운: `[[위키링크]]`(프론트매터 `aliases:`로 선언한 별칭으로도 해석 — 스펙 문서 §8), `[[페이지#헤딩]]`, `[[#헤딩]]`(같은 문서), `![[임베드]]`(실제 트랜스클루전), `#태그`, `%%코멘트%%`, YAML 프론트매터, `> [!type]` 콜아웃(`-`로 기본 접힘), `^블록참조`, 인라인/블록 수식(KaTeX), ` ```mermaid ` 다이어그램
 - 백링크, 최근 변경, 태그 인덱스, 링크 그래프 뷰, **전문 검색** — 전부 인덱스 없이 온더플라이로 계산 (설계 근거는 스펙 문서 §4 참고)
 - **저장 전 링크 검사** — 편집기가 저장 직전에 `POST /check-links`로 해석 안 되는 `[[링크]]`를 확인하고 경고한다(막지는 않음)
+- **위키 밖에서 한 편집도 히스토리에 남는다** — 옵시디언/에디터/동기화로 직접 고친 내용을 별도 버전(`(external edit)`)으로 캡처한다. 쓰기·삭제 시 자동으로, 그 외에는 `POST /reconcile` 스윕으로 ([아래](#위키-밖에서-편집했을-때))
 - 서버렌더 HTML UI: 페이지 목록/보기/**검색**/편집/히스토리+diff/그래프
 
 ## 로컬에서 띄우기
@@ -84,7 +85,7 @@ WIKI_ROOT=./wiki_data WIKI_MCP_TOKEN=$(openssl rand -hex 32) \
 
    2번의 범위는 정확히 말해두는 게 낫다: 이건 **이 표면의** 성질이지 위키의 성질이 아니다. `PUT /pages/{path}`는 여전히 `If-Match` 없는 쓰기를 받으므로, MCP 대신 curl을 쓰는 에이전트는 그냥 우회한다. 전역으로 만들려면 HTTP 계층에서 강제해야 하고, 그건 별도 API 결정이다.
 
-툴: `search_wiki` / `read_page` / `list_pages` / `get_backlinks` / `get_recent_changes` / `check_links` / `create_page` / `update_page`.
+툴: `search_wiki` / `read_page` / `list_pages` / `get_backlinks` / `get_recent_changes` / `check_links` / `reconcile` / `create_page` / `update_page`.
 
 ### Claude Code에서 붙이기
 
@@ -167,7 +168,7 @@ wiki_api/
     exceptions.py                      # 스토리지 계층 예외 타입 (웹 프레임워크 비의존 — errors.py가 매핑)
   routers/
     pages.py                            # JSON API (/pages)
-    wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /search, /check-links)
+    wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /search, /check-links, /reconcile)
     views.py                              # 서버렌더 HTML 뷰 (/wiki/*)
     assets.py                              # /assets/* — WIKI_ROOT 아래 위키 임베드 이미지 서빙
   static/vendor/
@@ -189,6 +190,18 @@ wiki_api/
 ```
 
 히스토리 트리는 페이지 트리를 숨김 디렉토리(기본값 `.srcs`) 하나 아래 그대로 미러링한다 — 페이지 파일 옆에 `bar.md.srcs`를 나란히 두는 co-located 방식 대신 이렇게 분리해 둔 이유는, `root`를 `.md` 파일만 있는 깨끗한 디렉토리로 유지해서 에디터로 직접 열거나 Dropbox/JuiceFS 같은 동기화 도구로 다루기 쉽게 하기 위함이다. 아직 팀과 확정된 결정은 아니다(GPC-185).
+
+### 위키 밖에서 편집했을 때
+
+`WIKI_ROOT`는 그냥 디렉토리다. 옵시디언 Vault로 열어도 되고, 에디터로 직접 고쳐도 되고, Dropbox/JuiceFS가 동기화해도 되고, `git checkout`이 덮어써도 된다 — **그게 정상 사용법이다.** 읽기는 항상 파일 자체를 서빙하므로 그런 편집이 즉시 보인다.
+
+다만 그건 아직 **버전이 아니다.** 그래서:
+
+- **쓰기/삭제할 때 자동으로**: `PUT`/`DELETE`가 건드리는 페이지의 라이브 파일이 히스토리와 다르면, 그 내용을 **먼저 별도 버전으로 커밋**하고 나서 자기 일을 한다. 작성자는 `(external edit)` — 저장 버튼을 누른 사람이 그 편집을 한 게 아니기 때문이다.
+- **한 번도 안 건드린 페이지는 스윕으로**: `POST /reconcile`(MCP `reconcile` 툴)이 위키 전체를 훑어 같은 규칙을 적용한다. 여러 번 돌려도 안전하고, 이미 동기 상태면 아무것도 안 한다. 페이지 내용은 절대 바꾸지 않는다 — 히스토리만 쓴다.
+- **`WIKI_RECONCILE_ON_STARTUP=true`**: 앱 시작 시 스윕을 1회 돌린다. 앱이 꺼져 있는 동안의 편집이 정확히 이게 잡으려는 대상이다. **기본값은 꺼짐** — 아직 아무도 요청하지 않은 위키에 쓰기를 하는 동작이라, 오래 방치된 Vault에서 첫 스윕이 페이지 다수에 버전을 한꺼번에 추가할 수 있다. `POST /reconcile`로 무슨 일이 일어나는지 먼저 확인하고 켜는 걸 권한다.
+
+인덱스도 워처도 쓰지 않는다. 스윕은 파일 내용을 히스토리의 HEAD와 직접 비교하는데, 이 위키 110페이지 기준 **약 35ms**다 — `/recent-changes`·`/graph`와 같은 요청당 O(페이지 수) 비용 모델이다(스펙 문서 §4.1). mtime 비교로 더 싸게 만들 수는 없다: `.md`는 항상 `.srcs`보다 **나중에** 기록되므로 정상 저장된 페이지도 전부 "수정됨"으로 잡힌다(실측 110/110 오탐). 쓸모 있게 하려면 페이지별 mtime을 저장해야 하는데, 그게 바로 §4.1이 안 만들기로 한 인덱스다.
 
 ## 라이선스
 
