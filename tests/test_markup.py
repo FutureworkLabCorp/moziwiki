@@ -2586,3 +2586,205 @@ def test_code_masking_stays_length_preserving():
         "~~~\ntilde\n~~~\n",
     ):
         assert len(markup._mask_code(content)) == len(content), repr(content)
+
+
+# --- retarget_wikilinks: the link half of a page move ----------------------
+
+
+def _index(*paths: str) -> dict[str, list[str]]:
+    return markup.build_target_index(list(paths))
+
+
+def test_retarget_rewrites_both_suffixed_and_bare_forms():
+    """`[[Old]]` and `[[Old.md]]` resolve identically, so both must move --
+    and each keeps the form its author chose. Which one a page uses is the
+    author's; a move is not the moment to normalize it."""
+    out, n = markup.retarget_wikilinks(
+        "See [[Old]] and [[Old.md]].",
+        old_path="Old.md",
+        new_path="New.md",
+        path_index=_index("Old.md"),
+    )
+
+    assert out == "See [[New]] and [[New.md]]."
+    assert n == 2
+
+
+def test_retarget_preserves_heading_display_embed_and_inner_whitespace():
+    """Only the target is this function's business. Everything else in the
+    link is the author's text."""
+    out, _ = markup.retarget_wikilinks(
+        "[[Old#Section]] ![[Old]] [[Old|옛 이름]] [[  Old  ]]",
+        old_path="Old.md",
+        new_path="New.md",
+        path_index=_index("Old.md"),
+    )
+
+    assert out == "[[New#Section]] ![[New]] [[New|옛 이름]] [[  New  ]]"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Inline `[[Old]]` code span.",
+        "```\n[[Old]]\n```\n",
+        "~~~\n[[Old]]\n~~~\n",
+        "A %%[[Old]]%% comment.",
+        "Math $[[Old]]$ span.",
+    ],
+)
+def test_retarget_leaves_links_that_are_not_links_alone(content: str):
+    """The whole reason this goes through `_scan_real_content()` instead of
+    `str.replace()`: a page that DOCUMENTS a link (this wiki has several)
+    is exactly the page most likely to mention a name being moved, and
+    corrupting its examples would be a silent content bug."""
+    out, n = markup.retarget_wikilinks(
+        content,
+        old_path="Old.md",
+        new_path="New.md",
+        path_index=_index("Old.md"),
+    )
+
+    assert out == content
+    assert n == 0
+
+
+def test_retarget_does_not_touch_frontmatter():
+    """`extract_wikilinks()` does not scan frontmatter (a wikilink-shaped
+    property value is never rendered as a link), and `get_backlinks()` --
+    which decides which pages reach this function -- does not count it. A
+    rewriter that disagreed with both would edit a link nothing else in the
+    app believes exists."""
+    out, n = markup.retarget_wikilinks(
+        "---\nrelated: [[Old]]\n---\nbody [[Old]]\n",
+        old_path="Old.md",
+        new_path="New.md",
+        path_index=_index("Old.md"),
+    )
+
+    assert out == "---\nrelated: [[Old]]\n---\nbody [[New]]\n"
+    assert n == 1
+
+
+def test_retarget_ignores_links_to_other_pages():
+    out, n = markup.retarget_wikilinks(
+        "[[Other]] and [[Ghost]] and [[Old]]",
+        old_path="Old.md",
+        new_path="New.md",
+        path_index=_index("Old.md", "Other.md"),
+    )
+
+    assert out == "[[Other]] and [[Ghost]] and [[New]]"
+    assert n == 1
+
+
+def test_retarget_writes_only_the_basename_when_a_page_moves_between_folders():
+    """Wikilink resolution keys on FILENAME, not path (Obsidian's rule, see
+    resolve_target_path) -- so writing the full path would be wrong, and a
+    page moved between folders without being renamed needs no link edits at
+    all."""
+    same_name, n = markup.retarget_wikilinks(
+        "[[Old]]",
+        old_path="a/Old.md",
+        new_path="b/deeper/Old.md",
+        path_index=_index("a/Old.md"),
+    )
+    assert same_name == "[[Old]]"
+    assert n == 1  # rewritten, to the identical text
+
+    renamed, _ = markup.retarget_wikilinks(
+        "[[Old]]",
+        old_path="a/Old.md",
+        new_path="b/New.md",
+        path_index=_index("a/Old.md"),
+    )
+    assert renamed == "[[New]]"
+
+
+def test_retarget_leaves_alias_links_alone():
+    """An alias travels with the page in its own frontmatter, so an alias
+    link keeps working across a move untouched. Rewriting it into a
+    filename would destroy the author's chosen wording to fix a link that
+    was never broken -- note this passes NO alias index, which is what
+    makes only filename-resolved links match."""
+    out, n = markup.retarget_wikilinks(
+        "[[System Overview]] and [[System-Overview]]",
+        old_path="System-Overview.md",
+        new_path="Architecture.md",
+        path_index=_index("System-Overview.md"),
+    )
+
+    assert out == "[[System Overview]] and [[Architecture]]"
+    assert n == 1
+
+
+def test_retarget_refuses_a_name_that_would_not_parse_as_a_link():
+    """`[[C#.md]]` parses as a link to `C` with the heading `.md` -- it
+    reads fine and points somewhere else. There is no way to write this
+    link correctly, so this refuses loudly instead of emitting one."""
+    with pytest.raises(ValueError, match="would not parse"):
+        markup.retarget_wikilinks(
+            "[[Old]]",
+            old_path="Old.md",
+            new_path="C#.md",
+            path_index=_index("Old.md"),
+        )
+
+
+def test_retarget_keeps_a_leading_bom():
+    """A BOM survives `read_text(encoding="utf-8")` into page content, and
+    dropping it here would silently rewrite the file's first byte as a side
+    effect of a link edit."""
+    out, n = markup.retarget_wikilinks(
+        "﻿---\ntitle: x\n---\n[[Old]]\n",
+        old_path="Old.md",
+        new_path="New.md",
+        path_index=_index("Old.md"),
+    )
+
+    assert out == "﻿---\ntitle: x\n---\n[[New]]\n"
+    assert n == 1
+
+
+def test_retarget_of_a_page_with_no_matching_links_changes_nothing():
+    content = "No links here at all.\n"
+    assert markup.retarget_wikilinks(
+        content,
+        old_path="Old.md",
+        new_path="New.md",
+        path_index=_index("Old.md"),
+    ) == (content, 0)
+
+
+def test_retarget_follows_the_extractor_into_its_indented_code_block_gap():
+    """Pinning test for a KNOWN, PRE-EXISTING gap, not a desired behaviour.
+
+    `_mask_code()` masks fenced blocks and code spans but not 4-space
+    INDENTED code blocks, so `extract_wikilinks()` already reports a link
+    inside one that the renderer displays as code -- verified directly:
+    `render_page_html("    [[Old]]\\n")` produces `<pre><code>[[Old]]</code>
+    </pre>` while `extract_wikilinks()` returns a WikiLink for it. That
+    phantom already reaches `get_backlinks()`/`get_link_graph()`.
+
+    `retarget_wikilinks()` deliberately shares that scanner rather than
+    carrying its own opinion, so it inherits the gap exactly: a page
+    documenting a link in an indented block has its example rewritten by a
+    move. Fixing this means teaching `_mask_code()` about indented blocks,
+    which is genuinely fiddly (4-space indentation inside a list item is
+    list continuation, not code) and changes backlinks/graph/tags for the
+    whole app -- a separate piece of work from moving a page.
+
+    This test exists so that fix, when it happens, is noticed HERE too and
+    this file is updated deliberately rather than by surprise.
+    """
+    out, n = markup.retarget_wikilinks(
+        "    [[Old]]\n",
+        old_path="Old.md",
+        new_path="New.md",
+        path_index=_index("Old.md"),
+    )
+
+    assert out == "    [[New]]\n"
+    assert n == 1
+    # the gap itself, stated as the reason the above is what it is
+    assert [link.target for link in markup.extract_wikilinks("    [[Old]]\n")] == ["Old"]

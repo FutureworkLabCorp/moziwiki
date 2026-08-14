@@ -2618,6 +2618,107 @@ def resolve_target_path(
     return min(alias_candidates) if alias_candidates else None
 
 
+#: Characters a wikilink target cannot contain without changing what the
+#: link MEANS: `#` starts the heading part, `|` starts the display part,
+#: and `[`/`]` end the link outright (see `_WIKILINK_RE`). A page path is
+#: allowed to contain them -- `_normalize_rel_path()` only rejects control
+#: characters -- so `retarget_wikilinks()` has to refuse rather than emit a
+#: link that silently parses as something else.
+_WIKILINK_HOSTILE_CHARS = "#|[]"
+
+
+def retarget_wikilinks(
+    content: str, *, old_path: str, new_path: str, path_index: dict[str, list[str]]
+) -> tuple[str, int]:
+    """Rewrites every `[[wikilink]]` in `content` that resolves to
+    `old_path` so it points at `new_path` instead. Returns the new content
+    and how many links changed.
+
+    For `move_page()`. Only the TARGET is touched -- the `!` embed marker,
+    the `#heading` part, the `|display` text and every byte outside the
+    target span are preserved exactly, including whitespace inside the
+    brackets (`[[ Old ]]` stays spaced). Nothing else in the page moves.
+
+    Built on `_scan_real_content()`, the same scanner `extract_wikilinks()`
+    uses, rather than a bare regex sweep -- so a `[[link]]` inside a code
+    span, a fenced block, a `%%comment%%` or a math span is left alone,
+    exactly as those are not counted as links anywhere else in this app. A
+    naive `str.replace()` would corrupt a page that DOCUMENTS the old link
+    (this wiki has such pages), which is precisely the content most likely
+    to mention a page by name.
+
+    Frontmatter is not scanned, for the same reason `extract_wikilinks()`
+    does not scan it (see there): a wikilink-shaped string in a frontmatter
+    property is never rendered as a link, so it is not a link this function
+    is entitled to rewrite -- and `get_backlinks()`, which is what decides
+    WHICH pages get handed to this function, does not count it either.
+
+    Alias links are deliberately NOT rewritten. `resolve_target_path` is
+    called with no `alias_index`, so only links that resolve by FILENAME
+    match. A link written as an alias (`[[System Overview]]` reaching
+    `System-Overview.md` through its frontmatter `aliases:`) keeps working
+    across a move untouched -- the alias travels with the page -- and
+    rewriting it into a filename would destroy the author's chosen wording
+    to fix a link that was never broken.
+
+    The replacement preserves whether the author wrote the `.md` suffix:
+    `[[Old]]` becomes `[[New]]`, `[[Old.md]]` becomes `[[New.md]]`. Both
+    resolve identically; which one a page uses is the author's, and a move
+    is not the moment to normalize it.
+
+    Only the new page's BASENAME is written, never its full path, because
+    filename is what wikilink resolution actually keys on (Obsidian's rule,
+    see `resolve_target_path`) -- so a link from another folder keeps
+    working, and moving a page between folders without renaming it changes
+    no link text at all.
+
+    Raises `ValueError` if the new basename contains a character that would
+    change how the link parses (see `_WIKILINK_HOSTILE_CHARS`). Writing
+    `[[C#.md]]` would silently become a link to `C` with the heading `.md`
+    -- a link that reads fine and points somewhere else. Refusing loudly is
+    the only honest option; the caller can still move the page without
+    rewriting links.
+    """
+    bom = "﻿" if content.startswith("﻿") else ""
+    stripped = content.removeprefix("﻿")
+    _frontmatter, body = split_frontmatter(content)
+    # `split_frontmatter()` returns a literal suffix of the BOM-stripped
+    # content (`content[m.end():]`, or the whole thing when there is no
+    # frontmatter), so this offset is exact rather than a search.
+    offset = len(stripped) - len(body)
+
+    new_name = new_path.rsplit("/", 1)[-1]
+    if any(ch in new_name for ch in _WIKILINK_HOSTILE_CHARS):
+        raise ValueError(
+            f"cannot rewrite links to {new_path!r}: a wikilink to this name would not parse "
+            f"(the filename contains one of {_WIKILINK_HOSTILE_CHARS!r})",
+        )
+    new_name_bare = new_name[:-3] if new_name.lower().endswith(".md") else new_name
+
+    edits: list[tuple[int, int, str]] = []
+    for item in _scan_real_content(body):
+        if item[0] != "link":
+            continue
+        m = item[1]
+        raw = m.group("target")
+        target = raw.strip(_STRIP_CHARS)
+        if not target or resolve_target_path(target, path_index) != old_path:
+            continue
+        # Whitespace inside the brackets is the author's; only the name
+        # between it is this function's business.
+        lead = raw[: len(raw) - len(raw.lstrip(_STRIP_CHARS))]
+        trail = raw[len(raw.rstrip(_STRIP_CHARS)) :]
+        replacement = new_name if target.lower().endswith(".md") else new_name_bare
+        edits.append((m.start("target") + offset, m.end("target") + offset, lead + replacement + trail))
+
+    # Applied right to left so each span's offsets stay valid as earlier
+    # ones are still unedited.
+    out = stripped
+    for start, end, replacement in reversed(edits):
+        out = out[:start] + replacement + out[end:]
+    return bom + out, len(edits)
+
+
 def unique_id(candidate: str, used_ids: set[str], counters: dict[str, int] | None = None) -> str:
     """Returns `candidate`, or `candidate` suffixed `_1`, `_2`, ... until the
     result isn't already in `used_ids` — then adds that result to the set.
