@@ -295,6 +295,46 @@ class CheckLinksRead(BaseModel):
     ok: bool = Field(description="`unresolved` is empty. Advisory only — nothing here blocks a write.")
 
 
+class ReconcileFailureRead(BaseModel):
+    path: str
+    reason: str = Field(description="The storage error's own client-facing message.")
+
+
+class ReconcileRead(BaseModel):
+    """What one `POST /reconcile` sweep found and did."""
+
+    scanned: int = Field(description="Pages examined.")
+    captured: list[PageSummary] = Field(
+        default_factory=list,
+        description=(
+            "Pages whose live `.md` file disagreed with history and has now been committed as a "
+            "version of its own. Each entry IS that new version -- authored `(external edit)`, "
+            "since whoever made the edit did not make it through this API."
+        ),
+    )
+    skipped: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Pages whose live file exists but is not valid UTF-8, so there was nothing commitable "
+            "to capture. These are NOT in sync -- they may still carry an out-of-band edit that no "
+            "version records; they simply cannot be captured as text."
+        ),
+    )
+    failed: list[ReconcileFailureRead] = Field(
+        default_factory=list,
+        description=(
+            "Pages that errored. One page failing does not stop the sweep -- a page that cannot be "
+            "captured is exactly a page still at risk, so the rest of the wiki is still swept."
+        ),
+    )
+    in_sync: int = Field(
+        description=(
+            "`scanned` minus everything above -- pages whose live file already matched history. "
+            "Normally all of them; a sweep that captures nothing is the expected steady state."
+        ),
+    )
+
+
 class ErrorDetail(BaseModel):
     """The actual shape of EVERY error response this API returns --
     `{"detail": "<message>"}` -- used only to correct the generated OpenAPI

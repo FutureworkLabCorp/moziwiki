@@ -13,6 +13,8 @@ from wiki_api.schemas import (
     GraphEdgeRead,
     GraphRead,
     PageSummary,
+    ReconcileFailureRead,
+    ReconcileRead,
     SearchHitRead,
     SearchRead,
 )
@@ -127,3 +129,41 @@ def check_links(
     """
     unresolved = storage.unresolved_links(body.content, body.path)
     return CheckLinksRead(unresolved=unresolved, ok=not unresolved)
+
+
+@router.post("/reconcile")
+def reconcile(storage: Annotated[WikiStorage, Depends(get_storage)]) -> ReconcileRead:
+    """Captures every out-of-band edit in the wiki as a real version.
+
+    This wiki's pages are plain `.md` files in a directory anyone can open,
+    so edits routinely arrive without passing through this API -- Obsidian,
+    an editor, Dropbox/JuiceFS sync, `git checkout`. `read_page()` serves
+    the file itself, so such an edit is visible immediately; what it is not
+    is a version. `PUT /pages/{path}` and `DELETE` capture the one page
+    they touch, which means an edit to a page nobody writes again stays
+    absent from `/recent-changes` and the page's history indefinitely. This
+    sweep is what closes that.
+
+    POST, not GET, because it writes -- and for the same reason it is an
+    explicit call rather than something `/recent-changes` does on the way
+    past: a read endpoint that commits to history as a side effect is a
+    surprise nobody can opt out of, including every health check and
+    crawler that touches it.
+
+    Safe to re-run: a sweep over an unchanged wiki captures nothing. It is
+    also the correct thing to run after the app has been down (the edits
+    made meanwhile are exactly what it exists to find), which is what
+    `WIKI_RECONCILE_ON_STARTUP` automates.
+
+    No `author` is taken. Capture commits are attributed to
+    `(external edit)` -- deliberately not to whoever triggered the sweep,
+    who did not make any of the edits it records.
+    """
+    report = storage.reconcile()
+    return ReconcileRead(
+        scanned=report.scanned,
+        captured=[PageSummary(**asdict(page)) for page in report.captured],
+        skipped=report.skipped,
+        failed=[ReconcileFailureRead(**asdict(failure)) for failure in report.failed],
+        in_sync=report.scanned - len(report.captured) - len(report.skipped) - len(report.failed),
+    )

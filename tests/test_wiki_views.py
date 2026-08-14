@@ -3005,3 +3005,51 @@ def test_check_links_endpoint_never_writes_anything(client):
     client.post("/check-links", json={"content": "[[Ghost]]\n", "path": "Draft.md"})
 
     assert client.get("/pages/Draft.md").status_code == 404
+
+
+# --- reconcile ------------------------------------------------------------
+
+
+def test_reconcile_endpoint_captures_an_out_of_band_edit(client, tmp_path):
+    client.put("/pages/Notes.md", json={"content": "before\n"})
+    (tmp_path / "wiki" / "Notes.md").write_text("edited in obsidian\n", encoding="utf-8")
+
+    body = client.post("/reconcile").json()
+
+    assert body["scanned"] == 1
+    assert body["in_sync"] == 0
+    assert [p["path"] for p in body["captured"]] == ["Notes.md"]
+    assert body["captured"][0]["author"] == "(external edit)"
+    assert body["skipped"] == []
+    assert body["failed"] == []
+    # and it is now a real version, visible in the wiki-wide feed
+    assert client.get("/recent-changes").json()[0]["author"] == "(external edit)"
+
+
+def test_reconcile_endpoint_over_a_clean_wiki_reports_everything_in_sync(client):
+    client.put("/pages/A.md", json={"content": "a\n"})
+    client.put("/pages/B.md", json={"content": "b\n"})
+
+    body = client.post("/reconcile").json()
+
+    assert body == {"scanned": 2, "captured": [], "skipped": [], "failed": [], "in_sync": 2}
+
+
+def test_reconcile_endpoint_is_a_post_not_a_get(client):
+    """A read endpoint that commits to history as a side effect is a
+    surprise nobody can opt out of -- including health checks and crawlers."""
+    assert client.get("/reconcile").status_code == 405
+
+
+def test_reconcile_endpoint_does_not_require_a_write_precondition(client, tmp_path):
+    """`WIKI_REQUIRE_WRITE_PRECONDITIONS` guards against clobbering someone
+    else's edit. A sweep clobbers nothing -- it only ever appends the
+    content already on disk -- so there is no version for a caller to
+    declare, and demanding one would make the endpoint uncallable."""
+    client.put("/pages/P.md", json={"content": "one\n"})
+    (tmp_path / "wiki" / "P.md").write_text("drifted\n", encoding="utf-8")
+
+    response = client.post("/reconcile")
+
+    assert response.status_code == 200
+    assert [p["path"] for p in response.json()["captured"]] == ["P.md"]
