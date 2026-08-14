@@ -19,6 +19,7 @@
 - 옵시디언 마크다운: `[[위키링크]]`(프론트매터 `aliases:`로 선언한 별칭으로도 해석 — 스펙 문서 §8), `[[페이지#헤딩]]`, `[[#헤딩]]`(같은 문서), `![[임베드]]`(실제 트랜스클루전), `#태그`, `%%코멘트%%`, YAML 프론트매터, `> [!type]` 콜아웃(`-`로 기본 접힘), `^블록참조`, 인라인/블록 수식(KaTeX), ` ```mermaid ` 다이어그램
 - 백링크, 최근 변경, 태그 인덱스, 링크 그래프 뷰, **전문 검색** — 전부 인덱스 없이 온더플라이로 계산 (설계 근거는 스펙 문서 §4 참고)
 - **저장 전 링크 검사** — 편집기가 저장 직전에 `POST /check-links`로 해석 안 되는 `[[링크]]`를 확인하고 경고한다(막지는 않음)
+- **이름 변경/이동에 히스토리가 따라온다** — `POST /pages/{path}/move`. 옛 경로엔 `[moved to ...]` 툼스톤이 남고, `rewrite_links`로 `[[링크]]`까지 같이 옮길 수 있다 ([아래](#페이지-이름을-바꾸거나-옮길-때))
 - **위키 밖에서 한 편집도 히스토리에 남는다** — 옵시디언/에디터/동기화로 직접 고친 내용을 별도 버전(`(external edit)`)으로 캡처한다. 쓰기·삭제 시 자동으로, 그 외에는 `POST /reconcile` 스윕으로 ([아래](#위키-밖에서-편집했을-때))
 - 서버렌더 HTML UI: 페이지 목록/보기/**검색**/편집/히스토리+diff/그래프
 
@@ -85,7 +86,7 @@ WIKI_ROOT=./wiki_data WIKI_MCP_TOKEN=$(openssl rand -hex 32) \
 
    2번의 범위는 정확히 말해두는 게 낫다: 이건 **이 표면의** 성질이지 위키의 성질이 아니다. `PUT /pages/{path}`는 여전히 `If-Match` 없는 쓰기를 받으므로, MCP 대신 curl을 쓰는 에이전트는 그냥 우회한다. 전역으로 만들려면 HTTP 계층에서 강제해야 하고, 그건 별도 API 결정이다.
 
-툴: `search_wiki` / `read_page` / `list_pages` / `get_backlinks` / `get_recent_changes` / `check_links` / `reconcile` / `create_page` / `update_page`.
+툴: `search_wiki` / `read_page` / `list_pages` / `get_backlinks` / `get_recent_changes` / `check_links` / `reconcile` / `create_page` / `update_page` / `move_page`.
 
 ### Claude Code에서 붙이기
 
@@ -190,6 +191,27 @@ wiki_api/
 ```
 
 히스토리 트리는 페이지 트리를 숨김 디렉토리(기본값 `.srcs`) 하나 아래 그대로 미러링한다 — 페이지 파일 옆에 `bar.md.srcs`를 나란히 두는 co-located 방식 대신 이렇게 분리해 둔 이유는, `root`를 `.md` 파일만 있는 깨끗한 디렉토리로 유지해서 에디터로 직접 열거나 Dropbox/JuiceFS 같은 동기화 도구로 다루기 쉽게 하기 위함이다. 아직 팀과 확정된 결정은 아니다(GPC-185).
+
+### 페이지 이름을 바꾸거나 옮길 때
+
+`POST /pages/{path}/move` (MCP `move_page`). **"새 이름으로 만들고 옛 이름 지우기"를 하지 말 것** — 그러면 버전이 1.0부터 다시 시작하고 그 페이지의 과거가 아무도 가리키지 않는 경로에 고아로 남는다. 히스토리는 경로가 아니라 페이지에 속한다.
+
+```bash
+curl -X POST localhost:8000/pages/System-Overview.md/move \
+  -H 'Content-Type: application/json' -H 'X-Wiki-Author: mingi' \
+  -d '{"to": "docs/Architecture.md", "rewrite_links": true}'
+```
+```json
+{"path": "docs/Architecture.md", "old_path": "System-Overview.md",
+ "version": "1.1", "tombstone_version": "1.0",
+ "backlinks": ["Hub.md"], "rewritten": ["Hub.md"]}
+```
+
+- **히스토리가 따라온다.** 버전 번호도 이어진다(위 예시의 `1.1`은 이동 전 그대로).
+- **옛 경로엔 툼스톤.** `GET`은 404지만 `GET .../history`는 `[moved to docs/Architecture.md]`를 답한다 — 옛 링크로 온 사람이 어디로 갔는지 알 수 있다.
+- **목적지가 차 있으면 거부**(409). **소프트 삭제된 페이지의 히스토리만 있는 경로도 포함** — 그 경로는 `GET`이 404라 이름이 비어 보이지만, 옮기면 그 페이지의 과거가 사라진다.
+- **`rewrite_links`는 기본 꺼짐.** 꺼도 영향받는 페이지는 `backlinks`로 항상 알려준다. 켜면 각 페이지에 커밋 1개씩 생긴다. 코드 스팬·펜스·주석 안의 `[[링크]]`는 건드리지 않고, 별칭 링크도 그대로 둔다(별칭은 페이지와 함께 이동하므로 계속 동작한다).
+- 이름은 그대로 두고 **폴더만 옮기면 링크는 손댈 필요가 없다** — 해석이 파일명 기준이라 이미 맞다.
 
 ### 위키 밖에서 편집했을 때
 
