@@ -8,14 +8,16 @@ Point it at a specific storage root (defaults to ./wiki_data):
 """
 
 import contextlib
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 from fastapi import FastAPI
+from starlette.concurrency import run_in_threadpool
 from starlette.staticfiles import StaticFiles
 
-from wiki_api.config import get_settings
-from wiki_api.dependencies import _local_storage
+from wiki_api.config import Settings, get_settings
+from wiki_api.dependencies import _local_storage, get_storage
 from wiki_api.errors import register_exception_handlers
 from wiki_api.routers.assets import router as assets_router
 from wiki_api.routers.pages import router as pages_router
@@ -23,6 +25,8 @@ from wiki_api.routers.views import router as views_router
 from wiki_api.routers.wiki import router as wiki_router
 from wiki_api.routing import HeadAsGetMiddleware
 from wiki_api.storage.local import LocalFileStorage
+
+logger = logging.getLogger(__name__)
 
 
 @contextlib.asynccontextmanager
@@ -91,9 +95,47 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # startup, long after import), depending on that is a trap for
         # whoever next reorders this file. It's `lru_cache`d, so this is
         # the same object, not a second validation pass.
-        if get_settings().mcp_token:
+        settings = get_settings()
+        if settings.mcp_token:
             await stack.enter_async_context(mcp_session_manager())
+        if settings.reconcile_on_startup:
+            await _reconcile_on_startup(settings)
         yield
+
+
+async def _reconcile_on_startup(settings: Settings) -> None:
+    """One `reconcile()` sweep at boot, when `WIKI_RECONCILE_ON_STARTUP`.
+
+    Startup is when a sweep is most likely to find something: while the app
+    was down, nothing was capturing edits made in Obsidian or synced in from
+    elsewhere. See `Settings.reconcile_on_startup` for why this is opt-in.
+
+    `run_in_threadpool` because `reconcile()` is blocking file I/O and this
+    is the event loop -- the same reason every route that touches storage is
+    a plain `def` (see storage/base.py's module docstring). A sweep over a
+    large wiki would otherwise stall the loop before it ever serves a
+    request.
+
+    Every failure is caught and logged, deliberately including bare
+    `Exception`: a sweep is a REPAIR, and a repair that couldn't run is not
+    a reason to refuse to serve the wiki. Raising here would abort the
+    lifespan and take the whole app down over pages that are, at worst,
+    exactly as un-captured as they were a moment ago. The one thing that
+    must not happen is failing silently, hence the log.
+    """
+    storage = await get_storage(settings)
+    try:
+        report = await run_in_threadpool(storage.reconcile)
+    except Exception:
+        logger.exception("startup reconcile failed -- serving the wiki anyway; run POST /reconcile to retry")
+        return
+    logger.info(
+        "startup reconcile: scanned %d page(s), captured %d out-of-band edit(s), skipped %d, failed %d",
+        report.scanned,
+        len(report.captured),
+        len(report.skipped),
+        len(report.failed),
+    )
 
 
 app = FastAPI(

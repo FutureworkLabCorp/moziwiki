@@ -222,6 +222,28 @@ class Settings(BaseSettings):
     one SimpleRCS `.srcs` history file per page. Kept out of `root` itself so
     `root` stays a clean, browsable file tree — see GPC-185 (open decision)."""
 
+    reconcile_on_startup: bool = False
+    """Run one `reconcile()` sweep when the app starts.
+
+    A sweep captures every live `.md` file that history doesn't know about
+    as a real version (see `POST /reconcile`). Startup is the one moment
+    when that is most likely to find something: while the app was down,
+    nothing was capturing edits made in Obsidian or synced in from
+    elsewhere, and nobody was serving the API that would have noticed.
+
+    Default OFF, unlike `require_write_preconditions` above, because this
+    one WRITES to a wiki nobody asked it to touch yet. A first sweep over a
+    long-neglected vault can add a version to many pages at once, and that
+    should be a decision someone makes with the `POST /reconcile` endpoint
+    in front of them, not something a fresh `docker compose up` does on its
+    own. Once an operator has seen what it does on their data, turning it
+    on is the low-maintenance choice.
+
+    Failures never block startup: a sweep is a repair, and refusing to
+    serve the wiki because a repair didn't finish would turn a recoverable
+    problem into an outage. Whatever it couldn't do is logged and left for
+    the next sweep."""
+
     require_write_preconditions: bool = True
     """Reject an unconditional PUT/DELETE that would destroy an existing page.
 
