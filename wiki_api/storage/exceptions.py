@@ -201,8 +201,7 @@ class DestinationExistsError(WikiStorageError):
         self.path = path
         self.occupied_by_history = occupied_by_history
         detail = (
-            "a deleted page still holds that path's history -- moving onto it would destroy that "
-            "page's past"
+            "a deleted page still holds that path's history -- moving onto it would destroy that page's past"
             if occupied_by_history
             else "a page already exists there"
         )
