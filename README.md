@@ -41,6 +41,7 @@ cp .env.example .env
 - **`.env`는 gitignore 대상이다** (`.env.example`만 추적). MCP 토큰이 여기 들어가므로 커밋되면 안 된다.
 - **실제 환경변수가 `.env`보다 우선한다** — systemd `EnvironmentFile=`이나 컨테이너 `--env-file`이 오래된 로컬 `.env`에 가려지지 않는다.
 - `.env`에 이 앱과 무관한 키가 있어도 죽지 않는다(여러 도구가 `.env` 하나를 공유하는 흔한 형태). 다만 `WIKI_`로 시작하는 **오타는 경고로 잡아준다** — 환경변수든 `.env`든 동일하게.
+- **`WIKI_ENV_FILE`** 로 다른 경로를 가리킬 수 있다(`/run/secrets/wiki.env` 등). 빈 값이면 파일을 아예 안 읽는다 — 테스트 스위트가 이걸 쓴다. 개발자의 실제 토큰이 테스트에 새어 들어가면 결과가 워킹 디렉토리의 추적되지 않는 파일에 좌우되기 때문이다.
 
 ## 덮어쓰기 보호 (428)
 
@@ -96,6 +97,23 @@ WIKI_MCP_ALLOWED_HOSTS=wiki.example.internal,wiki.example.internal:8000
 ```
 
 끈 상태가 다운그레이드는 아니다 — DNS 리바인딩은 "브라우저가 응답을 읽지 못하는 요청을 보내게 만드는" 공격인데, 이 엔드포인트는 베어러 토큰 없으면 401이고 크로스 오리진 페이지는 그 토큰을 얻을 방법이 없다. 토큰 검사가 마운트 앞에 있어서 먼저 걸린다.
+
+## 도커로 띄우기
+
+```bash
+cp .env.example .env          # WIKI_MCP_TOKEN 등을 채운다
+docker compose up -d --build
+# http://localhost:8000/wiki
+```
+
+`compose.yaml`이 `.env`를 읽어 환경변수로 주입한다 — 앱이 직접 `.env`를 읽는 것과 같은 파일이라 실행 방식이 달라져도 토큰 둘 곳은 하나다. **`.env`는 이미지에 안 들어간다**(`.dockerignore`가 화이트리스트 방식).
+
+알아둘 것 몇 가지:
+
+- **워커는 하나다.** `LocalFileStorage`의 페이지별 락 테이블이 프로세스마다 따로 있어서(`dependencies.py`), `--workers N`이나 `replicas`를 쓰면 같은 `WIKI_ROOT`에 대한 동시 쓰기가 락 없이 경합한다. 늘리려면 워커가 아니라 **위키를 따로** 띄워야 한다.
+- **볼륨은 기본이 named volume**(`/data`). 도커가 이미지에서 시드하므로 소유권(UID 10001)이 자동으로 맞는다. 호스트에서 파일을 직접 편집하고 싶으면(옵시디언, Dropbox/JuiceFS — 이 프로젝트가 지원하는 워크플로) bind mount로 바꾸되, 호스트 디렉토리를 UID 10001이 읽고 쓸 수 있어야 한다.
+- **루트 파일시스템이 read-only다.** 이 앱은 `/data`에만 쓴다. 그 밖에 뭔가 쓰이면 조용히 사라지는 대신 바로 에러가 난다.
+- **호스트명으로 서비스하면** `WIKI_MCP_ALLOWED_HOSTS`를 검토할 것 (`compose.yaml`에 주석으로 있다). 비워두는 게 기본이고, 그게 맞다 — SDK 기본값은 localhost로 제한돼서 모든 MCP 요청이 421이 된다.
 
 ## 테스트
 

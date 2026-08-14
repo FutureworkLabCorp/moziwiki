@@ -1,0 +1,27 @@
+# Deny by default, then allow exactly what the image needs. The opposite
+# order -- listing things to exclude -- is how `.env` ends up baked into a
+# layer six months from now when someone adds a new secret file and forgets
+# to come back here. A file that is not named below cannot reach the build.
+*
+
+# The dependency manifests. Copied on their own, before the source, so a
+# code change doesn't invalidate the (slow) dependency layer -- see the
+# Dockerfile.
+!pyproject.toml
+!uv.lock
+
+# The application itself.
+!wiki_api/
+
+# NOT copied, and each for a specific reason rather than by omission:
+#
+#   .env        the MCP bearer token. Injected at run time (compose
+#               `env_file:`, or `-e`), never built into an image that gets
+#               pushed to a registry.
+#   .venv/      built on the host, for the host's platform and Python path.
+#               The image builds its own.
+#   wiki_data/  the wiki. It is a mounted volume, not image content --
+#               baking it in would ship a snapshot that silently diverges
+#               from the volume the moment anyone edits a page.
+#   tests/      not needed to run; `uv sync --no-dev` skips their deps too.
+#   .git/       ~ the whole history, for nothing at run time.

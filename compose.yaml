@@ -1,0 +1,79 @@
+# The Dockerfile says how to build; this says how to run it, which for this
+# app is mostly about two things it cannot supply itself: somewhere durable
+# for the wiki to live, and the MCP token.
+#
+#   cp .env.example .env   # then set WIKI_MCP_TOKEN
+#   docker compose up -d --build
+#   # http://localhost:8000/wiki
+
+services:
+  wiki:
+    build: .
+    image: simplercs-wiki
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+
+    # The same `.env` the app reads directly when run outside a container
+    # (see wiki_api/config.py) -- one file, one place to put the token,
+    # whichever way it's started. Compose reads it and injects real
+    # environment variables, which is also the precedence the app documents:
+    # a value here overrides one in a `.env` baked into an image, and there
+    # is no `.env` in the image anyway (see .dockerignore).
+    #
+    # `required: false` so a fresh clone with no `.env` still comes up --
+    # every setting has a default, and the only consequence is that `/mcp`
+    # is not mounted, which is the correct fail-closed behaviour.
+    env_file:
+      - path: .env
+        required: false
+
+    environment:
+      # Set here rather than left to the Dockerfile's ENV so it is visible
+      # at the place someone looks when a page won't save.
+      WIKI_ROOT: /data
+
+      # Uncomment when serving on a hostname AND you want the MCP endpoint's
+      # Host check as defense in depth. Leaving it unset is deliberate: the
+      # SDK's own default would scope the check to localhost and answer 421
+      # to every request through this port mapping. See
+      # Settings.mcp_allowed_hosts.
+      # WIKI_MCP_ALLOWED_HOSTS: wiki.example.internal,wiki.example.internal:8000
+
+    volumes:
+      # A NAMED volume, not a bind mount, by default: Docker seeds it from
+      # the image, so it inherits the `wiki` user's ownership and works with
+      # no host-side chown. Swap in a bind mount (`./wiki_data:/data`) when
+      # you want the pages editable from the host -- an explicitly supported
+      # workflow for this project (Obsidian, Dropbox/JuiceFS sync; see
+      # storage/local.py) -- but then the host directory has to be readable
+      # and writable by UID 10001, or run this service with
+      # `user: "${UID}:${GID}"`.
+      - wiki-data:/data
+
+    healthcheck:
+      # Inherited from the image; restated only to give compose a start
+      # period long enough for the app's own fail-fast config and filesystem
+      # checks (main.py) to run before the first probe counts against it.
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"]
+      interval: 30s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+
+    # This app writes only to /data. Everything else being read-only turns a
+    # whole class of "something wrote into the container" into an immediate,
+    # visible error rather than state that vanishes on the next deploy.
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+    # NO `deploy.replicas` and no `--workers`. LocalFileStorage's per-page
+    # lock table is per-process (wiki_api/dependencies.py), so a second
+    # process sharing this volume has no lock against the first. Scale by
+    # running separate wikis, not separate workers over one WIKI_ROOT.
+
+volumes:
+  wiki-data:

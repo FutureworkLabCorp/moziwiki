@@ -17,6 +17,7 @@ uv sync
 uv run pytest tests/ -v                        # full suite — must stay green
 uv run ruff check . && uv run ruff format --check .
 WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
+docker compose up -d --build                   # containerised; see compose.yaml
 ```
 
 ## Layout
@@ -119,3 +120,12 @@ WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
   request to a wiki served on a real hostname is answered **421**. A smoke
   test against 127.0.0.1 cannot see this — `main.mount_mcp` always passes
   explicit settings, and `tests/test_mcp_server.py` pins the hostname case.
+- **One worker, one process, per `WIKI_ROOT`.** `LocalFileStorage`'s per-page
+  lock table lives on the instance and is memoized per process
+  (`dependencies.py`), so `uvicorn --workers N` or a second replica sharing a
+  volume leaves concurrent writes to the same page racing with no lock
+  between them. The Dockerfile and `compose.yaml` both say so at the point
+  where someone would otherwise add one.
+- **`.dockerignore` is a whitelist** (`*` then `!`-allow). A blacklist is how
+  `.env` gets baked into a layer the next time someone adds a secret file and
+  doesn't think to come back to it.

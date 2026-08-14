@@ -176,7 +176,24 @@ class Settings(BaseSettings):
         # documented precedence), so a systemd `EnvironmentFile=` or a
         # container's `--env-file` keeps overriding a stale local file
         # rather than being shadowed by it.
-        env_file=".env",
+        # `WIKI_ENV_FILE` names the file; empty means DON'T read one. Not
+        # a `Settings` field -- it decides where fields come from, so it has
+        # to be resolved before the model exists (and a field would make it
+        # self-referential).
+        #
+        # The opt-out is what the test suite uses. Without it, `pytest` run
+        # from a checkout that has a `.env` picks up the developer's real
+        # `WIKI_MCP_TOKEN`, `main.py` mounts the MCP app at import because
+        # of it, and every `TestClient` after the first dies on
+        # `StreamableHTTPSessionManager .run() can only be called once per
+        # instance` -- a suite whose result depends on an untracked file in
+        # the working directory. Found the moment a `.env` first existed
+        # here; see tests/conftest.py.
+        #
+        # It also earns its keep in production: point it at
+        # `/run/secrets/wiki.env` or a systemd credential path instead of
+        # requiring the file to sit in the working directory.
+        env_file=os.environ.get("WIKI_ENV_FILE", ".env") or None,
         env_file_encoding="utf-8",
         # REQUIRED, not a preference. pydantic-settings defaults to
         # `extra="forbid"`, and while that only ever filtered *environment
@@ -707,7 +724,13 @@ class Settings(BaseSettings):
         # every key it didn't recognize, which is exactly the set this
         # wants to look at.
         candidates = sorted(set(os.environ) | set(_dotenv_keys(self.model_config.get("env_file"))))
-        candidates = sorted(key for key in candidates if key.upper().startswith(prefix.upper()))
+        # `WIKI_ENV_FILE` is excluded by name: it is a real, documented
+        # variable this app reads (see model_config above), just not a
+        # FIELD -- so the fuzzy match below, which only knows about fields,
+        # would flag the app's own supported configuration as a typo.
+        candidates = sorted(
+            key for key in candidates if key.upper().startswith(prefix.upper()) and key.upper() != "WIKI_ENV_FILE"
+        )
         likely_typos = sorted(
             key
             for key in candidates

@@ -1,5 +1,9 @@
 """Direct tests for Settings validation (GPC-188 review findings)."""
 
+import os
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -551,59 +555,69 @@ def test_root_and_history_dirname_still_allow_ordinary_unicode_text() -> None:
 
 
 # -- .env file support ----------------------------------------------------
+#
+# `Settings(_env_file=...)` throughout, not a `.env` in the working
+# directory: `model_config["env_file"]` is resolved once, when the class is
+# defined, and tests/conftest.py deliberately disables it before this module
+# is ever imported (see the comment there -- the suite must not read a
+# developer's real `.env`). Per-instance is the same pydantic-settings
+# machinery with the source named explicitly. That the DEFAULT is `.env` is
+# covered separately, in a subprocess, at the bottom.
 
 
-@pytest.fixture
-def in_tmp_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Runs the test from an empty directory, so `env_file=".env"` (a
-    RELATIVE path, resolved against the process's cwd) picks up this test's
-    file and never the repo's own."""
-    monkeypatch.chdir(tmp_path)
-    return tmp_path
+def test_settings_are_read_from_a_dotenv_file(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    env.write_text("WIKI_MCP_TOKEN=from-dotenv\n", encoding="utf-8")
 
-
-def test_settings_are_read_from_a_dotenv_file(in_tmp_cwd: Path) -> None:
-    (in_tmp_cwd / ".env").write_text("WIKI_MCP_TOKEN=from-dotenv\n", encoding="utf-8")
-
-    assert Settings().mcp_token == "from-dotenv"
+    assert Settings(_env_file=env).mcp_token == "from-dotenv"
 
 
 def test_a_real_environment_variable_wins_over_the_dotenv_file(
-    in_tmp_cwd: Path,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The precedence a deployment depends on: systemd's `EnvironmentFile=`
     or a container's `--env-file` must override a stale `.env` someone left
     in the working directory, not be shadowed by it."""
-    (in_tmp_cwd / ".env").write_text("WIKI_MCP_TOKEN=from-dotenv\n", encoding="utf-8")
+    env = tmp_path / ".env"
+    env.write_text("WIKI_MCP_TOKEN=from-dotenv\n", encoding="utf-8")
     monkeypatch.setenv("WIKI_MCP_TOKEN", "from-real-env")
 
-    assert Settings().mcp_token == "from-real-env"
+    assert Settings(_env_file=env).mcp_token == "from-real-env"
 
 
-def test_a_dotenv_file_shared_with_other_tools_does_not_break_startup(in_tmp_cwd: Path) -> None:
+def test_a_dotenv_file_shared_with_other_tools_does_not_break_startup(tmp_path: Path) -> None:
     """Regression guard for the reason `extra="ignore"` is not optional.
     pydantic-settings defaults to `extra="forbid"`, and unlike environment
     variables (filtered by `env_prefix` before the model ever sees them)
     EVERY key in a `.env` is parsed and offered -- so one shared `.env`, the
     shape most of them actually have, crashed this app at import on a
     variable that has nothing to do with it."""
-    (in_tmp_cwd / ".env").write_text(
+    env = tmp_path / ".env"
+    env.write_text(
         "DATABASE_URL=postgres://localhost/other\nSOME_OTHER_TOOL_KEY=xyz\nWIKI_MCP_TOKEN=mine\n",
         encoding="utf-8",
     )
 
-    assert Settings().mcp_token == "mine"
+    assert Settings(_env_file=env).mcp_token == "mine"
 
 
 def test_a_typo_in_the_dotenv_file_is_flagged_the_same_as_one_in_the_environment(
-    in_tmp_cwd: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Adding `.env` support must not create a blind spot: `.env` is the
     MORE likely place for a typo (nothing echoes it back, and a shell at
-    least tab-completes), so the warning has to reach there too."""
-    (in_tmp_cwd / ".env").write_text("WIKI_MCP_TOEKN=oops\n", encoding="utf-8")
+    least tab-completes), so the warning has to reach there too.
+
+    `monkeypatch.chdir` because the typo scan reads whatever
+    `model_config["env_file"]` names -- the class-level default -- which is
+    what a real deployment has; `_env_file` only redirects where VALUES come
+    from."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(Settings.model_config, "env_file", ".env")
+    (tmp_path / ".env").write_text("WIKI_MCP_TOEKN=oops\n", encoding="utf-8")
 
     with caplog.at_level("WARNING"):
         Settings()
@@ -612,13 +626,16 @@ def test_a_typo_in_the_dotenv_file_is_flagged_the_same_as_one_in_the_environment
 
 
 def test_an_unrelated_dotenv_key_is_not_flagged_as_a_typo(
-    in_tmp_cwd: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The same fuzzy-match discipline the environment scan already uses --
     a genuinely unrelated variable must stay quiet, or the warning becomes
     noise everyone learns to ignore."""
-    (in_tmp_cwd / ".env").write_text("DATABASE_URL=x\nSOME_OTHER_TOOL_KEY=y\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(Settings.model_config, "env_file", ".env")
+    (tmp_path / ".env").write_text("DATABASE_URL=x\nSOME_OTHER_TOOL_KEY=y\n", encoding="utf-8")
 
     with caplog.at_level("WARNING"):
         Settings()
@@ -626,14 +643,72 @@ def test_an_unrelated_dotenv_key_is_not_flagged_as_a_typo(
     assert caplog.records == []
 
 
-def test_a_missing_or_unreadable_dotenv_file_is_not_an_error(in_tmp_cwd: Path) -> None:
+def test_wiki_env_file_itself_is_never_reported_as_a_typo(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`WIKI_ENV_FILE` is a real, documented variable this app reads -- it
+    just isn't a FIELD, and the fuzzy match only knows about fields. Without
+    an explicit exclusion the app warns that its own supported configuration
+    looks like a typo."""
+    monkeypatch.setenv("WIKI_ENV_FILE", "")
+
+    with caplog.at_level("WARNING"):
+        Settings()
+
+    assert caplog.records == []
+
+
+def test_a_missing_or_unreadable_dotenv_file_is_not_an_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """No `.env` at all is the normal case, and it must stay silent -- the
     typo scan is best-effort by construction (see `_dotenv_keys`): an app
     that boots correctly must not then die trying to warn about one."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(Settings.model_config, "env_file", ".env")
     assert Settings().mcp_token == ""
 
-    (in_tmp_cwd / ".env").mkdir()  # a DIRECTORY where a file is expected
+    (tmp_path / ".env").mkdir()  # a DIRECTORY where a file is expected
     assert Settings().mcp_token == ""
+
+
+def test_the_default_env_file_is_dotenv_and_wiki_env_file_overrides_it(tmp_path: Path) -> None:
+    """The DEFAULT wiring, which no in-process test can see: `env_file` is
+    resolved once at class definition, and this suite disables it before
+    importing anything (tests/conftest.py). A subprocess is the only place
+    the real default exists.
+
+    Also covers the escape hatch that makes that possible -- `WIKI_ENV_FILE`
+    naming a different path, and `""` meaning none -- since all three
+    behaviours come from the same one-line resolution."""
+    (tmp_path / ".env").write_text("WIKI_MCP_TOKEN=default-path\n", encoding="utf-8")
+    (tmp_path / "other.env").write_text("WIKI_MCP_TOKEN=named-path\n", encoding="utf-8")
+    program = "from wiki_api.config import Settings; print(Settings().mcp_token)"
+    repo_root = Path(__file__).resolve().parent.parent
+
+    def run(env_file: str | None) -> str:
+        env = {**os.environ, "PYTHONPATH": str(repo_root)}
+        env.pop("WIKI_MCP_TOKEN", None)
+        if env_file is None:
+            env.pop("WIKI_ENV_FILE", None)
+        else:
+            env["WIKI_ENV_FILE"] = env_file
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, "-c", program],
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+            env=env,
+            timeout=60,
+            check=True,
+        )
+        return result.stdout.strip()
+
+    assert run(None) == "default-path", "unset WIKI_ENV_FILE must fall back to ./.env"
+    assert run("other.env") == "named-path", "WIKI_ENV_FILE must redirect to the named file"
+    assert run("") == "", "empty WIKI_ENV_FILE must read no file at all"
 
 
 def test_the_example_file_only_names_real_settings() -> None:
@@ -641,7 +716,17 @@ def test_the_example_file_only_names_real_settings() -> None:
     mentions has to be a field that exists, or it teaches the typo this
     module's own validator exists to catch."""
     example = (Path(__file__).resolve().parent.parent / ".env.example").read_text(encoding="utf-8")
-    named = {line.lstrip("#").split("=", 1)[0].strip() for line in example.splitlines() if "WIKI_" in line}
-    known = {f"WIKI_{name}".upper() for name in Settings.model_fields}
+    # Only ASSIGNMENTS, commented-out or not -- `^#?WIKI_NAME=`. An earlier
+    # version of this split every line containing "WIKI_" on "=", which read
+    # a sentence beginning "WIKI_ENV_FILE names which file this is" as a
+    # variable called exactly that. Prose about a setting is not a
+    # declaration of one.
+    named = set(re.findall(r"(?m)^\s*#?\s*(WIKI_[A-Z0-9_]+)\s*=", example))
+    # `WIKI_ENV_FILE` is deliberately in the allowed set without being a
+    # field: it decides where fields are READ FROM, so it cannot be one
+    # (it would be self-referential), but it is real, documented, and worth
+    # naming in the template -- if only to say that setting it there does
+    # nothing.
+    known = {f"WIKI_{name}".upper() for name in Settings.model_fields} | {"WIKI_ENV_FILE"}
 
     assert {n for n in named if n.startswith("WIKI_")} <= known

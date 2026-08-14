@@ -1,5 +1,19 @@
 """Shared fixtures for wiki_api tests."""
 
+# BEFORE importing anything from `wiki_api`: the suite must not read a `.env`
+# from the working directory. A developer's real one sets `WIKI_MCP_TOKEN`,
+# which makes `wiki_api.main` mount the MCP app at import time, after which
+# the second `TestClient` in the session dies on "StreamableHTTPSessionManager
+# .run() can only be called once per instance". Tests would then pass or fail
+# depending on an untracked file nobody thinks about -- and pass on CI while
+# failing on the machine that has a token configured.
+#
+# `os.environ`, not `monkeypatch`: this has to be in place before the import
+# below, which happens at module load, long before any fixture runs.
+import os  # noqa: E402
+
+os.environ["WIKI_ENV_FILE"] = ""
+
 from collections.abc import Iterator
 from pathlib import Path
 
