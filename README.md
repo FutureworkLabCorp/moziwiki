@@ -86,6 +86,19 @@ WIKI_ROOT=./wiki_data WIKI_MCP_TOKEN=$(openssl rand -hex 32) \
 
 툴: `search_wiki` / `read_page` / `list_pages` / `get_backlinks` / `get_recent_changes` / `check_links` / `create_page` / `update_page`.
 
+### Claude Code에서 붙이기
+
+`.mcp.json`이 저장소에 있다(프로젝트 스코프 = 팀 공유용). **토큰은 파일에 없고** `${WIKI_MCP_TOKEN}`으로 참조만 한다 — 이 파일은 커밋되므로 비밀이 들어가면 안 된다.
+
+```bash
+set -a; . ./.env; set +a     # .env 는 셸에 자동으로 export 되지 않는다
+claude                        # 첫 실행 때 이 서버를 승인할지 물어본다
+```
+
+- 토큰이 없으면 조용히 실패하지 않고 `Missing environment variables: WIKI_MCP_TOKEN`으로 알려준다.
+- URL은 `${WIKI_MCP_URL:-http://localhost:8000/mcp/}`라서 기본은 로컬이고, 사내 서버를 볼 때는 `WIKI_MCP_URL`만 내보내면 된다. 파일은 안 고쳐도 된다.
+- 프로젝트 스코프 서버는 Claude Code가 **첫 실행 때 승인을 요구**한다. 저장소가 MCP 서버를 몰래 추가하지 못하게 하는 장치라 정상 동작이다.
+
 인증은 공유 베어러 토큰 하나다. 사내망 단일 배포에 OAuth를 들일 이유가 없고, 쓰기 주체 식별은 이미 `author`가 per-write로 갖고 있다(HTTP의 `X-Wiki-Author`와 같은 신뢰 모델 — GPC-188). 토큰이 실제로 막는 건 "포트를 찾은 아무나"다.
 
 **`Host` 검사는 기본으로 꺼져 있다.** MCP SDK는 `streamable_http_app()`을 기본값으로 만들면 DNS 리바인딩 방어를 자동으로 켜고 `127.0.0.1`/`localhost`만 허용한다 — 개발자 노트북용으로는 맞지만, `wiki.example.internal`로 서비스하면 **모든 요청이 421 Misdirected Request**가 된다. 127.0.0.1로 붙는 스모크 테스트로는 안 보이는 종류의 버그라, `tests/test_mcp_server.py`의 end-to-end 테스트가 회귀 가드로 있다.

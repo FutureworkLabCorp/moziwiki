@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "simplercs-wiki": {
+      "type": "http",
+      "url": "${WIKI_MCP_URL:-http://localhost:8000/mcp/}",
+      "headers": {
+        "Authorization": "Bearer ${WIKI_MCP_TOKEN}"
+      }
+    }
+  }
+}
