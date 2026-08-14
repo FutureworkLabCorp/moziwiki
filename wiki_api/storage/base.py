@@ -187,6 +187,46 @@ class LinkGraph:
     page_tags: dict[str, list[str]]
 
 
+@dataclass(frozen=True)
+class ReconcileFailure:
+    """One page `reconcile()` could not finish, and why.
+
+    Reported rather than raised: a sweep exists to make the wiki converge,
+    and one unreadable page must not stop the other hundred from being
+    captured. `reason` is the storage error's own client-facing message.
+    """
+
+    path: str
+    reason: str
+
+
+@dataclass(frozen=True, eq=False)
+class ReconcileReport:
+    """What one `reconcile()` sweep found and did.
+
+    `captured` are pages whose live file disagreed with history and has
+    now been committed as a version of its own -- each `PageInfo` is that
+    new version, so the caller can show exactly what was recorded.
+    `skipped` are pages whose live file could not be read as text
+    (non-UTF-8); they are left alone by design, see `write_page`'s own
+    contract. `failed` are pages that errored.
+
+    `scanned` counts pages examined, so `scanned - len(captured) -
+    len(skipped) - len(failed)` is the number already in sync -- normally
+    all of them. A sweep that captured nothing is the expected steady
+    state, not a no-op worth hiding.
+
+    `eq=False` for the same reason `LinkGraph` above documents: list
+    fields make the `__hash__` that `frozen=True` generates a runtime trap
+    rather than a usable one.
+    """
+
+    scanned: int
+    captured: list[PageInfo]
+    skipped: list[str]
+    failed: list[ReconcileFailure]
+
+
 class WikiStorage(ABC):
     """Storage backend contract used by the `/pages` router."""
 
@@ -374,6 +414,33 @@ class WikiStorage(ABC):
     def get_recent_changes(self, limit: int | None = None) -> list[PageInfo]:
         """Wiki-wide activity feed, newest first (§4.3: `list_pages()`
         sorted by date, not a separate log store)."""
+        ...
+
+    @abstractmethod
+    def reconcile(self) -> ReconcileReport:
+        """Captures every out-of-band edit in the wiki, in one sweep.
+
+        `write_page`/`delete_page` capture the page they are about to
+        touch (see `write_page`'s own contract), which means an edit made
+        outside this interface becomes a version only when someone next
+        writes that page. Until then it is readable but absent from
+        `get_history()`/`get_recent_changes()` -- for a storage whose live
+        copy is a plain file that anyone may edit, "eventually, if someone
+        happens to save this page again" is not a guarantee. This method
+        is what closes that: it applies the same capture rule to every
+        page, on demand.
+
+        Implementations must reuse their own `write_page` capture logic
+        rather than reimplementing the rule, must take the same per-page
+        lock a write does (a sweep runs concurrently with live traffic),
+        and must be idempotent -- a second sweep over an unchanged wiki
+        captures nothing.
+
+        One page's failure must NOT abort the sweep: report it in
+        `ReconcileReport.failed` and continue. A page that cannot be
+        captured is exactly a page still at risk, so stopping early would
+        leave the rest of the wiki in that state too.
+        """
         ...
 
     def search(self, query: str, limit: int = 20, context_lines: int = 5) -> list[SearchHit]:

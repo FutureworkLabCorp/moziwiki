@@ -4946,3 +4946,166 @@ def test_unresolved_links_writes_nothing(storage: LocalFileStorage):
     storage.unresolved_links("[[Ghost.md]]\n", path="New.md")
 
     assert storage.list_page_paths() == []
+
+
+# -- reconcile() sweep ----------------------------------------------------
+
+
+def test_reconcile_captures_an_out_of_band_edit_nobody_wrote_over(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """The gap capture-on-write leaves: a page edited in Obsidian and then
+    never written through the API again stays readable but absent from
+    history and the recent-changes feed indefinitely. The sweep is the only
+    thing that closes it."""
+    storage.write_page("notes.md", "before\n", author="alice")
+    (tmp_path / "wiki" / "notes.md").write_text("edited in obsidian\n", encoding="utf-8")
+
+    assert len(storage.get_history("notes.md")) == 1  # the edit is invisible to history
+
+    report = storage.reconcile()
+
+    assert report.scanned == 1
+    assert [p.path for p in report.captured] == ["notes.md"]
+    assert report.captured[0].author == "(external edit)"
+    assert report.captured[0].version == "1.1"
+    assert report.skipped == []
+    assert report.failed == []
+
+    history = storage.get_history("notes.md")
+    assert len(history) == 2
+    assert storage.get_version("notes.md", "1.1").content == "edited in obsidian\n"
+    # the sweep records history; it must never touch the page's content
+    assert storage.read_page("notes.md").content == "edited in obsidian\n"
+
+
+def test_reconcile_is_idempotent(storage: LocalFileStorage, tmp_path: Path) -> None:
+    """A second sweep over an unchanged wiki must capture nothing -- if it
+    didn't, running it on a schedule (or at startup) would grow a version
+    per page per run forever."""
+    storage.write_page("a.md", "one\n", author="alice")
+    (tmp_path / "wiki" / "a.md").write_text("drifted\n", encoding="utf-8")
+
+    first = storage.reconcile()
+    second = storage.reconcile()
+
+    assert len(first.captured) == 1
+    assert second.captured == []
+    assert len(storage.get_history("a.md")) == 2
+
+
+def test_reconcile_over_a_clean_wiki_captures_nothing(storage: LocalFileStorage) -> None:
+    for name in ("a.md", "b.md", "c.md"):
+        storage.write_page(name, f"content of {name}\n", author="alice")
+
+    report = storage.reconcile()
+
+    assert report.scanned == 3
+    assert (report.captured, report.skipped, report.failed) == ([], [], [])
+
+
+def test_reconcile_seeds_a_page_that_was_only_ever_placed_on_disk(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """A page synced in or copied into the vault has no `.srcs` at all. The
+    sweep must give it a real first version rather than leaving it as the
+    one page in the wiki with no history."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "synced.md").write_text("from dropbox\n", encoding="utf-8")
+
+    report = storage.reconcile()
+
+    assert [p.path for p in report.captured] == ["synced.md"]
+    assert storage.get_version("synced.md", "1.0").content == "from dropbox\n"
+
+
+def test_reconcile_reports_a_non_utf8_page_as_skipped_not_in_sync(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """A live file that isn't text cannot be committed as a version -- but
+    it is emphatically NOT in sync, and counting it as such would report a
+    clean sweep over a page still carrying an uncapturable edit."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "binary.md").write_bytes(b"\xff\xfe not utf-8 at all")
+
+    report = storage.reconcile()
+
+    assert report.skipped == ["binary.md"]
+    assert report.captured == []
+    assert report.scanned - len(report.skipped) == 0, "it must not also be counted as in-sync"
+
+
+def test_reconcile_leaves_no_stray_history_file_for_a_page_it_skipped(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Opening SimpleRCS physically creates the `.srcs` file. A sweep that
+    captured nothing has no commit coming to fill it in, and a stray
+    zero-commit file makes `get_history()` answer `200 []` for a page that
+    has no history at all -- on every sweep, for every skipped page."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "binary.md").write_bytes(b"\xff\xfe not utf-8")
+
+    storage.reconcile()
+
+    assert not (tmp_path / "wiki" / ".srcs" / "binary.md.srcs").exists()
+
+
+def test_reconcile_ignores_a_soft_deleted_page(storage: LocalFileStorage) -> None:
+    """A page with history but no live file is soft-deleted, not drifted --
+    it has nothing to capture, and re-committing its last content would
+    silently resurrect it in the history feed."""
+    storage.write_page("gone.md", "content\n", author="alice")
+    storage.delete_page("gone.md", author="alice")
+    before = len(storage.get_history("gone.md"))
+
+    report = storage.reconcile()
+
+    assert report.captured == []
+    assert len(storage.get_history("gone.md")) == before
+
+
+def test_reconcile_reports_one_bad_page_and_still_sweeps_the_rest(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """A page that can't be captured is exactly a page still at risk, so
+    stopping the sweep there would leave the rest of the wiki in that state
+    too."""
+    storage.write_page("good.md", "one\n", author="alice")
+    (tmp_path / "wiki" / "good.md").write_text("drifted\n", encoding="utf-8")
+
+    # a page that exists and has drifted, but whose live file cannot be
+    # read right now -- the case the capture rule must ABORT on rather
+    # than skip, since the content is genuinely there and recoverable
+    storage.write_page("bad.md", "one\n", author="alice")
+    bad_page = tmp_path / "wiki" / "bad.md"
+    bad_page.write_text("also drifted\n", encoding="utf-8")
+    os.chmod(bad_page, 0o000)
+    try:
+        report = storage.reconcile()
+    finally:
+        os.chmod(bad_page, 0o644)  # noqa: S103
+
+    assert [p.path for p in report.captured] == ["good.md"], "the healthy page must still be swept"
+    assert [f.path for f in report.failed] == ["bad.md"]
+    assert report.failed[0].reason
+    # the failure must not have cost bad.md its real history
+    assert len(storage.get_history("bad.md")) == 1
+
+
+def test_reconcile_does_not_credit_the_caller_for_edits_they_did_not_make(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """The sweep takes no author at all, deliberately: whoever triggers it
+    is not the author of any edit it records."""
+    storage.write_page("p.md", "one\n", author="alice")
+    (tmp_path / "wiki" / "p.md").write_text("someone else's edit\n", encoding="utf-8")
+
+    storage.reconcile()
+
+    assert storage.get_history("p.md")[0].author == "(external edit)"
