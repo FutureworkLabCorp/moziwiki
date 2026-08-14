@@ -150,6 +150,7 @@ wiki_api/
   dependencies.py            # get_storage/get_author 등 FastAPI 의존성
   errors.py                   # 스토리지 계층 예외 → HTTP 응답 매핑 (한 곳에 집중)
   converters.py                # 커스텀 Starlette path 컨버터(버전 문자열 등)
+  routing.py                    # HeadAsGetMiddleware — 모든 GET 라우트에 HTTP HEAD 지원 (ASGI 계층)
   schemas.py                    # Pydantic 요청/응답 모델
   markup.py                      # 프론트매터/위키링크/태그 추출 — 순수 함수, mistune 비의존
   render.py                       # mistune 파이프라인 조립 (위키링크/태그/콜아웃/블록참조/수식 플러그인)
