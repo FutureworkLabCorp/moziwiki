@@ -1465,6 +1465,17 @@ _CODE_SPAN_RE = re.compile(r"(?<![\\`])(?P<ticks>`+)(?!`)(?:[^\n]|\n(?![ \t]*\n)
 #: `test_extract_wikilinks_even_backslash_count_before_bracket_is_still_a_real_link`).
 _ESCAPE_RE = re.compile(r"\\[!-/:-@\[-`{-~]")
 
+#: A line indented enough to be CommonMark §4.4 indented-code content:
+#: four spaces, or one tab (a tab advances to the next 4-column stop, so a
+#: leading one always clears the four-column threshold on its own).
+_INDENTED_CODE_LINE_RE = re.compile(r"^(?: {4}|\t)")
+
+#: A CommonMark §5.2 list-item marker: bullet or ordered, at most three
+#: spaces of indentation (four would make it indented code instead), and
+#: followed by whitespace or end-of-line. The trailing-space requirement is
+#: what keeps `-- a dash rule` and `1.5 metres` from reading as list items.
+_LIST_MARKER_RE = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
+
 
 #: The opening line of a CommonMark §4.6 type-6 raw HTML block. The tag
 #: names come from mistune's OWN `BLOCK_TAGS`/`PRE_TAGS` rather than a
@@ -1556,10 +1567,15 @@ def _mask_code(text: str, chunks: list[tuple[int, int]] | None = None) -> str:
     backtick inside a ``` block is code content, not a span delimiter, and
     masking spans first would let one consume text across the fence.
 
-    Indented (4-space) code blocks are deliberately NOT masked. Telling one
-    from list continuation needs the block context this module does not
-    have, and guessing wrong would silently DROP a real link -- a strictly
-    worse failure than the phantom one this fixes.
+    Indented (4-space) code blocks are masked too, by
+    `_mask_indented_code_blocks()` -- see there. This paragraph used to say
+    they deliberately were not, because telling one from list continuation
+    needs block context this module does not have and guessing wrong would
+    silently DROP a real link. That constraint still holds and is exactly
+    how that function is written: it masks strictly less than CommonMark
+    would (never inside an open list, never without a preceding blank
+    line), so where it is wrong it leaves a visible phantom rather than
+    deleting a real link.
 
     Code SPANS are masked one block at a time, not across the whole
     document -- round 45, and this is the "strictly worse" failure above
@@ -1599,7 +1615,11 @@ def _mask_code(text: str, chunks: list[tuple[int, int]] | None = None) -> str:
     # List-opened fences first (they need a whole-block match, see
     # `_LIST_FENCE_RE`), so the line scanner cannot mistake such a block's
     # own closing fence for an opener.
-    masked = _ESCAPE_RE.sub(_blank_span, _mask_fenced_blocks(_LIST_FENCE_RE.sub(_blank_span, text)))
+    masked = _mask_indented_code_blocks(
+        _mask_fenced_blocks(_LIST_FENCE_RE.sub(_blank_span, text)),
+        source=text,
+    )
+    masked = _ESCAPE_RE.sub(_blank_span, masked)
     if chunks is None:
         chunks = _split_into_scan_chunks(text)
     out: list[str] = []
@@ -1612,6 +1632,77 @@ def _mask_code(text: str, chunks: list[tuple[int, int]] | None = None) -> str:
         prev = end
     out.append(masked[prev:])
     return "".join(out)
+
+
+def _mask_indented_code_blocks(masked: str, source: str) -> str:
+    """Blanks CommonMark §4.4 indented (4-space) code blocks in `masked`,
+    deciding where they are from `source`. Same length, newlines kept.
+
+    Until this existed, `extract_wikilinks()`/`extract_tags()` counted a
+    `[[link]]` or `#tag` inside an indented block as real while the
+    renderer showed it as code -- verified directly: `render_page_html`
+    turns `"    [[Old]]\\n"` into `<pre><code>[[Old]]</code></pre>`. That
+    phantom reached `PageRead.links`, `get_backlinks()` and the wiki-wide
+    graph, and (once page moves existed) `retarget_wikilinks()` would
+    rewrite the example inside such a block.
+
+    `_mask_code()`'s docstring used to record this as deliberately unfixed,
+    for a reason that is still the governing constraint here: telling an
+    indented code block from LIST CONTINUATION needs block context, and
+    guessing wrong in that direction silently DROPS a real link, which is
+    strictly worse than the phantom being fixed. So the rule below is
+    written to be wrong only in the safe direction -- it masks less than
+    CommonMark would, never more:
+
+    - A run must start after a BLANK line (or at the very start). An
+      indented line following a non-blank one is a lazy paragraph
+      continuation, not code, and is left alone.
+    - While a list is open, nothing is masked at all. Indented text there
+      is list content far more often than it is code, and a list stays
+      "open" here until a non-blank line at column 0 arrives after a blank
+      line -- the longest reasonable reading, chosen because staying in a
+      list longer means masking LESS.
+    - Blockquote content needs no special case: its lines begin with `>`,
+      so they never match the leading-four-spaces test.
+
+    Decisions come from `source` (the original text) while the blanking is
+    applied to `masked` (the copy whose fences are already blanked). Both
+    have identical line structure, since every masking step in this module
+    preserves length. Reading state off `masked` instead would lose the
+    list markers that a blanked list-opened fence has already erased, and
+    with them the list context this function relies on.
+    """
+    source_lines = source.split("\n")
+    masked_lines = masked.split("\n")
+    out: list[str] = []
+    in_list = False
+    prev_blank = True  # the start of the document is a block boundary
+    i = 0
+    while i < len(source_lines):
+        line = source_lines[i]
+        if not line.strip():
+            out.append(masked_lines[i])
+            prev_blank = True
+            i += 1
+            continue
+        if _LIST_MARKER_RE.match(line):
+            in_list = True
+        elif prev_blank and not line[:1].isspace():
+            # Column 0 after a blank line: a clean block boundary that
+            # cannot be a continuation of anything above it.
+            in_list = False
+        if not in_list and prev_blank and _INDENTED_CODE_LINE_RE.match(line):
+            while i < len(source_lines) and (
+                not source_lines[i].strip() or _INDENTED_CODE_LINE_RE.match(source_lines[i])
+            ):
+                out.append(_blank_text(masked_lines[i]))
+                i += 1
+            prev_blank = True
+            continue
+        out.append(masked_lines[i])
+        prev_blank = False
+        i += 1
+    return "\n".join(out)
 
 
 def _mask_footnote_definitions(text: str) -> str:

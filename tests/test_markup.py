@@ -2756,35 +2756,109 @@ def test_retarget_of_a_page_with_no_matching_links_changes_nothing():
     ) == (content, 0)
 
 
-def test_retarget_follows_the_extractor_into_its_indented_code_block_gap():
-    """Pinning test for a KNOWN, PRE-EXISTING gap, not a desired behaviour.
+# --- indented (4-space) code blocks are code, not content -----------------
 
-    `_mask_code()` masks fenced blocks and code spans but not 4-space
-    INDENTED code blocks, so `extract_wikilinks()` already reports a link
-    inside one that the renderer displays as code -- verified directly:
-    `render_page_html("    [[Old]]\\n")` produces `<pre><code>[[Old]]</code>
-    </pre>` while `extract_wikilinks()` returns a WikiLink for it. That
-    phantom already reaches `get_backlinks()`/`get_link_graph()`.
 
-    `retarget_wikilinks()` deliberately shares that scanner rather than
-    carrying its own opinion, so it inherits the gap exactly: a page
-    documenting a link in an indented block has its example rewritten by a
-    move. Fixing this means teaching `_mask_code()` about indented blocks,
-    which is genuinely fiddly (4-space indentation inside a list item is
-    list continuation, not code) and changes backlinks/graph/tags for the
-    whole app -- a separate piece of work from moving a page.
+def _renders_as_code(content: str) -> bool:
+    """Whether the REAL renderer puts `content` in a `<pre><code>` block.
 
-    This test exists so that fix, when it happens, is noticed HERE too and
-    this file is updated deliberately rather than by surprise.
+    Every test below asserts its own premise through this rather than
+    trusting a hand-written expectation: the whole point of the masking is
+    that the extractors agree with the renderer, so the renderer is the
+    only thing entitled to say which side of the line a case falls on.
+
+    Imported inside the function, matching this file's existing use of
+    `render.py` -- markup.py is the lower layer and does not import it.
     """
-    out, n = markup.retarget_wikilinks(
-        "    [[Old]]\n",
-        old_path="Old.md",
-        new_path="New.md",
-        path_index=_index("Old.md"),
-    )
+    from wiki_api.render import render_page_html  # noqa: PLC0415
 
-    assert out == "    [[New]]\n"
-    assert n == 1
-    # the gap itself, stated as the reason the above is what it is
-    assert [link.target for link in markup.extract_wikilinks("    [[Old]]\n")] == ["Old"]
+    return "<pre><code>" in render_page_html(content, ["Target.md"])
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("after a paragraph", "para\n\n    [[Target]]\n"),
+        ("at the very start of the page", "    [[Target]]\n"),
+        ("tab-indented", "para\n\n\t[[Target]]\n"),
+        ("several lines", "para\n\n    a [[Target]]\n    b\n"),
+        ("after a heading", "# H\n\n    [[Target]]\n"),
+        ("after a list has ended", "- item\n\ntext\n\n    [[Target]]\n"),
+        ("after a blockquote", "> quote\n\n    [[Target]]\n"),
+        ("after a fenced block", "```\nx\n```\n\n    [[Target]]\n"),
+    ],
+)
+def test_a_link_in_an_indented_code_block_is_not_a_link(name: str, content: str):
+    """The renderer puts these in `<pre><code>`; the extractors used to
+    count them as real links anyway, so they reached `PageRead.links`,
+    `get_backlinks()` and the wiki-wide graph as phantom missing pages --
+    the same class of bug fenced blocks and code spans were already fixed
+    for, on the one kind of page that most needs it: a page documenting
+    this wiki's own syntax."""
+    assert markup.extract_wikilinks(content) == [], name
+    assert _renders_as_code(content), "premise: the renderer says code"
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        # indented code cannot interrupt a paragraph -- this is a lazy
+        # continuation of the line above, and the renderer links it
+        ("lazy paragraph continuation", "para\n    [[Target]]\n"),
+        # three spaces is not enough to be code
+        ("only three spaces", "para\n\n   [[Target]]\n"),
+        # inside a list, indentation is list content far more often than code
+        ("loose list continuation", "- item\n\n    [[Target]]\n"),
+        ("tight list continuation", "- item\n    [[Target]]\n"),
+        ("ordered list continuation", "1. item\n\n    [[Target]]\n"),
+        ("nested list continuation", "- a\n  - b\n\n    [[Target]]\n"),
+    ],
+)
+def test_indented_text_that_is_not_code_still_yields_its_links(name: str, content: str):
+    """The failure direction that matters. Masking too much silently DROPS
+    a real, rendered link from the graph and from backlinks, with nothing
+    to notice it -- strictly worse than the phantom above, which at least
+    shows up as a visible red link. Every case here renders as a live link
+    and must be reported as one."""
+    assert [link.target for link in markup.extract_wikilinks(content)] == ["Target"], name
+    assert not _renders_as_code(content), "premise: the renderer says this is not code"
+
+
+def test_indented_code_masking_still_preserves_length():
+    """Every masking step in this module returns the same length, so
+    offsets computed against a masked copy stay valid against the real
+    text -- `_scan_real_content()` depends on it."""
+    for content in (
+        "para\n\n    code\n",
+        "\t[[tab]]\n",
+        "- item\n\n    not code\n",
+        "    a\n    b\n\ntext\n\n    c\n",
+    ):
+        assert len(markup._mask_code(content)) == len(content), repr(content)
+
+
+def test_indented_code_inside_a_list_or_blockquote_is_still_read_as_content():
+    """Pinning the two cases this deliberately does NOT close, so they are
+    a recorded choice rather than a surprise.
+
+    Both are real indented code to the renderer -- eight spaces inside a
+    list item, and four spaces inside a blockquote -- and both still report
+    a phantom link. Closing them means tracking each list item's own
+    content indent and recursing through blockquote prefixes, which is the
+    block parsing `_mask_code()` has always declined to reimplement.
+
+    Left alone because the failure direction is the safe one: these keep
+    the pre-existing phantom (a visible red link in the graph), whereas
+    guessing wrong the other way silently deletes a real link. The far more
+    common way to write code in either container -- a fenced block -- is
+    already handled, including inside callouts.
+    """
+    in_list = "- item\n\n        [[Target]]\n"
+    in_quote = "> para\n>\n>     [[Target]]\n"
+    for content in (in_list, in_quote):
+        assert _renders_as_code(content), "premise: the renderer says code"
+        assert [link.target for link in markup.extract_wikilinks(content)] == ["Target"], "known residual phantom"
+
+    # the common form in both containers IS handled
+    fenced_in_callout = "> [!note]\n> ```\n> [[Target]]\n> ```\n"
+    assert markup.extract_wikilinks(fenced_in_callout) == []
