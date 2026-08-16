@@ -2837,28 +2837,62 @@ def test_indented_code_masking_still_preserves_length():
         assert len(markup._mask_code(content)) == len(content), repr(content)
 
 
-def test_indented_code_inside_a_list_or_blockquote_is_still_read_as_content():
-    """Pinning the two cases this deliberately does NOT close, so they are
-    a recorded choice rather than a surprise.
-
-    Both are real indented code to the renderer -- eight spaces inside a
-    list item, and four spaces inside a blockquote -- and both still report
-    a phantom link. Closing them means tracking each list item's own
-    content indent and recursing through blockquote prefixes, which is the
-    block parsing `_mask_code()` has always declined to reimplement.
-
-    Left alone because the failure direction is the safe one: these keep
-    the pre-existing phantom (a visible red link in the graph), whereas
-    guessing wrong the other way silently deletes a real link. The far more
-    common way to write code in either container -- a fenced block -- is
-    already handled, including inside callouts.
-    """
-    in_list = "- item\n\n        [[Target]]\n"
-    in_quote = "> para\n>\n>     [[Target]]\n"
-    for content in (in_list, in_quote):
+def test_indented_code_inside_a_blockquote_is_code_including_callouts_and_nesting():
+    """A blockquote's content is a document in its own right (CommonMark),
+    so the same rules recurse one level down -- and a callout is a
+    blockquote as far as this is concerned."""
+    for content in (
+        "> para\n>\n>     [[Target]]\n",
+        "> [!note]\n>\n>     [[Target]]\n",
+        "> > para\n> >\n> >     [[Target]]\n",
+        ">\n>     [[Target]]\n",
+        "> [!note]\n> ```\n> [[Target]]\n> ```\n",
+    ):
         assert _renders_as_code(content), "premise: the renderer says code"
-        assert [link.target for link in markup.extract_wikilinks(content)] == ["Target"], "known residual phantom"
+        assert markup.extract_wikilinks(content) == [], repr(content)
 
-    # the common form in both containers IS handled
-    fenced_in_callout = "> [!note]\n> ```\n> [[Target]]\n> ```\n"
-    assert markup.extract_wikilinks(fenced_in_callout) == []
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "> see [[Target]]\n",
+        "> para\n>     [[Target]]\n",  # lazy continuation inside the quote
+        "> - item\n>\n>     [[Target]]\n",  # list continuation inside the quote
+        "> para\n>\n>   [[Target]]\n",  # only three spaces
+    ],
+)
+def test_quoted_text_that_is_not_code_still_yields_its_links(content: str):
+    """The recursion must not become a way to mask MORE than the outer pass
+    would: every conservative rule applies unchanged one level down."""
+    assert not _renders_as_code(content), "premise: the renderer says this is not code"
+    assert [link.target for link in markup.extract_wikilinks(content)] == ["Target"]
+
+
+def test_indented_code_inside_a_list_item_is_still_read_as_content():
+    """Pinning the ONE case this deliberately does not close, so it stays a
+    recorded choice rather than a surprise.
+
+    Eight spaces inside a list item is real indented code to the renderer,
+    and the extractors still report a phantom link there. This is a bug,
+    not a non-bug -- what makes it the right one to leave is the shape of
+    the available fix, not how rarely it occurs.
+
+    Closing it means tracking each list item's own content indent (marker
+    width + 4), through nesting and lazy continuation -- real list parsing,
+    which `_mask_code()` has always declined to reimplement. Getting that
+    wrong misreads list CONTENT as code, which silently deletes a real,
+    rendered link from `PageRead.links`/`get_backlinks()`/the graph with no
+    symptom at all. The bug being left, by contrast, shows up as a visible
+    red link. Trading a visible failure for an invisible one is a bad
+    trade at any frequency.
+
+    The blockquote half of this pair WAS closed (see above): a blockquote
+    is a clean container that recurses, so the same argument did not apply
+    to it. If this one ever needs closing, the answer is extracting from
+    mistune's own block AST -- which already reports `block_code` here
+    exactly -- not a hand-rolled imitation of its list parser.
+    """
+    content = "- item\n\n        [[Target]]\n"
+
+    assert _renders_as_code(content), "premise: the renderer says code"
+    assert [link.target for link in markup.extract_wikilinks(content)] == ["Target"]

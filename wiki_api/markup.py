@@ -1634,6 +1634,33 @@ def _mask_code(text: str, chunks: list[tuple[int, int]] | None = None) -> str:
     return "".join(out)
 
 
+def _mask_quoted_run(masked_lines: list[str], source_lines: list[str]) -> list[str]:
+    """One level of blockquote, unwrapped and handed back to
+    `_mask_indented_code_blocks()`.
+
+    CommonMark defines a blockquote's content as a document in its own
+    right, so an indented code block inside one is decided by exactly the
+    same rules one level down -- including nested quotes, which recurse
+    again, and callouts (`> [!note]`), which are blockquotes as far as this
+    is concerned.
+
+    Each line's own marker length is measured and re-attached individually
+    rather than assumed uniform: `>x`, `> x` and `>` alone all appear in
+    real prose and strip to different lengths. That is what keeps the
+    result the same length as the input, which every masking step in this
+    module must guarantee.
+
+    A line whose marker cannot be stripped never reaches here (the caller
+    ends the run at one), so the prefix arithmetic below always has a real
+    marker to work with.
+    """
+    stripped_source = [_strip_one_blockquote_level(line) for line in source_lines]
+    prefixes = [len(line) - len(rest) for line, rest in zip(source_lines, stripped_source, strict=True)]
+    stripped_masked = [line[width:] for line, width in zip(masked_lines, prefixes, strict=True)]
+    body = _mask_indented_code_blocks("\n".join(stripped_masked), source="\n".join(stripped_source)).split("\n")
+    return [line[:width] + rest for line, width, rest in zip(masked_lines, prefixes, body, strict=True)]
+
+
 def _mask_indented_code_blocks(masked: str, source: str) -> str:
     """Blanks CommonMark §4.4 indented (4-space) code blocks in `masked`,
     deciding where they are from `source`. Same length, newlines kept.
@@ -1662,8 +1689,18 @@ def _mask_indented_code_blocks(masked: str, source: str) -> str:
       "open" here until a non-blank line at column 0 arrives after a blank
       line -- the longest reasonable reading, chosen because staying in a
       list longer means masking LESS.
-    - Blockquote content needs no special case: its lines begin with `>`,
-      so they never match the leading-four-spaces test.
+    - Blockquote content is handled by RECURSING: a run of `>`-prefixed
+      lines has one level of marker stripped, this same function runs on
+      what is left, and each line's original prefix is put back. A
+      blockquote is a clean container -- CommonMark defines its content as
+      a document in its own right -- so the same conservative rules apply
+      unchanged one level down, and a callout (`> [!note]`) is just a
+      blockquote here. Lines WITHOUT a `>` end the run (a lazy
+      continuation is left to the outer pass), which again masks less.
+
+    Length is preserved through the recursion because stripping removes a
+    prefix of known length per line and the same prefix is re-attached to
+    a body the recursive call returned at its original length.
 
     Decisions come from `source` (the original text) while the blanking is
     applied to `masked` (the copy whose fences are already blanked). Both
@@ -1680,6 +1717,14 @@ def _mask_indented_code_blocks(masked: str, source: str) -> str:
     i = 0
     while i < len(source_lines):
         line = source_lines[i]
+        if _strip_one_blockquote_level(line) is not None:
+            start = i
+            while i < len(source_lines) and _strip_one_blockquote_level(source_lines[i]) is not None:
+                i += 1
+            out.extend(_mask_quoted_run(masked_lines[start:i], source_lines[start:i]))
+            prev_blank = True
+            in_list = False
+            continue
         if not line.strip():
             out.append(masked_lines[i])
             prev_blank = True
