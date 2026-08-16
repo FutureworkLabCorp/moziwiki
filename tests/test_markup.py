@@ -2896,3 +2896,54 @@ def test_indented_code_inside_a_list_item_is_still_read_as_content():
 
     assert _renders_as_code(content), "premise: the renderer says code"
     assert [link.target for link in markup.extract_wikilinks(content)] == ["Target"]
+
+
+# --- attachments are not pages --------------------------------------------
+
+
+@pytest.mark.parametrize("ext", [".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".PNG"])
+def test_an_image_embed_is_an_asset_not_a_page_link(ext: str):
+    """`![[diagram.png]]` is how an Obsidian vault embeds an attachment,
+    and `render.py` turns it into an `<img>`. The extractors normalized the
+    target to `diagram.png.md` and reported it as a link to a missing page,
+    so every image in the wiki read as a broken link."""
+    (link,) = markup.extract_wikilinks(f"![[diagram{ext}]]\n")
+    assert markup.is_asset_embed(link) is True
+
+
+def test_a_plain_wikilink_to_an_image_name_is_still_a_page_link():
+    """Scoped to EMBEDS, mirroring render.py exactly: only `![[...]]`
+    checks the extension there, so `[[diagram.png]]` really does link to a
+    page named `diagram.png.md`. Treating it as an asset here would
+    disagree with what the reader is shown."""
+    (link,) = markup.extract_wikilinks("[[diagram.png]]\n")
+    assert markup.is_asset_embed(link) is False
+
+
+def test_a_note_embed_is_not_an_asset():
+    """`![[Page]]` is transclusion -- a real reference to a real page, and
+    the thing `is_asset_embed` must not swallow."""
+    for content in ("![[Overview]]\n", "![[Overview.md]]\n", "![[Overview#Heading]]\n"):
+        (link,) = markup.extract_wikilinks(content)
+        assert markup.is_asset_embed(link) is False, content
+
+
+def test_a_non_image_attachment_embed_is_still_treated_as_a_page():
+    """Deliberate: the renderer only special-cases IMAGE extensions, so
+    `![[report.pdf]]` renders as a note transclusion of a page that does
+    not exist. The extractor agreeing with that -- and so reporting it as
+    unresolved -- is correct, not a gap. If the renderer ever learns to
+    embed PDFs, this test is where that has to be reconsidered."""
+    (link,) = markup.extract_wikilinks("![[report.pdf]]\n")
+    assert markup.is_asset_embed(link) is False
+
+
+def test_image_extensions_is_the_same_list_the_renderer_uses():
+    """The whole point of moving this constant down into markup.py: three
+    modules have to agree on it, and previously only the renderer and the
+    asset route did. A second copy is how they would drift."""
+    from wiki_api.render import IMAGE_EXTENSIONS as RENDER_EXTENSIONS  # noqa: PLC0415
+    from wiki_api.routers.assets import _ALLOWED_EXTENSIONS  # noqa: PLC0415
+
+    assert RENDER_EXTENSIONS is markup.IMAGE_EXTENSIONS
+    assert _ALLOWED_EXTENSIONS == frozenset(markup.IMAGE_EXTENSIONS)

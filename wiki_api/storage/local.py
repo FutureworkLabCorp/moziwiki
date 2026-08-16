@@ -4470,7 +4470,7 @@ class LocalFileStorage(WikiStorage):
         except WikiStorageError:
             return []
 
-    def get_backlinks(self, path: str) -> list[str]:
+    def get_backlinks(self, path: str) -> list[str]:  # noqa: C901 -- the asset-embed skip added one branch
         rel_path = self._normalize_rel_path(path)
         all_paths = self.list_page_paths()
         # NFC-normalized once, reused below -- see the `resolved ==
@@ -4667,6 +4667,13 @@ class LocalFileStorage(WikiStorage):
                 # but there's no content here to scan it as a link SOURCE.
                 continue
             for link in markup.extract_wikilinks(content):
+                if markup.is_asset_embed(link):
+                    # Not a link to a page. Only reachable at all if a page
+                    # is literally named e.g. `diagram.png.md`, but then
+                    # the renderer shows an image while this would report a
+                    # backlink to that page -- the same disagreement, just
+                    # rarer.
+                    continue
                 # resolve_target_path() only matches against pages that
                 # actually exist. Resolve against the real page set first —
                 # if that finds a match, it's authoritative (a real page
@@ -5303,6 +5310,12 @@ class LocalFileStorage(WikiStorage):
                 page_tags[path] = sorted(tags)
 
             for link in markup.extract_wikilinks(content):
+                if markup.is_asset_embed(link):
+                    # An attachment embed is not an edge to anything: the
+                    # renderer draws an `<img>`, and there is no page at
+                    # the other end. Left in, every image in the wiki
+                    # became its own dashed "missing page" node.
+                    continue
                 resolved = markup.resolve_target_path(link.target, all_paths_index, alias_index)
                 # NFC-normalized BEFORE normalize_wikilink_target() (which
                 # only ever appends/case-fixes the trailing ".md" -- it

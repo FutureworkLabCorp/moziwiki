@@ -59,6 +59,9 @@ from wiki_api.markup import (
     split_frontmatter,
     unique_id,
 )
+from wiki_api.markup import (
+    IMAGE_EXTENSIONS as _MARKUP_IMAGE_EXTENSIONS,
+)
 
 # "math" renders $inline$/$$block$$ math wrapped in \(...\)/$$...$$ delimiters
 # (already HTML-escaped by mistune itself — no new Python dependency), left
@@ -212,13 +215,13 @@ _TAG_PATTERN = r"(?<!\S)#(?P<tag_name>[^\W\d_][\w/" + COMBINING_MARK_CHAR_CLASS_
 # never going to handle either way.
 _COMMENT_PATTERN = r"%%(?P<comment_text>(?s:.*?))%%"
 
-#: Public (no leading underscore) because wiki_api/routers/assets.py imports
-#: it too -- it's the one place both modules need to agree on "which
-#: extensions does this app treat as an embeddable image", and having a
-#: second, independently-maintained copy is exactly how they'd silently
-#: drift apart (see assets.py's own comment on why it enforces this list,
-#: not just this renderer).
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif")
+#: Re-exported from markup.py, which now owns it -- see there. It moved
+#: down a layer because the EXTRACTORS need it too (an embed's target
+#: being an image is what makes it not a page link), and markup.py is the
+#: layer they live in and the one this module already imports from.
+#: Re-exported rather than just imported for use, since assets.py has
+#: always reached it through this module.
+IMAGE_EXTENSIONS = _MARKUP_IMAGE_EXTENSIONS
 
 #: A wikilink as it appears inside a HEADING, reduced to the text a reader
 #: actually sees. `[[Page#Heading|Display]]` shows "Display"; without a

@@ -5382,3 +5382,41 @@ def test_move_page_does_not_deadlock_when_both_paths_share_a_directory(
     thread.join(timeout=10)
     assert done.is_set(), "move_page self-deadlocked on a shared directory prefix"
     assert storage.read_page("notes/b.md").content == "a\n"
+
+
+# -- attachments are not pages --------------------------------------------
+
+
+def test_an_image_embed_is_not_reported_as_a_broken_link(storage: LocalFileStorage) -> None:
+    """`POST /check-links` exists to warn an author before they save. If it
+    calls every attachment embed broken, it trains them -- and every agent
+    on the MCP surface -- to "fix" markup that was already correct, the
+    exact failure frontmatter aliases had (docs/SPEC.md §8)."""
+    storage.write_page("Note.md", "x\n", author="m")
+
+    assert storage.unresolved_links("![[diagram.png]] and ![[photo.JPG]]\n", "Note.md") == []
+    # ...while a genuinely missing PAGE is still reported
+    assert storage.unresolved_links("![[Ghost]]\n", "Note.md") == ["Ghost.md"]
+
+
+def test_an_image_embed_is_not_a_graph_node(storage: LocalFileStorage) -> None:
+    """Left in, every image in the wiki became its own dashed
+    "missing page" node, so the graph filled with ghosts as the vault
+    accumulated attachments."""
+    storage.write_page("Note.md", "![[diagram.png]] and [[Real]]\n", author="m")
+    storage.write_page("Real.md", "x\n", author="m")
+
+    graph = storage.get_link_graph()
+
+    assert graph.unresolved == []
+    assert [(e.source, e.target) for e in graph.edges] == [("Note.md", "Real.md")]
+
+
+def test_an_image_embed_does_not_create_a_backlink_to_a_same_named_page(storage: LocalFileStorage) -> None:
+    """Only reachable when a page is literally named `diagram.png.md`, but
+    then the renderer shows an image while this would report a backlink to
+    that page -- the same disagreement, just rarer."""
+    storage.write_page("diagram.png.md", "a page that happens to be named this\n", author="m")
+    storage.write_page("Note.md", "![[diagram.png]]\n", author="m")
+
+    assert storage.get_backlinks("diagram.png.md") == []

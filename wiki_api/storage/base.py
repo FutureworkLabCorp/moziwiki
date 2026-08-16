@@ -607,7 +607,12 @@ class WikiStorage(ABC):
         unresolved: list[str] = []
         seen: set[str] = set()
         for link in markup.extract_wikilinks(content):
-            if not link.target:
+            if not link.target or markup.is_asset_embed(link):
+                # `![[diagram.png]]` names an attachment, not a page --
+                # `render.py` turns it into an `<img>`, so calling it a
+                # broken link would report every image in the wiki as one
+                # and teach authors to "fix" markup that was already
+                # correct. See `markup.is_asset_embed`.
                 continue
             if markup.resolve_target_path(link.target, index, alias_index) is None:
                 normalized = markup.normalize_wikilink_target(link.target)

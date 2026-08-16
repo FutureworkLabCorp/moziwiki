@@ -2247,12 +2247,40 @@ def split_frontmatter(content: str) -> tuple[dict, str]:
     return meta, content[m.end() :]
 
 
+#: Extensions this app renders as an embedded IMAGE rather than treating
+#: as a page. Defined here, in the lowest layer, because three modules have
+#: to agree on it and previously only one of them knew: `render.py` renders
+#: `![[diagram.png]]` as an `<img>`, `routers/assets.py` uses the same set
+#: as its serving allowlist -- and the extractors below did not, so they
+#: normalized the target to `diagram.png.md` and reported a perfectly good
+#: attachment embed as a link to a missing page.
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif")
+
+
 @dataclass(frozen=True)
 class WikiLink:
     target: str
     heading: str | None
     display: str | None
     is_embed: bool
+
+
+def is_asset_embed(link: WikiLink) -> bool:
+    """True if `link` is an attachment embed -- `![[diagram.png]]` -- and
+    therefore not a reference to a page at all.
+
+    Scoped to EMBEDS on purpose, mirroring `render.py` exactly: only
+    `![[...]]` checks the extension there, so a plain `[[diagram.png]]`
+    (no `!`) really is a link to a page named `diagram.png.md`, and
+    treating it as an asset here would disagree with what the reader sees.
+
+    Attachments are a core part of what makes a directory an Obsidian
+    vault, so without this every image in the wiki showed up as a broken
+    link in `check-links` and as a ghost node in the graph -- training
+    authors and agents to "fix" links that were already correct, which is
+    the same failure mode frontmatter aliases had (docs/SPEC.md §8).
+    """
+    return link.is_embed and link.target.lower().endswith(IMAGE_EXTENSIONS)
 
 
 def extract_wikilinks(content: str) -> list[WikiLink]:
