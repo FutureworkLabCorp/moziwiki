@@ -244,6 +244,28 @@ class Settings(BaseSettings):
     problem into an outage. Whatever it couldn't do is logged and left for
     the next sweep."""
 
+    snapshot_stale_after_hours: int = 24
+    """How long the vault may go without a successful snapshot before the wiki
+    says so, in hours. `0` turns the report off.
+
+    The wiki does not take the backup -- `tools/vault-snapshot/` does, on a
+    timer, outside this process (see SPEC 9.5). All this setting governs is
+    whether the wiki READS the status file that tool leaves in `root` and
+    reports on it, in `GET /health` and as a banner on the pages.
+
+    That reporting exists because a backup job is watched by nobody: it
+    succeeds quietly and fails quietly, so the wiki -- the thing already
+    running, that someone already looks at -- is the only place a stopped
+    backup reliably becomes visible. The check cannot live in the snapshot
+    script itself; a wedged script cannot report that it is wedged.
+
+    24h rather than something near the 15-minute snapshot interval: the
+    problem being caught is "stopped for good", not "missed a tick", and a
+    laptop asleep overnight must not produce a warning that teaches people to
+    ignore the banner. A vault with no status file at all is reported as "not
+    configured" and never warns -- most installs never set the tool up.
+    """
+
     require_write_preconditions: bool = True
     """Reject an unconditional PUT/DELETE that would destroy an existing page.
 

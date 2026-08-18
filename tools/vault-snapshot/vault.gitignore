@@ -10,3 +10,10 @@
 
 # macOS Finder metadata. Not vault content.
 .DS_Store
+
+# The snapshot tool's own status file. Tracking it would make EVERY run a
+# change -- the timestamp moves each tick -- so every snapshot would carry a
+# diff and "nothing changed" would never be true again. It is also per-machine
+# state, not vault content: a restored clone should start with no claim about
+# when it was last backed up.
+.vault-snapshot-status.json

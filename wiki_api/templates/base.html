@@ -47,6 +47,15 @@
   {{ m.search_form() }}
 </div>
 </header>
+{# Sits between the header and the content, on every page, because a stopped
+   backup is not something a reader goes looking for -- it has to arrive
+   unasked. `snapshot_banner()` returns None in the normal case (and always
+   when no snapshot tool is installed), so nothing renders. -#}
+{% set snapshot = snapshot_banner() %}
+{% if snapshot %}<div class="vault-warning" role="status">
+  <strong>{{ snapshot.headline }}</strong>
+  {% if snapshot.detail %}<span class="vault-warning-detail">{{ snapshot.detail }}</span>{% endif %}
+</div>{% endif %}
 <div class="shell-layout{% if sidebar %} has-sidebar{% endif %}{% if toc %} has-toc{% endif %}">
 {# The restore script sits immediately after the nav, inline and unconditional
    on the sidebar being present, rather than at the end of `<body>` or behind

@@ -32,13 +32,14 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from wiki_api import templating
 from wiki_api.config import Settings, get_settings
 from wiki_api.dependencies import _local_storage
 from wiki_api.main import app
 
 
 @pytest.fixture
-def client(tmp_path: Path) -> Iterator[TestClient]:
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     """A TestClient wired to an isolated, per-test storage root.
 
     Overrides `get_settings` (FastAPI's documented pattern — see
@@ -52,6 +53,11 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
         return Settings(root=tmp_path / "wiki", history_dirname=".srcs")
 
     app.dependency_overrides[get_settings] = _override_settings
+    # `base.html`'s snapshot banner cannot use Depends(), so it calls
+    # get_settings() directly. Without this it would read the developer's real
+    # ./wiki_data during tests, and an unrelated view assertion would start
+    # failing the day that vault's backup went stale.
+    monkeypatch.setattr(templating, "get_settings", _override_settings)
     try:
         with TestClient(app) as test_client:
             yield test_client
@@ -61,7 +67,7 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
 
 
 @pytest.fixture
-def permissive_client(tmp_path: Path) -> Iterator[TestClient]:
+def permissive_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     """A `client` with `require_write_preconditions` turned OFF.
 
     For the handful of tests that specifically exercise what happens on an
@@ -82,6 +88,11 @@ def permissive_client(tmp_path: Path) -> Iterator[TestClient]:
         )
 
     app.dependency_overrides[get_settings] = _override_settings
+    # `base.html`'s snapshot banner cannot use Depends(), so it calls
+    # get_settings() directly. Without this it would read the developer's real
+    # ./wiki_data during tests, and an unrelated view assertion would start
+    # failing the day that vault's backup went stale.
+    monkeypatch.setattr(templating, "get_settings", _override_settings)
     try:
         with TestClient(app) as test_client:
             yield test_client

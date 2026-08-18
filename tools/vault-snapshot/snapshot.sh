@@ -42,11 +42,84 @@ SNAPSHOT_AUTHOR_NAME=${SNAPSHOT_AUTHOR_NAME:-vault-snapshot}
 SNAPSHOT_AUTHOR_EMAIL=${SNAPSHOT_AUTHOR_EMAIL:-vault-snapshot@localhost}
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
-die() { log "ERROR: $*"; exit 1; }
+die() { log "ERROR: $*"; STATUS_ERROR=$*; exit 1; }
 
 git_v() { git -C "$VAULT_ROOT" "$@"; }
 
 [ -d "$VAULT_ROOT" ] || die "VAULT_ROOT does not exist: $VAULT_ROOT"
+
+# --- status file -------------------------------------------------------------
+# A backup nobody watches is a backup nobody notices stopping. Every run records
+# what happened -- successes AND failures -- and the wiki reads this file to say
+# so on screen. The check has to live somewhere other than the thing being
+# checked: a wedged script cannot report that it is wedged.
+STATUS_FILE=$VAULT_ROOT/.vault-snapshot-status.json
+STATUS_ERROR=""
+SKIP_STATUS=""
+HELD_LOCK=""
+LOCK_DIR=""
+VERIFY_EVERY_DAYS=${VERIFY_EVERY_DAYS:-7}
+
+python_bin=""
+for candidate in "$REPO_DIR/.venv/bin/python3" /usr/bin/python3 python3; do
+    if command -v "$candidate" >/dev/null 2>&1; then python_bin=$candidate; break; fi
+done
+
+write_status() {
+    # A tick that skipped because another run holds the lock did not back
+    # anything up, and recording it as a success would be the status file
+    # telling the exact lie it exists to prevent.
+    [ -z "$SKIP_STATUS" ] || return 0
+    # No python: skip rather than hand-roll JSON escaping for error strings that
+    # contain quotes and newlines. The wiki then reports "unknown", which is the
+    # honest answer -- we cannot prove the backup ran.
+    [ -n "$python_bin" ] || return 0
+    SNAP_FILE=$STATUS_FILE SNAP_VAULT=$VAULT_ROOT SNAP_BRANCH=${branch:-} \
+    SNAP_ERROR=$STATUS_ERROR SNAP_COMMIT=${status_commit:-} SNAP_PUSHED=${status_pushed:-} \
+    SNAP_VERIFIED=${status_verified:-} SNAP_VERIFY_ERROR=${status_verify_error:-} \
+    "$python_bin" -c '
+import json, os, datetime
+path = os.environ["SNAP_FILE"]
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+try:
+    with open(path, encoding="utf-8") as fh:
+        prev = json.load(fh)
+    if not isinstance(prev, dict):
+        prev = {}
+except Exception:
+    prev = {}
+err = os.environ.get("SNAP_ERROR") or None
+prev_fail = prev.get("consecutive_failures")
+prev_fail = prev_fail if isinstance(prev_fail, int) and prev_fail >= 0 else 0
+out = {
+    "schema": 1,
+    "vault": os.environ.get("SNAP_VAULT") or None,
+    "branch": os.environ.get("SNAP_BRANCH") or None,
+    "last_run": now,
+    "last_success": prev.get("last_success") if err else now,
+    "last_error": err,
+    "consecutive_failures": prev_fail + 1 if err else 0,
+    "commit": os.environ.get("SNAP_COMMIT") or prev.get("commit"),
+    "last_push": (now if os.environ.get("SNAP_PUSHED") == "yes"
+                  else prev.get("last_push")),
+    "last_verified": os.environ.get("SNAP_VERIFIED") or prev.get("last_verified"),
+    "last_verify_error": (os.environ.get("SNAP_VERIFY_ERROR") or None
+                          if os.environ.get("SNAP_VERIFIED") or os.environ.get("SNAP_VERIFY_ERROR")
+                          else prev.get("last_verify_error")),
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(out, fh, ensure_ascii=False, indent=2, sort_keys=True)
+    fh.write("\n")
+os.replace(tmp, path)
+' 2>/dev/null || true
+}
+
+on_exit() {
+    [ -n "$HELD_LOCK" ] && [ -n "$LOCK_DIR" ] && rm -rf "$LOCK_DIR"
+    write_status
+}
+trap on_exit EXIT
 
 # A vault that is not its OWN repository is the dangerous case, not merely an
 # unconfigured one: `git -C <vault>` walks UP, finds an ancestor repository, and
@@ -98,14 +171,15 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     if [ -n "$stale_reason" ]; then
         log "breaking stale lock: $stale_reason"
         rm -rf "$LOCK_DIR"
-        mkdir "$LOCK_DIR" 2>/dev/null || exit 0
+        mkdir "$LOCK_DIR" 2>/dev/null || { SKIP_STATUS=yes; exit 0; }
     else
         log "another snapshot is running -- skipping this tick"
+        SKIP_STATUS=yes
         exit 0
     fi
 fi
 printf '%s' "$$" > "$LOCK_DIR/pid"
-trap 'rm -rf "$LOCK_DIR"' EXIT
+HELD_LOCK=yes
 
 # The eol guard is the one rule whose absence CORRUPTS rather than annoys. A
 # vault missing it snapshots fine for months; the damage only appears when
@@ -129,10 +203,6 @@ done
 # the files is still worth taking then -- it just carries less history with it.
 summary="reconcile: skipped (no response from $WIKI_URL)"
 if response=$(curl -fsS --max-time 120 -X POST "$WIKI_URL/reconcile" 2>/dev/null); then
-    python_bin=""
-    for candidate in "$REPO_DIR/.venv/bin/python3" /usr/bin/python3 python3; do
-        if command -v "$candidate" >/dev/null 2>&1; then python_bin=$candidate; break; fi
-    done
     if [ -n "$python_bin" ]; then
         parsed=$(printf '%s' "$response" | "$python_bin" -c '
 import json, sys
@@ -202,6 +272,7 @@ if ! add_error=$(git_v add -A 2>&1); then
     fi
 fi
 if git_v diff --cached --quiet; then
+    status_commit=$(git_v rev-parse --short HEAD 2>/dev/null || echo "")
     log "nothing changed since the last snapshot"
 else
     # Authored by the automation, not by a person. Nobody "made" this commit as
@@ -209,7 +280,8 @@ else
     if printf 'snapshot %s\n\n%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$summary" \
         | git_v -c "user.name=$SNAPSHOT_AUTHOR_NAME" -c "user.email=$SNAPSHOT_AUTHOR_EMAIL" \
                 commit -q --no-verify -F - ; then
-        log "committed $(git_v rev-parse --short HEAD) on $branch"
+        status_commit=$(git_v rev-parse --short HEAD)
+        log "committed $status_commit on $branch"
     else
         die "git commit failed"
     fi
@@ -225,7 +297,127 @@ if [ -z "$remote" ]; then
 elif ! git_v rev-parse --verify HEAD >/dev/null 2>&1; then
     log "nothing to push yet"
 elif git_v push -q "$remote" "$branch"; then
+    status_pushed=yes
     log "pushed $branch to $remote"
 else
     log "WARNING: push to $remote failed -- the snapshot is committed locally, next tick retries"
+fi
+
+# --- step 5: prove the backup actually restores, weekly ----------------------
+# A commit landing is not evidence that the backup works. What has to hold is
+# that a CHECKOUT reproduces the committed bytes -- exactly what `* -text`
+# protects, and exactly the property whose absence stays invisible until the
+# day someone needs it. So a clone is made and inspected on a schedule instead
+# of being trusted.
+#
+# This is the part that can catch failure modes nobody enumerated, which is why
+# it exists at all: every other guard in this script closes a hole somebody
+# already thought of.
+#
+# Runs inside the lock, and its failure does NOT fail the snapshot -- the
+# snapshot did happen, and conflating the two would hide a good backup behind a
+# bad verification.
+verify_due() {
+    SNAP_FILE=$STATUS_FILE SNAP_DAYS=$VERIFY_EVERY_DAYS "$python_bin" -c '
+import datetime, json, os, sys
+try:
+    with open(os.environ["SNAP_FILE"], encoding="utf-8") as fh:
+        stamp = json.load(fh)["last_verified"]
+    when = datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=datetime.timezone.utc)
+except Exception:
+    sys.exit(0)  # never verified, or the record is unreadable -- verify now
+age = datetime.datetime.now(datetime.timezone.utc) - when
+sys.exit(0 if age.days >= int(os.environ["SNAP_DAYS"]) else 1)
+' 2>/dev/null
+}
+
+run_verify() {
+    _gitdir=$(git_v rev-parse --absolute-git-dir 2>/dev/null) || { echo "cannot resolve the git dir"; return 1; }
+    _head=$(git_v rev-parse HEAD 2>/dev/null) || { echo "no commit to verify yet"; return 1; }
+    _tmp=$(mktemp -d "${TMPDIR:-/tmp}/vault-verify.XXXXXX") || { echo "mktemp failed"; return 1; }
+
+    if ! _out=$(git clone -q --branch "$branch" "$_gitdir" "$_tmp/clone" 2>&1); then
+        rm -rf "$_tmp"; echo "clone failed: $_out"; return 1
+    fi
+    _clone_head=$(git -C "$_tmp/clone" rev-parse HEAD 2>/dev/null || echo "")
+    _dirty=$(git -C "$_tmp/clone" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+    _files=$(git -C "$_tmp/clone" ls-files 2>/dev/null | wc -l | tr -d ' ')
+    _fsck=$(git -C "$_tmp/clone" fsck --no-progress --no-dangling 2>&1)
+
+    [ "$_clone_head" = "$_head" ] || { rm -rf "$_tmp"; echo "clone HEAD $_clone_head != vault HEAD $_head"; return 1; }
+    [ "$_files" -gt 0 ] 2>/dev/null || { rm -rf "$_tmp"; echo "clone contains no tracked files"; return 1; }
+    [ "$_dirty" = "0" ] || { rm -rf "$_tmp"; echo "a fresh clone is already dirty ($_dirty paths)"; return 1; }
+    [ -z "$_fsck" ] || { rm -rf "$_tmp"; echo "git fsck reported: $(printf '%s' "$_fsck" | head -n1)"; return 1; }
+
+    # The one check that is not self-referential: compare the RESTORED bytes
+    # against the bytes in the live vault.
+    #
+    # `git status` cannot do this. It applies the same filters to both sides, so
+    # a vault carrying `text=auto` instead of `* -text` commits LF, checks out
+    # LF, compares equal -- and reports a clean tree while the CRLF the pages
+    # actually had is gone. Measured: that vault passed every other check here.
+    # Byte comparison is what makes this step able to catch a corruption nobody
+    # predicted, which is the only reason it earns its cost.
+    #
+    # A page written by the wiki between the commit and this read would look
+    # like a mismatch, so a differing file is read a SECOND time: if the live
+    # bytes moved between the two reads it changed under us and is skipped,
+    # and only files that are stable AND different are reported.
+    _cmp=$(SNAP_LIVE=$VAULT_ROOT SNAP_CLONE=$_tmp/clone "$python_bin" -c '
+import os, pathlib, subprocess, sys
+live, clone = pathlib.Path(os.environ["SNAP_LIVE"]), pathlib.Path(os.environ["SNAP_CLONE"])
+paths = subprocess.run(["git", "-C", str(clone), "ls-files", "-z"],
+                       capture_output=True, check=True).stdout.split(b"\0")
+bad, skipped = [], 0
+for raw in paths:
+    if not raw:
+        continue
+    rel = raw.decode("utf-8", "surrogateescape")
+    try:
+        restored = (clone / rel).read_bytes()
+        first = (live / rel).read_bytes()
+    except OSError as exc:
+        bad.append("%s (%s)" % (rel, exc.strerror))
+        continue
+    if restored == first:
+        continue
+    try:
+        second = (live / rel).read_bytes()
+    except OSError:
+        skipped += 1
+        continue
+    if first != second:
+        skipped += 1   # changed under us -- a live edit, not a bad restore
+    else:
+        bad.append(rel)
+if bad:
+    print("MISMATCH %d: %s" % (len(bad), ", ".join(sorted(bad)[:3])))
+elif skipped:
+    print("OK (%d file(s) were being edited and were skipped)" % skipped)
+else:
+    print("OK")
+' 2>&1) || { rm -rf "$_tmp"; echo "byte comparison could not run: $_cmp"; return 1; }
+    rm -rf "$_tmp"
+
+    case $_cmp in
+        MISMATCH*) echo "restored bytes differ from the live vault -- $_cmp"; return 1 ;;
+    esac
+
+    echo "$_files files byte-identical, HEAD $_clone_head ${_cmp#OK}"
+}
+
+if [ -z "$python_bin" ] || [ "$VERIFY_EVERY_DAYS" = "0" ]; then
+    :
+elif verify_due; then
+    log "verifying that this backup restores (every ${VERIFY_EVERY_DAYS}d)"
+    if verify_msg=$(run_verify 2>&1); then
+        status_verified=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+        status_verify_error=""
+        log "restore verified: $verify_msg"
+    else
+        status_verified=""
+        status_verify_error=$verify_msg
+        log "WARNING: RESTORE VERIFICATION FAILED -- $verify_msg"
+    fi
 fi

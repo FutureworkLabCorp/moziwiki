@@ -11,8 +11,9 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from starlette.concurrency import run_in_threadpool
 from starlette.staticfiles import StaticFiles
 
@@ -24,6 +25,7 @@ from wiki_api.routers.pages import router as pages_router
 from wiki_api.routers.views import router as views_router
 from wiki_api.routers.wiki import router as wiki_router
 from wiki_api.routing import HeadAsGetMiddleware
+from wiki_api.snapshot_status import read_snapshot_status
 from wiki_api.storage.local import LocalFileStorage
 
 logger = logging.getLogger(__name__)
@@ -228,5 +230,17 @@ app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), na
 
 
 @app.get("/health", tags=["meta"])
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+async def health(settings: Annotated[Settings, Depends(get_settings)]) -> dict[str, str]:
+    """Liveness, plus whatever the vault snapshot tool last reported.
+
+    The snapshot report NEVER changes the status code. Health is about whether
+    this process can serve the wiki, and failing the check because a backup is
+    behind would take a working wiki out of a load balancer to report a problem
+    that has nothing to do with serving -- the same reasoning that keeps a
+    failed startup reconcile from blocking startup.
+    """
+    snapshot = read_snapshot_status(settings.root, stale_after_hours=settings.snapshot_stale_after_hours)
+    body = {"status": "ok", "snapshot": snapshot.state, "snapshot_detail": snapshot.headline}
+    if snapshot.last_success is not None:
+        body["snapshot_last_success"] = snapshot.last_success.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return body

@@ -891,7 +891,14 @@ def test_srcs_suffixed_segment_rejected_and_does_not_permanently_block_the_real_
 def test_health(client):
     resp = client.get("/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok"}
+    # `status` stays the liveness answer and stays first; the snapshot keys are
+    # a report, never a verdict -- see the endpoint's own docstring for why a
+    # stale backup must not fail a health check.
+    assert resp.json() == {
+        "status": "ok",
+        "snapshot": "absent",
+        "snapshot_detail": "No vault snapshot configured.",
+    }
 
 
 def test_health_responds_to_head_not_just_get(client):

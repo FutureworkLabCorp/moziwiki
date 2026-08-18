@@ -57,12 +57,16 @@ to put JetBrains Mono first to match AxFlow's own code-font stack.
 """
 
 import json
+import logging
 from pathlib import Path
 from urllib.parse import quote
 
 from fastapi.responses import HTMLResponse
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 from markupsafe import Markup
+
+from wiki_api.config import get_settings
+from wiki_api.snapshot_status import read_snapshot_status
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
 
@@ -92,6 +96,9 @@ _EDIT_SAVE_JS = (TEMPLATE_DIR / "js" / "edit_save.js").read_text(encoding="utf-8
 _GRAPH_JS = (TEMPLATE_DIR / "js" / "graph.js").read_text(encoding="utf-8")
 _MERMAID_JS = (TEMPLATE_DIR / "js" / "mermaid_init.js").read_text(encoding="utf-8")
 _SIDEBAR_JS = (TEMPLATE_DIR / "js" / "sidebar.js").read_text(encoding="utf-8")
+
+
+logger = logging.getLogger(__name__)
 
 
 def json_for_script(value: object) -> Markup:
@@ -202,6 +209,34 @@ env.globals["GRAPH_JS"] = Markup(_GRAPH_JS)  # noqa: S704
 env.globals["MERMAID_JS"] = Markup(_MERMAID_JS)  # noqa: S704
 env.globals["SIDEBAR_JS"] = Markup(_SIDEBAR_JS)  # noqa: S704
 env.globals["json_for_script"] = json_for_script
+
+
+def snapshot_banner() -> object | None:
+    """The vault snapshot status, but only when it is worth interrupting for.
+
+    A Jinja global rather than a context key on all 8 view routes: every page
+    needs it, no page's logic is about it, and threading it through each route
+    would put backup plumbing into handlers that have nothing to do with
+    backups. `base.html` calls this once per render.
+
+    Returns `None` when there is nothing to say, which is the normal case --
+    including when no snapshot tool is installed at all (see
+    `SnapshotStatus.alarming` for why absence must stay quiet).
+
+    Swallows everything. This runs on EVERY page, error pages included, so an
+    exception here would take the whole wiki down to complain that a backup is
+    behind -- a reporter that can cause the outage it reports.
+    """
+    try:
+        settings = get_settings()
+        status = read_snapshot_status(settings.root, stale_after_hours=settings.snapshot_stale_after_hours)
+    except Exception:  # noqa: BLE001 -- see the docstring: never break a render
+        logger.exception("could not read the vault snapshot status")
+        return None
+    return status if status.alarming else None
+
+
+env.globals["snapshot_banner"] = snapshot_banner
 
 
 def render(template_name: str, /, **context: object) -> str:
