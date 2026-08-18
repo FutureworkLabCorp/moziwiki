@@ -115,6 +115,18 @@ WIKI_ROOT=/tmp/restore uv run uvicorn wiki_api.main:app         # 띄워서 확�
 **스냅샷 사이의 편집은 사고 시 유실된다.** 최대 15분. 줄이려면 `launchd.plist.template`의
 `StartInterval`을 줄이면 된다 — 비용은 reconcile 스윕(110페이지 35ms) + 작은 커밋뿐이다.
 
+## 운용 메모
+
+- **락은 Vault 단위다.** 한 머신이 Vault를 둘 이상 들고 있어도(테스트 사본, 서버 이관 중 겹치는
+  구간) 서로의 스냅샷을 잡아먹지 않는다. 같은 Vault에 대한 중복 실행만 막힌다
+- **죽은 실행이 남긴 `index.lock`은 스스로 치운다.** 60분 넘은 것만 — 그보다 최근이면 사람이
+  Vault에서 git을 쓰고 있을 수 있으므로 건드리지 않고 다음 틱으로 미룬다. 이게 없으면 재부팅
+  한 번에 백업이 **조용히 영원히** 멈춘다
+- **로그는 자동 회전되지 않는다.** `~/Library/Logs/simplercs-wiki-vault-snapshot.log`에 15분마다
+  3줄 정도(연 3~4MB). 신경 쓰이면 주기적으로 비우면 된다 — 스냅샷 자체는 git에 남는다
+- **뭐가 언제 스냅샷됐는지**는 `git -C wiki_data log`가 전부 말해준다. reconcile이 그 틱에 캡처한
+  외부 편집도 커밋 메시지 본문에 들어 있다
+
 ## 서버로 옮길 때
 
 Vault를 소유하는 건 언제나 호스트 파일시스템이다(`compose.yaml`이 `./wiki_data`를 바인드 마운트한다).
