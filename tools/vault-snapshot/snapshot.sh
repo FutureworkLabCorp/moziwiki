@@ -59,6 +59,24 @@ SKIP_STATUS=""
 HELD_LOCK=""
 LOCK_DIR=""
 VERIFY_EVERY_DAYS=${VERIFY_EVERY_DAYS:-7}
+# Validated here, loudly, because a bad value used to wedge the restore proof
+# PERMANENTLY AND SILENTLY -- the exact failure shape this script's status file
+# exists to prevent. `verify_due` runs its `int()` conversion inside a `python -c`
+# whose stderr goes to /dev/null; a non-numeric value raised there, the non-zero
+# exit read as "not due yet", and every tick from then on skipped verification
+# while the snapshot kept succeeding and the wiki's banner kept reporting `ok`.
+# Nothing anywhere said the weekly proof had stopped.
+#
+# The empty case cannot come from the default above (`:-` already covers unset
+# and empty), but it can from `VERIFY_EVERY_DAYS= ./snapshot.sh`, so it is
+# matched too. `0` is all-digits and passes, which is correct -- it is the
+# documented way to turn verification off, and that is a choice, not a typo.
+case $VERIFY_EVERY_DAYS in
+    '' | *[!0-9]*)
+        log "WARNING: VERIFY_EVERY_DAYS='$VERIFY_EVERY_DAYS' is not a whole number -- falling back to 7"
+        VERIFY_EVERY_DAYS=7
+        ;;
+esac
 
 python_bin=""
 for candidate in "$REPO_DIR/.venv/bin/python3" /usr/bin/python3 python3; do
@@ -325,10 +343,15 @@ try:
         stamp = json.load(fh)["last_verified"]
     when = datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=datetime.timezone.utc)
+    # Inside the try on purpose: the shell already rejects a non-numeric
+    # interval above, so this is unreachable -- but if it ever were reached,
+    # failing toward "verify now" is visible in the log, while failing toward
+    # "not due" is the silence that made this a bug in the first place.
+    every = int(os.environ["SNAP_DAYS"])
 except Exception:
-    sys.exit(0)  # never verified, or the record is unreadable -- verify now
+    sys.exit(0)  # never verified, record unreadable, or a bad interval -- verify now
 age = datetime.datetime.now(datetime.timezone.utc) - when
-sys.exit(0 if age.days >= int(os.environ["SNAP_DAYS"]) else 1)
+sys.exit(0 if age.days >= every else 1)
 ' 2>/dev/null
 }
 
