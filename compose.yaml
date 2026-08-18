@@ -33,6 +33,21 @@ services:
       # at the place someone looks when a page won't save.
       WIKI_ROOT: /data
 
+      # The single-worker assumption below (see the note next to `read_only`)
+      # is load-bearing -- LocalFileStorage's page lock table is per-process --
+      # but it used to be maintained by PROSE ALONE. The image's CMD passes no
+      # `--workers`, and that reads like a guarantee; it is not. `uvicorn`
+      # falls back to `$WEB_CONCURRENCY` when the flag is absent, `env_file`
+      # above injects the whole `.env` verbatim, and the app's own unknown-key
+      # warning only inspects `WIKI_*` names. So a `WEB_CONCURRENCY` left in
+      # `.env` for some other tool would fan this service out to N processes
+      # over one WIKI_ROOT -- no error, no warning, no log line, just a lock
+      # table per worker and concurrent writers that cannot see each other.
+      #
+      # Pinned here rather than documented: values under `environment:` win
+      # over `env_file:`, so this holds even when `.env` disagrees.
+      WEB_CONCURRENCY: 1
+
       # Uncomment when serving on a hostname AND you want the MCP endpoint's
       # Host check as defense in depth. Leaving it unset is deliberate: the
       # SDK's own default would scope the check to localhost and answer 421
