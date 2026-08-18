@@ -67,7 +67,19 @@ printf '%s' "$$" > "$LOCK_DIR/pid"
 trap 'rm -rf "$LOCK_DIR"' EXIT
 
 [ -d "$VAULT_ROOT" ] || die "VAULT_ROOT does not exist: $VAULT_ROOT"
-git_v rev-parse --git-dir >/dev/null 2>&1 || die "not a git repo: $VAULT_ROOT (see tools/vault-snapshot/README.md)"
+git_v rev-parse --git-dir >/dev/null 2>&1 || die "not a git repo: $VAULT_ROOT (run ./init-vault-repo.sh)"
+
+# The eol guard is the one rule whose absence CORRUPTS rather than annoys. A
+# vault missing it snapshots fine for months; the damage only appears when
+# someone restores, and then every page compares unequal to its history and
+# takes an `(external edit)` version nobody made -- the restore forges history.
+# It cannot be shipped by the project repo (WIKI_ROOT is gitignored there), so
+# a hand-made vault can plausibly lack it. Check on every run, not at setup.
+if [ "$(git_v check-attr text -- "probe.md" 2>/dev/null)" != "probe.md: text: unset" ]; then
+    log "WARNING: '* -text' is missing from $VAULT_ROOT/.gitattributes -- restores from"
+    log "         this repo may rewrite line endings and forge (external edit) versions."
+    log "         Fix: ./init-vault-repo.sh (it installs the rule files)"
+fi
 
 # --- step 1: capture out-of-band edits into history --------------------------
 # Best effort by design. The wiki being down is the NORMAL case for a machine

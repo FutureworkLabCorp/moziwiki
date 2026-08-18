@@ -1,0 +1,12 @@
+# Obsidian's per-window UI state: pane layout, open tabs, cursor position. It
+# changes on every keystroke, so tracking it would make every snapshot look
+# like an edit and bury the real ones.
+#
+# The REST of .obsidian/ is tracked on purpose -- plugins, appearance and
+# hotkeys are what make a restored clone open as the same vault rather than a
+# folder of markdown.
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+
+# macOS Finder metadata. Not vault content.
+.DS_Store

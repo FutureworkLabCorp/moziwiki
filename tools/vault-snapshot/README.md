@@ -27,9 +27,8 @@ git을 양방향 동기화로 쓰면 언젠가 한 페이지의 두 편집이 �
 ## 설치
 
 ```bash
-# 1. Vault를 git 저장소로 (저장소 본체는 Vault 밖에 둔다 — 아래 "왜 밖에" 참고)
-git init --separate-git-dir=/path/to/simplercs-wiki-vault.git \
-         -b "snapshot/$(hostname -s | tr '[:upper:]' '[:lower:]')" wiki_data
+# 1. Vault를 git 저장소로 + 규칙 파일 설치 (저장소 본체는 Vault 밖에 둔다)
+./tools/vault-snapshot/init-vault-repo.sh            # [VAULT_ROOT] [GIT_DIR] 인자로 경로 지정 가능
 
 # 2. 한 번 손으로 돌려서 무슨 일이 일어나는지 본다
 ./tools/vault-snapshot/snapshot.sh
@@ -37,6 +36,13 @@ git init --separate-git-dir=/path/to/simplercs-wiki-vault.git \
 # 3. 15분 타이머 등록 (macOS launchd)
 ./tools/vault-snapshot/install-launchd.sh
 ```
+
+**`git init`을 손으로 하지 말 것.** 규칙 파일(`.gitattributes`/`.gitignore`)이 같이 들어가야 하는데,
+이것들은 Vault 안에 사는 파일이고 `WIKI_ROOT`는 프로젝트 저장소에서 gitignore 대상이라
+**프로젝트를 clone해도 따라오지 않는다.** 그래서 원본을 `vault.gitattributes`/`vault.gitignore`로
+여기 두고 `init-vault-repo.sh`가 설치한다. 규칙 없이 만든 Vault는 몇 달간 멀쩡해 보이다가
+**복구하는 순간** 문제를 드러내므로(아래 참고), `snapshot.sh`가 매 실행마다 `* -text` 유무를 확인해
+빠져 있으면 경고한다.
 
 해제는 `./install-launchd.sh --uninstall` — 타이머만 지우고 저장소와 스냅샷은 그대로 둔다.
 
@@ -94,6 +100,20 @@ WIKI_ROOT=/tmp/restore uv run uvicorn wiki_api.main:app         # 띄워서 확�
 - 페이지 수와 `.srcs` 수가 원본과 같은지
 - `.obsidian/workspace.json`은 없는 게 정상이다(추적하지 않는다 — 커서 위치까지 바뀌어서
   모든 스냅샷이 편집처럼 보이게 만든다). 나머지 `.obsidian/`은 복구된다
+
+## 알려진 한계
+
+**스냅샷은 돌아가는 위키를 멈추지 않는다.** `write_page()`는 `.srcs`를 먼저 커밋하고 그 다음
+`.md`를 rename으로 바꿔 쓰는데(SPEC §4.6), 그 사이 몇 밀리초에 `git add -A`가 걸리면 `.srcs`는
+새 버전이고 `.md`는 이전 내용인 스냅샷이 만들어진다. 그 스냅샷을 복구하면 다음 reconcile이
+이전 내용을 `(external edit)`로 캡처한다 — **내용이 사라지지는 않지만**(새 버전은 히스토리에
+그대로 있다) 페이지가 한 번 되돌아갔다 오는 것처럼 보인다.
+
+창이 밀리초 단위이고 스냅샷은 15분에 한 번이라 확률은 낮다. 닫으려면 스냅샷이 위키의 페이지 락을
+잡아야 하는데 그건 크로스 프로세스 락(GPC-189)이고, 백업 잡이 위키를 멈출 이유로는 약하다.
+
+**스냅샷 사이의 편집은 사고 시 유실된다.** 최대 15분. 줄이려면 `launchd.plist.template`의
+`StartInterval`을 줄이면 된다 — 비용은 reconcile 스윕(110페이지 35ms) + 작은 커밋뿐이다.
 
 ## 서버로 옮길 때
 

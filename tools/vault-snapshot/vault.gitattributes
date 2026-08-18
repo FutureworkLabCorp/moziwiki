@@ -1,0 +1,18 @@
+# NO end-of-line normalization anywhere in this vault.
+#
+# SimpleRCS decides whether a page drifted out of band by comparing the live
+# file's CONTENT against the history HEAD (SPEC 4.5). If git rewrote line
+# endings on checkout, every page in a restored clone would compare unequal and
+# get committed as an `(external edit)` version that nobody made -- the restore
+# itself would forge history. Byte fidelity is the contract, so the whole tree
+# opts out of the text/eol machinery.
+* -text
+
+# NEVER auto-merge a SimpleRCS history file.
+#
+# `.srcs` is an RCS-style delta chain, not prose. A line-level merge inside a
+# delta body breaks the chain silently and takes that page's ENTIRE history
+# with it; conflict markers would leave the file unparseable. This repo is a
+# ONE-WAY backup, so a merge should never happen at all -- this is the one-line
+# guard for the day one does.
+*.srcs -merge

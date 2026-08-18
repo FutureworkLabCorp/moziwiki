@@ -238,10 +238,9 @@ curl -X POST localhost:8000/pages/System-Overview.md/move \
 Vault 전체의 시점 스냅샷이고, 위키 UI·API·MCP 어디에도 노출되지 않는다.
 
 ```bash
-git init --separate-git-dir=/path/to/simplercs-wiki-vault.git \
-         -b "snapshot/$(hostname -s)" wiki_data   # .git 본체는 Vault 밖에 (rm -rf 에서 살아남는다)
-./tools/vault-snapshot/snapshot.sh                 # 손으로 한 번
-./tools/vault-snapshot/install-launchd.sh          # 15분 타이머 (macOS)
+./tools/vault-snapshot/init-vault-repo.sh   # git 저장소(.git은 Vault 밖) + 규칙 파일 설치
+./tools/vault-snapshot/snapshot.sh          # 손으로 한 번
+./tools/vault-snapshot/install-launchd.sh   # 15분 타이머 (macOS)
 ```
 
 - **단방향이다.** 커밋·push만 하고 pull도 checkout도 하지 않는다. 양방향 동기화는 언젠가
