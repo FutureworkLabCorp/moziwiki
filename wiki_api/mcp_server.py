@@ -414,11 +414,24 @@ async def check_links(content: str, path: str = "") -> dict[str, Any]:
 
     `path` is the page the content is destined for, so a self-link
     resolves. Pass it when editing an existing page.
+
+    `unresolved_assets` is a SEPARATE list for attachment embeds
+    (`![[diagram.png]]`) that name no file in the vault. Do not try to fix
+    those by creating a page -- there is no `diagram.png.md` to write, the
+    file itself is missing or the name is ambiguous. Worth checking even
+    when you did not touch any image: you cannot see the rendered page, and
+    a browser draws a broken image without complaining to anyone.
     """
 
     def _check() -> dict[str, Any]:
-        unresolved = _storage().unresolved_links(content, path)
-        return {"unresolved": unresolved, "ok": not unresolved}
+        storage = _storage()
+        unresolved = storage.unresolved_links(content, path)
+        unresolved_assets = storage.unresolved_assets(content)
+        return {
+            "unresolved": unresolved,
+            "unresolved_assets": unresolved_assets,
+            "ok": not unresolved and not unresolved_assets,
+        }
 
     return await _run(_check)
 

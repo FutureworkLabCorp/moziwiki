@@ -621,6 +621,44 @@ class WikiStorage(ABC):
                     unresolved.append(normalized)
         return unresolved
 
+    def unresolved_assets(self, content: str) -> list[str]:
+        """The attachment embeds in `content` -- `![[diagram.png]]` -- that name no real file.
+
+        The other half of `unresolved_links()`, and deliberately a SEPARATE
+        list rather than more entries in that one. A missing attachment is
+        not a missing page: reporting `diagram.png` among the unresolved
+        wikilinks would send it through `normalize_wikilink_target()` and
+        surface it as `diagram.png.md`, telling the author to create a page
+        that should never exist. That misreport is the specific thing
+        docs/SPEC.md section 4.8 removed, and re-introducing it in the
+        opposite direction would be no better.
+
+        Why this needs saying at all: section 4.8 closed the false-POSITIVE
+        (every working image reported as a broken link) by skipping asset
+        embeds entirely, which opened a false-NEGATIVE in the same motion --
+        a genuinely broken `![[missing.png]]` became invisible to
+        `check_links`, the graph, and backlinks alike. An attachment cannot
+        even 404 loudly, since a browser draws a broken image and moves on.
+        This is the surface that says so, because saying what is broken is
+        the one thing `check_links` is for.
+
+        NOT reported by the graph or by backlinks, which is a decision and
+        not an omission: both are views of how PAGES relate, and a missing
+        image is not a page relationship. A dashed "missing" node for an
+        absent attachment would be section 4.8's ghost-node bug again,
+        merely narrowed to the broken ones.
+
+        Returns `[]` here, on the ABC, because reporting nothing is the only
+        honest answer a backend that cannot enumerate attachments can give
+        -- and a wrong "everything is fine" is worse than the silence this
+        matches. `LocalFileStorage` overrides it. Not abstract for the same
+        reason `list_asset_paths()` is not on this contract at all: a
+        backend that stores pages somewhere other than a filesystem has no
+        obvious answer for what an attachment is, and must not be forced to
+        invent one to satisfy a page-storage interface.
+        """
+        return []
+
     def alias_index(self) -> Callable[[], dict[str, list[str]]]:
         """A deferred, memoized `alias -> paths` index over the whole wiki.
 

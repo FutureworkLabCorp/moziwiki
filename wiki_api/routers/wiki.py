@@ -128,7 +128,16 @@ def check_links(
     perfectly valid.
     """
     unresolved = storage.unresolved_links(body.content, body.path)
-    return CheckLinksRead(unresolved=unresolved, ok=not unresolved)
+    # Attachments are checked separately and reported separately -- see
+    # `WikiStorage.unresolved_assets` for why they are not folded into the
+    # list above. Two vault scans rather than one; both are the same O(files)
+    # walk this route already pays for, on a route that runs once per save.
+    unresolved_assets = storage.unresolved_assets(body.content)
+    return CheckLinksRead(
+        unresolved=unresolved,
+        unresolved_assets=unresolved_assets,
+        ok=not unresolved and not unresolved_assets,
+    )
 
 
 @router.post("/reconcile")

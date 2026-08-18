@@ -292,7 +292,24 @@ class CheckLinksRead(BaseModel):
             "reported (see docs/SPEC.md §8)."
         ),
     )
-    ok: bool = Field(description="`unresolved` is empty. Advisory only — nothing here blocks a write.")
+    unresolved_assets: list[str] = Field(
+        description=(
+            "Attachment embeds (`![[diagram.png]]`) that name no file in the vault, NFC-normalized "
+            "and deduplicated. Separate from `unresolved` because a missing attachment is not a "
+            "missing page: listing it there would report `diagram.png.md` and ask for a page that "
+            "should never exist. An AMBIGUOUS target appears here too -- the renderer refuses to "
+            "choose between two same-named attachments (docs/SPEC.md §4.10 D4), so the embed is "
+            "broken on the page and this says so. Always empty on a backend that cannot enumerate "
+            "attachments."
+        ),
+    )
+    ok: bool = Field(
+        description=(
+            "Both `unresolved` and `unresolved_assets` are empty. Advisory only — nothing here "
+            "blocks a write. A page whose only problem is a broken image is NOT ok: nothing else "
+            "in the stack reports that one, since a browser just draws a broken image."
+        )
+    )
 
 
 class MoveRequest(BaseModel):

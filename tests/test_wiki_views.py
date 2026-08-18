@@ -3055,7 +3055,7 @@ def test_check_links_endpoint_reports_unresolved_targets(client):
 
     body = client.post("/check-links", json={"content": "[[Real.md]] and [[Ghost]].\n"}).json()
 
-    assert body == {"unresolved": ["Ghost.md"], "ok": False}
+    assert body == {"unresolved": ["Ghost.md"], "unresolved_assets": [], "ok": False}
 
 
 def test_check_links_endpoint_honours_aliases_and_self_links(client):
@@ -3064,8 +3064,29 @@ def test_check_links_endpoint_honours_aliases_and_self_links(client):
     alias = client.post("/check-links", json={"content": "[[System Overview]]\n"}).json()
     self_link = client.post("/check-links", json={"content": "[[Draft.md]]\n", "path": "Draft.md"}).json()
 
-    assert alias == {"unresolved": [], "ok": True}
-    assert self_link == {"unresolved": [], "ok": True}
+    assert alias == {"unresolved": [], "unresolved_assets": [], "ok": True}
+    assert self_link == {"unresolved": [], "unresolved_assets": [], "ok": True}
+
+
+def test_check_links_endpoint_reports_a_broken_attachment_separately(client, tmp_path):
+    """The whole reason this is a second list. A missing attachment reported
+    among `unresolved` would arrive as `missing.png.md` and send the author
+    off to create a page that should never exist."""
+    (tmp_path / "wiki" / "attachments").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "attachments" / "diagram.png").write_bytes(b"png")
+
+    body = client.post("/check-links", json={"content": "![[diagram.png]] and ![[missing.png]]\n"}).json()
+
+    assert body == {"unresolved": [], "unresolved_assets": ["missing.png"], "ok": False}
+    assert "missing.png.md" not in str(body), "a missing image must never be reported as a missing page"
+
+
+def test_check_links_endpoint_is_not_ok_when_only_an_image_is_broken(client, tmp_path):
+    """`ok` means "nothing is broken", not "no page is broken". Nothing else
+    in the stack reports a broken image -- a browser just draws one."""
+    body = client.post("/check-links", json={"content": "![[missing.png]]\n"}).json()
+
+    assert body["ok"] is False
 
 
 def test_check_links_endpoint_never_writes_anything(client):

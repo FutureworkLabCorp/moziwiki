@@ -212,7 +212,7 @@ def test_check_links_reports_only_the_unresolved_targets(wiki: Path):
 
     result = run(check_links(content="See [[Beta.md]] and [[Ghost.md]].\n"))
 
-    assert result == {"unresolved": ["Ghost.md"], "ok": False}
+    assert result == {"unresolved": ["Ghost.md"], "unresolved_assets": [], "ok": False}
 
 
 def test_check_links_ignores_same_document_anchors(wiki: Path):
@@ -221,7 +221,7 @@ def test_check_links_ignores_same_document_anchors(wiki: Path):
     on every page that cites its own sections, which is most of them."""
     result = run(check_links(content="Jump to [[#Overview]] or [[#^block-id]].\n"))
 
-    assert result == {"unresolved": [], "ok": True}
+    assert result == {"unresolved": [], "unresolved_assets": [], "ok": True}
 
 
 def test_check_links_resolves_a_link_to_the_page_being_written(wiki: Path):
@@ -241,6 +241,19 @@ def test_check_links_normalizes_missing_targets_and_deduplicates(wiki: Path):
     result = run(check_links(content="[[Ghost]] then [[Ghost.md]] then [[Ghost]] again.\n"))
 
     assert result["unresolved"] == ["Ghost.md"]
+
+
+def test_check_links_reports_a_broken_attachment_on_its_own_list(wiki: Path):
+    """An agent cannot see the rendered page, so this tool is the only thing
+    that will tell it an image is broken. Keeping the attachment on its own
+    list is what stops it from "fixing" the problem by creating a page named
+    after the image."""
+    (wiki / "attachments").mkdir(parents=True, exist_ok=True)
+    (wiki / "attachments" / "diagram.png").write_bytes(b"png")
+
+    result = run(check_links(content="![[diagram.png]] and ![[gone.png]]\n"))
+
+    assert result == {"unresolved": [], "unresolved_assets": ["gone.png"], "ok": False}
 
 
 def test_check_links_does_not_write_anything(wiki: Path):
@@ -435,7 +448,11 @@ def test_check_links_accepts_an_alias_form_link(wiki: Path):
     spelling."""
     run(create_page(path="System-Overview.md", content='---\naliases: ["System Overview"]\n---\nx\n', author="m"))
 
-    assert run(check_links(content="Read [[System Overview]].\n")) == {"unresolved": [], "ok": True}
+    assert run(check_links(content="Read [[System Overview]].\n")) == {
+        "unresolved": [],
+        "unresolved_assets": [],
+        "ok": True,
+    }
 
 
 def test_check_links_still_flags_a_genuinely_missing_page_alongside_an_alias(wiki: Path):
@@ -443,7 +460,7 @@ def test_check_links_still_flags_a_genuinely_missing_page_alongside_an_alias(wik
 
     result = run(check_links(content="[[Alias]] and [[Ghost]].\n"))
 
-    assert result == {"unresolved": ["Ghost.md"], "ok": False}
+    assert result == {"unresolved": ["Ghost.md"], "unresolved_assets": [], "ok": False}
 
 
 def test_backlinks_tool_sees_alias_links(wiki: Path):

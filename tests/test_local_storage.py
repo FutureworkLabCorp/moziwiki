@@ -5612,3 +5612,82 @@ def test_attachments_do_not_leak_into_the_page_listing_or_reconcile(
     assert report.skipped == []
     assert report.failed == []
     assert storage.list_asset_paths() == ["attachments/diagram.png"], "and it is still there afterwards"
+
+
+# -- unresolved_assets(): the false negative §4.8 opened (SPEC §4.10 step 3) --
+
+
+def test_unresolved_assets_reports_an_embed_that_names_no_file(storage: LocalFileStorage) -> None:
+    """Section 4.8 stopped `check_links` calling working images broken, and in
+    the same motion made a genuinely broken one invisible to everything. A
+    browser draws a broken image without complaining, so nothing else in the
+    stack was ever going to mention it."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments").mkdir()
+    (storage.root / "attachments" / "diagram.png").write_bytes(b"png")
+
+    assert storage.unresolved_assets("![[diagram.png]]\n") == []
+    assert storage.unresolved_assets("![[missing.png]]\n") == ["missing.png"]
+
+
+def test_unresolved_assets_reports_an_ambiguous_target(storage: LocalFileStorage) -> None:
+    """D4 has the renderer refuse to choose between two same-named
+    attachments, so the embed really is broken on the page. Reporting it is
+    the honest description of what the reader gets -- staying quiet would
+    make the one case D4 exists for the one case nobody hears about."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    for folder in ("a", "b"):
+        (storage.root / folder).mkdir()
+        (storage.root / folder / "dup.png").write_bytes(b"png")
+
+    assert storage.unresolved_assets("![[dup.png]]\n") == ["dup.png"]
+
+
+def test_unresolved_assets_normalizes_and_deduplicates(storage: LocalFileStorage) -> None:
+    """Two spellings of one filename in different Unicode compositions are
+    one missing file, not two -- the same reasoning the graph applies to
+    unresolved page targets, and a live case for this wiki's Korean content
+    rather than a contrived one."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    nfc = unicodedata.normalize("NFC", "café.png")
+    nfd = unicodedata.normalize("NFD", "café.png")
+    assert nfc != nfd  # sanity
+
+    assert storage.unresolved_assets(f"![[{nfc}]] ![[{nfd}]] ![[{nfc}]]\n") == [nfc]
+
+
+def test_unresolved_assets_ignores_a_plain_link_to_an_image_name(storage: LocalFileStorage) -> None:
+    """Section 4.8's asymmetry, from the other side: without the bang,
+    `[[diagram.png]]` really does mean a page called `diagram.png.md`, so it
+    belongs to `unresolved_links()` and must not be double-reported here."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+
+    assert storage.unresolved_assets("[[diagram.png]]\n") == []
+    assert storage.unresolved_links("[[diagram.png]]\n") == ["diagram.png.md"]
+
+
+def test_unresolved_links_still_says_nothing_about_attachments(storage: LocalFileStorage) -> None:
+    """The split is the point. Folding a missing attachment into
+    `unresolved_links()` would push it through `normalize_wikilink_target()`
+    and report `missing.png.md` -- asking the author to create a page that
+    should never exist, which is precisely the misreport section 4.8
+    removed."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+
+    assert storage.unresolved_links("![[missing.png]]\n") == []
+    assert storage.unresolved_assets("![[missing.png]]\n") == ["missing.png"]
+
+
+def test_a_broken_attachment_is_not_a_graph_node(storage: LocalFileStorage) -> None:
+    """A decision, not an omission. The graph shows how PAGES relate, and a
+    missing image is not a page relationship -- a dashed "missing" node for
+    one would be section 4.8's ghost-node bug again, merely narrowed to the
+    broken ones. `check_links` is the surface whose job is saying what is
+    broken, and it does."""
+    storage.write_page("Note.md", "![[missing.png]] and [[Ghost]]\n", author="alice")
+
+    graph = storage.get_link_graph()
+
+    assert graph.unresolved == ["Ghost.md"], "the missing page shows; the missing image does not"
+    assert all("missing.png" not in edge.target for edge in graph.edges)
+    assert storage.unresolved_assets("![[missing.png]]\n") == ["missing.png"], "reported here instead"

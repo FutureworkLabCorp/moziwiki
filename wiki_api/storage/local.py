@@ -2343,6 +2343,52 @@ class LocalFileStorage(WikiStorage):
         """
         return self._list_vault_paths(matches=_is_asset_filename, caller="list_asset_paths", check_history=False)
 
+    def unresolved_assets(self, content: str) -> list[str]:
+        """Attachment embeds in `content` that name no real file. See the ABC.
+
+        The false negative section 4.8 opened while closing a false positive.
+        Skipping every `![[image.png]]` stopped `check_links` from calling
+        working images broken -- and in the same motion made a genuinely
+        missing one invisible everywhere. Nothing else catches it either: a
+        browser draws a broken image and says nothing, and a reader who has
+        never seen the picture cannot tell it is supposed to be there.
+
+        Resolves through the same `resolve_asset_path()` the renderer uses,
+        against the same index, so this and the page agree by construction.
+        Anything else and `check_links` would eventually pass a link the
+        renderer breaks, or flag one it draws perfectly well -- and an
+        agent's whole reason to call this tool is that it cannot see the
+        rendered page.
+
+        An AMBIGUOUS target is reported too, and reported as unresolved,
+        because that is exactly what it is: D4 has the renderer refuse to
+        pick between two same-named attachments, so the embed renders broken
+        and saying so here is the honest description of what the reader gets.
+
+        Targets are NFC-normalized and deduplicated, matching the graph's
+        handling of unresolved page targets -- two spellings of one filename
+        in different Unicode compositions are one missing file, not two, and
+        this wiki's own Korean filenames make that a live case rather than a
+        contrived one.
+
+        No `path` parameter, unlike `unresolved_links()`. That one takes it
+        so a page can link to itself before it exists; an attachment embed
+        has no equivalent -- a page is never its own image.
+        """
+        index = markup.build_target_index(self.list_asset_paths())
+        unresolved: list[str] = []
+        seen: set[str] = set()
+        for link in markup.extract_wikilinks(content):
+            if not markup.is_asset_embed(link):
+                continue
+            if markup.resolve_asset_path(link.target, index) is not None:
+                continue
+            normalized = unicodedata.normalize("NFC", link.target)
+            if normalized not in seen:
+                seen.add(normalized)
+                unresolved.append(normalized)
+        return unresolved
+
     def _list_vault_paths(  # noqa: C901 -- round-37 non-UTF-8-filename guard added a branch
         self,
         *,
