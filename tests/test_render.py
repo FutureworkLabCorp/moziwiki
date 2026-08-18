@@ -524,6 +524,59 @@ def test_a_plain_link_to_an_image_name_is_still_a_page_link():
     assert "diagram.png.md" in html or "diagram.png" in html
 
 
+def test_pdf_embed_renders_an_object_with_a_link_fallback():
+    """`<object>` rather than `<embed>` specifically so there is fallback
+    content: `<embed>` is a void element, so a PDF the browser declines to
+    show inline would leave nothing on the page at all -- the silent failure
+    the previous step spent its whole effort removing."""
+    html = render("![[report.pdf]]", asset_paths=["attachments/report.pdf"])
+    assert '<object class="wiki-embed-pdf" data="/assets/attachments/report.pdf" type="application/pdf">' in html
+    assert '<a href="/assets/attachments/report.pdf">report.pdf</a></object>' in html
+
+
+def test_video_and_audio_embeds_render_players_with_fallback_text():
+    """The fallback matters more here than for images: a codec this browser
+    cannot play is a blank rectangle otherwise, indistinguishable from a page
+    that simply has nothing there."""
+    video = render("![[clip.mp4]]", asset_paths=["clip.mp4"])
+    assert (
+        '<video class="wiki-embed-video" src="/assets/clip.mp4" controls preload="metadata">clip.mp4</video>' in video
+    )
+
+    audio = render("![[talk.mp3]]", asset_paths=["talk.mp3"])
+    assert (
+        '<audio class="wiki-embed-audio" src="/assets/talk.mp3" controls preload="metadata">talk.mp3</audio>' in audio
+    )
+
+
+def test_an_attachment_embed_uses_its_display_text_as_the_fallback():
+    html = render("![[clip.mp4|The demo recording]]", asset_paths=["clip.mp4"])
+    assert ">The demo recording</video>" in html
+
+
+def test_a_format_this_app_cannot_show_is_not_embedded():
+    """`.zip` has no element to render into, so it stays what it was: a note
+    embed of a page that does not exist. Widening the renderer past what it
+    can actually display would put a player on the page for a file
+    `/assets/*` correctly refuses to serve."""
+    html = render("![[archive.zip]]")
+    assert "<object" not in html
+    assert "<video" not in html
+    assert "/assets/archive.zip" not in html
+
+
+def test_block_and_inline_pdf_embeds_agree_on_the_element():
+    """Same property as the image case: the two renderers dispatch through
+    one helper, so an embed cannot mean different things depending on whether
+    it sat on its own line."""
+    assets = ["report.pdf"]
+    block = render("![[report.pdf]]", asset_paths=assets)
+    inline = render("see ![[report.pdf]] here", asset_paths=assets)
+    assert 'type="application/pdf"' in block
+    assert 'type="application/pdf"' in inline
+    assert block.count("<object") == inline.count("<object") == 1
+
+
 def test_note_embed_renders_inline_link_not_block_div():
     html = render("Text ![[other]] more text", known_paths=["other.md"])
     assert "<span" in html

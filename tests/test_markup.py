@@ -2999,22 +2999,51 @@ def test_a_note_embed_is_not_an_asset():
         assert markup.is_asset_embed(link) is False, content
 
 
-def test_a_non_image_attachment_embed_is_still_treated_as_a_page():
-    """Deliberate: the renderer only special-cases IMAGE extensions, so
-    `![[report.pdf]]` renders as a note transclusion of a page that does
-    not exist. The extractor agreeing with that -- and so reporting it as
-    unresolved -- is correct, not a gap. If the renderer ever learns to
-    embed PDFs, this test is where that has to be reconsidered."""
-    (link,) = markup.extract_wikilinks("![[report.pdf]]\n")
-    assert markup.is_asset_embed(link) is False
+def test_pdf_video_and_audio_embeds_are_attachments_now():
+    """This test used to assert the opposite, and the reason it flipped is
+    recorded in the version that did: `![[report.pdf]]` reading as a missing
+    PAGE was correct only while the renderer showed it as a missing note, and
+    "if the renderer ever learns to embed PDFs, this test is where that has
+    to be reconsidered". SPEC §4.10 D5 is that day. The two must move in the
+    same commit or the wiki either demands a `report.pdf.md` nobody should
+    write, or renders a player for a file `check_links` calls a broken page."""
+    for content in ("![[report.pdf]]\n", "![[clip.mp4]]\n", "![[talk.mp3]]\n", "![[song.FLAC]]\n"):
+        (link,) = markup.extract_wikilinks(content)
+        assert markup.is_asset_embed(link) is True, content
 
 
-def test_image_extensions_is_the_same_list_the_renderer_uses():
-    """The whole point of moving this constant down into markup.py: three
-    modules have to agree on it, and previously only the renderer and the
-    asset route did. A second copy is how they would drift."""
-    from wiki_api.render import IMAGE_EXTENSIONS as RENDER_EXTENSIONS  # noqa: PLC0415
+def test_a_format_this_app_cannot_show_is_still_not_an_attachment():
+    """The set is what the renderer can DISPLAY, not "anything with a dot in
+    it" -- a `.zip` has no element to render into, so it stays a page target
+    and `/assets/*` keeps 404ing it (SPEC §4.10 D5)."""
+    for content in ("![[archive.zip]]\n", "![[sheet.xlsx]]\n", "![[data.csv]]\n"):
+        (link,) = markup.extract_wikilinks(content)
+        assert markup.is_asset_embed(link) is False, content
+
+
+def test_the_extension_lists_are_the_same_objects_all_three_modules_use():
+    """The whole point of keeping these constants in markup.py: three modules
+    have to agree, and previously only the renderer and the asset route did.
+    A second copy is how they drift -- which now matters more than it did,
+    because the sets are split by KIND and a `.mp4` in the renderer's video
+    list but not the route's allowlist renders a player pointed at a 404."""
+    from wiki_api.render import EMBEDDABLE_EXTENSIONS as RENDER_EMBEDDABLE  # noqa: PLC0415
+    from wiki_api.render import IMAGE_EXTENSIONS as RENDER_IMAGES  # noqa: PLC0415
     from wiki_api.routers.assets import _ALLOWED_EXTENSIONS  # noqa: PLC0415
 
-    assert RENDER_EXTENSIONS is markup.IMAGE_EXTENSIONS
-    assert _ALLOWED_EXTENSIONS == frozenset(markup.IMAGE_EXTENSIONS)
+    assert RENDER_IMAGES is markup.IMAGE_EXTENSIONS
+    assert RENDER_EMBEDDABLE is markup.EMBEDDABLE_EXTENSIONS
+    assert _ALLOWED_EXTENSIONS == frozenset(markup.EMBEDDABLE_EXTENSIONS)
+
+    # Every kind reachable from the union, and no kind reachable twice --
+    # `_asset_embed_element()` dispatches by first match, so an extension in
+    # two kind lists would silently pick whichever is tested first.
+    kinds = (
+        markup.IMAGE_EXTENSIONS,
+        markup.PDF_EXTENSIONS,
+        markup.VIDEO_EXTENSIONS,
+        markup.AUDIO_EXTENSIONS,
+    )
+    flat = [ext for kind in kinds for ext in kind]
+    assert sorted(flat) == sorted(markup.EMBEDDABLE_EXTENSIONS)
+    assert len(flat) == len(set(flat)), "an extension must belong to exactly one kind"

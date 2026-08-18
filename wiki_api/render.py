@@ -48,6 +48,9 @@ from mistune.plugins.table import table_in_list, table_in_quote
 from wiki_api.blockref import BlockRefHTMLRenderer, blockref
 from wiki_api.callout import callout
 from wiki_api.markup import (
+    AUDIO_EXTENSIONS as _MARKUP_AUDIO_EXTENSIONS,
+)
+from wiki_api.markup import (
     COMBINING_MARK_CHAR_CLASS_RANGES,
     WIKILINK_TEXT_DISPLAY,
     WIKILINK_TEXT_HEADING,
@@ -61,7 +64,16 @@ from wiki_api.markup import (
     unique_id,
 )
 from wiki_api.markup import (
+    EMBEDDABLE_EXTENSIONS as _MARKUP_EMBEDDABLE_EXTENSIONS,
+)
+from wiki_api.markup import (
     IMAGE_EXTENSIONS as _MARKUP_IMAGE_EXTENSIONS,
+)
+from wiki_api.markup import (
+    PDF_EXTENSIONS as _MARKUP_PDF_EXTENSIONS,
+)
+from wiki_api.markup import (
+    VIDEO_EXTENSIONS as _MARKUP_VIDEO_EXTENSIONS,
 )
 
 # "math" renders $inline$/$$block$$ math wrapped in \(...\)/$$...$$ delimiters
@@ -223,6 +235,10 @@ _COMMENT_PATTERN = r"%%(?P<comment_text>(?s:.*?))%%"
 #: Re-exported rather than just imported for use, since assets.py has
 #: always reached it through this module.
 IMAGE_EXTENSIONS = _MARKUP_IMAGE_EXTENSIONS
+PDF_EXTENSIONS = _MARKUP_PDF_EXTENSIONS
+VIDEO_EXTENSIONS = _MARKUP_VIDEO_EXTENSIONS
+AUDIO_EXTENSIONS = _MARKUP_AUDIO_EXTENSIONS
+EMBEDDABLE_EXTENSIONS = _MARKUP_EMBEDDABLE_EXTENSIONS
 
 #: A wikilink as it appears inside a HEADING, reduced to the text a reader
 #: actually sees. `[[Page#Heading|Display]]` shows "Display"; without a
@@ -659,6 +675,47 @@ def _asset_src(target: str, asset_index: dict[str, list[str]] | None) -> str:
     return escape(f"/assets/{quote(unicodedata.normalize('NFC', target))}")
 
 
+def _asset_embed_element(target: str, label: str, asset_index: dict[str, list[str]] | None) -> str | None:
+    """The HTML for an `![[file.ext]]` attachment embed, or None if not one.
+
+    Both embed renderers dispatch through this, for the reason `_asset_src()`
+    is shared: two copies of "which element does a .mp4 get" is how the same
+    embed renders as a video on its own line and as something else mid-
+    sentence.
+
+    `label` is already HTML-escaped by the caller.
+
+    Fallback content, not just a bare element. `<video>`/`<audio>` show their
+    children when the browser cannot play the source, so putting the label
+    there means a codec this browser lacks reads as the file's name rather
+    than as a blank rectangle. Same for the PDF `<object>`. That is the whole
+    point of the step before this one, applied to the rendered page: an
+    attachment that fails must not fail invisibly.
+
+    `<object>` rather than `<embed>` for PDFs precisely because `<embed>` is
+    a void element and CANNOT carry that fallback -- a PDF the browser
+    declines to display inline leaves nothing on the page at all.
+
+    Images stay a bare `<img>` with `alt`, which is the same mechanism by a
+    different name and already what every existing page emits.
+    """
+    lowered = target.lower()
+    if not lowered.endswith(EMBEDDABLE_EXTENSIONS):
+        return None
+    src = _asset_src(target, asset_index)
+    if lowered.endswith(IMAGE_EXTENSIONS):
+        return f'<img class="wiki-embed-image" src="{src}" alt="{label}">'
+    # `preload="metadata"`, not the browser default of "auto": a page can
+    # carry several recordings, and fetching each of them in full on load
+    # would make an ordinary article cost tens of megabytes to open. The
+    # metadata is only what the controls need to draw a duration.
+    if lowered.endswith(VIDEO_EXTENSIONS):
+        return f'<video class="wiki-embed-video" src="{src}" controls preload="metadata">{label}</video>'
+    if lowered.endswith(AUDIO_EXTENSIONS):
+        return f'<audio class="wiki-embed-audio" src="{src}" controls preload="metadata">{label}</audio>'
+    return f'<object class="wiki-embed-pdf" data="{src}" type="application/pdf"><a href="{src}">{label}</a></object>'
+
+
 def _make_embed_block_renderer(
     path_index: dict[str, list[str]],
     known_paths: list[str],
@@ -672,12 +729,12 @@ def _make_embed_block_renderer(
     def render_embed_block(renderer, target: str, heading: str, display: str) -> str:
         label = display or (f"{target}#{heading}" if heading else target or f"#{heading}")
 
-        # An image on its own line is still just an image -- there is nothing
-        # to transclude, and this keeps `![[diagram.png]]` behaving exactly as
-        # it did before block embeds existed.
-        if target.lower().endswith(IMAGE_EXTENSIONS):
-            src = _asset_src(target, asset_index)
-            return f'<p><img class="wiki-embed-image" src="{src}" alt="{escape(display or target)}"></p>\n'
+        # An attachment on its own line is still just that attachment --
+        # there is nothing to transclude, and this keeps `![[diagram.png]]`
+        # behaving exactly as it did before block embeds existed.
+        element = _asset_embed_element(target, escape(display or target), asset_index)
+        if element is not None:
+            return f"<p>{element}</p>\n"
 
         source_body, key, early = _embed_source_body(target, heading, label, path_index, ctx, alias_index)
         if early is not None:
@@ -879,14 +936,13 @@ def _make_embed_renderer(
     # with `_make_wikilink_renderer` -- see that factory's identical
     # comment (round 27) for why this is no longer built here separately.
     def render_embed(renderer, target: str, heading: str, display: str) -> str:
-        if target.lower().endswith(IMAGE_EXTENSIONS):
-            alt = escape(display or target)
-            # Resolution, NFC handling, and the reasoning behind both live
-            # in `_asset_src()` -- shared with the block renderer so an
-            # embed cannot mean two different URLs depending on whether it
-            # sat on its own line.
-            src = _asset_src(target, asset_index)
-            return f'<img class="wiki-embed-image" src="{src}" alt="{alt}">'
+        # Element choice, resolution, and NFC handling all live in
+        # `_asset_embed_element()`/`_asset_src()` -- shared with the block
+        # renderer so an embed cannot mean two different things depending on
+        # whether it sat on its own line.
+        element = _asset_embed_element(target, escape(display or target), asset_index)
+        if element is not None:
+            return element
         # Note transclusion is deliberately NOT recursively rendered here
         # (see docs/SPEC.md §5.1's "Tier 2" note on embeds) -- doing
         # that correctly needs cycle detection across the whole embed

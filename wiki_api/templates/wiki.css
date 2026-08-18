@@ -456,6 +456,26 @@ plain markdown image had zero CSS coverage and could overflow the
 viewport on narrow screens (found auditing this). */
 article img { max-width: 100%; }
 
+/* The non-image attachment embeds (SPEC 4.10 D5). `max-width: 100%` for the
+same reason `article img` has it: content must never be able to blow out the
+shell grid track.
+
+A PDF needs an explicit height and nothing else here does. `<object>` has an
+intrinsic default of 300x150px -- a legacy plugin box, not a document -- so
+without this a PDF renders as a stamp-sized sliver that looks broken rather
+than embedded. 80vh rather than a fixed pixel height so it stays usable on a
+laptop and on a phone, and short enough that the page's own scroll is still
+reachable past it.
+
+Audio gets `display: block` and a full width: the default inline-block player
+sits on the text baseline and, on a narrow screen, is the one control that
+overflows because its intrinsic width is fixed by the browser's own chrome
+rather than by the content. */
+video.wiki-embed-video, object.wiki-embed-pdf { max-width: 100%; border-radius: 4px; }
+video.wiki-embed-video { height: auto; }
+object.wiki-embed-pdf { width: 100%; height: 80vh; border: 1px solid var(--rule); }
+audio.wiki-embed-audio { display: block; width: 100%; margin: 0.6em 0; }
+
 /* display: block + overflow-x: auto (rather than wrapping in an extra div
 render.py would have to inject) is the standard trick for a table that can
 independently scroll instead of forcing its column wider than the shell

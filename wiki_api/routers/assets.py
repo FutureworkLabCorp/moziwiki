@@ -29,7 +29,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 
 from wiki_api.dependencies import get_storage
-from wiki_api.render import IMAGE_EXTENSIONS
+from wiki_api.render import EMBEDDABLE_EXTENSIONS
 from wiki_api.schemas import ErrorDetail
 from wiki_api.storage.base import WikiStorage
 from wiki_api.storage.local import LocalFileStorage
@@ -39,12 +39,30 @@ from wiki_api.storage.local import LocalFileStorage
 # in round 23) -- see ErrorDetail's own docstring (schemas.py).
 router = APIRouter(tags=["assets"], responses={422: {"model": ErrorDetail}})
 
-# Reuses render.py's IMAGE_EXTENSIONS rather than a second, independently
-# maintained list: that's the exact set of extensions `![[embed]]` syntax
-# already treats as "this renders as an <img>", so this route's own
-# allowlist should never be able to silently drift from what the renderer
-# actually promises to embed.
-_ALLOWED_EXTENSIONS = frozenset(IMAGE_EXTENSIONS)
+# Reuses EMBEDDABLE_EXTENSIONS rather than a second, independently maintained
+# list: that's the exact set `![[embed]]` syntax already promises to render,
+# so this route's allowlist cannot silently drift from what the renderer
+# offers. Serving a superset would mean handing out files no page can show;
+# serving a subset means a page renders an element pointing at a 404.
+_ALLOWED_EXTENSIONS = frozenset(EMBEDDABLE_EXTENSIONS)
+
+# Content-Type is normally left to `FileResponse`, which asks `mimetypes`.
+# That is correct for every image, and WRONG for three of the audio formats
+# this route started serving alongside them -- checked directly rather than
+# assumed: `.m4a` guesses `audio/mp4a-latm` (a different container entirely),
+# `.wav` guesses `audio/x-wav`, `.flac` guesses `audio/x-flac`.
+#
+# It matters here specifically because of `nosniff` below. That header is
+# what stops a browser reinterpreting a served file as something more
+# dangerous than its declared type -- and the same header makes the declared
+# type BINDING, so a wrong one is not a cosmetic slip: the browser refuses to
+# play the file rather than sniffing past the mistake. Nobody noticed while
+# the allowlist was images-only, because `mimetypes` gets all seven right.
+_MEDIA_TYPE_OVERRIDES = {
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+}
 
 
 def _if_none_match_matches(if_none_match: str, etag: str) -> bool:
@@ -165,6 +183,7 @@ def get_asset(path: str, request: Request, storage: Annotated[WikiStorage, Depen
         raise HTTPException(status_code=404, detail=f"Asset not found: {path!r}")
     response = FileResponse(
         file_path,
+        media_type=_MEDIA_TYPE_OVERRIDES.get(file_path.suffix.lower()),
         # Passing the stat_result we already have -- instead of leaving it
         # None and letting FileResponse.__call__() take its own, separate
         # os.stat() -- isn't just an optimization: FileResponse only takes

@@ -1254,6 +1254,77 @@ def test_asset_304_repeats_the_security_headers(client, tmp_path):
     assert resp.headers["cache-control"] == "no-cache"
 
 
+def test_asset_pdf_is_served_with_the_defense_in_depth_headers(client, tmp_path):
+    """A PDF renders through the browser's own viewer, which is a document
+    context -- so unlike an image it actually depends on the nosniff/sandbox
+    pair rather than merely carrying it. Widening the allowlist without them
+    would be handing out inline documents on the wiki's own origin."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "report.pdf").write_bytes(b"%PDF-1.4 fake")
+
+    resp = client.get("/assets/report.pdf")
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("application/pdf")
+    assert resp.headers["x-content-type-options"] == "nosniff"
+    assert resp.headers["content-security-policy"] == "sandbox"
+
+
+def test_asset_audio_content_types_are_the_ones_browsers_play(client, tmp_path):
+    """`mimetypes` gets every image right and three of these wrong -- `.m4a`
+    guesses `audio/mp4a-latm`, a different container entirely. It matters
+    because of `nosniff`: that header makes the declared type BINDING, so a
+    wrong one is not cosmetic, the browser refuses to play the file instead
+    of sniffing past the mistake."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    for name in ("a.m4a", "b.wav", "c.flac", "d.mp3"):
+        (tmp_path / "wiki" / name).write_bytes(b"fake audio")
+
+    types = {
+        name: client.get(f"/assets/{name}").headers["content-type"] for name in ("a.m4a", "b.wav", "c.flac", "d.mp3")
+    }
+
+    assert types["a.m4a"].startswith("audio/mp4")
+    assert types["a.m4a"] != "audio/mp4a-latm", "what mimetypes guesses, and what no browser plays"
+    assert types["b.wav"].startswith("audio/wav")
+    assert types["c.flac"].startswith("audio/flac")
+    assert types["d.mp3"].startswith("audio/mpeg"), "mimetypes is right here; the override must not touch it"
+
+
+def test_asset_video_still_supports_range_requests(client, tmp_path):
+    """Seeking in a `<video>` is a Range request. The support was already
+    there for images that never needed it; this is the format that does."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "clip.mp4").write_bytes(b"0123456789")
+
+    resp = client.get("/assets/clip.mp4", headers={"Range": "bytes=2-5"})
+
+    assert resp.status_code == 206
+    assert resp.content == b"2345"
+
+
+def test_asset_still_refuses_a_format_the_wiki_cannot_show(client, tmp_path):
+    """The allowlist tracks what the renderer can display, not "binary files
+    in general" -- widening it into a general download endpoint is a
+    different decision from embedding, and not one D5 made."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    for name in ("archive.zip", "sheet.xlsx", "notes.txt"):
+        (tmp_path / "wiki" / name).write_bytes(b"payload")
+        assert client.get(f"/assets/{name}").status_code == 404, name
+
+
+def test_check_links_no_longer_calls_a_missing_pdf_a_missing_page(client, tmp_path):
+    """The coupling §4.8 recorded, observed from the outside. While the
+    renderer showed `![[report.pdf]]` as a missing note, reporting
+    `report.pdf.md` was right; now that it renders a viewer, the same report
+    would send an author off to write a page that must never exist."""
+    body = client.post("/check-links", json={"content": "![[report.pdf]]\n"}).json()
+
+    assert body["unresolved"] == [], "not a missing PAGE any more"
+    assert body["unresolved_assets"] == ["report.pdf"]
+    assert "report.pdf.md" not in str(body)
+
+
 def test_asset_conditional_get_returns_304_when_if_none_match_matches(client, tmp_path):
     # Regression test for a confirmed MEDIUM round-44 audit finding:
     # GET /assets/{path} advertised ETag/Last-Modified via Starlette's own

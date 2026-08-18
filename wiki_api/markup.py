@@ -2247,14 +2247,30 @@ def split_frontmatter(content: str) -> tuple[dict, str]:
     return meta, content[m.end() :]
 
 
-#: Extensions this app renders as an embedded IMAGE rather than treating
-#: as a page. Defined here, in the lowest layer, because three modules have
-#: to agree on it and previously only one of them knew: `render.py` renders
-#: `![[diagram.png]]` as an `<img>`, `routers/assets.py` uses the same set
+#: What an `![[...]]` embed can be, by kind. Defined here, in the lowest
+#: layer, because three modules have to agree and previously only one of them
+#: knew: `render.py` picks the element, `routers/assets.py` uses the same set
 #: as its serving allowlist -- and the extractors below did not, so they
 #: normalized the target to `diagram.png.md` and reported a perfectly good
 #: attachment embed as a link to a missing page.
+#:
+#: Split by kind rather than kept as one list because each kind needs a
+#: different HTML element, but kept in ONE module so the three consumers
+#: cannot drift -- the same reasoning that moved the original single tuple
+#: here (docs/SPEC.md section 4.8).
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif")
+PDF_EXTENSIONS = (".pdf",)
+VIDEO_EXTENSIONS = (".mp4", ".webm", ".ogv")
+AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".ogg", ".flac")
+
+#: Everything `![[...]]` renders as an attachment, and -- deliberately the
+#: same set -- everything `/assets/*` will serve. Not two constants with
+#: identical contents: a file this app has no way to SHOW has no reason to be
+#: downloadable from an embed-serving route either, and the moment the two
+#: lists exist separately they start disagreeing about `.pdf` (docs/SPEC.md
+#: section 4.10 D5). Formats outside this set (`.zip`, `.xlsx`, `.csv`) stay a
+#: 404, which is the same answer they gave before.
+EMBEDDABLE_EXTENSIONS = IMAGE_EXTENSIONS + PDF_EXTENSIONS + VIDEO_EXTENSIONS + AUDIO_EXTENSIONS
 
 
 @dataclass(frozen=True)
@@ -2279,8 +2295,16 @@ def is_asset_embed(link: WikiLink) -> bool:
     link in `check-links` and as a ghost node in the graph -- training
     authors and agents to "fix" links that were already correct, which is
     the same failure mode frontmatter aliases had (docs/SPEC.md §8).
+
+    Tracks `EMBEDDABLE_EXTENSIONS`, not just images, and that coupling is
+    the whole point: section 4.8 noted that `![[report.pdf]]` being reported
+    as a missing `report.pdf.md` was CORRECT while the renderer showed it as
+    a missing note, and that the two had to change together the day the
+    renderer learned PDFs. This is that day. Widening one without the other
+    is how the wiki starts either lying about broken PDFs or demanding pages
+    named after them.
     """
-    return link.is_embed and link.target.lower().endswith(IMAGE_EXTENSIONS)
+    return link.is_embed and link.target.lower().endswith(EMBEDDABLE_EXTENSIONS)
 
 
 def extract_wikilinks(content: str) -> list[WikiLink]:
