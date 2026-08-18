@@ -5457,3 +5457,158 @@ def test_move_page_keeps_links_bare_when_the_new_name_is_unambiguous(storage: Lo
     assert storage.read_page("Ref.md").content == "[[Solo]]\n"
     assert result.rewritten == [], "the link text was already correct"
     assert len(storage.get_history("Ref.md")) == 1, "and no version was churned onto someone else's page"
+
+
+# -- list_asset_paths(): the Vault is wider than the page set (SPEC §4.10) --
+
+
+def test_list_asset_paths_returns_sorted_non_md_files(storage: LocalFileStorage) -> None:
+    """The primitive G1 is built on: until this existed, nothing in the
+    storage layer could enumerate an attachment at all -- `/assets/*` only
+    ever answered about a path someone already named."""
+    storage.write_page("notes.md", "a page\n", author="alice")
+    (storage.root / "attachments").mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments" / "diagram.png").write_bytes(b"png")
+    (storage.root / "attachments" / "Alpha.pdf").write_bytes(b"pdf")
+    (storage.root / "loose.svg").write_bytes(b"svg")
+
+    assert storage.list_asset_paths() == [
+        "attachments/Alpha.pdf",
+        "attachments/diagram.png",
+        "loose.svg",
+    ]
+
+
+def test_list_asset_paths_and_list_page_paths_partition_the_vault(storage: LocalFileStorage) -> None:
+    """The property that keeps the two listings from ever disagreeing about
+    a file's existence: every visible file is in exactly one of them. A file
+    in neither would be invisible to both the page tools and the orphan
+    sweep -- the failure this method exists to end."""
+    storage.write_page("notes.md", "a page\n", author="alice")
+    (storage.root / "photo.png").write_bytes(b"png")
+    (storage.root / "README.MD").write_bytes(b"uppercase suffix")  # not a page: the test is case-sensitive
+    (storage.root / "no-extension").write_bytes(b"whatever")
+
+    pages = set(storage.list_page_paths())
+    assets = set(storage.list_asset_paths())
+
+    assert pages == {"notes.md"}
+    assert assets == {"photo.png", "README.MD", "no-extension"}
+    assert pages & assets == set(), "a file must never be both"
+    assert pages | assets == {"notes.md", "photo.png", "README.MD", "no-extension"}
+
+
+def test_list_asset_paths_excludes_dot_segments_and_the_history_tree(storage: LocalFileStorage) -> None:
+    """SPEC §9.1: dot-prefixed paths are invisible at every layer. Getting
+    this wrong here would be worse than in the page listing -- `.srcs/` is
+    one file per page, so an orphan sweep that saw it would report the
+    entire history tree as unreferenced junk."""
+    storage.write_page("notes.md", "a page\n", author="alice")
+    (storage.root / ".obsidian").mkdir(parents=True, exist_ok=True)
+    (storage.root / ".obsidian" / "app.json").write_text("{}\n")
+    (storage.root / ".hidden.png").write_bytes(b"png")
+    (storage.root / "visible.png").write_bytes(b"png")
+
+    assert (storage.root / ".srcs" / "notes.md.srcs").is_file(), "test setup: history should exist"
+    assert storage.list_asset_paths() == ["visible.png"]
+
+
+def test_list_asset_paths_excludes_directories_and_dangling_symlinks(storage: LocalFileStorage) -> None:
+    """The same non-file guards the page listing needs, for the same reason:
+    an entry that is not a real file cannot be served, cannot be referenced,
+    and would show up in an orphan report as a file nobody can delete."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "folder.png").mkdir()  # a directory that merely looks like an asset
+    (storage.root / "dangling.png").symlink_to(storage.root / "nothing-here.png")
+    (storage.root / "real.png").write_bytes(b"png")
+
+    assert storage.list_asset_paths() == ["real.png"]
+
+
+def test_list_asset_paths_excludes_a_root_escaping_symlink(storage: LocalFileStorage, tmp_path: Path) -> None:
+    """Inherited from the page listing's round-14 fix, and it matters more
+    here: `/assets/{path}` serves bytes. Listing a link that resolves outside
+    WIKI_ROOT would advertise a file the route itself correctly refuses."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "secret.png"
+    outside.write_bytes(b"not yours")
+    (storage.root / "innocuous.png").symlink_to(outside)
+    (storage.root / "mine.png").write_bytes(b"png")
+
+    assert storage.list_asset_paths() == ["mine.png"]
+
+
+def test_list_asset_paths_lists_an_internal_symlink_target_once(storage: LocalFileStorage) -> None:
+    """Round 21's dedupe, inherited: two names for one file are one file."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "notes").mkdir()
+    (storage.root / "notes" / "real.png").write_bytes(b"png")
+    (storage.root / "mirror.png").symlink_to(storage.root / "notes" / "real.png")
+
+    assert storage.list_asset_paths() == ["notes/real.png"]
+
+
+def test_list_asset_paths_permission_error_raises_storage_access_error(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The guards are shared with the page listing rather than copied, so
+    this asserts the sharing actually happened -- a second, hand-written
+    walk would have quietly dropped this and every other round's fix."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "photo.png").write_bytes(b"png")
+
+    real_is_file = Path.is_file
+
+    def flaky_is_file(self):
+        if self.name == "photo.png":
+            raise PermissionError("simulated TOCTOU permission error")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", flaky_is_file)
+    with pytest.raises(StorageAccessError):
+        storage.list_asset_paths()
+
+
+def test_list_asset_paths_still_answers_when_the_history_tree_is_unusable(tmp_path: Path) -> None:
+    """The one deliberate difference from `list_page_paths()`. Attachments
+    are not version-controlled (SPEC §4.10 D10), so a broken `.srcs` says
+    nothing about whether this answer is right -- and the orphan sweep is
+    exactly the kind of thing worth still being able to run when something
+    else about the wiki is already wrong."""
+    root = tmp_path / "wiki"
+    root.mkdir()
+    (root / "photo.png").write_bytes(b"png")
+    os.symlink(tmp_path / "nonexistent-history-target", root / ".srcs")
+
+    storage = LocalFileStorage(root=root, history_dirname=".srcs")
+
+    with pytest.raises(StorageMisconfiguredError):
+        storage.list_page_paths()
+    assert storage.list_asset_paths() == ["photo.png"]
+
+
+def test_attachments_do_not_leak_into_the_page_listing_or_reconcile(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """Regression pin for the two places an attachment must stay invisible.
+
+    `list_page_paths()` is the obvious one. `reconcile()` is the one worth
+    pinning: its report's `in_sync` is derived by subtraction in more than
+    one consumer, so adding attachments to `scanned` would not fail loudly
+    -- it would make every one of those consumers quietly wrong."""
+    storage.write_page("notes.md", "before\n", author="alice")
+    (tmp_path / "wiki" / "notes.md").write_text("edited in obsidian\n", encoding="utf-8")
+    (storage.root / "attachments").mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments" / "diagram.png").write_bytes(b"png")
+
+    assert storage.list_page_paths() == ["notes.md"]
+
+    report = storage.reconcile()
+
+    assert report.scanned == 1, "the attachment must not be counted as a scanned page"
+    assert [p.path for p in report.captured] == ["notes.md"]
+    assert report.skipped == []
+    assert report.failed == []
+    assert storage.list_asset_paths() == ["attachments/diagram.png"], "and it is still there afterwards"

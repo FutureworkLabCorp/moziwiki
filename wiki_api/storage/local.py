@@ -617,6 +617,27 @@ def _alias_index_thunk(
     return alias_index
 
 
+
+# The two predicates `_list_vault_paths()` selects with. Written as an exact
+# complement pair on purpose: every file the walk finds is a page or an asset,
+# never both and never neither, so the page listing and the asset listing can
+# never disagree about a file's existence -- only about which of them owns it.
+#
+# Case-sensitive, matching every other `.md` test in this module. That means a
+# `NOTES.MD` counts as an asset, which looks odd read in isolation and is the
+# correct behaviour read against the alternative: it is not a page today (no
+# listing shows it, no link resolves to it), so the choice is between an
+# unreferenced file someone can find and a file nobody can see at all.
+
+
+def _is_page_filename(filename: str) -> bool:
+    return filename.endswith(".md")
+
+
+def _is_asset_filename(filename: str) -> bool:
+    return not _is_page_filename(filename)
+
+
 class LocalFileStorage(WikiStorage):
     def __init__(self, root: Path | str, history_dirname: str = ".srcs") -> None:
         self.root = Path(root)
@@ -2280,30 +2301,92 @@ class LocalFileStorage(WikiStorage):
 
     # -- WikiStorage ------------------------------------------------------
 
-    def list_page_paths(self) -> list[str]:  # noqa: C901 -- round-37 non-UTF-8-filename guard added a branch
+    def list_page_paths(self) -> list[str]:
+        return self._list_vault_paths(
+            matches=_is_page_filename,
+            caller="list_page_paths",
+            # Pages are the only thing with a `.srcs` history, so only this
+            # entry point pays for the history-tree check -- see the block
+            # inside `_list_vault_paths()`.
+            check_history=True,
+        )
+
+    def list_asset_paths(self) -> list[str]:
+        """Every non-`.md` file in the Vault, under the same visibility rules as pages.
+
+        The Vault is wider than the page set -- images, PDFs, anything a
+        person drops in next to their notes -- and until this method existed
+        nothing in the storage layer could enumerate that. Orphan detection,
+        the embed resolution index, and Vault size accounting all need the
+        same list, so it is taken once here rather than three times by three
+        callers with three slightly different ideas of what counts.
+
+        "Asset" is defined as the exact complement of "page": every file the
+        walk finds is one or the other, never both and never neither. That
+        keeps this honest about files the page listing quietly drops for
+        reasons unrelated to being an attachment -- a `README.MD` (the page
+        suffix test is case-sensitive) is invisible as a page today, and
+        showing up here as an unreferenced file is strictly better than
+        staying invisible in both listings.
+
+        Deliberately NOT on the `WikiStorage` ABC, matching
+        `resolve_readable_path()`: attachments have no place in the page
+        contract, and a backend that stores pages somewhere other than a
+        filesystem has no obvious answer for what an attachment even is.
+
+        Unlike `list_page_paths()` this does not require the history tree to
+        be usable. Attachments are not version-controlled (SPEC section 4.10
+        D10), so a broken `.srcs` says nothing about whether this answer is
+        correct -- and refusing to list attachments because page history is
+        misconfigured would be a failure in the wrong direction: the orphan
+        sweep is exactly the kind of thing worth still being able to run
+        when something else is wrong.
+        """
+        return self._list_vault_paths(matches=_is_asset_filename, caller="list_asset_paths", check_history=False)
+
+    def _list_vault_paths(  # noqa: C901 -- round-37 non-UTF-8-filename guard added a branch
+        self,
+        *,
+        matches: Callable[[str], bool],
+        caller: str,
+        check_history: bool,
+    ) -> list[str]:
+        """Shared traversal behind `list_page_paths()` and `list_asset_paths()`.
+
+        Every guard below was added by a separate audit round against a
+        separate real failure -- a non-UTF-8 filename taking down every HTML
+        page in the wiki, an unlistable subdirectory silently shrinking the
+        result, a root-escaping symlink republishing outside content through
+        `/graph`. They are shared rather than copied because a second copy of
+        this list is how the two answers drift apart silently, which is the
+        same reasoning that put `IMAGE_EXTENSIONS` in one module (SPEC
+        section 4.8). `matches` is the ONLY thing that differs between the
+        two callers.
+        """
         self._check_root_is_usable()
-        # Found auditing this in round 36: `_check_history_dir_is_usable()`'s
-        # own docstring already CLAIMED this call existed here ("Called
-        # from the same two entry points (_normalize_rel_path()/
-        # list_page_paths()) as _check_root_is_usable(), immediately after
-        # it") -- but it was never actually wired in, so that claim was
-        # simply false. Every single-page operation (`_normalize_rel_path()`,
-        # used by read_page/write_page/delete_page/get_history/get_version/
-        # diff_versions) already calls both checks -- without this,
-        # `list_page_paths()` (and everything built on it: `list_pages()`,
-        # `get_recent_changes()`, `get_backlinks()`, `get_link_graph()`)
-        # was the one path that only checked `root`, never `history_dirname`.
-        # A dangling/misconfigured `.srcs` tree made `GET /pages`, the HTML
-        # sidebar/list view, `GET /recent-changes`, backlinks, and the
-        # graph view all silently return a normal 200 with every page's
-        # version/author/date/message blank -- instead of the clear
-        # `StorageMisconfiguredError` (500) a direct single-page GET on the
-        # exact same broken storage already correctly raises -- exactly
-        # the misleading-empty-data failure mode `_check_history_dir_is_usable()`
-        # exists to prevent in the first place, just never actually applied
-        # to the ONE surface (whole-wiki listings) an operator is most
-        # likely to be watching when trying to notice something's wrong.
-        self._check_history_dir_is_usable()
+        if check_history:
+            # Found auditing this in round 36: `_check_history_dir_is_usable()`'s
+            # own docstring already CLAIMED this call existed here ("Called
+            # from the same two entry points (_normalize_rel_path()/
+            # list_page_paths()) as _check_root_is_usable(), immediately after
+            # it") -- but it was never actually wired in, so that claim was
+            # simply false. Every single-page operation (`_normalize_rel_path()`,
+            # used by read_page/write_page/delete_page/get_history/get_version/
+            # diff_versions) already calls both checks -- without this,
+            # `list_page_paths()` (and everything built on it: `list_pages()`,
+            # `get_recent_changes()`, `get_backlinks()`, `get_link_graph()`)
+            # was the one path that only checked `root`, never `history_dirname`.
+            # A dangling/misconfigured `.srcs` tree made `GET /pages`, the HTML
+            # sidebar/list view, `GET /recent-changes`, backlinks, and the
+            # graph view all silently return a normal 200 with every page's
+            # version/author/date/message blank -- instead of the clear
+            # `StorageMisconfiguredError` (500) a direct single-page GET on the
+            # exact same broken storage already correctly raises -- exactly
+            # the misleading-empty-data failure mode `_check_history_dir_is_usable()`
+            # exists to prevent in the first place, just never actually applied
+            # to the ONE surface (whole-wiki listings) an operator is most
+            # likely to be watching when trying to notice something's wrong.
+            self._check_history_dir_is_usable()
         # This `self.root.exists()` is a second, separate call from the one
         # inside `_check_root_is_usable()` just above -- that one raising
         # `StorageMisconfiguredError` on an OSError means this one is
@@ -2389,17 +2472,17 @@ class LocalFileStorage(WikiStorage):
         def _reraise_scandir_error(exc: OSError) -> None:
             raise exc
 
-        md_paths: list[Path] = []
+        found_paths: list[Path] = []
         try:
             for dir_path, _dirnames, filenames in self.root.walk(on_error=_reraise_scandir_error):
-                md_paths.extend(dir_path / filename for filename in filenames if filename.endswith(".md"))
+                found_paths.extend(dir_path / filename for filename in filenames if matches(filename))
         except OSError as exc:
             failing_path = getattr(exc, "filename", None) or str(self.root)
-            logger.error("list_page_paths: permission/OS error scanning the wiki tree at %r: %s", failing_path, exc)
+            logger.error("%s: permission/OS error scanning the wiki tree at %r: %s", caller, failing_path, exc)
             raise StorageAccessError(str(failing_path)) from exc
 
-        for md_path in md_paths:
-            rel_path = md_path.relative_to(self.root).as_posix()
+        for fs_path in found_paths:
+            rel_path = fs_path.relative_to(self.root).as_posix()
             try:
                 rel_path.encode("utf-8")
             except UnicodeEncodeError:
@@ -2453,10 +2536,11 @@ class LocalFileStorage(WikiStorage):
                 # actually find and fix it -- rather than every listing-
                 # based route in the app crashing until they do.
                 logger.warning(
-                    "list_page_paths: skipping %r -- filename is not valid UTF-8 (likely "
+                    "%s: skipping %r -- filename is not valid UTF-8 (likely "
                     "surrogateescape-decoded from a non-UTF-8 byte sequence on disk, e.g. from an "
                     "external sync/restore) -- this page is invisible via the API until its filename "
                     "is fixed on disk",
+                    caller,
                     rel_path,
                 )
                 continue
@@ -2492,7 +2576,7 @@ class LocalFileStorage(WikiStorage):
                 # get_link_graph()/tag_view()/get_recent_changes().
                 continue
             try:
-                is_real_file = md_path.is_file()
+                is_real_file = fs_path.is_file()
             except OSError as exc:
                 # Every OTHER `.is_file()`/`.exists()` call in this class
                 # is guarded against OSError (_safe_exists() itself, this
@@ -2515,7 +2599,7 @@ class LocalFileStorage(WikiStorage):
                 # backlink/graph views, recent-changes -- everything that
                 # calls list_page_paths()) over one page's transient
                 # permission blip, with an unmapped raw 500.
-                logger.error("list_page_paths: permission/OS error checking %r: %s", rel_path, exc)
+                logger.error("%s: permission/OS error checking %r: %s", caller, rel_path, exc)
                 raise StorageAccessError(rel_path) from exc
             if not is_real_file:
                 # `rglob("*.md")` matches directories too, not just files --
@@ -2536,8 +2620,8 @@ class LocalFileStorage(WikiStorage):
                 # this in round 13). Skipping it here, at the source, fixes
                 # every caller at once, the same reasoning as that fix.
                 continue
-            resolved_md_path = md_path.resolve()
-            if not resolved_md_path.is_relative_to(root_resolved):
+            resolved_fs_path = fs_path.resolve()
+            if not resolved_fs_path.is_relative_to(root_resolved):
                 # A symlink under WIKI_ROOT whose target resolves OUTSIDE
                 # root -- an ordinary artifact of many sync tools, shared-
                 # notes setups, or an admin linking in a shared doc; this
@@ -2571,7 +2655,7 @@ class LocalFileStorage(WikiStorage):
                 # existing and future caller of list_page_paths(), not
                 # just the two known-vulnerable ones.
                 continue
-            if resolved_md_path.relative_to(root_resolved).as_posix() != rel_path:
+            if resolved_fs_path.relative_to(root_resolved).as_posix() != rel_path:
                 # An ordinary, non-escaping INTERNAL symlink -- both this
                 # entry's own path and its real target are inside root
                 # (the escape check just above already ruled out the
