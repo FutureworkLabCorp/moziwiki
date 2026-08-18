@@ -5420,3 +5420,40 @@ def test_an_image_embed_does_not_create_a_backlink_to_a_same_named_page(storage:
     storage.write_page("Note.md", "![[diagram.png]]\n", author="m")
 
     assert storage.get_backlinks("diagram.png.md") == []
+
+
+def test_move_page_qualifies_rewritten_links_when_the_new_name_collides(storage: LocalFileStorage) -> None:
+    """Obsidian's "Shortest path when possible", where it earns its keep.
+
+    Moving a page onto a basename another page already holds and then
+    writing a bare `[[Meeting]]` does not produce a broken link -- it
+    produces a WORKING link to the OTHER page. Nothing goes red, check-links
+    has nothing to say, and the reader simply arrives somewhere else. This
+    is the one link-rewriting failure that is invisible."""
+    storage.write_page("archive/Meeting.md", "do not point at me\n", author="m")
+    storage.write_page("Draft.md", "draft\n", author="m")
+    storage.write_page("Hub.md", "see [[Draft]]\n", author="alice")
+
+    storage.move_page("Draft.md", "projects/Meeting.md", author="m", rewrite_links=True)
+
+    assert storage.read_page("Hub.md").content == "see [[projects/Meeting]]\n"
+    index = markup.build_target_index(storage.list_page_paths())
+    assert markup.resolve_target_path("projects/Meeting", index) == "projects/Meeting.md"
+    assert storage.read_page("archive/Meeting.md").content == "do not point at me\n"
+
+
+def test_move_page_keeps_links_bare_when_the_new_name_is_unambiguous(storage: LocalFileStorage) -> None:
+    """The other half of the same rule: qualification is for collisions
+    only, so an ordinary move must not churn every link into a long path.
+
+    This is also what the two indexes in `_rewrite_backlinks` are for -- if
+    the departed path counted as a rival for its own basename, a
+    folder-only move like this one would qualify every link it touched."""
+    storage.write_page("Solo.md", "x\n", author="m")
+    storage.write_page("Ref.md", "[[Solo]]\n", author="alice")
+
+    result = storage.move_page("Solo.md", "deep/nested/Solo.md", author="m", rewrite_links=True)
+
+    assert storage.read_page("Ref.md").content == "[[Solo]]\n"
+    assert result.rewritten == [], "the link text was already correct"
+    assert len(storage.get_history("Ref.md")) == 1, "and no version was churned onto someone else's page"

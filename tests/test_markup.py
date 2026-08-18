@@ -2678,27 +2678,75 @@ def test_retarget_ignores_links_to_other_pages():
     assert n == 1
 
 
-def test_retarget_writes_only_the_basename_when_a_page_moves_between_folders():
+def test_retarget_writes_the_bare_name_while_it_is_unambiguous():
     """Wikilink resolution keys on FILENAME, not path (Obsidian's rule, see
-    resolve_target_path) -- so writing the full path would be wrong, and a
-    page moved between folders without being renamed needs no link edits at
-    all."""
+    resolve_target_path), so a page moved between folders without being
+    renamed needs no link edits at all -- as long as its name still belongs
+    to it alone.
+
+    `link_index` is the wiki as it is AFTER the move and `path_index` is
+    what the old links still resolve against; passing them separately is
+    the caller's job, and is what stops the departed path from counting as
+    a rival for its own basename."""
     same_name, n = markup.retarget_wikilinks(
         "[[Old]]",
         old_path="a/Old.md",
         new_path="b/deeper/Old.md",
         path_index=_index("a/Old.md"),
+        link_index=_index("b/deeper/Old.md"),
     )
     assert same_name == "[[Old]]"
-    assert n == 1  # rewritten, to the identical text
+    assert n == 1  # matched and rewritten, to identical text
 
     renamed, _ = markup.retarget_wikilinks(
         "[[Old]]",
         old_path="a/Old.md",
         new_path="b/New.md",
         path_index=_index("a/Old.md"),
+        link_index=_index("b/New.md"),
     )
     assert renamed == "[[New]]"
+
+
+def test_retarget_qualifies_the_path_when_the_bare_name_is_ambiguous():
+    """Obsidian's "Shortest path when possible", and the case that makes it
+    load-bearing: moving a page to a name another page already has. A bare
+    `[[Meeting]]` would still WORK -- it would just point at the other
+    page, with no red link to notice and nothing for check-links to say."""
+    out, _ = markup.retarget_wikilinks(
+        "see [[Draft]]",
+        old_path="Draft.md",
+        new_path="projects/Meeting.md",
+        path_index=_index("Draft.md", "archive/Meeting.md", "projects/Meeting.md"),
+        link_index=_index("archive/Meeting.md", "projects/Meeting.md"),
+    )
+
+    assert out == "see [[projects/Meeting]]"
+
+
+def test_shortest_link_target_qualifies_both_sides_of_a_collision():
+    """Not "shortest that happens to resolve correctly" -- shortest that
+    names the page ALONE. With two `Meeting.md` pages a bare link resolves
+    to whichever sorts first, so the weaker test would leave that one bare
+    and let deleting its rival silently re-point every such link."""
+    index = _index("archive/Meeting.md", "projects/Meeting.md", "Solo.md")
+
+    assert markup.shortest_link_target("archive/Meeting.md", index) == "archive/Meeting"
+    assert markup.shortest_link_target("projects/Meeting.md", index) == "projects/Meeting"
+    assert markup.shortest_link_target("Solo.md", index) == "Solo"
+
+
+def test_shortest_link_target_only_offers_forms_that_actually_resolve():
+    """`build_target_index()` indexes the basename and the full path, not
+    intermediate suffixes -- so `[[b/Deep]]` for `a/b/Deep.md` resolves to
+    nothing and must never be emitted. Obsidian supports those, which makes
+    this occasionally more verbose than Obsidian; never wrong, just longer."""
+    index = _index("a/b/Deep.md", "other/Deep.md")
+
+    target = markup.shortest_link_target("a/b/Deep.md", index)
+
+    assert target == "a/b/Deep"
+    assert markup.resolve_target_path(target, index) == "a/b/Deep.md"
 
 
 def test_retarget_leaves_alias_links_alone():

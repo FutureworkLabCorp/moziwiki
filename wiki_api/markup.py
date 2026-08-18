@@ -2791,8 +2791,57 @@ def resolve_target_path(
 _WIKILINK_HOSTILE_CHARS = "#|[]"
 
 
+def shortest_link_target(path: str, path_index: dict[str, list[str]]) -> str:
+    """The shortest way to write `[[path]]` that names it UNAMBIGUOUSLY.
+
+    Obsidian's "Shortest path when possible" rule -- its default, and its
+    answer to same-basename collisions. A link is written bare
+    (`[[Meeting]]`) while that name belongs to exactly one page, and gains
+    leading path (`[[projects/Meeting]]`) when it does not. Obsidian never
+    warns about an ambiguous link; it prevents one from being written, and
+    this is that prevention.
+
+    The test is "does this candidate name exactly one page", NOT "does it
+    happen to resolve to the right one". Those differ precisely in the case
+    that matters: with two `Meeting.md` pages, a bare `[[Meeting]]`
+    currently resolves to whichever sorts first, so for THAT page the
+    resolve-based test would accept the bare form -- and then deleting its
+    rival silently re-points every such link at the other page. Requiring
+    the name to be unambiguous qualifies both, which is what Obsidian
+    writes and what keeps a link meaning one thing over time.
+
+    Why this is load-bearing rather than cosmetic: a bare ambiguous name
+    does not produce a BROKEN link, it produces a WORKING link to the wrong
+    page. There is no red link to notice and nothing for `check-links` to
+    report; the reader simply arrives somewhere else.
+
+    Only two candidates are tried, the basename and the full path, because
+    those are the only forms `build_target_index()` actually indexes. An
+    intermediate suffix (`[[c/Meeting]]` for `a/b/c/Meeting.md`) resolves
+    to nothing here, so offering it would emit a broken link. Obsidian does
+    support those, which makes this occasionally more verbose than Obsidian
+    would be -- never wrong, just longer, and closing the gap means
+    widening the index for every lookup in the app, not just this one.
+
+    The `.md` suffix is dropped from the returned text, matching how these
+    links are normally written; `retarget_wikilinks()` puts it back when
+    the link it replaces had one.
+    """
+    basename = path.rsplit("/", 1)[-1]
+    for candidate in (basename, path):
+        owners = path_index.get(unicodedata.normalize("NFC", normalize_wikilink_target(candidate)))
+        if owners == [path]:
+            return candidate[:-3] if candidate.lower().endswith(".md") else candidate
+    return path[:-3] if path.lower().endswith(".md") else path
+
+
 def retarget_wikilinks(
-    content: str, *, old_path: str, new_path: str, path_index: dict[str, list[str]]
+    content: str,
+    *,
+    old_path: str,
+    new_path: str,
+    path_index: dict[str, list[str]],
+    link_index: dict[str, list[str]] | None = None,
 ) -> tuple[str, int]:
     """Rewrites every `[[wikilink]]` in `content` that resolves to
     `old_path` so it points at `new_path` instead. Returns the new content
@@ -2830,11 +2879,24 @@ def retarget_wikilinks(
     resolve identically; which one a page uses is the author's, and a move
     is not the moment to normalize it.
 
-    Only the new page's BASENAME is written, never its full path, because
-    filename is what wikilink resolution actually keys on (Obsidian's rule,
-    see `resolve_target_path`) -- so a link from another folder keeps
-    working, and moving a page between folders without renaming it changes
-    no link text at all.
+    The replacement is the SHORTEST form that still resolves to
+    `new_path` -- `shortest_link_target()`, i.e. Obsidian's "Shortest path
+    when possible". Usually that is the bare basename, so a link from
+    another folder keeps working and moving a page between folders without
+    renaming it changes no link text at all. When the destination's
+    basename is ambiguous it is qualified instead (`[[projects/Meeting]]`),
+    which is the case that makes this load-bearing rather than cosmetic:
+    writing a bare ambiguous name produces a link that WORKS and points at
+    the wrong page, with no red link to notice.
+
+    `link_index` is the index those replacements are chosen against, and
+    defaults to `path_index`. `move_page()` passes them separately on
+    purpose: `path_index` has to contain the page's OLD path (that is what
+    the links being rewritten still resolve to, and without it nothing
+    matches), while the replacement must be chosen against the pages that
+    really exist AFTER the move -- otherwise the departed path counts as a
+    rival for its own name and every move between folders needlessly
+    qualifies every link.
 
     Raises `ValueError` if the new basename contains a character that would
     change how the link parses (see `_WIKILINK_HOSTILE_CHARS`). Writing
@@ -2851,13 +2913,13 @@ def retarget_wikilinks(
     # frontmatter), so this offset is exact rather than a search.
     offset = len(stripped) - len(body)
 
-    new_name = new_path.rsplit("/", 1)[-1]
-    if any(ch in new_name for ch in _WIKILINK_HOSTILE_CHARS):
+    new_name_bare = shortest_link_target(new_path, link_index if link_index is not None else path_index)
+    if any(ch in new_name_bare for ch in _WIKILINK_HOSTILE_CHARS):
         raise ValueError(
             f"cannot rewrite links to {new_path!r}: a wikilink to this name would not parse "
-            f"(the filename contains one of {_WIKILINK_HOSTILE_CHARS!r})",
+            f"(it contains one of {_WIKILINK_HOSTILE_CHARS!r})",
         )
-    new_name_bare = new_name[:-3] if new_name.lower().endswith(".md") else new_name
+    new_name = f"{new_name_bare}.md"
 
     edits: list[tuple[int, int, str]] = []
     for item in _scan_real_content(body):

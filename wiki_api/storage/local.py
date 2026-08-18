@@ -4962,10 +4962,18 @@ class LocalFileStorage(WikiStorage):
         resolve to anything.
         """
         rewritten = []
-        # `source` is gone from the listing by now, so it is added back for
-        # resolution purposes only -- without it, no link matches and this
-        # silently rewrites nothing.
-        path_index = markup.build_target_index([*self.list_page_paths(), source])
+        # TWO indexes, deliberately. `path_index` adds `source` back --
+        # gone from the listing by now, but it is what the links being
+        # rewritten still resolve to, and without it nothing matches and
+        # this silently rewrites nothing. `link_index` is the wiki as it
+        # REALLY is after the move, and is what the replacement text is
+        # chosen against: including the departed path there would make it a
+        # rival for its own basename, so every rename would needlessly
+        # qualify every link it touched (and a folder-only move, which
+        # should change no text at all, would rewrite all of them).
+        live_paths = self.list_page_paths()
+        link_index = markup.build_target_index(live_paths)
+        path_index = markup.build_target_index([*live_paths, source])
         for other in backlinks:
             try:
                 page = self.read_page(other)
@@ -4974,6 +4982,7 @@ class LocalFileStorage(WikiStorage):
                     old_path=source,
                     new_path=dest,
                     path_index=path_index,
+                    link_index=link_index,
                 )
                 if content == page.content:
                     # Compared on CONTENT, not on the match count the
