@@ -55,6 +55,7 @@ from wiki_api.markup import (
     build_target_index,
     extend_past_combining_marks,
     normalize_wikilink_target,
+    resolve_asset_path,
     resolve_target_path,
     split_frontmatter,
     unique_id,
@@ -629,6 +630,35 @@ def _embed_source_body(
     return source_body, f"{resolved}#{heading}", None
 
 
+def _asset_src(target: str, asset_index: dict[str, list[str]] | None) -> str:
+    """The `src` for an `![[image.png]]` embed.
+
+    ONE helper for both embed renderers -- the inline one and the block one
+    -- because two copies of "how an attachment becomes a URL" is how the
+    same embed starts rendering differently depending on whether it happened
+    to sit on its own line.
+
+    Resolution also quietly fixes something the old literal path could only
+    mitigate. Round 22 NFC-normalized `target` here and said plainly why it
+    was not a real fix: with no asset index to resolve against, a name typed
+    in one Unicode composition could not be matched to a file saved in
+    another, so the best available behaviour was to make every spelling
+    produce the SAME (possibly 404ing) URL. There is an index now, so a
+    resolved path is used EXACTLY as it came off the filesystem -- correct
+    on a composition-sensitive filesystem rather than merely consistent.
+    Normalizing it here would re-introduce the very mismatch resolution just
+    removed.
+
+    An unresolved target keeps the old behaviour rather than becoming an
+    error: making a broken attachment VISIBLE belongs to `check_links` and
+    the graph, not to a silent change in what the renderer emits.
+    """
+    resolved = resolve_asset_path(target, asset_index) if asset_index is not None else None
+    if resolved is not None:
+        return escape(f"/assets/{quote(resolved)}")
+    return escape(f"/assets/{quote(unicodedata.normalize('NFC', target))}")
+
+
 def _make_embed_block_renderer(
     path_index: dict[str, list[str]],
     known_paths: list[str],
@@ -636,6 +666,8 @@ def _make_embed_block_renderer(
     used_ids: set[str],
     id_counters: dict[str, int],
     alias_index: AliasIndex = None,
+    asset_index: dict[str, list[str]] | None = None,
+    asset_paths: list[str] | None = None,
 ):
     def render_embed_block(renderer, target: str, heading: str, display: str) -> str:
         label = display or (f"{target}#{heading}" if heading else target or f"#{heading}")
@@ -644,7 +676,7 @@ def _make_embed_block_renderer(
         # to transclude, and this keeps `![[diagram.png]]` behaving exactly as
         # it did before block embeds existed.
         if target.lower().endswith(IMAGE_EXTENSIONS):
-            src = escape(f"/assets/{quote(unicodedata.normalize('NFC', target))}")
+            src = _asset_src(target, asset_index)
             return f'<p><img class="wiki-embed-image" src="{src}" alt="{escape(display or target)}"></p>\n'
 
         source_body, key, early = _embed_source_body(target, heading, label, path_index, ctx, alias_index)
@@ -673,6 +705,7 @@ def _make_embed_block_renderer(
             embed=_EmbedContext(source=ctx.source, stack=(*ctx.stack, key), body=source_body),
             used_ids=used_ids,
             id_counters=id_counters,
+            asset_paths=asset_paths,
         )
         return f'<div class="wiki-embed">{inner}</div>\n'
 
@@ -837,36 +870,22 @@ def _make_wikilink_renderer(path_index: dict[str, list[str]], alias_index: Alias
     return render_wikilink
 
 
-def _make_embed_renderer(path_index: dict[str, list[str]], alias_index: AliasIndex = None):
+def _make_embed_renderer(
+    path_index: dict[str, list[str]],
+    alias_index: AliasIndex = None,
+    asset_index: dict[str, list[str]] | None = None,
+):
     # `path_index` -- a PRE-BUILT `build_target_index()` result, shared
     # with `_make_wikilink_renderer` -- see that factory's identical
     # comment (round 27) for why this is no longer built here separately.
     def render_embed(renderer, target: str, heading: str, display: str) -> str:
         if target.lower().endswith(IMAGE_EXTENSIONS):
             alt = escape(display or target)
-            # NFC-normalized before building `src` -- found auditing this
-            # in round 22, the same fix (and same reasoning)
-            # unresolved_page_href() just above needed for not-yet-created
-            # WIKI pages: there's no known-asset index to *resolve*
-            # `target` against here (assets.py's own module docstring: no
-            # upload endpoint exists for this POC, images are placed
-            # directly under WIKI_ROOT out-of-band), so this can't
-            # guarantee the result byte-for-byte matches whatever
-            # composition the real on-disk file happens to be saved in on
-            # a composition-sensitive filesystem (ordinary Linux/ext4, as
-            # opposed to this dev sandbox's macOS/APFS, which folds
-            # Unicode-canonically-equivalent lookups transparently and
-            # would otherwise mask this) -- that remains the same
-            # deliberately-deferred case-insensitive/composition-aliasing
-            # question GPC-191 already covers elsewhere. What this DOES
-            # fix: two `![[café.png]]` embeds of "the same" image, typed
-            # in different (but visually identical) Unicode compositions
-            # across different pages, now consistently produce the SAME
-            # `src` instead of two different ones -- at least one of which
-            # was always going to 404 anyway, but silently pointing at two
-            # different URLs for what authors intend as one image is its
-            # own, independently worth-fixing consistency bug.
-            src = escape(f"/assets/{quote(unicodedata.normalize('NFC', target))}")
+            # Resolution, NFC handling, and the reasoning behind both live
+            # in `_asset_src()` -- shared with the block renderer so an
+            # embed cannot mean two different URLs depending on whether it
+            # sat on its own line.
+            src = _asset_src(target, asset_index)
             return f'<img class="wiki-embed-image" src="{src}" alt="{alt}">'
         # Note transclusion is deliberately NOT recursively rendered here
         # (see docs/SPEC.md §5.1's "Tier 2" note on embeds) -- doing
@@ -1192,6 +1211,7 @@ def build_markdown(
     used_ids: set[str] | None = None,
     id_counters: dict[str, int] | None = None,
     alias_index: AliasIndex = None,
+    asset_paths: list[str] | None = None,
 ) -> mistune.Markdown:
     """Builds a `mistune.Markdown` for one render call. See the module
     docstring for why this is built fresh per call rather than cached.
@@ -1215,6 +1235,14 @@ def build_markdown(
     # build TWICE for the identical `known_paths` list -- see
     # `_make_wikilink_renderer`'s own comment for the full reasoning.
     path_index = build_target_index(known_paths)
+    # Built once per render for the same reason `path_index` is, and with the
+    # same builder -- `build_target_index()` indexes path suffixes and knows
+    # nothing about `.md`, so an attachment list goes through unchanged. None
+    # (rather than an empty index) when the caller supplied no list, so
+    # "backend cannot enumerate attachments" stays distinguishable from "this
+    # Vault has none": the first keeps today's literal paths, the second
+    # correctly resolves nothing.
+    asset_index = build_target_index(asset_paths) if asset_paths is not None else None
 
     def wikilink_plugin(md: mistune.Markdown) -> None:
         md.inline.register("wikilink", _WIKILINK_PATTERN, _parse_wikilink, before="link")
@@ -1224,7 +1252,7 @@ def build_markdown(
     def embed_plugin(md: mistune.Markdown) -> None:
         md.inline.register("wikiembed", _EMBED_PATTERN, _parse_embed, before="link")
         if md.renderer and md.renderer.NAME == "html":
-            md.renderer.register("wikiembed", _make_embed_renderer(path_index, alias_index))
+            md.renderer.register("wikiembed", _make_embed_renderer(path_index, alias_index, asset_index))
 
     def embed_block_plugin(md: mistune.Markdown) -> None:
         # A BLOCK rule, separate from the inline one above, because a
@@ -1237,7 +1265,9 @@ def build_markdown(
         if md.renderer and md.renderer.NAME == "html":
             md.renderer.register(
                 "wikiembed_block",
-                _make_embed_block_renderer(path_index, known_paths, embed_ctx, used_ids, id_counters, alias_index),
+                _make_embed_block_renderer(
+                    path_index, known_paths, embed_ctx, used_ids, id_counters, alias_index, asset_index, asset_paths
+                ),
             )
 
     def tag_plugin(md: mistune.Markdown) -> None:
@@ -1325,6 +1355,7 @@ def render_page_html(
     used_ids: set[str] | None = None,
     id_counters: dict[str, int] | None = None,
     alias_index: AliasIndex = None,
+    asset_paths: list[str] | None = None,
 ) -> str:
     """Renders a page's markdown *body* (frontmatter already split off via
     `markup.split_frontmatter`) to HTML. `known_paths` should be every page
@@ -1348,12 +1379,29 @@ def render_page_html(
     supply one passes it; everyone else passes nothing and gets today's
     filename-only resolution, unchanged. It is called at most once per
     render, and only if some target failed to resolve by filename first.
+
+    `asset_paths` is the attachment equivalent of `known_paths` (e.g.
+    `LocalFileStorage.list_asset_paths()`), used to turn `![[diagram.png]]`
+    into the real Vault path the file sits at. Omit it and every attachment
+    embed keeps today's behaviour of using the target text verbatim, which is
+    correct only while attachments live at the Vault root -- so a caller that
+    can enumerate them passes them, and one that cannot (a backend with no
+    filesystem underneath) renders exactly as before rather than failing.
+    It is an eager list rather than a thunk, unlike `alias_index`: a path
+    listing is cheap, whereas an alias index means reading every page.
     """
     ctx = embed if embed is not None else _EmbedContext()
     # `body` is what a same-note `![[#Heading]]` slices its section out of, so
     # the context always carries the document currently being rendered.
     ctx = _EmbedContext(source=ctx.source, stack=ctx.stack, body=ctx.body or body)
-    md = build_markdown(known_paths, embed=ctx, used_ids=used_ids, id_counters=id_counters, alias_index=alias_index)
+    md = build_markdown(
+        known_paths,
+        embed=ctx,
+        used_ids=used_ids,
+        id_counters=id_counters,
+        alias_index=alias_index,
+        asset_paths=asset_paths,
+    )
     return md(body)
 
 

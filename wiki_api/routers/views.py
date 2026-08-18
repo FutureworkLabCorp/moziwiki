@@ -68,6 +68,7 @@ from wiki_api.storage.exceptions import (
     StorageMisconfiguredError,
     VersionNotFoundError,
 )
+from wiki_api.storage.local import LocalFileStorage
 from wiki_api.templating import error_response, html_response
 
 router = APIRouter(include_in_schema=False)
@@ -403,6 +404,28 @@ def _toc_items(content_html: str) -> list[dict]:
 
 
 # -- page list ----------------------------------------------------------------
+
+
+def _asset_paths(storage: WikiStorage) -> list[str] | None:
+    """The attachment list `render_page_html()` resolves `![[image.png]]` against.
+
+    `list_asset_paths()` is deliberately not on the `WikiStorage` ABC (see its
+    own docstring), so this asks the same way `routers/assets.py` does. It
+    differs in what it does with the answer: serving an asset from a backend
+    that has none is a 501, but RENDERING against one is not an error at all
+    -- it is exactly the pre-attachment behaviour, embeds using their target
+    text verbatim. Degrading beats failing on the most-hit route in the app.
+
+    A storage error degrades the same way. An attachment that renders at its
+    literal path is a possibly-broken image; a raised exception here would be
+    a 500 error page for an article whose prose is perfectly fine.
+    """
+    if not isinstance(storage, LocalFileStorage):
+        return None
+    try:
+        return storage.list_asset_paths()
+    except (StorageAccessError, StorageMisconfiguredError):
+        return None
 
 
 def _embed_source(storage: WikiStorage):
@@ -847,6 +870,7 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
             known_paths,
             embed=render.embed_context(_embed_source(storage)),
             alias_index=storage.alias_index(),
+            asset_paths=_asset_paths(storage),
         )
         backlinks = storage.get_backlinks(path)
     except (StorageMisconfiguredError, StorageAccessError) as exc:

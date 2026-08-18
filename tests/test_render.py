@@ -11,8 +11,8 @@ from urllib.parse import quote, unquote
 from wiki_api.render import render_page_html
 
 
-def render(md: str, known_paths: list[str] | None = None) -> str:
-    return render_page_html(md, known_paths or [])
+def render(md: str, known_paths: list[str] | None = None, asset_paths: list[str] | None = None) -> str:
+    return render_page_html(md, known_paths or [], asset_paths=asset_paths)
 
 
 # -- Tier 1: GFM basics via mistune's built-in plugins -----------------------
@@ -425,6 +425,103 @@ def test_image_embed_src_nfc_normalizes_across_compositions():
     nfc_src = re.search(r'src="([^"]*)"', render(f"![[{nfc}]]")).group(1)
     nfd_src = re.search(r'src="([^"]*)"', render(f"![[{nfd}]]")).group(1)
     assert nfc_src == nfd_src == "/assets/caf%C3%A9.png"
+
+
+# -- attachment embeds resolve against the Vault (SPEC §4.10 D1/D2/D4) ----
+
+
+def test_image_embed_resolves_a_subfolder_attachment_from_its_bare_name():
+    """The reason D2 exists at all. D1 puts attachments under
+    `attachments/`, Obsidian's default link style is "shortest path when
+    possible", so the file on disk is `attachments/diagram.png` while the
+    text everyone writes is `![[diagram.png]]`. Built literally, that src
+    404s on the web while the picture shows fine in Obsidian."""
+    html = render("![[diagram.png]]", asset_paths=["attachments/diagram.png"])
+    assert '<img class="wiki-embed-image" src="/assets/attachments/diagram.png"' in html
+
+
+def test_image_embed_prefers_an_exact_path_match_over_a_suffix_match():
+    """One file's full path can be another's suffix, so a target that spells
+    a path out in full must name that file rather than merely ending a deeper
+    one -- the same rule `resolve_target_path()` needed once suffixes were
+    indexed."""
+    assets = ["notes/logo.png", "deep/notes/logo.png"]
+    src = re.search(r'src="([^"]*)"', render("![[notes/logo.png]]", asset_paths=assets)).group(1)
+    assert src == "/assets/notes/logo.png"
+
+
+def test_image_embed_refuses_an_ambiguous_basename_rather_than_guessing():
+    """D4, and the one place attachments deliberately diverge from pages.
+    Pages settle a tie with `min()`; an attachment must not, because picking
+    wrong produces a picture that is silently the wrong picture -- no red
+    link, nothing for check_links to say. Falling back to the literal path
+    yields a broken image instead, which is wrong in a way somebody notices."""
+    assets = ["a/dup.png", "b/dup.png"]
+    src = re.search(r'src="([^"]*)"', render("![[dup.png]]", asset_paths=assets)).group(1)
+    assert src == "/assets/dup.png"
+    assert src not in ("/assets/a/dup.png", "/assets/b/dup.png"), "it must not have picked a side"
+
+
+def test_image_embed_without_an_asset_list_keeps_the_literal_path():
+    """Backward compatibility, and the reason `asset_paths` defaults to None
+    rather than an empty list: a caller that cannot enumerate attachments
+    (any non-filesystem backend) must render exactly as it did before, not
+    resolve everything to nothing."""
+    assert '<img class="wiki-embed-image" src="/assets/photo.png"' in render("![[photo.png]]")
+
+
+def test_image_embed_uses_the_on_disk_composition_once_it_resolves():
+    """What resolution buys beyond correct folders. Round 22 could only make
+    every spelling produce the SAME url, openly noting it could not make that
+    url match a file saved in a different Unicode composition. Now it can --
+    so the resolved path is used exactly as it came off the filesystem, and
+    NFC-normalizing it here would put back the mismatch just removed."""
+    nfd_on_disk = unicodedata.normalize("NFD", "café.png")
+    nfc_in_text = unicodedata.normalize("NFC", "café.png")
+    assert nfd_on_disk != nfc_in_text  # sanity
+
+    src = re.search(r'src="([^"]*)"', render(f"![[{nfc_in_text}]]", asset_paths=[nfd_on_disk])).group(1)
+
+    assert src == f"/assets/{quote(nfd_on_disk)}"
+    assert src != "/assets/caf%C3%A9.png", "the NFC form is what is NOT on disk here"
+
+
+def test_block_and_inline_image_embeds_agree_on_src():
+    """The two embed renderers resolve through one helper on purpose. Two
+    copies would mean the same embed rendering differently depending on
+    whether it happened to sit on its own line."""
+    assets = ["attachments/diagram.png"]
+    block = re.search(r'src="([^"]*)"', render("![[diagram.png]]", asset_paths=assets)).group(1)
+    inline = re.search(r'src="([^"]*)"', render("text ![[diagram.png]] text", asset_paths=assets)).group(1)
+    assert block == inline == "/assets/attachments/diagram.png"
+
+
+def test_a_transcluded_note_resolves_its_own_image_embeds():
+    """An embedded note's pictures are still pictures. The recursive render
+    has to carry the attachment list the same way it already carries
+    `known_paths`, or an image resolves on the page it lives on and breaks
+    everywhere it is transcluded into."""
+    from wiki_api.render import embed_context
+
+    pages = {"Target.md": "# Target\n\n![[diagram.png]]\n"}
+    html = render_page_html(
+        "![[Target]]",
+        list(pages),
+        embed=embed_context(pages.get),
+        asset_paths=["attachments/diagram.png"],
+    )
+    assert 'class="wiki-embed"' in html  # sanity: it really did transclude
+    assert 'src="/assets/attachments/diagram.png"' in html
+
+
+def test_a_plain_link_to_an_image_name_is_still_a_page_link():
+    """Guard on §4.8's deliberate asymmetry: only `![[...]]` treats an image
+    extension as an attachment. Without the bang, `[[diagram.png]]` really
+    does mean a page called `diagram.png.md`, and resolving it as an
+    attachment here would contradict what the reader is shown."""
+    html = render("[[diagram.png]]", asset_paths=["attachments/diagram.png"])
+    assert "/assets/" not in html
+    assert "diagram.png.md" in html or "diagram.png" in html
 
 
 def test_note_embed_renders_inline_link_not_block_div():

@@ -1187,6 +1187,26 @@ def test_asset_png_is_still_served_normally(client, tmp_path):
     assert resp.headers["x-content-type-options"] == "nosniff"
 
 
+def test_page_view_resolves_a_subfolder_attachment_end_to_end(client, tmp_path):
+    """The wiring, not the resolution: `views.py` has to actually hand the
+    renderer an attachment list, and `/assets/*` has to actually serve what
+    the renderer emits. Unit-testing the two halves separately would pass
+    with nothing connecting them."""
+    (tmp_path / "wiki" / "attachments").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "attachments" / "diagram.png").write_bytes(b"fake png bytes")
+
+    client.put("/pages/Doc.md", json={"content": "# Doc\n\n![[diagram.png]]\n", "author": "alice"})
+
+    page = client.get("/wiki/Doc.md")
+    assert page.status_code == 200
+    assert 'src="/assets/attachments/diagram.png"' in page.text
+
+    # And the src the page emitted is one this app will actually serve.
+    served = client.get("/assets/attachments/diagram.png")
+    assert served.status_code == 200
+    assert served.content == b"fake png bytes"
+
+
 def test_asset_response_states_cache_control_rather_than_leaving_it_to_heuristics(client, tmp_path):
     # Without an explicit Cache-Control, a response carrying Last-Modified
     # falls into HEURISTIC freshness (RFC 9111 §4.2.2) -- commonly ~10% of

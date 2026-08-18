@@ -2804,6 +2804,63 @@ def resolve_target_path(
     return min(alias_candidates) if alias_candidates else None
 
 
+def resolve_asset_path(target: str, asset_index: dict[str, list[str]]) -> str | None:
+    """Resolves an attachment embed target (`![[diagram.png]]`) to a real Vault path.
+
+    The page-side twin of `resolve_target_path()`, and deliberately sharing
+    its index builder: `build_target_index()` indexes every path suffix and
+    knows nothing about `.md`, so it takes an attachment list unchanged.
+    Two index builders that had to agree on suffix semantics is exactly the
+    drift this wiki keeps paying for (see `IMAGE_EXTENSIONS`, one definition,
+    three consumers).
+
+    Why an embed needs resolving at all: the renderer used to build
+    `/assets/<target>` from the literal target text, which works only while
+    every attachment sits at the Vault root. SPEC section 4.10 D1 puts them
+    under `attachments/`, and Obsidian's default link style is "shortest path
+    when possible" -- so the file on disk is `attachments/diagram.png` while
+    the text everyone actually writes, and that Obsidian itself renders, is
+    `![[diagram.png]]`. Without this the picture shows in Obsidian and 404s
+    on the web, which is the one failure mode the Obsidian-compatibility rule
+    exists to prevent.
+
+    Three outcomes, and the third is the point:
+
+    - an exact full-path match wins outright, same as pages -- one file's
+      full path can be another's suffix, so `![[notes/logo.png]]` must name
+      the file it spells out rather than merely ending some deeper one;
+    - a single suffix match resolves, which is the ordinary case;
+    - MORE THAN ONE suffix match resolves to nothing. Pages fall back to
+      `min()` here (GPC-185's open tie-break); attachments deliberately do
+      not (SPEC section 4.10 D4). A wrongly-picked page is something a
+      reader can notice -- they are reading text that says the wrong thing.
+      A wrongly-picked image is a picture that is simply, silently wrong,
+      with no red link and nothing for `check_links` to say. Refusing is the
+      only outcome that cannot be quietly incorrect.
+
+    Compares under NFC, and returns the original un-normalized path, for the
+    same reasons `resolve_target_path()` does.
+
+    Returns None when nothing matches, which the renderer treats as "keep
+    today's literal path" rather than as an error -- making an unresolved
+    attachment VISIBLE is a separate step, and one that belongs to
+    `check_links`/the graph rather than to a silent change in rendering.
+    """
+    target = target.strip(_STRIP_CHARS)
+    if not target:
+        return None
+    key = unicodedata.normalize("NFC", target)
+    candidates = asset_index.get(key)
+    if not candidates:
+        return None
+    for candidate in candidates:
+        if unicodedata.normalize("NFC", candidate) == key:
+            return candidate
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
 #: Characters a wikilink target cannot contain without changing what the
 #: link MEANS: `#` starts the heading part, `|` starts the display part,
 #: and `[`/`]` end the link outright (see `_WIKILINK_RE`). A page path is

@@ -617,7 +617,6 @@ def _alias_index_thunk(
     return alias_index
 
 
-
 # The two predicates `_list_vault_paths()` selects with. Written as an exact
 # complement pair on purpose: every file the walk finds is a page or an asset,
 # never both and never neither, so the page listing and the asset listing can
