@@ -148,13 +148,21 @@ def test_backlinks_still_credited_when_an_ambiguous_competitor_is_deleted_before
     call-start nor at any instant during the scan. Mirrors get_link_graph()'s
     identical round-20 fix and its own test of the same shape."""
     storage.write_page("aaa.md", "first page, no links", author="alice")
-    storage.write_page("target.md", "target page", author="alice")
+    storage.write_page("notes/target.md", "target page", author="alice")
     storage.write_page("archive/target.md", "archive target page", author="alice")
     storage.write_page("source.md", "a link: [[target]]", author="alice")
 
     # Sanity: while archive/target.md still exists, [[target]] resolves
-    # to it (the alphabetically-first ambiguous match), not to target.md.
-    assert storage.get_backlinks("target.md") == []
+    # to it (the alphabetically-first ambiguous match), not to
+    # notes/target.md.
+    #
+    # NEITHER page sits at the vault root, deliberately: since intermediate
+    # path suffixes became resolvable, an EXACT full-path match wins over a
+    # merely-ambiguous one (see resolve_target_path), so a root-level
+    # `target.md` would no longer be decided by the `min()` tie-break this
+    # test needs as its vehicle. The concurrency behaviour under test is
+    # unchanged -- only the setup needed to still produce a genuine tie.
+    assert storage.get_backlinks("notes/target.md") == []
 
     real_lock_for = LocalFileStorage._lock_for
 
@@ -169,7 +177,7 @@ def test_backlinks_still_credited_when_an_ambiguous_competitor_is_deleted_before
 
     monkeypatch.setattr(LocalFileStorage, "_lock_for", lock_for_then_race_a_delete)
 
-    result_during_race = storage.get_backlinks("target.md")
+    result_during_race = storage.get_backlinks("notes/target.md")
 
     assert result_during_race == ["source.md"]
     assert not storage.page_exists("archive/target.md")

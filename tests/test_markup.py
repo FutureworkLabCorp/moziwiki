@@ -2736,17 +2736,40 @@ def test_shortest_link_target_qualifies_both_sides_of_a_collision():
     assert markup.shortest_link_target("Solo.md", index) == "Solo"
 
 
-def test_shortest_link_target_only_offers_forms_that_actually_resolve():
-    """`build_target_index()` indexes the basename and the full path, not
-    intermediate suffixes -- so `[[b/Deep]]` for `a/b/Deep.md` resolves to
-    nothing and must never be emitted. Obsidian supports those, which makes
-    this occasionally more verbose than Obsidian; never wrong, just longer."""
+def test_shortest_link_target_uses_an_intermediate_suffix_when_that_is_enough():
+    """`[[b/Deep]]` for `a/b/Deep.md` -- the shortest form that names the
+    page alone, which is the whole point of "shortest path when possible".
+    Before intermediate suffixes were indexed this had to jump straight to
+    the full path: correct, but longer than Obsidian would write."""
     index = _index("a/b/Deep.md", "other/Deep.md")
 
     target = markup.shortest_link_target("a/b/Deep.md", index)
 
-    assert target == "a/b/Deep"
+    assert target == "b/Deep"
     assert markup.resolve_target_path(target, index) == "a/b/Deep.md"
+
+
+def test_an_intermediate_suffix_resolves():
+    index = _index("a/b/Deep.md", "other/Deep.md", "Solo.md")
+
+    assert markup.resolve_target_path("b/Deep", index) == "a/b/Deep.md"
+    assert markup.resolve_target_path("other/Deep", index) == "other/Deep.md"
+    assert markup.resolve_target_path("a/b/Deep", index) == "a/b/Deep.md"
+    assert markup.resolve_target_path("Solo", index) == "Solo.md"
+
+
+def test_an_exact_full_path_beats_a_page_that_merely_ends_with_it():
+    """One page's full path can be another's suffix. `[[notes/Foo]]` spells
+    out the first page completely while only ending the second, so it must
+    name the first -- Obsidian's longest-match rule. A bare `min()` over
+    the candidates picks `a/notes/Foo.md` here, silently pointing a
+    fully-qualified link at a different page than the one it spells."""
+    index = _index("notes/Foo.md", "a/notes/Foo.md")
+
+    assert markup.resolve_target_path("notes/Foo", index) == "notes/Foo.md"
+    assert markup.resolve_target_path("a/notes/Foo", index) == "a/notes/Foo.md"
+    # a genuinely ambiguous bare name is still settled by min(), unchanged
+    assert markup.resolve_target_path("Foo", index) == "a/notes/Foo.md"
 
 
 def test_retarget_leaves_alias_links_alone():

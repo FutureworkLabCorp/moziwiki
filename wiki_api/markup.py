@@ -2699,11 +2699,18 @@ def build_target_index(known_paths: list[str]) -> dict[str, list[str]]:
     """
     index: dict[str, list[str]] = {}
     for p in known_paths:
-        full_key = unicodedata.normalize("NFC", p)
-        index.setdefault(full_key, []).append(p)
-        base_key = unicodedata.normalize("NFC", p.rsplit("/", 1)[-1])
-        if base_key != full_key:
-            index.setdefault(base_key, []).append(p)
+        # EVERY path suffix, not just the basename and the full path.
+        # Obsidian resolves `[[b/Deep]]` against `a/b/Deep.md`, and
+        # `shortest_link_target()` needs the same forms available to it or
+        # it has to jump from a bare name straight to the full path to
+        # disambiguate -- correct, but needlessly long.
+        #
+        # Cost is bounded by nesting depth, not page count: a page at
+        # depth d contributes d keys instead of 2, and this wiki's pages
+        # sit at depth 1-3.
+        parts = p.split("/")
+        for i in range(len(parts)):
+            index.setdefault(unicodedata.normalize("NFC", "/".join(parts[i:])), []).append(p)
     return index
 
 
@@ -2775,6 +2782,21 @@ def resolve_target_path(
     filename = unicodedata.normalize("NFC", normalize_wikilink_target(target))
     candidates = path_index.get(filename)
     if candidates:
+        # An EXACT full-path match beats a suffix match -- Obsidian's
+        # "longest match wins", and load-bearing once suffixes are indexed
+        # (round: intermediate-suffix support). One page's full path can be
+        # another's suffix: with `notes/Foo.md` and `a/notes/Foo.md` both
+        # present, `[[notes/Foo]]` names the first EXACTLY while merely
+        # ending the second, and a bare `min()` over the candidate list
+        # picks `a/notes/Foo.md` -- silently pointing a fully-qualified
+        # link at a different page than the one it spells out.
+        #
+        # `min()` still settles anything genuinely ambiguous (two pages
+        # that only share a suffix), unchanged and deterministic, which is
+        # GPC-185's open tie-break and not this function's to decide.
+        for candidate in candidates:
+            if unicodedata.normalize("NFC", candidate) == filename:
+                return candidate
         return min(candidates)
     if alias_index is None:
         return None
@@ -2827,8 +2849,9 @@ def shortest_link_target(path: str, path_index: dict[str, list[str]]) -> str:
     links are normally written; `retarget_wikilinks()` puts it back when
     the link it replaces had one.
     """
-    basename = path.rsplit("/", 1)[-1]
-    for candidate in (basename, path):
+    parts = path.split("/")
+    for i in range(len(parts) - 1, -1, -1):
+        candidate = "/".join(parts[i:])
         owners = path_index.get(unicodedata.normalize("NFC", normalize_wikilink_target(candidate)))
         if owners == [path]:
             return candidate[:-3] if candidate.lower().endswith(".md") else candidate
