@@ -133,5 +133,15 @@ Vault를 소유하는 건 언제나 호스트 파일시스템이다(`compose.yam
 그래서 이 스크립트는 컨테이너가 아니라 **호스트에서** 돌고, 서버로 가도 타이머 종류만 바뀐다
 (launchd → systemd timer). 스크립트 본문은 동일하다.
 
+**리눅스 서버에서는 소유권을 먼저 맞춰야 한다.** 컨테이너가 UID 10001로 돌기 때문에
+`compose.yaml`의 안내대로 `sudo chown -R 10001:10001 wiki_data`를 하면, 배포 사용자로 도는
+타이머는 git의 소유권 검사에 걸린다(`detected dubious ownership in repository`). 스냅샷이
+**배포 첫날부터** 조용히 실패한다. 둘 중 하나로 푼다.
+
+```bash
+git config --global --add safe.directory /path/to/wiki_data   # 타이머 사용자에게
+# 또는 systemd 유닛의 User= 를 볼륨 소유자와 맞춘다
+```
+
 이관 자체도 `git clone`이면 된다 — rsync와 달리 무결성 검증과 "무엇을 옮겼는지의 기록"이 함께 온다.
 이관이 끝나면 **옛 머신의 타이머를 반드시 끈다.** 정본이 두 곳이 되는 순간 이 도구의 전제가 깨진다.

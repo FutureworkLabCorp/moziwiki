@@ -47,7 +47,25 @@ die() { log "ERROR: $*"; exit 1; }
 git_v() { git -C "$VAULT_ROOT" "$@"; }
 
 [ -d "$VAULT_ROOT" ] || die "VAULT_ROOT does not exist: $VAULT_ROOT"
-git_v rev-parse --git-dir >/dev/null 2>&1 || die "not a git repo: $VAULT_ROOT (run ./init-vault-repo.sh)"
+
+# A vault that is not its OWN repository is the dangerous case, not merely an
+# unconfigured one: `git -C <vault>` walks UP, finds an ancestor repository, and
+# every command below then operates on THAT repo. This is the default layout --
+# `wiki_data/` lives inside the project checkout -- so a fresh clone where
+# nobody ran init-vault-repo.sh yet would have this script committing whatever
+# unrelated work was pending in the project, on its branch, as `vault-snapshot`.
+vault_owns_repo() {
+    _top=$(git_v rev-parse --show-toplevel 2>/dev/null) || return 1
+    _real_top=$(cd -- "$_top" 2>/dev/null && pwd -P) || return 1
+    _real_vault=$(cd -- "$VAULT_ROOT" 2>/dev/null && pwd -P) || return 1
+    [ "$_real_vault" = "$_real_top" ]
+}
+if ! vault_owns_repo; then
+    if owner=$(git_v rev-parse --show-toplevel 2>/dev/null) && [ -n "$owner" ]; then
+        die "$VAULT_ROOT is not its own git repo -- it sits inside $owner. Refusing to commit: this would snapshot THAT repository. Run ./init-vault-repo.sh"
+    fi
+    die "not a git repo: $VAULT_ROOT (run ./init-vault-repo.sh)"
+fi
 
 # --- one run at a time, PER VAULT --------------------------------------------
 # Overlapping runs would race on `git add`/`commit`. A timer that fires while

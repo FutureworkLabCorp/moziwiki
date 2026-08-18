@@ -44,9 +44,25 @@ install_rule() {
 install_rule gitattributes
 install_rule gitignore
 
-if git -C "$VAULT_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
-    echo "already a git repo: $VAULT_ROOT -> $(git -C "$VAULT_ROOT" rev-parse --git-dir)"
+# "Is there a repo here" is the wrong question -- `git -C` walks up and would
+# answer yes for the project checkout that `wiki_data/` normally lives inside,
+# leaving the vault uninitialised while every later snapshot committed to the
+# PROJECT repo instead. Ask whether the vault is the repository's top level.
+git_v() { git -C "$VAULT_ROOT" "$@"; }
+vault_owns_repo() {
+    _top=$(git_v rev-parse --show-toplevel 2>/dev/null) || return 1
+    _real_top=$(cd -- "$_top" 2>/dev/null && pwd -P) || return 1
+    _real_vault=$(cd -- "$VAULT_ROOT" 2>/dev/null && pwd -P) || return 1
+    [ "$_real_vault" = "$_real_top" ]
+}
+
+if vault_owns_repo; then
+    echo "already a git repo: $VAULT_ROOT -> $(git_v rev-parse --absolute-git-dir)"
 else
+    if owner=$(git_v rev-parse --show-toplevel 2>/dev/null) && [ -n "$owner" ]; then
+        echo "note: $VAULT_ROOT currently resolves to the repo at $owner"
+        echo "      giving the vault its own repository so snapshots never touch that one"
+    fi
     git init -q --separate-git-dir="$GIT_DIR" -b "$branch" "$VAULT_ROOT" \
         || { echo "ERROR: git init failed" >&2; exit 1; }
     echo "initialised $VAULT_ROOT"
