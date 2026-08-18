@@ -208,6 +208,28 @@ def get_asset(path: str, request: Request, storage: Annotated[WikiStorage, Depen
             # for a POC.
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "sandbox",
+            # Stated rather than left to the browser's own guess. With no
+            # `Cache-Control` at all, a response carrying `Last-Modified`
+            # falls into HEURISTIC freshness (RFC 9111 section 4.2.2) -- the
+            # common implementation being ~10% of the file's age, so an
+            # attachment untouched for a year is served from cache for weeks
+            # without ever asking us. In a wiki whose whole premise is that
+            # the Vault can be edited underneath the app at any moment
+            # (Obsidian, a sync daemon -- see storage/local.py's docstring),
+            # "replaced the diagram, the page still shows the old one, and
+            # nothing says for how long" is exactly the failure that guess
+            # produces.
+            #
+            # `no-cache` means "store it, but revalidate before every reuse"
+            # -- NOT "don't cache". It is affordable precisely because the
+            # conditional-GET handling below makes a revalidation a header
+            # exchange and a 304 rather than a re-transfer. A short `max-age`
+            # was the alternative and is rejected: it trades a bounded-but-
+            # arbitrary staleness window for a round trip this route already
+            # answers cheaply, and there is no correct number for it -- these
+            # URLs are plain Vault paths, not content-addressed, so the same
+            # URL legitimately means different bytes after an edit.
+            "Cache-Control": "no-cache",
         },
     )
     # Conditional-GET (RFC 7232) -- found auditing this in round 44:
@@ -252,6 +274,25 @@ def get_asset(path: str, request: Request, storage: Annotated[WikiStorage, Depen
         # ETag to cache for its NEXT revalidation.
         return Response(
             status_code=304,
-            headers={"ETag": response.headers["etag"], "Last-Modified": response.headers["last-modified"]},
+            headers={
+                "ETag": response.headers["etag"],
+                "Last-Modified": response.headers["last-modified"],
+                # Repeated here even though a conforming HTTP cache would
+                # keep them anyway: RFC 9111 section 4.3.4 says a 304 updates
+                # the stored headers it carries and leaves the rest alone, so
+                # a browser revalidating its own cached copy still holds the
+                # nosniff/sandbox pair from the original 200. The exposure
+                # this closes is therefore narrow, not zero -- anything that
+                # reads a 304 as the response's complete header set rather
+                # than as a delta over a stored entry (a proxy assembling its
+                # own response, a client with no prior entry for this URL
+                # that revalidated on a bare If-Modified-Since) would
+                # otherwise see an SVG with no sandbox directive at all. Two
+                # lines to keep the security headers a property of the ROUTE
+                # instead of a property of the 200 path.
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox",
+                "Cache-Control": "no-cache",
+            },
         )
     return response

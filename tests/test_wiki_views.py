@@ -1187,6 +1187,53 @@ def test_asset_png_is_still_served_normally(client, tmp_path):
     assert resp.headers["x-content-type-options"] == "nosniff"
 
 
+def test_asset_response_states_cache_control_rather_than_leaving_it_to_heuristics(client, tmp_path):
+    # Without an explicit Cache-Control, a response carrying Last-Modified
+    # falls into HEURISTIC freshness (RFC 9111 §4.2.2) -- commonly ~10% of
+    # the file's age, so an attachment untouched for a year is reused from
+    # cache for weeks without revalidating. This wiki's premise is that the
+    # Vault changes underneath the app (Obsidian, a sync daemon), so
+    # "replaced the diagram, the page still shows the old one, and nothing
+    # says for how long" is exactly what that guess produces.
+    #
+    # `no-cache` means "store, but revalidate before reuse", not "don't
+    # cache" -- affordable only because the conditional-GET handling makes
+    # that revalidation a 304 rather than a re-transfer, which is why the
+    # two are asserted together here.
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "photo.png").write_bytes(b"fake png bytes")
+
+    resp = client.get("/assets/photo.png")
+
+    assert resp.status_code == 200
+    assert resp.headers["cache-control"] == "no-cache"
+    assert "etag" in resp.headers  # the revalidation this makes cheap
+
+
+def test_asset_304_repeats_the_security_headers(client, tmp_path):
+    # The 304 branch is built by hand rather than by FileResponse, so the
+    # nosniff/sandbox pair has to be repeated there explicitly or it becomes
+    # a property of the 200 path only. A conforming HTTP cache would keep
+    # them anyway (RFC 9111 §4.3.4: a 304 updates the stored headers it
+    # carries and leaves the rest alone), so this closes a narrow gap, not a
+    # gaping one -- but "narrow" is not "none": anything reading a 304 as a
+    # complete header set rather than a delta over a stored entry would
+    # otherwise see an SVG with no sandbox directive at all.
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "picture.svg").write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+
+    first = client.get("/assets/picture.svg")
+    assert first.status_code == 200
+
+    resp = client.get("/assets/picture.svg", headers={"If-None-Match": first.headers["etag"]})
+
+    assert resp.status_code == 304
+    assert resp.content == b""  # still no body -- RFC 7232 §4.1
+    assert resp.headers["x-content-type-options"] == "nosniff"
+    assert resp.headers["content-security-policy"] == "sandbox"
+    assert resp.headers["cache-control"] == "no-cache"
+
+
 def test_asset_conditional_get_returns_304_when_if_none_match_matches(client, tmp_path):
     # Regression test for a confirmed MEDIUM round-44 audit finding:
     # GET /assets/{path} advertised ETag/Last-Modified via Starlette's own
