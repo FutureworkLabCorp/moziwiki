@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>__LABEL__</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>__SCRIPT__</string>
+    </array>
+
+    <!-- Every 15 minutes. The work is a reconcile sweep (~35ms over 110 pages)
+         plus a git commit of a few megabytes, so the interval is set by how
+         much editing you are willing to lose, not by cost. launchd also fires
+         a missed interval once after wake, which is the behaviour we want. -->
+    <key>StartInterval</key>
+    <integer>900</integer>
+
+    <!-- Deliberately false: loading the agent should not immediately write to
+         the vault's history. Run the script by hand once to see what it does. -->
+    <key>RunAtLoad</key>
+    <false/>
+
+    <!-- launchd hands a job a minimal PATH; git and curl must still resolve. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>__LOG__</string>
+    <key>StandardErrorPath</key>
+    <string>__LOG__</string>
+</dict>
+</plist>

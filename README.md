@@ -179,6 +179,8 @@ wiki_api/
 
 `tools/import-linkbrain-wiki/`는 위키 엔진이 아니라 linkBrain-server의 GitHub Wiki를 이 위키로 옮기는 일회성 변환기다 — 그 디렉토리의 README 참고.
 
+`tools/vault-snapshot/`도 엔진이 아니라 그 옆에서 도는 백업 잡이다 — Vault를 자기 자신의 git 저장소로 스냅샷한다(아래 "Vault 백업").
+
 `wiki_api/storage/local.py`가 SimpleRCS를 참조하는 유일한 지점 — `from simple_rcs.simple_rcs import SimpleRCS` 한 줄. 이 결합이 최소한이라 원래 저장소에서 분리하기 쉬웠고, 나중에 Linkbrain-server가 이 위키를 통합할 때도 같은 방식(git 의존성)으로 붙이면 된다.
 
 ## 저장소 레이아웃 (`WIKI_ROOT`)
@@ -224,6 +226,32 @@ curl -X POST localhost:8000/pages/System-Overview.md/move \
 - **`WIKI_RECONCILE_ON_STARTUP=true`**: 앱 시작 시 스윕을 1회 돌린다. 앱이 꺼져 있는 동안의 편집이 정확히 이게 잡으려는 대상이다. **기본값은 꺼짐** — 아직 아무도 요청하지 않은 위키에 쓰기를 하는 동작이라, 오래 방치된 Vault에서 첫 스윕이 페이지 다수에 버전을 한꺼번에 추가할 수 있다. `POST /reconcile`로 무슨 일이 일어나는지 먼저 확인하고 켜는 걸 권한다.
 
 인덱스도 워처도 쓰지 않는다. 스윕은 파일 내용을 히스토리의 HEAD와 직접 비교하는데, 이 위키 110페이지 기준 **약 35ms**다 — `/recent-changes`·`/graph`와 같은 요청당 O(페이지 수) 비용 모델이다(스펙 문서 §4.1). mtime 비교로 더 싸게 만들 수는 없다: `.md`는 항상 `.srcs`보다 **나중에** 기록되므로 정상 저장된 페이지도 전부 "수정됨"으로 잡힌다(실측 110/110 오탐). 쓸모 있게 하려면 페이지별 mtime을 저장해야 하는데, 그게 바로 §4.1이 안 만들기로 한 인덱스다.
+
+## Vault 백업 — 두 번째 사본
+
+`.srcs`는 **페이지 안에서만** 시간을 안다. 위키 전체의 "어제 상태"도, 옵시디언에서 그냥 지운
+페이지도(툼스톤조차 안 남는다), `.srcs` 자체의 손실도 다루지 못한다. 무엇보다 `.srcs`는
+`WIKI_ROOT` **안에** 있어서 `rm -rf wiki_data` 한 번에 라이브 내용과 전체 히스토리가 함께 사라진다.
+
+그래서 Vault 디렉토리 자체를 별도 git 저장소로 두고 타이머가 스냅샷을 뜬다 —
+`tools/vault-snapshot/`. **git은 페이지 히스토리가 아니다**(그건 여전히 SimpleRCS 하나다).
+Vault 전체의 시점 스냅샷이고, 위키 UI·API·MCP 어디에도 노출되지 않는다.
+
+```bash
+git init --separate-git-dir=/path/to/simplercs-wiki-vault.git \
+         -b "snapshot/$(hostname -s)" wiki_data   # .git 본체는 Vault 밖에 (rm -rf 에서 살아남는다)
+./tools/vault-snapshot/snapshot.sh                 # 손으로 한 번
+./tools/vault-snapshot/install-launchd.sh          # 15분 타이머 (macOS)
+```
+
+- **단방향이다.** 커밋·push만 하고 pull도 checkout도 하지 않는다. 양방향 동기화는 언젠가
+  `.srcs`를 머지하는데, RCS 델타 체인의 라인 단위 머지는 그 페이지의 히스토리 전체를 조용히 파괴한다
+- **순서는 `reconcile` → `commit` → `push`.** 반대로 하면 `.md`와 `.srcs`가 어긋난 상태가
+  스냅샷에 박제되고, 복구 시 어떤 버전도 기록하지 않은 내용이 되살아난다
+- **원격은 선택이고 나중에 붙여도 소급된다.** 없으면 사고(실수로 삭제·덮어쓰기)에는 강하지만
+  재해(디스크 고장)에는 무방비다. `git -C wiki_data remote add backup <어디든>` 하면 그동안 쌓인
+  스냅샷 전부가 한 번에 올라간다
+- **복구는 `git clone`이 전부다.** 자세한 절차와 검증 포인트는 `tools/vault-snapshot/README.md`
 
 ## 라이선스
 

@@ -1,0 +1,105 @@
+# vault-snapshot — Vault의 두 번째 사본
+
+위키 Vault(`WIKI_ROOT`)를 **자기 자신의 git 저장소**로 스냅샷하는 타이머 작업이다.
+위키 엔진의 일부가 아니라 그 옆에서 도는 백업 잡이고, 앱이 꺼져 있어도 돈다.
+
+## 왜 `.srcs`가 있는데 또 필요한가
+
+SimpleRCS는 **페이지 안에서만** 시간을 안다. 그래서 이것들을 못 한다.
+
+- 위키 전체의 "어제 상태" — 삭제되거나 이동된 페이지가 복구되지 않는다
+- 옵시디언에서 그냥 지운 페이지 — 툼스톤조차 안 남는다 (SPEC §9.3 G3)
+- **`.srcs` 자체의 손상 또는 소실** — 백업 대상 안에 백업 메커니즘이 들어 있다
+
+마지막 항목이 핵심이다. `.srcs`는 `WIKI_ROOT` **안에** 있으므로 `rm -rf wiki_data` 한 번,
+혹은 디스크 하나로 라이브 내용과 전체 히스토리가 함께 사라진다. 그리고 `.md`는 사람 머릿속이나
+원본 저장소에 남아 있을 수 있지만 **과거는 재생성할 수 없다** — `.srcs`야말로 백업 1순위다.
+
+## 지켜야 하는 불변식
+
+> **Vault의 정본은 언제나 한 곳이다. git은 거기서 나가는 단방향 복제다.**
+
+git을 양방향 동기화로 쓰면 언젠가 한 페이지의 두 편집이 머지되는데, `.srcs`는 델타 체인이라
+**델타 본문 안의 라인 단위 머지가 그 페이지의 히스토리 전체를 조용히 파괴한다.**
+그래서 `.gitattributes`가 `*.srcs -merge`로 자동 머지를 거부하고, 이 스크립트는 커밋과 push만
+할 뿐 pull도 checkout도 하지 않는다.
+
+## 설치
+
+```bash
+# 1. Vault를 git 저장소로 (저장소 본체는 Vault 밖에 둔다 — 아래 "왜 밖에" 참고)
+git init --separate-git-dir=/path/to/simplercs-wiki-vault.git \
+         -b "snapshot/$(hostname -s | tr '[:upper:]' '[:lower:]')" wiki_data
+
+# 2. 한 번 손으로 돌려서 무슨 일이 일어나는지 본다
+./tools/vault-snapshot/snapshot.sh
+
+# 3. 15분 타이머 등록 (macOS launchd)
+./tools/vault-snapshot/install-launchd.sh
+```
+
+해제는 `./install-launchd.sh --uninstall` — 타이머만 지우고 저장소와 스냅샷은 그대로 둔다.
+
+### 왜 `.git`을 Vault 밖에 두나
+
+`--separate-git-dir`를 쓰면 Vault에는 저장소 본체를 가리키는 `.git` **파일** 하나만 남는다.
+
+- **`rm -rf wiki_data`에서 살아남는다.** 가장 흔한 사고인데, `.git`이 안에 있으면 백업이
+  백업 대상과 함께 죽는다 — `.srcs`가 지금 겪는 문제를 그대로 반복하는 셈이다
+- 옵시디언·동기화 도구가 저장소 내부를 만질 일이 없다
+- 대가: Vault 디렉토리를 다른 곳으로 **복사**하면 이 링크가 끊긴다(이동은 괜찮다)
+
+## 원격 (선택)
+
+원격이 없어도 동작한다. 그 상태는 **사고에는 강하고 재해에는 무방비**다 — 실수로 지운 건
+되돌리지만 디스크가 죽으면 같이 죽는다.
+
+```bash
+git -C wiki_data remote add backup /Volumes/외장/wiki-vault.git   # 또는 GitHub private
+```
+
+붙이는 순간 **그동안 쌓인 스냅샷 전부가 소급해서** 올라간다. 로컬로 시작한 것에 매몰비용이 없다.
+
+브랜치는 `snapshot/<hostname>`으로 머신마다 갈린다. 서버 이관 시점에 두 머신이 겹쳐 도는 창이
+반드시 생기는데, 같은 브랜치면 non-fast-forward로 실패하거나 force로 다른 쪽 사본을 지운다.
+`main`은 두지 않는다 — 백업 저장소에 "진짜 브랜치"라는 개념이 있으면 그게 곧 혼동의 원인이다.
+
+## 동작 순서 (순서가 곧 이유다)
+
+1. **`POST /reconcile`** — Vault 밖에서 들어온 편집을 히스토리에 캡처(SPEC §4.6). 실패해도 계속한다.
+   위키가 안 떠 있는 건 옵시디언만 쓰는 머신에서 **정상**이고, 그때도 파일 스냅샷은 여전히 가치가 있다
+2. **`git add -A` + commit** — 변경이 없으면 빈 커밋을 만들지 않는다
+3. **push** — 원격이 있을 때만. 커밋할 게 없어도 시도한다(지난 틱의 push 실패를 재시도)
+
+**1이 2보다 먼저인 게 중요하다.** 반대면 라이브 `.md`와 `.srcs`가 어긋난 상태가 스냅샷에 박제되고,
+그걸 복구하면 **어떤 버전도 기록하지 않은 내용이 되살아난다.**
+
+커밋 작성자는 `vault-snapshot`이다. 사람이 한 편집이 아니므로 사람 이름을 붙이지 않는다 —
+위키가 `(external edit)`를 쓰는 것과 같은 이유다.
+
+## 복구
+
+복구해본 적 없는 백업은 백업이 아니다. 절차는 clone이 전부다.
+
+```bash
+git clone /path/to/simplercs-wiki-vault.git /tmp/restore        # 최신
+git -C /tmp/restore checkout <커밋>                              # 특정 시점
+WIKI_ROOT=/tmp/restore uv run uvicorn wiki_api.main:app         # 띄워서 확인
+```
+
+검증 포인트:
+
+- **`git status`가 깨끗해야 한다.** 안 깨끗하면 `.gitattributes`의 `* -text`가 빠진 것이고,
+  개행이 바뀐 페이지들이 다음 reconcile에서 **아무도 하지 않은 `(external edit)` 버전**을 받는다
+- 페이지 수와 `.srcs` 수가 원본과 같은지
+- `.obsidian/workspace.json`은 없는 게 정상이다(추적하지 않는다 — 커서 위치까지 바뀌어서
+  모든 스냅샷이 편집처럼 보이게 만든다). 나머지 `.obsidian/`은 복구된다
+
+## 서버로 옮길 때
+
+Vault를 소유하는 건 언제나 호스트 파일시스템이다(`compose.yaml`이 `./wiki_data`를 바인드 마운트한다).
+그래서 이 스크립트는 컨테이너가 아니라 **호스트에서** 돌고, 서버로 가도 타이머 종류만 바뀐다
+(launchd → systemd timer). 스크립트 본문은 동일하다.
+
+이관 자체도 `git clone`이면 된다 — rsync와 달리 무결성 검증과 "무엇을 옮겼는지의 기록"이 함께 온다.
+이관이 끝나면 **옛 머신의 타이머를 반드시 끈다.** 정본이 두 곳이 되는 순간 이 도구의 전제가 깨진다.
