@@ -25,6 +25,7 @@ GIT_DIR=${2:-$(dirname "$REPO_DIR")/simplercs-wiki-vault.git}
 
 host=$(hostname -s 2>/dev/null || hostname)
 host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g')
+[ -n "$host" ] || host=unknown   # `snapshot/` alone is not a valid ref name
 branch=snapshot/$host
 
 # The rule files come first: `git init` on a tree without them would stage

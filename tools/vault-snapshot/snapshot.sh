@@ -82,8 +82,21 @@ LOCK_DIR=${TMPDIR:-/tmp}/simplercs-wiki-vault-snapshot.$lock_key.lock
 
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     stale_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo "")
+    stale_reason=""
     if [ -n "$stale_pid" ] && ! kill -0 "$stale_pid" 2>/dev/null; then
-        log "breaking lock left by dead pid $stale_pid"
+        stale_reason="dead pid $stale_pid"
+    elif [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +60 2>/dev/null)" ]; then
+        # No snapshot takes an hour, so anything this old is wreckage: a run
+        # killed between the mkdir and the pid write (no pid left to test), a
+        # pid since reused by an unrelated process (kill -0 says "alive"
+        # forever), a failed write. Each of those wedges the timer PERMANENTLY
+        # while reporting "another snapshot is running" -- a message that
+        # sounds true and means backups have stopped. The pid test alone
+        # cannot see any of them; age can see all of them.
+        stale_reason="lock older than 60 min${stale_pid:+ (pid $stale_pid)}"
+    fi
+    if [ -n "$stale_reason" ]; then
+        log "breaking stale lock: $stale_reason"
         rm -rf "$LOCK_DIR"
         mkdir "$LOCK_DIR" 2>/dev/null || exit 0
     else
@@ -152,6 +165,7 @@ fi
 # branch is whatever HEAD already points at; the expected name is only reported.
 host=$(hostname -s 2>/dev/null || hostname)
 host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g')
+[ -n "$host" ] || host=unknown   # `snapshot/` alone is not a valid ref name
 branch=${SNAPSHOT_BRANCH:-snapshot/$host}
 
 current=$(git_v symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")
