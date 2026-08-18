@@ -35,6 +35,15 @@ timestamp moving on every run does not make every snapshot carry a diff.
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
+_MAX_DETAIL = 300
+"""Cap on strings that came from the status file.
+
+`last_error` is whatever the snapshot tool captured -- git's stderr, say -- and
+it is rendered into the banner on EVERY page. Left unbounded, one long failure
+message would be pasted into every response the wiki serves until somebody
+noticed. Escaping already keeps it safe (Jinja autoescape, verified against a
+script-tag payload); length is the separate problem."""
+
 State = Literal["absent", "unreadable", "failing", "unverified", "stale", "ok"]
 
 
@@ -61,6 +70,14 @@ class SnapshotStatus:
         treated as a problem rather than as consent.
         """
         return self.state in ("unreadable", "failing", "unverified", "stale")
+
+
+def _clip(value: object) -> str:
+    """Coerce an untrusted status-file field to a bounded single-line string."""
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(value.split())  # newlines would break the banner's one-line shape
+    return text if len(text) <= _MAX_DETAIL else text[: _MAX_DETAIL - 1] + "\u2026"
 
 
 def _parse_timestamp(value: object) -> datetime | None:
@@ -102,12 +119,12 @@ def read_snapshot_status(
         return SnapshotStatus("absent", "No vault snapshot configured.")
     except OSError as exc:
         logger.warning("could not read %s: %s", path, exc)
-        return SnapshotStatus("unreadable", "Vault snapshot status could not be read.", str(exc))
+        return SnapshotStatus("unreadable", "Vault snapshot status could not be read.", _clip(str(exc)))
 
     try:
         data = json.loads(raw)
     except ValueError as exc:
-        return SnapshotStatus("unreadable", "Vault snapshot status is not valid JSON.", str(exc))
+        return SnapshotStatus("unreadable", "Vault snapshot status is not valid JSON.", _clip(str(exc)))
     if not isinstance(data, dict):
         return SnapshotStatus("unreadable", "Vault snapshot status is not an object.")
 
@@ -115,8 +132,8 @@ def read_snapshot_status(
     failures = failures if isinstance(failures, int) and failures > 0 else 0
     last_success = _parse_timestamp(data.get("last_success"))
     last_verified = _parse_timestamp(data.get("last_verified"))
-    last_error = data.get("last_error") if isinstance(data.get("last_error"), str) else ""
-    verify_error = data.get("last_verify_error") if isinstance(data.get("last_verify_error"), str) else ""
+    last_error = _clip(data.get("last_error"))
+    verify_error = _clip(data.get("last_verify_error"))
 
     common = {
         "last_success": last_success,

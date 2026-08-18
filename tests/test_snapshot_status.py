@@ -179,3 +179,49 @@ def test_a_corrupt_status_file_still_renders_the_page(client, tmp_path: Path) ->
     resp = client.get("/wiki")
     assert resp.status_code == 200
     assert 'class="vault-warning"' in resp.text
+
+
+def test_a_huge_error_string_is_clipped(tmp_path: Path) -> None:
+    """`last_error` is whatever the shell tool captured -- git's stderr, say --
+    and it lands in the banner on EVERY page. Escaping makes it safe; length is
+    a separate problem, and unbounded it would be pasted into every response the
+    wiki serves."""
+    _write(tmp_path, consecutive_failures=1, last_error="x" * 5000)
+    status = _read(tmp_path)
+    assert len(status.detail) <= 300
+    assert status.detail.endswith("…")
+
+
+def test_a_multiline_error_is_flattened(tmp_path: Path) -> None:
+    """git errors are multi-line; the banner is one line."""
+    _write(tmp_path, consecutive_failures=1, last_error="line one\nline two\n\n  line three")
+    assert _read(tmp_path).detail == "line one line two line three"
+
+
+def test_error_strings_reach_the_page_escaped(client, tmp_path: Path) -> None:
+    """Regression guard for the failure this project has actually shipped
+    before (the f-string templating era): a status file is written by a tool
+    outside this app, so its strings are untrusted input rendered into HTML."""
+    _write(
+        tmp_path / "wiki",
+        last_success=_stamp(datetime.now(UTC)),
+        consecutive_failures=1,
+        last_error="</strong><script>alert(1)</script>",
+    )
+    body = client.get("/wiki").text
+    assert "<script>alert(1)</script>" not in body
+    assert "&lt;script&gt;" in body
+
+
+def test_a_bare_client_does_not_read_the_real_vault(tmp_path: Path) -> None:
+    """tests/test_errors.py builds `TestClient(app)` without the `client`
+    fixture. Before the autouse isolation those renders read the developer's
+    own ./wiki_data, so an unrelated assertion would have started failing the
+    day that vault's backup went stale -- confirmed by making it stale."""
+    from fastapi.testclient import TestClient  # noqa: PLC0415
+
+    from wiki_api.main import app  # noqa: PLC0415
+
+    resp = TestClient(app, raise_server_exceptions=False).get("/wiki/does-not-exist.md")
+    assert resp.status_code == 404
+    assert 'class="vault-warning"' not in resp.text

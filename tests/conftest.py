@@ -38,6 +38,30 @@ from wiki_api.dependencies import _local_storage
 from wiki_api.main import app
 
 
+@pytest.fixture(autouse=True)
+def _isolate_snapshot_banner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep `base.html`'s snapshot banner off the developer's real vault.
+
+    The banner cannot use `Depends()` -- it is a Jinja global -- so it calls
+    `get_settings()` directly and would otherwise read the actual `./wiki_data`
+    during tests. Any test that renders a page would then depend on whether
+    that vault's backup happened to be fresh, and would start failing the day
+    it went stale. Confirmed reachable: an error page built with a bare
+    `TestClient(app)` (as tests/test_errors.py does) rendered the banner from
+    the real vault.
+
+    Autouse, and pointed at a directory that does not exist, so the default for
+    every test is "no snapshot configured" -- silence. `client` and
+    `permissive_client` monkeypatch the same attribute afterwards to aim it at
+    their own root; last write wins, which is the one they want.
+    """
+    monkeypatch.setattr(
+        templating,
+        "get_settings",
+        lambda: Settings(root=tmp_path / "no-vault-here", history_dirname=".srcs"),
+    )
+
+
 @pytest.fixture
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     """A TestClient wired to an isolated, per-test storage root.
