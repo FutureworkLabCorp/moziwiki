@@ -414,23 +414,24 @@ async def orphan_assets() -> dict[str, Any]:
     pasted into a draft that got rewritten, a diagram whose page was
     deleted -- and nothing else here can see them.
 
-    CHECK `complete` BEFORE YOU ACT ON `orphans`. People read this list as
-    "files I can delete", and attachments have no version history -- they are
-    files, not pages -- so a deletion based on it is not recoverable through
-    this wiki. If a page's content could not be read on this call, its embeds
-    were never seen and an attachment only that page uses appears in `orphans`
-    wrongly; `unscanned` names those pages.
+    THIS IS ADVISORY. It reports attachments for which no reference was FOUND,
+    not attachments proven unused. Attachments have no version history -- they
+    are files, not pages -- so a deletion based on it cannot be undone here.
 
-    `complete: true` is NECESSARY BUT NOT SUFFICIENT, so do not read it as
-    permission. Two limits survive it:
+    NEVER recommend deleting anything from this list. Report the entries as
+    candidates for a person to verify, with the caveats below. That is the
+    whole intended use.
 
-    - a reference can live in a file this scan never opens -- a `.canvas`, a
+    `complete: false` means a page went unread, so anything only that page
+    references appears here wrongly; `unscanned` names those pages. `true` is
+    necessary and not sufficient -- these survive it:
+
+    - a reference can live in a file this scan never opens: a `.canvas`, a
       `.txt`, a `NOTES.MD` whose suffix case keeps it out of the page listing;
-    - the answer is point-in-time, and a page saved a moment later can start
-      using a file this report already called an orphan.
-
-    Report the list and these caveats. Do not recommend deletion as a
-    conclusion of your own.
+    - a bare frontmatter path such as `banner: /assets/x.png` is not detected;
+    - the answer is point-in-time -- a page saved a moment later can start
+      using a file already listed here;
+    - anything outside this wiki that reads the vault is invisible to it.
     """
 
     def _orphans() -> dict[str, Any]:

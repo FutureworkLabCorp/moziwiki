@@ -262,9 +262,24 @@ class ReconcileReport:
 class OrphanReport:
     """Attachments in the Vault that no page embeds.
 
-    Read as "files you could delete", which is the whole reason its shape is
-    defensive. Naming a referenced file here does not merely misinform, it
-    invites someone to delete something a page is using.
+    ADVISORY. This names attachments for which no reference was FOUND -- not
+    attachments proven unused. The distinction is the most important thing on
+    this class, and it is not humility for its own sake: four review rounds
+    turned up sixteen distinct ways a file a page was actively displaying
+    reached this list, every one a spelling or a filesystem alias nobody had
+    thought of, three of them introduced by the fixes for earlier ones.
+
+    That history is what the current design answers. References are read from
+    the RENDERED page rather than guessed from its source, so "in use" means
+    "a browser fetches it", which is the same question `/assets/*` answers and
+    cannot drift from the renderer. What remains unprovable is the rest of the
+    world: a file this scan never opens, a reference added a second after the
+    snapshot, a consumer of the vault that is not this wiki.
+
+    So a caller MUST treat an entry as a candidate to check, never as a
+    verdict. Attachments have no version history (SPEC section 4.10 D10), which
+    makes acting on a wrong entry unrecoverable here -- and is why the
+    conservative direction is taken everywhere a judgement call arises.
 
     `complete` covers ONE class of incompleteness -- pages whose content this
     call could not read -- and that is narrower than it sounds, so do not read

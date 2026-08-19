@@ -24,9 +24,9 @@ import sys
 import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from urllib.parse import unquote
+from html import unescape
+from urllib.parse import unquote, urljoin, urlsplit
 
-import mistune
 import yaml
 from mistune.block_parser import BLOCK_TAGS, PRE_TAGS
 from mistune.plugins.math import INLINE_MATH_PATTERN
@@ -2908,6 +2908,10 @@ _MARKDOWN_DESTINATION_RE = re.compile(r"\]\(\s*(?:<([^>\n]{0,400})>|([^\s<>()]+)
 #: URL prefix `routers/assets.py` serves the vault under.
 _ASSET_URL_PREFIX = "/assets/"
 
+#: The attributes a rendered page uses to reach a file: `src` on img/video/
+#: audio, `data` on the PDF object, `href` on its fallback link.
+_HTML_URL_ATTR_RE = re.compile(r'(?:src|href|data)="([^"]*)"')
+
 
 def extract_asset_embed_targets(content: str) -> set[str]:
     """Every `![[file.ext]]` attachment target in RAW content, masking nothing.
@@ -2942,48 +2946,21 @@ def extract_asset_embed_targets(content: str) -> set[str]:
 
 
 def extract_asset_urls(content: str) -> set[str]:
-    """Vault-relative paths that ordinary markdown link/image syntax points at.
+    """Asset paths named by ordinary markdown syntax in RAW page text.
 
-    `![[diagram.png]]` is Obsidian's syntax and `extract_wikilinks()` finds it.
-    But `![alt](/assets/attachments/diagram.png)` is plain CommonMark, mistune
-    renders it, `/assets/*` serves it, and the page displays the image -- while
-    `extract_wikilinks()` sees nothing at all. Orphan detection that looked only
-    at wikilinks therefore reported a file the reader can SEE as safe to delete,
-    which is the one outcome that report exists to prevent (found by testing the
-    finished feature end to end, not by reading it).
+    A cheap safety net, no longer the primary answer. `extract_rendered_asset_urls()`
+    below is, because it reads what the page actually emits rather than guessing
+    which spellings of a link the parser will accept -- a guess this file lost
+    three times running (reference-style definitions, collapsed references,
+    balanced parentheses, table cells, deeply nested lists).
 
-    Both spellings of the destination count. `/assets/<path>` is what actually
-    works today; a bare `attachments/x.png` currently resolves against the page
-    URL rather than the asset route and so does not display -- but counting it
-    costs nothing and errs the safe way, and the day that is fixed this needs no
-    change.
-
-    Scans the WHOLE content including frontmatter, unlike `extract_wikilinks()`
-    which splits it off (round 26). That asymmetry is deliberate, because the
-    consequences are not symmetric: there, counting a frontmatter link produced a
-    phantom graph edge; here, missing one deletes a file.
-
-    What this DOES catch in frontmatter is a property whose value is written as
-    markdown or as a wikilink. A BARE path -- `banner: /assets/x.png`, which is
-    how the Obsidian Banners plugin is usually written -- is caught by neither
-    this nor the parser, because nothing about it is a link. That is a real hole
-    and it is named here rather than implied away; closing it means deciding
-    which frontmatter keys name files, which is a convention this wiki has not
-    got (SPEC section 4.10 D-series settled attachment LOCATION, not metadata).
-
-    Returns paths NFC-normalized and percent-decoded, ready to compare against
-    `list_asset_paths()` output. External URLs and non-file schemes are dropped:
-    a scheme means the target is not in this vault.
+    Kept anyway because it is nearly free and can only ADD references, and the
+    one direction orphan detection must never fail in is losing one. It also
+    covers text the renderer deliberately does NOT emit -- a destination inside
+    a fenced code block -- which is over-retention, and over-retention is the
+    harmless direction here.
     """
-    if not any(marker in content for marker in ("](", "][", "]:")):
-        # No form of a markdown link or image can exist without one of these,
-        # and skipping the parse for a page without any is most of the corpus.
-        return set()
-    return {
-        normalized
-        for dest in _parsed_destinations(content) | _regex_destinations(content)
-        if (normalized := _as_vault_path(dest))
-    }
+    return {normalized for dest in _regex_destinations(content) if (normalized := _as_vault_path(dest))}
 
 
 def _as_vault_path(dest: str) -> str | None:
@@ -2997,70 +2974,47 @@ def _as_vault_path(dest: str) -> str | None:
     return unicodedata.normalize("NFC", unquote(dest)) if dest else None
 
 
-def _parsed_destinations(content: str) -> set[str]:
-    """Every link/image destination mistune itself finds.
+def extract_rendered_asset_urls(html: str, page_path: str) -> set[str]:
+    """Asset paths the RENDERED page actually asks a browser to fetch.
 
-    Asking the parser rather than matching text, because matching text kept
-    losing. Three separate rounds of regex refinement each shipped with a
-    different syntax still unhandled -- reference-style images whose definition
-    is written `[ref]: url` and so contains no `](` at all, collapsed
-    references, and a destination containing balanced parentheses. Each one
-    rendered on the page while the report called the file deletable. A parser
-    cannot disagree with the renderer about what a link is, because it is the
-    same parser.
+    The answer to "is this attachment in use" is not a question about markdown
+    syntax; it is a question about what the reader's browser requests. Reading
+    the rendered output asks exactly that, and it is the only formulation that
+    does not need updating every time the renderer learns a new spelling --
+    which is what four review rounds and eleven distinct data-loss paths
+    established the hard way. Reference-style images, collapsed references,
+    balanced parens, table cells, deeply nested lists and any future syntax all
+    arrive here as a plain `src` attribute.
 
-    Parsed TWICE, once bare and once with footnotes and tables, and the results
-    unioned. The bare parse was originally justified as "more permissive, since
-    those constructs degrade to paragraphs whose inline content is still
-    parsed" -- true for tables and blockquotes, and FALSE for footnotes, which
-    is where it cost a file. Without the plugin, `[^s]: ![chart][r]` is not a
-    footnote at all: it parses as a LINK REFERENCE DEFINITION labelled `^s`
-    whose destination swallows the image source whole, so the real URL vanishes
-    and nothing downstream can see it. With the plugin the definition's inline
-    content is parsed normally and the image is found.
+    Resolution follows the browser, because the browser is what decides whether
+    a URL reaches `/assets/*`:
 
-    Neither parse is a superset of the other, so both run. A union can only
-    over-retain, which is the same reasoning that keeps the text match below.
+    - relative destinations resolve against the page's own URL, `/wiki/<path>`,
+      so `../assets/x.png` from a root page really does reach the asset route
+      while the same text from a nested page does not;
+    - a URL carrying a scheme or host is NOT discarded as external. Its path is
+      taken and checked like any other. This layer cannot know its own
+      hostname, so `https://anywhere/assets/x.png` counts as a reference it
+      probably is not -- deliberately, because the alternative direction
+      deletes files, and "copy image address" pastes exactly this shape;
+    - percent-encoding is undone AFTER the prefix test as well as before it,
+      since `/assets%2Fa%2Fx.png` is served but does not look like `/assets/`
+      until it is decoded.
+
+    Attribute values are HTML-unescaped first: the renderer escapes `&` into
+    `&amp;`, and a path compared without undoing that matches nothing.
     """
+    base = f"/wiki/{page_path}"
     found: set[str] = set()
-    # The second parse runs only when a footnote definition could exist. It is
-    # the one construct where the bare parser does not merely see less
-    # structure but actively CONSUMES the content -- `[^s]:` becomes a link
-    # reference definition that swallows the image -- and it costs about as
-    # much as the first parse, so paying it on every page would roughly double
-    # the whole scan for a corpus that (measured here: 0 of 110 pages) mostly
-    # has no footnotes at all. Every other plugin-dependent construct degrades
-    # to a paragraph whose inline content the bare parse still reads.
-    variants: list[list[str]] = [[]]
-    if "[^" in content:
-        variants.append(["footnotes", "table"])
-    for plugins in variants:
-        try:
-            tokens = mistune.create_markdown(renderer=None, plugins=plugins)(content)
-        except Exception:  # noqa: BLE001, S112 -- one parse failing must not lose the other's findings
-            logger.warning("extract_asset_urls: mistune failed to parse with plugins=%r", plugins, exc_info=True)
-            continue
-        _collect_destinations(tokens, found)
+    for raw in _HTML_URL_ATTR_RE.findall(html):
+        path = urlsplit(urljoin(base, unescape(raw))).path
+        for candidate in (path, unquote(path)):
+            if candidate.startswith(_ASSET_URL_PREFIX):
+                rest = unquote(candidate[len(_ASSET_URL_PREFIX) :]).lstrip("/")
+                if rest:
+                    found.add(unicodedata.normalize("NFC", rest))
+                break
     return found
-
-
-def _collect_destinations(node: object, found: set[str], depth: int = 0) -> None:
-    """Walks mistune's AST accumulating `image`/`link` destinations."""
-    if depth > 64:
-        return
-    if isinstance(node, list):
-        for item in node:
-            _collect_destinations(item, found, depth + 1)
-        return
-    if not isinstance(node, dict):
-        return
-    if node.get("type") in ("image", "link"):
-        url = (node.get("attrs") or {}).get("url")
-        if isinstance(url, str):
-            found.add(url)
-    for value in node.values():
-        if isinstance(value, list | dict):
-            _collect_destinations(value, found, depth + 1)
 
 
 def _regex_destinations(content: str) -> set[str]:

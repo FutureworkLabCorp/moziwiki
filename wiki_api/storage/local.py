@@ -84,7 +84,7 @@ from pathlib import Path
 
 from simple_rcs.simple_rcs import SimpleRCS, SimpleRCSCorruptionError
 
-from wiki_api import markup
+from wiki_api import markup, render
 from wiki_api.config import _has_control_character
 from wiki_api.storage.base import (
     Diff,
@@ -2463,29 +2463,45 @@ class LocalFileStorage(WikiStorage):
     def _asset_references_in(
         self,
         content: str,
+        page_path: str,
+        known_paths: list[str],
         asset_index: dict[str, list[str]],
         identity: dict[tuple[int, int], set[str]],
         listed: set[str],
     ) -> set[str]:
         """Listed assets one page's content keeps alive, by every syntax that works.
 
-        Three ways a page can point at an attachment, and orphan detection has
-        to see all three because missing one deletes a file:
+        RENDERS the page and reads the URLs it emits. That is the primary
+        source, and the reason this method is no longer a list of syntaxes
+        somebody has to remember: whatever the renderer draws, a browser
+        fetches, and orphan detection needs precisely that set. Four review
+        rounds established the alternative empirically -- eleven distinct ways
+        a referenced file reached the deletion list, every one a spelling the
+        extractor did not know about, three of them introduced by the fixes for
+        the previous two.
 
-        - `![[diagram.png]]`, resolved through the target index the renderer
-          uses -- and, when that finds nothing, through the SERVING path, since
-          `_asset_src()` falls back to a literal `/assets/<target>` that the
-          route will happily serve (an in-vault symlink alias, a case-only
-          difference on a case-insensitive volume);
-        - `![alt](/assets/diagram.png)`, ordinary CommonMark that mistune
-          renders and the route serves;
-        - the same as a plain link rather than an image.
+        Two things rendering alone cannot answer, so they are unioned in:
 
-        Uses `extract_asset_embed_targets()` rather than `extract_wikilinks()`
-        deliberately -- see that function's docstring for why masking that is
-        correct for the graph is wrong here.
+        - an AMBIGUOUS target. D4 has the renderer refuse to choose between two
+          same-named attachments, so it emits a literal `/assets/dup.png` that
+          reaches neither file. Rendering therefore reports "no reference"
+          about two files a page is actively using, which is the exact trap
+          this report exists to avoid. `asset_candidates()` marks every
+          candidate.
+        - text the renderer deliberately does NOT emit, such as a destination
+          inside a code fence. `extract_asset_urls()` still sweeps the raw text
+          for those. Over-retention, which is the harmless direction.
+
+        A URL the vault does not list verbatim falls back to the SERVING path,
+        because `/assets/*` resolves symlink aliases and case-insensitive
+        spellings no string comparison here would match.
         """
         referenced: set[str] = set()
+        rendered = render.render_page_html(
+            markup.split_frontmatter(content)[1], known_paths, asset_paths=sorted(listed)
+        )
+        for url in markup.extract_rendered_asset_urls(rendered, page_path):
+            self._note_asset_reference(url, referenced, identity, listed)
         for target in markup.extract_asset_embed_targets(content):
             key, candidates = markup.asset_candidates(target, asset_index)
             if candidates:
@@ -2493,18 +2509,31 @@ class LocalFileStorage(WikiStorage):
             elif key:
                 referenced.update(self._assets_reachable_from(key, identity))
         for url in markup.extract_asset_urls(content):
-            if url in listed:
-                # An exact listed path needs no filesystem question, and asking
-                # one would be worse than redundant: `identity` was sampled
-                # once before the scan, so a file REPLACED by rename during the
-                # scan (git checkout, rsync, a sync daemon, Finder "Replace")
-                # gets a new inode and its reference silently stops counting --
-                # while the reference itself existed throughout. It also keeps
-                # the common case off the syscall path entirely.
-                referenced.add(url)
-            else:
-                referenced.update(self._assets_reachable_from(url, identity))
+            self._note_asset_reference(url, referenced, identity, listed)
         return referenced
+
+    def _note_asset_reference(
+        self,
+        url: str,
+        referenced: set[str],
+        identity: dict[tuple[int, int], set[str]],
+        listed: set[str],
+    ) -> None:
+        """Records whatever listed asset `url` reaches.
+
+        An exact listed path needs no filesystem question, and asking one would
+        be worse than redundant: `identity` is sampled once before the scan, so
+        a file REPLACED by rename during it (git checkout, rsync, a sync
+        daemon, Finder "Replace") gets a new inode and its reference silently
+        stops counting -- while the reference itself existed throughout.
+        """
+        normalized = posixpath.normpath(url)
+        if url in listed:
+            referenced.add(url)
+        elif normalized in listed:
+            referenced.add(normalized)
+        else:
+            referenced.update(self._assets_reachable_from(url, identity))
 
     def orphaned_assets(self) -> OrphanReport:
         """Attachments no page embeds. See `OrphanReport` for why its shape is defensive.
@@ -2553,7 +2582,8 @@ class LocalFileStorage(WikiStorage):
         total_bytes_read = 0
         budget_dropped = 0
 
-        for rel_path in self.list_page_paths():
+        page_paths = self.list_page_paths()
+        for rel_path in page_paths:
             with self._lock_for(rel_path):
                 if not self._safe_exists(self._page_fs_path(rel_path), rel_path):
                     # Deleted between the snapshot and now. Not "unscanned":
@@ -2570,7 +2600,9 @@ class LocalFileStorage(WikiStorage):
                     budget_dropped += 1
                 continue
             scanned += 1
-            referenced |= self._asset_references_in(content, asset_index, asset_by_identity, listed_assets)
+            referenced |= self._asset_references_in(
+                content, rel_path, page_paths, asset_index, asset_by_identity, listed_assets
+            )
             # Ordinary markdown `![alt](/assets/…)` counts too. Found by testing
             # the finished feature end to end: `extract_wikilinks()` sees only
             # `![[…]]`, so an image written in plain CommonMark -- which mistune

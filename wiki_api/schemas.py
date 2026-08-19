@@ -317,14 +317,23 @@ class OrphanAssetsRead(BaseModel):
 
     orphans: list[str] = Field(
         description=(
-            'Attachment paths no page embeds, sorted. Read this as "files you could delete" -- '
-            "which is why `complete` matters more than the list does. An embed whose target is "
-            "ambiguous counts as referencing EVERY candidate it could name, so two same-named "
-            "attachments never both land here just because the renderer refuses to choose "
-            "between them (docs/SPEC.md §4.10 D4)."
+            "ADVISORY. Attachment paths for which no reference was FOUND, sorted -- not "
+            "attachments proven unused. Verify each before deleting, never treat an entry as a "
+            "verdict: attachments have no version history, so acting on a wrong one cannot be "
+            "undone here. References are read from the RENDERED page, so anything a browser "
+            "fetches counts -- markdown images, reference-style definitions, wikilink embeds. "
+            "An ambiguous embed counts as referencing EVERY candidate it could name, so two "
+            "same-named attachments never both land here merely because the renderer refuses "
+            "to choose (docs/SPEC.md §4.10 D4)."
         ),
     )
-    assets: int = Field(description="Attachments found in the vault, orphaned or not.")
+    assets: int = Field(
+        description=(
+            "Attachments CONSIDERED, referenced or not -- only files this wiki can actually "
+            "show (docs/SPEC.md §4.10 D5). A `.canvas` or a `.zip` is in the vault but not in "
+            "this count, because `/assets/*` will not serve it and no embed can render it."
+        )
+    )
     scanned: int = Field(description="Pages whose content was read to build the reference set.")
     unscanned: list[str] = Field(
         description=(

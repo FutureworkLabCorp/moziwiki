@@ -193,11 +193,14 @@ def orphan_assets(storage: Annotated[WikiStorage, Depends(get_storage)]) -> Orph
     GET and wiki-wide, unlike `check-links`, because the question is about the
     vault as it stands rather than about content that has not been written yet.
 
-    READ `complete` BEFORE ACTING ON `orphans`. This list gets read as "files
-    you can delete", and a page whose content could not be read this call had
-    its embeds go unseen -- anything only it references shows up here wrongly.
-    When `complete` is false, `unscanned` names those pages. It is necessary
-    and not sufficient: see `OrphanReport` for the two limits that survive it.
+    ADVISORY, and the wording is load-bearing: this reports attachments for
+    which no reference was FOUND, not attachments proven unused. Verify each
+    before deleting -- attachments have no version history, so a wrong entry
+    acted on cannot be undone here.
+
+    `complete: false` means a page went unread and anything only it references
+    appears here wrongly; `unscanned` names those pages. True is necessary and
+    not sufficient -- see `OrphanReport` for what survives it.
 
     501 on a backend that cannot enumerate attachments, matching
     `GET /assets/{path}`: an orphan report with nothing to report on is not a

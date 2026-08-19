@@ -6117,10 +6117,108 @@ def test_asset_url_extraction_is_linear_in_input_size() -> None:
     own header records a round-13 fix for the same shape of bug."""
     import time  # noqa: PLC0415
 
-    hostile = "](<" * (200 * 1024 // 3)
+    # 100KB and a 2s ceiling, chosen from measurement rather than taste: the
+    # unbounded pattern costs 18.5s at this size against 0.10s bounded, so the
+    # threshold sits ~20x above the healthy cost and ~9x below the broken one.
+    # Larger inputs widen that gap but make the failure itself take a minute.
+    hostile = "](<" * (100 * 1024 // 3)
 
     started = time.perf_counter()
     markup.extract_asset_urls(hostile)
     elapsed = time.perf_counter() - started
 
-    assert elapsed < 5.0, f"200KB of hostile input took {elapsed:.1f}s -- the bound is gone"
+    assert elapsed < 2.0, f"100KB of hostile input took {elapsed:.1f}s -- the bound is gone"
+
+
+@pytest.mark.parametrize(
+    ("label", "body", "filename"),
+    [
+        ("reference-style image in a table cell", "| a |\n|---|\n| ![c][r] |\n\n[r]: /assets/a/x.png\n", "x.png"),
+        ("relative destination climbing to /assets", "![d](../assets/a/x.png)\n", "x.png"),
+        ("absolute URL on this origin", "![d](http://testserver/assets/a/x.png)\n", "x.png"),
+        ("protocol-relative URL", "![d](//testserver/assets/a/x.png)\n", "x.png"),
+        ("percent-encoded separators", "![a](/assets%2Fa%2Fx.png)\n", "x.png"),
+        (
+            "reference-style image nested sixteen lists deep",
+            "".join("  " * i + "- \n" for i in range(16)) + "  " * 16 + "- ![c][r]\n\n[r]: /assets/a/x.png\n",
+            "x.png",
+        ),
+    ],
+)
+def test_orphaned_assets_reads_what_the_page_actually_asks_for(
+    storage: LocalFileStorage, label: str, body: str, filename: str
+) -> None:
+    """Each row is a syntax or URL form that reached the deletion list while the
+    page displayed the file, found in the fourth review round.
+
+    None of them are handled individually. References are read from the
+    RENDERED page now, so a browser fetching the file IS the definition of it
+    being in use -- which is why a table cell, a sixteen-deep list and a
+    reference definition all arrive here as a plain `src` and need no rule of
+    their own. The rows stay as the standing proof of that claim."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / filename).write_bytes(b"x")
+    storage.write_page("Doc.md", body, author="alice")
+
+    assert storage.orphaned_assets().orphans == [], label
+
+
+def test_orphaned_assets_resolves_a_relative_destination_against_the_page_url(
+    storage: LocalFileStorage,
+) -> None:
+    """`../assets/x.png` reaches the asset route from a ROOT page and does not
+    from a nested one -- the browser resolves it against `/wiki/<path>`, and so
+    does this. Getting it wrong in one direction deletes a file and in the
+    other hides a real orphan, so both are pinned."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "x.png").write_bytes(b"x")
+    (storage.root / "notes").mkdir(exist_ok=True)
+
+    storage.write_page("Root.md", "![d](../assets/a/x.png)\n", author="alice")
+    assert storage.orphaned_assets().orphans == [], "from /wiki/Root.md this reaches /assets/a/x.png"
+
+    storage.delete_page("Root.md", author="alice")
+    storage.write_page("notes/Deep.md", "![d](../assets/a/x.png)\n", author="alice")
+    assert storage.orphaned_assets().orphans == ["a/x.png"], "from /wiki/notes/ it resolves to /wiki/assets/"
+
+
+def test_orphaned_assets_does_not_let_an_offsite_image_pin_a_local_file(storage: LocalFileStorage) -> None:
+    """Reading rendered URLs must not collapse into "any URL keeps anything"."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "x.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "![ext](https://example.com/logo.png)\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == ["a/x.png"]
+
+
+def test_orphaned_assets_keeps_both_sides_of_an_ambiguous_embed(storage: LocalFileStorage) -> None:
+    """The one thing rendering cannot answer. D4 has the renderer refuse to
+    choose, so it emits a literal `/assets/dup.png` reaching neither file --
+    and reading only rendered URLs would put two files a page is displaying on
+    a deletion list. `asset_candidates()` is unioned in for exactly this."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    for folder in ("a", "b"):
+        (storage.root / folder).mkdir(exist_ok=True)
+        (storage.root / folder / "dup.png").write_bytes(b"x")
+    (storage.root / "lonely.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "![[dup.png]]\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == ["lonely.png"]
+
+
+def test_orphaned_assets_still_sees_a_destination_the_renderer_does_not_emit(
+    storage: LocalFileStorage,
+) -> None:
+    """The raw-text sweep stays as a net under the rendered answer. A
+    destination inside a code fence is never emitted, so rendering alone would
+    not see it -- counting it is over-retention, which is the harmless
+    direction, and it is the only cover if the renderer ever changes."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "x.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "```\n![a](/assets/a/x.png)\n```\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == []
