@@ -2354,16 +2354,29 @@ class LocalFileStorage(WikiStorage):
         never seen the picture cannot tell it is supposed to be there.
 
         Resolves through the same `resolve_asset_path()` the renderer uses,
-        against the same index, so this and the page agree by construction.
-        Anything else and `check_links` would eventually pass a link the
-        renderer breaks, or flag one it draws perfectly well -- and an
-        agent's whole reason to call this tool is that it cannot see the
-        rendered page.
+        against the same index, so the two RESOLVE identically -- an agent's
+        whole reason to call this tool is that it cannot see the rendered
+        page, and a checker with its own idea of what resolves would send it
+        chasing links the renderer draws perfectly well.
 
-        An AMBIGUOUS target is reported too, and reported as unresolved,
-        because that is exactly what it is: D4 has the renderer refuse to
-        pick between two same-named attachments, so the embed renders broken
-        and saying so here is the honest description of what the reader gets.
+        Identical resolution is not identical outcome, and the gap is worth
+        naming. When resolution fails the renderer falls back to the literal
+        `/assets/<target>` (SPEC section 4.10 step 2), and that URL can still
+        reach a real file the LISTING deliberately omits -- an in-vault
+        symlink alias, dropped by the round-21 duplicate guard this listing
+        inherits. Such an embed is reported here and displays fine. The same
+        asymmetry has existed on the page side since round 21 (`[[mirror]]`
+        reports unresolved while `GET /wiki/mirror.md` serves it), so this is
+        the page rule applied consistently rather than a new wrinkle.
+
+        A target ambiguous BY BASENAME is reported, and reported as
+        unresolved, because that is exactly what it is: D4 has the renderer
+        refuse to pick between two same-named attachments, so the embed
+        renders broken and saying so is the honest description of what the
+        reader gets. Ambiguity between two paths that differ only in Unicode
+        composition is NOT caught -- the exact-path rung takes the first
+        match -- which is a real hole on a composition-preserving filesystem
+        and an unreachable one on macOS/APFS.
 
         Targets are NFC-normalized and deduplicated, matching the graph's
         handling of unresolved page targets -- two spellings of one filename

@@ -2999,6 +2999,48 @@ def test_a_note_embed_is_not_an_asset():
         assert markup.is_asset_embed(link) is False, content
 
 
+def test_resolve_asset_path_walks_the_whole_ladder():
+    """Direct unit tests for the ladder, because the RENDERER cannot test it.
+
+    `_asset_src()` falls back to the literal target when resolution returns
+    None, and for a fully-qualified target that fallback string is byte-
+    identical to the resolved one -- so a render-level assertion on `src`
+    passes whether the exact-match rung fired or the whole lookup failed.
+    Deleting that rung left the full suite green while `unresolved_assets()`
+    started reporting perfectly good full-path embeds as broken. This is the
+    test that dies for it."""
+    index = markup.build_target_index(["notes/logo.png", "deep/notes/logo.png", "attachments/solo.png"])
+
+    # An exact full path beats a suffix match: `notes/logo.png` NAMES the
+    # first and merely ends the second.
+    assert markup.resolve_asset_path("notes/logo.png", index) == "notes/logo.png"
+    assert markup.resolve_asset_path("deep/notes/logo.png", index) == "deep/notes/logo.png"
+
+    # A unique suffix resolves -- the ordinary `![[solo.png]]` case.
+    assert markup.resolve_asset_path("solo.png", index) == "attachments/solo.png"
+
+    # Ambiguous resolves to NOTHING rather than to `min()` (SPEC §4.10 D4).
+    assert markup.resolve_asset_path("logo.png", index) is None
+
+    assert markup.resolve_asset_path("missing.png", index) is None
+    assert markup.resolve_asset_path("", index) is None
+
+
+def test_resolve_asset_path_compares_under_nfc_but_returns_the_on_disk_path():
+    """The composition fix, at the unit level: a target typed in one Unicode
+    composition must find a file saved in another, and must then hand back
+    the filesystem's own spelling -- returning the normalized form would
+    point at a name that does not exist on a composition-sensitive
+    filesystem."""
+    on_disk = unicodedata.normalize("NFD", "café.png")
+    typed = unicodedata.normalize("NFC", "café.png")
+    assert on_disk != typed  # sanity
+
+    index = markup.build_target_index([on_disk])
+
+    assert markup.resolve_asset_path(typed, index) == on_disk
+
+
 def test_pdf_video_and_audio_embeds_are_attachments_now():
     """This test used to assert the opposite, and the reason it flipped is
     recorded in the version that did: `![[report.pdf]]` reading as a missing

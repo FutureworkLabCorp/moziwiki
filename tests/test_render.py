@@ -534,10 +534,13 @@ def test_pdf_embed_renders_an_object_with_a_link_fallback():
     assert '<a href="/assets/attachments/report.pdf">report.pdf</a></object>' in html
 
 
-def test_video_and_audio_embeds_render_players_with_fallback_text():
-    """The fallback matters more here than for images: a codec this browser
-    cannot play is a blank rectangle otherwise, indistinguishable from a page
-    that simply has nothing there."""
+def test_video_and_audio_embeds_render_players_carrying_the_label():
+    """Pins the markup, and deliberately does NOT claim the label is shown
+    when the file is missing -- it is not. `<video>`/`<audio>` child content
+    is fallback for a UA that does not support the element, never for a
+    source that fails to load, so a broken recording renders an empty player.
+    An earlier version of this test was named as though it proved otherwise
+    while only ever inspecting the HTML string. See `_asset_embed_element`."""
     video = render("![[clip.mp4]]", asset_paths=["clip.mp4"])
     assert (
         '<video class="wiki-embed-video" src="/assets/clip.mp4" controls preload="metadata">clip.mp4</video>' in video

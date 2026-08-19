@@ -29,6 +29,7 @@
 #   SNAPSHOT_REMOTE         default: the first configured remote, if any
 #   SNAPSHOT_AUTHOR_NAME    default: vault-snapshot
 #   SNAPSHOT_AUTHOR_EMAIL   default: vault-snapshot@localhost
+#   VERIFY_EVERY_DAYS       default: 7   (`0` disables the restore proof)
 
 set -uo pipefail
 
@@ -67,10 +68,12 @@ VERIFY_EVERY_DAYS=${VERIFY_EVERY_DAYS:-7}
 # while the snapshot kept succeeding and the wiki's banner kept reporting `ok`.
 # Nothing anywhere said the weekly proof had stopped.
 #
-# The empty case cannot come from the default above (`:-` already covers unset
-# and empty), but it can from `VERIFY_EVERY_DAYS= ./snapshot.sh`, so it is
-# matched too. `0` is all-digits and passes, which is correct -- it is the
-# documented way to turn verification off, and that is a choice, not a typo.
+# `:-` above already substitutes for unset AND empty, so the `''` arm is
+# unreachable today and defensive only -- it is what catches the value if
+# anyone ever changes that default to `-`. (An earlier version of this comment
+# claimed an empty value could still arrive here. It cannot; measured.)
+# `0` is all-digits and passes deliberately: it turns verification off, which
+# is a choice, not a typo.
 case $VERIFY_EVERY_DAYS in
     '' | *[!0-9]*)
         log "WARNING: VERIFY_EVERY_DAYS='$VERIFY_EVERY_DAYS' is not a whole number -- falling back to 7"

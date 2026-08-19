@@ -685,19 +685,29 @@ def _asset_embed_element(target: str, label: str, asset_index: dict[str, list[st
 
     `label` is already HTML-escaped by the caller.
 
-    Fallback content, not just a bare element. `<video>`/`<audio>` show their
-    children when the browser cannot play the source, so putting the label
-    there means a codec this browser lacks reads as the file's name rather
-    than as a blank rectangle. Same for the PDF `<object>`. That is the whole
-    point of the step before this one, applied to the rendered page: an
-    attachment that fails must not fail invisibly.
+    The four kinds do NOT degrade equally when the file is missing, and it is
+    worth being exact rather than reassuring about which do:
 
-    `<object>` rather than `<embed>` for PDFs precisely because `<embed>` is
-    a void element and CANNOT carry that fallback -- a PDF the browser
-    declines to display inline leaves nothing on the page at all.
+    - `<img>` shows its `alt` text. Visible.
+    - `<object>` falls back to its child `<a>`. Visible, and the reason it is
+      `<object>` and not `<embed>`: `<embed>` is a void element and cannot
+      carry fallback at all, so a PDF the browser declines to show inline
+      would leave nothing on the page.
+    - `<video>`/`<audio>` show NOTHING. Their child content is fallback for a
+      user agent that does not support the ELEMENT -- every current browser
+      does -- and is explicitly not shown for a source that fails to load
+      (HTML Standard: "User agents should not show this content to the
+      user"). Confirmed in Chromium: a missing `.mp4` renders an empty
+      300x150 player, `innerText` empty, `error` MEDIA_ELEMENT_ERROR.
 
-    Images stay a bare `<img>` with `alt`, which is the same mechanism by a
-    different name and already what every existing page emits.
+    The label is still passed as that child, because it costs nothing and is
+    correct for the case it actually covers. But a broken recording IS
+    currently silent on the page -- reported by `check_links` (SPEC section
+    4.10 step 3) and by nothing the reader can see. Closing that means
+    rendering a visible marker when the index says the target does not
+    resolve, which is a change to what the renderer emits and therefore a
+    decision SPEC section 4.10 step 2 deliberately left alone; it is recorded
+    there as an open gap rather than fixed quietly here.
     """
     lowered = target.lower()
     if not lowered.endswith(EMBEDDABLE_EXTENSIONS):
