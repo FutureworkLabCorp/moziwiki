@@ -52,6 +52,7 @@ from wiki_api.config import get_settings
 from wiki_api.dependencies import _local_storage
 from wiki_api.storage.base import WikiStorage
 from wiki_api.storage.exceptions import WikiStorageError
+from wiki_api.storage.local import LocalFileStorage
 
 #: The same bounds `routers/wiki.py` declares as `Query(ge=1, le=200)` /
 #: `Query(ge=1)` on the HTTP surface. Restated here because this surface
@@ -401,6 +402,47 @@ async def reconcile() -> dict[str, Any]:
         }
 
     return await _run(_reconcile)
+
+
+@mcp.tool()
+async def orphan_assets() -> dict[str, Any]:
+    """Lists attachments in the vault that no page embeds.
+
+    The mirror image of `check_links`. That one asks whether a page points
+    at anything missing; this asks whether anything in the vault is pointed
+    at by nothing. Vaults accumulate the second kind quietly -- an image
+    pasted into a draft that got rewritten, a diagram whose page was
+    deleted -- and nothing else here can see them.
+
+    CHECK `complete` BEFORE YOU ACT ON `orphans`. People read this list as
+    "files I can delete". If a page's content could not be read on this
+    call, its embeds were never seen, and an attachment only that page uses
+    appears in `orphans` wrongly -- `unscanned` names those pages. Do not
+    recommend deleting anything while `complete` is false.
+
+    Attachments have no version history (they are files, not pages), so a
+    deletion based on this list is not recoverable through this wiki.
+    """
+
+    def _orphans() -> dict[str, Any]:
+        storage = _storage()
+        if not isinstance(storage, LocalFileStorage):
+            # Same shape `_as_tool_error` produces: an agent reads the message
+            # text, never a status code.
+            raise RuntimeError("Attachments aren't supported by the active storage backend")
+        try:
+            report = storage.orphaned_assets()
+        except WikiStorageError as exc:
+            raise _as_tool_error(exc) from exc
+        return {
+            "orphans": report.orphans,
+            "assets": report.assets,
+            "scanned": report.scanned,
+            "unscanned": report.unscanned,
+            "complete": report.complete,
+        }
+
+    return await _run(_orphans)
 
 
 @mcp.tool()

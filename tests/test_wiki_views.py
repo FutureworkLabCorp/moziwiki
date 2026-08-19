@@ -3166,6 +3166,40 @@ def test_check_links_endpoint_never_writes_anything(client):
     assert client.get("/pages/Draft.md").status_code == 404
 
 
+# --- orphan-assets --------------------------------------------------------
+
+
+def test_orphan_assets_endpoint_reports_unused_attachments(client, tmp_path):
+    (tmp_path / "wiki" / "attachments").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "attachments" / "used.png").write_bytes(b"x")
+    (tmp_path / "wiki" / "attachments" / "lonely.png").write_bytes(b"x")
+    client.put("/pages/Doc.md", json={"content": "![[used.png]]\n", "author": "alice"})
+
+    body = client.get("/orphan-assets").json()
+
+    assert body == {
+        "orphans": ["attachments/lonely.png"],
+        "assets": 2,
+        "scanned": 1,
+        "unscanned": [],
+        "complete": True,
+    }
+
+
+def test_orphan_assets_endpoint_flags_itself_incomplete(client, tmp_path):
+    """`complete` is the field that matters: this list gets read as "safe to
+    delete", so a page whose embeds went unseen has to be visible in the
+    answer rather than silently shortening it."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "photo.png").write_bytes(b"x")
+    (tmp_path / "wiki" / "Bad.md").write_bytes(b"\xff\xfe not utf-8 \x00")
+
+    body = client.get("/orphan-assets").json()
+
+    assert body["complete"] is False
+    assert body["unscanned"] == ["Bad.md"]
+
+
 # --- reconcile ------------------------------------------------------------
 
 

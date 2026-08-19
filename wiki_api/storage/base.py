@@ -258,6 +258,42 @@ class ReconcileReport:
     failed: list[ReconcileFailure]
 
 
+@dataclass(frozen=True, eq=False)
+class OrphanReport:
+    """Attachments in the Vault that no page embeds.
+
+    Read as "files you could delete", which is the whole reason its shape is
+    defensive. Naming a referenced file here does not merely misinform, it
+    invites someone to delete something a page is using -- so every way this
+    answer can be INCOMPLETE has to be visible in the answer itself.
+
+    `complete` is stated, not left to be derived from `unscanned`. Its
+    neighbour `ReconcileReport` documents `in_sync` as a subtraction the
+    caller performs, and two consumers duly reimplemented that subtraction --
+    which is fine until a field is added and both are quietly wrong. A
+    property this dangerous to get wrong is carried, not recomputed.
+
+    `unscanned` names the pages whose content could not be read this call --
+    unreadable as text, or dropped once the aggregate scan budget was spent.
+    Their embeds were never seen, so an attachment only THEY reference looks
+    unreferenced here. Names rather than a count, because the useful next
+    action is to go look at them.
+
+    An AMBIGUOUS embed counts as referencing every candidate it could name,
+    not none of them -- see `markup.asset_candidates`. Rendering refuses to
+    choose between two same-named attachments; deletion must not read that
+    refusal as "neither is used".
+
+    `eq=False` for the same reason `LinkGraph` above documents.
+    """
+
+    orphans: list[str]
+    assets: int
+    scanned: int
+    unscanned: list[str]
+    complete: bool
+
+
 class WikiStorage(ABC):
     """Storage backend contract used by the `/pages` router."""
 

@@ -91,6 +91,7 @@ from wiki_api.storage.base import (
     HistoryEntry,
     LinkGraph,
     MoveResult,
+    OrphanReport,
     PageContent,
     PageInfo,
     ReconcileFailure,
@@ -2401,6 +2402,82 @@ class LocalFileStorage(WikiStorage):
                 seen.add(normalized)
                 unresolved.append(normalized)
         return unresolved
+
+    def orphaned_assets(self) -> OrphanReport:
+        """Attachments no page embeds. See `OrphanReport` for why its shape is defensive.
+
+        This answer gets read as "files you can delete", so the two ways it
+        could name a file that is actually in use are both closed explicitly.
+
+        An AMBIGUOUS embed counts as referencing EVERY candidate, via
+        `markup.asset_candidates()` rather than `resolve_asset_path()`. The
+        renderer refuses to choose between two same-named attachments (SPEC
+        section 4.10 D4) and that refusal must not read as "neither is used" --
+        it would put both `a/dup.png` and `b/dup.png` on a deletion list while
+        a page renders one of them.
+
+        A page whose content could not be read lands in `unscanned` and clears
+        `complete`. Its embeds were never seen, so anything only it references
+        would look unreferenced. The alternative -- returning a shorter list
+        with no signal -- is the failure mode this whole section of the SPEC
+        exists to avoid, just relocated to the one report where being wrong
+        costs a file.
+
+        Shares `_read_page_content_within_aggregate_budget()` with
+        `get_backlinks()`/`get_link_graph()`, so the 500MB aggregate cap is
+        enforced once rather than reimplemented a third time. Per-page locks
+        for the duration of each read, never one lock for the sweep -- the
+        same trade `reconcile()` documents.
+
+        Local-only, like `list_asset_paths()` it builds on and for the same
+        reason: a backend with no filesystem underneath has no attachments to
+        have opinions about.
+        """
+        asset_paths = self.list_asset_paths()
+        asset_index = markup.build_target_index(asset_paths)
+        referenced: set[str] = set()
+        unscanned: list[str] = []
+        scanned = 0
+        total_bytes_read = 0
+        budget_dropped = 0
+
+        for rel_path in self.list_page_paths():
+            with self._lock_for(rel_path):
+                if not self._safe_exists(self._page_fs_path(rel_path), rel_path):
+                    # Deleted between the snapshot and now. Not "unscanned":
+                    # a page that no longer exists cannot be hiding a
+                    # reference, so its absence does not make this answer
+                    # incomplete.
+                    continue
+                content, total_bytes_read, was_budget_drop = self._read_page_content_within_aggregate_budget(
+                    rel_path, total_bytes_read
+                )
+            if content is None:
+                unscanned.append(rel_path)
+                if was_budget_drop:
+                    budget_dropped += 1
+                continue
+            scanned += 1
+            for link in markup.extract_wikilinks(content):
+                if not markup.is_asset_embed(link):
+                    continue
+                referenced.update(markup.asset_candidates(link.target, asset_index)[1])
+
+        if budget_dropped:
+            logger.error(
+                "orphaned_assets: aggregate content-scan budget (%d bytes) exceeded -- %d page(s) "
+                "unscanned, so the orphan list is INCOMPLETE and must not be treated as safe to delete",
+                _MAX_AGGREGATE_SCAN_BYTES,
+                budget_dropped,
+            )
+
+        return OrphanReport(
+            orphans=sorted(set(asset_paths) - referenced),
+            assets=len(asset_paths),
+            scanned=scanned,
+            unscanned=sorted(unscanned),
+            complete=not unscanned,
+        )
 
     def _list_vault_paths(  # noqa: C901 -- round-37 non-UTF-8-filename guard added a branch
         self,

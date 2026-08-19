@@ -312,6 +312,37 @@ class CheckLinksRead(BaseModel):
     )
 
 
+class OrphanAssetsRead(BaseModel):
+    """Response of `GET /orphan-assets`."""
+
+    orphans: list[str] = Field(
+        description=(
+            'Attachment paths no page embeds, sorted. Read this as "files you could delete" -- '
+            "which is why `complete` matters more than the list does. An embed whose target is "
+            "ambiguous counts as referencing EVERY candidate it could name, so two same-named "
+            "attachments never both land here just because the renderer refuses to choose "
+            "between them (docs/SPEC.md §4.10 D4)."
+        ),
+    )
+    assets: int = Field(description="Attachments found in the vault, orphaned or not.")
+    scanned: int = Field(description="Pages whose content was read to build the reference set.")
+    unscanned: list[str] = Field(
+        description=(
+            "Pages whose content could NOT be read this call -- not valid UTF-8, or dropped once "
+            "the aggregate scan budget was spent. Their embeds were never seen, so an attachment "
+            "only they reference appears in `orphans` wrongly. Names rather than a count, because "
+            "the useful next step is to go look at them."
+        ),
+    )
+    complete: bool = Field(
+        description=(
+            "`unscanned` is empty, so every page was read and `orphans` can be trusted. Carried "
+            "rather than left for the caller to derive: a property this dangerous to get wrong "
+            "should not be recomputed at each call site."
+        ),
+    )
+
+
 class MoveRequest(BaseModel):
     """Body of `POST /pages/{path}/move`."""
 

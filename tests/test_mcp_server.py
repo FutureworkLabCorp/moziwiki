@@ -36,6 +36,7 @@ from wiki_api.mcp_server import (
     get_recent_changes,
     mcp,
     move_page,
+    orphan_assets,
     read_page,
     reconcile,
     search_wiki,
@@ -202,6 +203,21 @@ def test_read_page_version_round_trips_into_update_page(wiki: Path):
 def test_read_page_of_a_missing_page_reports_why(wiki: Path):
     with pytest.raises(RuntimeError, match="PageNotFoundError"):
         run(read_page(path="Nope.md"))
+
+
+# --- orphan_assets --------------------------------------------------------
+
+
+def test_orphan_assets_tool_reports_unused_attachments(wiki: Path):
+    (wiki / "attachments").mkdir(parents=True, exist_ok=True)
+    (wiki / "attachments" / "used.png").write_bytes(b"x")
+    (wiki / "attachments" / "lonely.png").write_bytes(b"x")
+    run(create_page(path="Doc.md", content="![[used.png]]\n", author="mingi"))
+
+    result = run(orphan_assets())
+
+    assert result["orphans"] == ["attachments/lonely.png"]
+    assert result["complete"] is True
 
 
 # --- check_links ----------------------------------------------------------

@@ -5691,3 +5691,105 @@ def test_a_broken_attachment_is_not_a_graph_node(storage: LocalFileStorage) -> N
     assert graph.unresolved == ["Ghost.md"], "the missing page shows; the missing image does not"
     assert all("missing.png" not in edge.target for edge in graph.edges)
     assert storage.unresolved_assets("![[missing.png]]\n") == ["missing.png"], "reported here instead"
+
+
+# -- orphaned_assets(): attachments nothing points at (SPEC §4.10 step 5) --
+
+
+def test_orphaned_assets_finds_what_no_page_embeds(storage: LocalFileStorage) -> None:
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments").mkdir()
+    for name in ("used.png", "lonely.png", "also-lonely.pdf"):
+        (storage.root / "attachments" / name).write_bytes(b"x")
+    storage.write_page("Doc.md", "![[used.png]]\n", author="alice")
+
+    report = storage.orphaned_assets()
+
+    assert report.orphans == ["attachments/also-lonely.pdf", "attachments/lonely.png"]
+    assert report.assets == 3
+    assert report.scanned == 1
+    assert report.complete is True
+    assert report.unscanned == []
+
+
+def test_orphaned_assets_counts_an_ambiguous_embed_as_using_every_candidate(storage: LocalFileStorage) -> None:
+    """The trap this report exists to avoid. D4 has the renderer REFUSE to
+    choose between two same-named attachments, so `resolve_asset_path()`
+    returns None for `![[dup.png]]` -- and reusing that answer here would put
+    both files on a list people read as "safe to delete" while a page is
+    rendering one of them. Deletion has to ask a different question from
+    rendering: not "which one", but "could anything point here"."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    for folder in ("a", "b"):
+        (storage.root / folder).mkdir()
+        (storage.root / folder / "dup.png").write_bytes(b"x")
+    (storage.root / "nobody.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "![[dup.png]]\n", author="alice")
+
+    report = storage.orphaned_assets()
+
+    assert "a/dup.png" not in report.orphans
+    assert "b/dup.png" not in report.orphans
+    assert report.orphans == ["nobody.png"]
+
+
+def test_orphaned_assets_reports_itself_incomplete_when_a_page_cannot_be_read(storage: LocalFileStorage) -> None:
+    """A page whose content could not be read had its embeds go unseen, so an
+    attachment only it uses looks unreferenced. Returning the shorter list
+    with no signal is the exact silent-wrongness this whole section of the
+    SPEC exists to prevent -- relocated to the one report where being wrong
+    costs a file."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "photo.png").write_bytes(b"x")
+    storage.write_page("Good.md", "no embeds here\n", author="alice")
+    (storage.root / "Bad.md").write_bytes(b"\xff\xfe not utf-8 \x00")
+
+    report = storage.orphaned_assets()
+
+    assert report.complete is False
+    assert report.unscanned == ["Bad.md"]
+    assert report.scanned == 1
+    assert report.orphans == ["photo.png"], "still answered -- but flagged, not silently trusted"
+
+
+def test_orphaned_assets_is_incomplete_when_the_scan_budget_is_spent(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other way a page goes unseen. Shares the aggregate cap with
+    get_backlinks()/get_link_graph() rather than reimplementing it, so this
+    also pins that the shared helper is actually the one being used."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "photo.png").write_bytes(b"x")
+    storage.write_page("Big.md", "![[photo.png]]\n", author="alice")
+
+    monkeypatch.setattr("wiki_api.storage.local._MAX_AGGREGATE_SCAN_BYTES", 1)
+
+    report = storage.orphaned_assets()
+
+    assert report.complete is False
+    assert report.unscanned == ["Big.md"]
+    assert report.orphans == ["photo.png"], "the reference was never seen -- which is why complete is False"
+
+
+def test_orphaned_assets_ignores_a_plain_link_to_an_image_name(storage: LocalFileStorage) -> None:
+    """Without the bang, `[[photo.png]]` targets a PAGE called photo.png.md
+    (SPEC §4.8's asymmetry) -- it is not a use of the attachment, so it must
+    not keep the file off this list."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "photo.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "[[photo.png]]\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == ["photo.png"]
+
+
+def test_orphaned_assets_sees_an_embed_written_only_in_obsidian(storage: LocalFileStorage, tmp_path: Path) -> None:
+    """Reads live files, not history -- the premise the whole project rests
+    on. An attachment referenced by an edit that never went through the API
+    must not be reported as unused."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "photo.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "nothing yet\n", author="alice")
+    (tmp_path / "wiki" / "Doc.md").write_text("![[photo.png]]\n", encoding="utf-8")
+
+    assert storage.orphaned_assets().orphans == []

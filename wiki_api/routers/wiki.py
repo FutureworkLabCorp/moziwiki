@@ -3,7 +3,7 @@
 from dataclasses import asdict
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from wiki_api.dependencies import get_storage
 from wiki_api.schemas import (
@@ -12,6 +12,7 @@ from wiki_api.schemas import (
     ErrorDetail,
     GraphEdgeRead,
     GraphRead,
+    OrphanAssetsRead,
     PageSummary,
     ReconcileFailureRead,
     ReconcileRead,
@@ -19,6 +20,7 @@ from wiki_api.schemas import (
     SearchRead,
 )
 from wiki_api.storage.base import WikiStorage
+from wiki_api.storage.local import LocalFileStorage
 
 # `responses={422: {"model": ErrorDetail}}` -- same fix and reasoning as
 # routers/pages.py's/routers/assets.py's identical router-level override
@@ -176,3 +178,31 @@ def reconcile(storage: Annotated[WikiStorage, Depends(get_storage)]) -> Reconcil
         failed=[ReconcileFailureRead(**asdict(failure)) for failure in report.failed],
         in_sync=report.scanned - len(report.captured) - len(report.skipped) - len(report.failed),
     )
+
+
+@router.get("/orphan-assets")
+def orphan_assets(storage: Annotated[WikiStorage, Depends(get_storage)]) -> OrphanAssetsRead:
+    """Attachments in the vault that no page embeds.
+
+    The counterpart to `check-links`: that one asks "does this page point at
+    anything missing", this one asks "is anything here pointed at by nothing".
+    A vault accumulates the second kind quietly -- an image pasted into a draft
+    that was rewritten, a diagram whose page was deleted -- and until now
+    nothing in the app could see them at all.
+
+    GET and wiki-wide, unlike `check-links`, because the question is about the
+    vault as it stands rather than about content that has not been written yet.
+
+    READ `complete` BEFORE ACTING ON `orphans`. This list gets read as "files
+    you can delete", and a page whose content could not be read this call had
+    its embeds go unseen -- anything only it references shows up here wrongly.
+    When `complete` is false, `unscanned` names those pages.
+
+    501 on a backend that cannot enumerate attachments, matching
+    `GET /assets/{path}`: an orphan report with nothing to report on is not a
+    meaningful empty answer, it is an unanswerable question.
+    """
+    if not isinstance(storage, LocalFileStorage):
+        raise HTTPException(status_code=501, detail="Attachments aren't supported by the active storage backend")
+    report = storage.orphaned_assets()
+    return OrphanAssetsRead(**asdict(report))

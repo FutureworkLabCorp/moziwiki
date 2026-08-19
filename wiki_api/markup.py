@@ -2870,11 +2870,7 @@ def resolve_asset_path(target: str, asset_index: dict[str, list[str]]) -> str | 
     attachment VISIBLE is a separate step, and one that belongs to
     `check_links`/the graph rather than to a silent change in rendering.
     """
-    target = target.strip(_STRIP_CHARS)
-    if not target:
-        return None
-    key = unicodedata.normalize("NFC", target)
-    candidates = asset_index.get(key)
+    key, candidates = asset_candidates(target, asset_index)
     if not candidates:
         return None
     for candidate in candidates:
@@ -2883,6 +2879,33 @@ def resolve_asset_path(target: str, asset_index: dict[str, list[str]]) -> str | 
     if len(candidates) == 1:
         return candidates[0]
     return None
+
+
+def asset_candidates(target: str, asset_index: dict[str, list[str]]) -> tuple[str, list[str]]:
+    """Every attachment an embed target COULD name, plus the key it looked up under.
+
+    Split out of `resolve_asset_path()` because two callers ask genuinely
+    different questions of the same index and must not answer them with two
+    copies of the key computation:
+
+    - the renderer asks "WHICH ONE file is this?", and refuses to guess when
+      more than one qualifies (SPEC section 4.10 D4);
+    - orphan detection asks "could ANYTHING here be what this points at?",
+      and must count every candidate.
+
+    The difference is not a subtlety. If orphan detection reused the renderer's
+    answer, an ambiguous `![[dup.png]]` would resolve to nothing and report BOTH
+    `a/dup.png` and `b/dup.png` as unreferenced -- a list a person reads as
+    "safe to delete" naming two files a page is actively using. Refusing to
+    choose is right for rendering and catastrophic for deletion.
+
+    Returns `("", [])` for a target that is empty once stripped.
+    """
+    target = target.strip(_STRIP_CHARS)
+    if not target:
+        return "", []
+    key = unicodedata.normalize("NFC", target)
+    return key, list(asset_index.get(key) or ())
 
 
 #: Characters a wikilink target cannot contain without changing what the
