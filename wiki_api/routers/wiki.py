@@ -196,7 +196,8 @@ def orphan_assets(storage: Annotated[WikiStorage, Depends(get_storage)]) -> Orph
     READ `complete` BEFORE ACTING ON `orphans`. This list gets read as "files
     you can delete", and a page whose content could not be read this call had
     its embeds go unseen -- anything only it references shows up here wrongly.
-    When `complete` is false, `unscanned` names those pages.
+    When `complete` is false, `unscanned` names those pages. It is necessary
+    and not sufficient: see `OrphanReport` for the two limits that survive it.
 
     501 on a backend that cannot enumerate attachments, matching
     `GET /assets/{path}`: an orphan report with nothing to report on is not a

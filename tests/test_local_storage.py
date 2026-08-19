@@ -5985,3 +5985,142 @@ def test_orphaned_assets_still_reports_when_nothing_points_anywhere(storage: Loc
     storage.write_page("Doc.md", "![[img0.png]] and [a page](/wiki/Other.md)\n", author="alice")
 
     assert storage.orphaned_assets().orphans == ["a/img1.png", "a/img2.png"]
+
+
+def test_orphaned_assets_sees_a_reference_style_image_in_a_footnote_definition(
+    storage: LocalFileStorage,
+) -> None:
+    """Parsing with no plugins was justified as "more permissive, since those
+    constructs degrade to paragraphs whose inline content is still parsed".
+    True for tables and blockquotes; FALSE for footnotes, which is where it
+    cost a file: without the plugin, `[^s]: ![chart][r]` is a LINK REFERENCE
+    DEFINITION labelled `^s` whose destination swallows the image source whole,
+    so the real URL vanishes. Both parses now run and are unioned."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "chart.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "x[^s]\n\n[^s]: ![chart][r]\n\n[r]: /assets/a/chart.png\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == []
+
+
+@pytest.mark.parametrize(
+    ("label", "body"),
+    [
+        ("interior parent segment", "![x](/assets/notes/../a/c.png)\n"),
+        ("interior here segment", "![x](/assets/a/./c.png)\n"),
+        ("wikilink with a leading dot-slash", "![[./a/c.png]]\n"),
+    ],
+)
+def test_orphaned_assets_normalizes_dot_segments_the_way_a_browser_does(
+    storage: LocalFileStorage, label: str, body: str
+) -> None:
+    """A browser applies RFC 3986 remove_dot_segments before it ever sends the
+    request, so these URLs really are served -- while `_normalize_rel_path()`
+    rejects an interior dot segment outright and the rejection was swallowed
+    into "reaches nothing"."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "notes").mkdir(exist_ok=True)
+    (storage.root / "a" / "c.png").write_bytes(b"x")
+    storage.write_page("Doc.md", body, author="alice")
+
+    assert storage.orphaned_assets().orphans == [], label
+
+
+def test_orphaned_assets_still_reports_an_embed_that_normalizes_out_of_the_vault(
+    storage: LocalFileStorage,
+) -> None:
+    """Guard on the fix above: a LEADING `..` survives normalization and must
+    still be refused. That URL normalizes outside `/assets/` in the browser
+    too, so the embed genuinely is broken and the file genuinely is unused."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "c.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "![x](/assets/../a/c.png)\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == ["a/c.png"]
+
+
+def test_orphaned_assets_does_not_offer_to_delete_what_it_cannot_show(storage: LocalFileStorage) -> None:
+    """An Obsidian Canvas is a document its owner is actively using, and
+    `/assets/*` refuses to serve it. Putting it on a list a person reads as
+    "safe to delete" is a category error, and this report only ever answers
+    about attachments the wiki can actually render."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "Board.canvas").write_text("{}\n")
+    (storage.root / "notes.txt").write_text("x\n")
+    (storage.root / "archive.zip").write_bytes(b"x")
+    (storage.root / "lonely.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "nothing\n", author="alice")
+
+    report = storage.orphaned_assets()
+
+    assert report.orphans == ["lonely.png"]
+    assert report.assets == 1, "only showable attachments are counted as candidates"
+
+
+def test_orphaned_assets_survives_an_attachment_replaced_mid_scan(storage: LocalFileStorage) -> None:
+    """The identity map is sampled once, before the page loop. A file REPLACED
+    by rename during the scan (git checkout, rsync, a sync daemon, Finder
+    "Replace") gets a new inode, so an identity lookup afterwards finds
+    nothing -- while the reference existed the whole time. An exact listed path
+    is matched directly, before the filesystem is asked anything."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "hot.png").write_bytes(b"before")
+    storage.write_page("Doc.md", "![x](/assets/a/hot.png)\n", author="alice")
+
+    original = storage._asset_identity_map
+
+    def replace_after_sampling(paths):
+        sampled = original(paths)
+        (storage.root / "a" / "tmp.png").write_bytes(b"after")
+        os.replace(storage.root / "a" / "tmp.png", storage.root / "a" / "hot.png")
+        return sampled
+
+    storage._asset_identity_map = replace_after_sampling
+
+    assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_does_not_swallow_a_broken_storage_into_an_empty_answer(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reachability fallback used to catch every `WikiStorageError`. A
+    deployment-level failure -- a separately-mounted `.srcs` vanishing mid-scan
+    -- would then report EVERY attachment as an orphan with `complete: true`,
+    while every other route on the same storage correctly 500s. `complete`
+    cannot catch it: reading page bodies never touches the history tree."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "c.png").write_bytes(b"x")
+    # A target the index cannot resolve, so the reachability fallback -- the
+    # code path with the except clause -- is actually the one exercised. An
+    # exact listed URL is matched before the filesystem is consulted at all.
+    storage.write_page("Doc.md", "![[alias.png]]\n", author="alice")
+
+    def boom(_path: str):
+        raise StorageMisconfiguredError
+
+    monkeypatch.setattr(storage, "resolve_readable_path", boom)
+
+    with pytest.raises(StorageMisconfiguredError):
+        storage.orphaned_assets()
+
+
+def test_asset_url_extraction_is_linear_in_input_size() -> None:
+    """The angle-bracket branch used to scan to end-of-line at EVERY `](`,
+    making a line of repeated `](<` quadratic -- 4.7s at 48KB, hours at this
+    module's 20MB content ceiling, inside an unauthenticated GET. markup.py's
+    own header records a round-13 fix for the same shape of bug."""
+    import time  # noqa: PLC0415
+
+    hostile = "](<" * (200 * 1024 // 3)
+
+    started = time.perf_counter()
+    markup.extract_asset_urls(hostile)
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 5.0, f"200KB of hostile input took {elapsed:.1f}s -- the bound is gone"

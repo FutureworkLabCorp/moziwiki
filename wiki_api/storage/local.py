@@ -71,6 +71,7 @@ import contextlib
 import functools
 import logging
 import os
+import posixpath
 import re
 import stat
 import sys
@@ -2435,12 +2436,27 @@ class LocalFileStorage(WikiStorage):
         a path that reaches nothing, which is exactly what the caller needs to
         know.
         """
+        # `normpath` first: a browser applies RFC 3986 remove_dot_segments
+        # before it ever sends the request, so `/assets/notes/../a/x.png` IS
+        # served -- while `_normalize_rel_path()` rejects an interior `.`/`..`
+        # segment outright. Without this the two disagree and the file is
+        # called an orphan while the reader is looking at it. A LEADING `..`
+        # survives `normpath` and is still rejected, which is correct: that URL
+        # normalizes outside `/assets/` in the browser too, so the embed really
+        # is broken.
         try:
-            fs_path = self.resolve_readable_path(candidate)
+            fs_path = self.resolve_readable_path(posixpath.normpath(candidate))
             if not fs_path.is_file():
                 return set()
             stat_result = fs_path.stat()
-        except (WikiStorageError, OSError, ValueError):
+        except (InvalidPagePathError, OSError, ValueError):
+            # ONLY path-level rejection is an empty answer. A deployment-level
+            # failure -- `StorageMisconfiguredError`/`StorageAccessError`, e.g.
+            # a separately-mounted `.srcs` vanishing mid-scan -- must propagate:
+            # swallowing it here reports EVERY attachment as an orphan with
+            # `complete: true`, while every other route on the same broken
+            # storage correctly 500s. `complete` cannot catch it either,
+            # because reading page bodies never touches the history tree.
             return set()
         return identity.get((stat_result.st_dev, stat_result.st_ino), set())
 
@@ -2449,6 +2465,7 @@ class LocalFileStorage(WikiStorage):
         content: str,
         asset_index: dict[str, list[str]],
         identity: dict[tuple[int, int], set[str]],
+        listed: set[str],
     ) -> set[str]:
         """Listed assets one page's content keeps alive, by every syntax that works.
 
@@ -2476,7 +2493,17 @@ class LocalFileStorage(WikiStorage):
             elif key:
                 referenced.update(self._assets_reachable_from(key, identity))
         for url in markup.extract_asset_urls(content):
-            referenced.update(self._assets_reachable_from(url, identity))
+            if url in listed:
+                # An exact listed path needs no filesystem question, and asking
+                # one would be worse than redundant: `identity` was sampled
+                # once before the scan, so a file REPLACED by rename during the
+                # scan (git checkout, rsync, a sync daemon, Finder "Replace")
+                # gets a new inode and its reference silently stops counting --
+                # while the reference itself existed throughout. It also keeps
+                # the common case off the syscall path entirely.
+                referenced.add(url)
+            else:
+                referenced.update(self._assets_reachable_from(url, identity))
         return referenced
 
     def orphaned_assets(self) -> OrphanReport:
@@ -2517,6 +2544,7 @@ class LocalFileStorage(WikiStorage):
         have opinions about.
         """
         asset_paths = self.list_asset_paths()
+        listed_assets = set(asset_paths)
         asset_index = markup.build_target_index(asset_paths)
         asset_by_identity = self._asset_identity_map(asset_paths)
         referenced: set[str] = set()
@@ -2542,7 +2570,7 @@ class LocalFileStorage(WikiStorage):
                     budget_dropped += 1
                 continue
             scanned += 1
-            referenced |= self._asset_references_in(content, asset_index, asset_by_identity)
+            referenced |= self._asset_references_in(content, asset_index, asset_by_identity, listed_assets)
             # Ordinary markdown `![alt](/assets/…)` counts too. Found by testing
             # the finished feature end to end: `extract_wikilinks()` sees only
             # `![[…]]`, so an image written in plain CommonMark -- which mistune
@@ -2560,9 +2588,18 @@ class LocalFileStorage(WikiStorage):
                 budget_dropped,
             )
 
+        # Only files this wiki can actually SHOW are candidates for deletion.
+        # A `.canvas`, a `.txt`, a `.zip` is not an attachment this app has any
+        # opinion about: `/assets/*` refuses to serve it and no embed can
+        # render it, so putting it on a list a person reads as "safe to delete"
+        # is a category error -- and a costly one, since an Obsidian Canvas is
+        # a document its owner is actively using. They stay in the reference
+        # scan (a name inside one can still keep an image alive is a separate,
+        # documented limit) but never in the answer.
+        deletable = [p for p in asset_paths if p.lower().endswith(markup.EMBEDDABLE_EXTENSIONS)]
         return OrphanReport(
-            orphans=sorted(set(asset_paths) - referenced),
-            assets=len(asset_paths),
+            orphans=sorted(set(deletable) - referenced),
+            assets=len(deletable),
             scanned=scanned,
             unscanned=sorted(unscanned),
             complete=not unscanned,

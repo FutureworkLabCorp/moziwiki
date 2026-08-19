@@ -415,13 +415,22 @@ async def orphan_assets() -> dict[str, Any]:
     deleted -- and nothing else here can see them.
 
     CHECK `complete` BEFORE YOU ACT ON `orphans`. People read this list as
-    "files I can delete". If a page's content could not be read on this
-    call, its embeds were never seen, and an attachment only that page uses
-    appears in `orphans` wrongly -- `unscanned` names those pages. Do not
-    recommend deleting anything while `complete` is false.
+    "files I can delete", and attachments have no version history -- they are
+    files, not pages -- so a deletion based on it is not recoverable through
+    this wiki. If a page's content could not be read on this call, its embeds
+    were never seen and an attachment only that page uses appears in `orphans`
+    wrongly; `unscanned` names those pages.
 
-    Attachments have no version history (they are files, not pages), so a
-    deletion based on this list is not recoverable through this wiki.
+    `complete: true` is NECESSARY BUT NOT SUFFICIENT, so do not read it as
+    permission. Two limits survive it:
+
+    - a reference can live in a file this scan never opens -- a `.canvas`, a
+      `.txt`, a `NOTES.MD` whose suffix case keeps it out of the page listing;
+    - the answer is point-in-time, and a page saved a moment later can start
+      using a file this report already called an orphan.
+
+    Report the list and these caveats. Do not recommend deletion as a
+    conclusion of your own.
     """
 
     def _orphans() -> dict[str, Any]:

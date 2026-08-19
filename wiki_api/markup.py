@@ -18,6 +18,7 @@ inside a code fence is a minor data-quality nit there, not a rendering bug.
 
 from __future__ import annotations
 
+import logging
 import re
 import sys
 import unicodedata
@@ -29,6 +30,8 @@ import mistune
 import yaml
 from mistune.block_parser import BLOCK_TAGS, PRE_TAGS
 from mistune.plugins.math import INLINE_MATH_PATTERN
+
+logger = logging.getLogger(__name__)
 
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(?P<yaml>.*?)\r?\n(?:---|\.\.\.)[ \t]*\r?\n?", re.DOTALL)
 
@@ -2891,7 +2894,16 @@ def resolve_asset_path(target: str, asset_index: dict[str, list[str]]) -> str | 
 #: contain SPACES -- and a filename with a space is ordinary for an attachment
 #: someone dropped in from Finder, so collapsing the two would truncate exactly
 #: the destinations most likely to name a real file.
-_MARKDOWN_DESTINATION_RE = re.compile(r"\]\(\s*(?:<([^>\n]*)>|([^\s<>()]+))")
+#: `{0,400}` rather than `*` on the angle-bracket branch, and it is not a
+#: style choice. Unbounded, that alternative scans to end-of-line looking for a
+#: `>` at EVERY `](` in the text before failing over to the bare form -- so a
+#: line of repeated `](<` costs O(n^2): measured 0.04s at 6KB, 4.7s at 48KB,
+#: which on this module's own 20MB content ceiling is hours of CPU inside an
+#: unauthenticated GET. This module's header already records a round-13 fix for
+#: the same shape of bug; this is that lesson being re-learned. 400 is
+#: `_MAX_PATH_BYTES`: a destination longer than the storage layer will accept
+#: cannot name a real file, so nothing reachable is lost by refusing to look.
+_MARKDOWN_DESTINATION_RE = re.compile(r"\]\(\s*(?:<([^>\n]{0,400})>|([^\s<>()]+))")
 
 #: URL prefix `routers/assets.py` serves the vault under.
 _ASSET_URL_PREFIX = "/assets/"
@@ -2949,8 +2961,15 @@ def extract_asset_urls(content: str) -> set[str]:
     Scans the WHOLE content including frontmatter, unlike `extract_wikilinks()`
     which splits it off (round 26). That asymmetry is deliberate, because the
     consequences are not symmetric: there, counting a frontmatter link produced a
-    phantom graph edge; here, missing one deletes a file. A `cover:` or
-    `banner:` property pointing at an image is ordinary Obsidian-plugin usage.
+    phantom graph edge; here, missing one deletes a file.
+
+    What this DOES catch in frontmatter is a property whose value is written as
+    markdown or as a wikilink. A BARE path -- `banner: /assets/x.png`, which is
+    how the Obsidian Banners plugin is usually written -- is caught by neither
+    this nor the parser, because nothing about it is a link. That is a real hole
+    and it is named here rather than implied away; closing it means deciding
+    which frontmatter keys name files, which is a convention this wiki has not
+    got (SPEC section 4.10 D-series settled attachment LOCATION, not metadata).
 
     Returns paths NFC-normalized and percent-decoded, ready to compare against
     `list_asset_paths()` output. External URLs and non-file schemes are dropped:
@@ -2990,18 +3009,27 @@ def _parsed_destinations(content: str) -> set[str]:
     cannot disagree with the renderer about what a link is, because it is the
     same parser.
 
-    Built with no plugins, which is deliberately MORE permissive than the app's
-    own renderer rather than less: without the table or footnote plugins those
-    constructs degrade to ordinary paragraphs whose inline content is still
-    parsed, so an image inside one is still found. Erring toward finding a
-    reference is the safe direction here.
+    Parsed TWICE, once bare and once with footnotes and tables, and the results
+    unioned. The bare parse was originally justified as "more permissive, since
+    those constructs degrade to paragraphs whose inline content is still
+    parsed" -- true for tables and blockquotes, and FALSE for footnotes, which
+    is where it cost a file. Without the plugin, `[^s]: ![chart][r]` is not a
+    footnote at all: it parses as a LINK REFERENCE DEFINITION labelled `^s`
+    whose destination swallows the image source whole, so the real URL vanishes
+    and nothing downstream can see it. With the plugin the definition's inline
+    content is parsed normally and the image is found.
+
+    Neither parse is a superset of the other, so both run. A union can only
+    over-retain, which is the same reasoning that keeps the text match below.
     """
-    try:
-        tokens = mistune.create_markdown(renderer=None)(content)
-    except Exception:  # noqa: BLE001 -- a parser failure must not lose references
-        return set()
     found: set[str] = set()
-    _collect_destinations(tokens, found)
+    for plugins in ([], ["footnotes", "table"]):
+        try:
+            tokens = mistune.create_markdown(renderer=None, plugins=plugins)(content)
+        except Exception:  # noqa: BLE001, S112 -- one parse failing must not lose the other's findings
+            logger.warning("extract_asset_urls: mistune failed to parse with plugins=%r", plugins, exc_info=True)
+            continue
+        _collect_destinations(tokens, found)
     return found
 
 

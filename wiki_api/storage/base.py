@@ -272,8 +272,12 @@ class OrphanReport:
 
     - A reference can live in a file this scan never opens. Only `.md` pages
       are read; a `.canvas`, a `.txt`, or a `NOTES.MD` whose suffix case keeps
-      it out of the page listing is classified as an attachment and never
-      examined, so an embed written inside one is invisible here.
+      it out of the page listing is never examined, so an embed written inside
+      one is invisible here. Those files are not themselves listed as orphans
+      -- `orphans` covers only what this wiki can actually show, since
+      recommending the deletion of an Obsidian Canvas nobody here can even
+      serve would be a category error -- but a file only THEY reference still
+      looks unused.
     - The answer is point-in-time. It is computed from a snapshot, and a page
       saved in Obsidian a second later can start using a file this report
       already called an orphan.
