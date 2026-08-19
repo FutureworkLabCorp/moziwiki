@@ -5928,3 +5928,60 @@ def test_orphaned_assets_still_reports_a_genuinely_unreachable_embed(storage: Lo
     storage.write_page("Doc.md", "![[nothing-here.png]]\n", author="alice")
 
     assert storage.orphaned_assets().orphans == ["lonely.png"]
+
+
+@pytest.mark.parametrize(
+    ("label", "body", "filename"),
+    [
+        ("reference style", "![alt][ref]\n\n[ref]: /assets/a/ref.png\n", "ref.png"),
+        ("collapsed reference", "![c][]\n\n[c]: /assets/a/c.png\n", "c.png"),
+        ("shortcut reference", "![s]\n\n[s]: /assets/a/s.png\n", "s.png"),
+        ("balanced parens in path", "![a](/assets/a/x(1).png)\n", "x(1).png"),
+        ("title after destination", '![a](/assets/a/t.png "cap")\n', "t.png"),
+        ("image wrapped in a link", "[![a](/assets/a/n.png)](/wiki/Doc.md)\n", "n.png"),
+        ("angle brackets with a space", "![a](</assets/a/sp ace.png>)\n", "sp ace.png"),
+        ("inside a table cell", "| x |\n|---|\n| ![a](/assets/a/tb.png) |\n", "tb.png"),
+        ("inside a blockquote", "> ![a](/assets/a/bq.png)\n", "bq.png"),
+        ("inside a list item", "- ![a](/assets/a/li.png)\n", "li.png"),
+        ("inside a footnote definition", "x[^f]\n\n[^f]: ![a](/assets/a/fn.png)\n", "fn.png"),
+        ("percent-encoded space", "![a](/assets/a/p%20q.png)\n", "p q.png"),
+        ("plain link to a pdf", "[d](/assets/a/doc.pdf)\n", "doc.pdf"),
+    ],
+)
+def test_orphaned_assets_sees_every_markdown_syntax_the_renderer_displays(
+    storage: LocalFileStorage,
+    label: str,
+    body: str,
+    filename: str,
+) -> None:
+    """The table exists because matching TEXT kept losing to markdown.
+
+    Three separate rounds of regex refinement each shipped with a different
+    syntax unhandled -- reference-style definitions (written `[ref]: url`, so
+    containing no `](` at all), collapsed references, and destinations with
+    balanced parentheses. Every one of them rendered on the page while the
+    report called the file deletable, which is the single outcome this feature
+    exists to prevent.
+
+    The fix was to stop matching text and ask mistune, so this table is also
+    the standing check that the parser answer really does cover what the
+    renderer draws. A new row costs a line; a missed row costs a file."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / filename).write_bytes(b"x")
+    storage.write_page("Doc.md", body, author="alice")
+
+    assert storage.orphaned_assets().orphans == [], label
+
+
+def test_orphaned_assets_still_reports_when_nothing_points_anywhere(storage: LocalFileStorage) -> None:
+    """Guard on the row above: widening what counts as a reference must not
+    turn the report into one that never reports. A parser that found a link in
+    every page would be just as useless as a regex that found none."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    for i in range(3):
+        (storage.root / "a" / f"img{i}.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "![[img0.png]] and [a page](/wiki/Other.md)\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == ["a/img1.png", "a/img2.png"]

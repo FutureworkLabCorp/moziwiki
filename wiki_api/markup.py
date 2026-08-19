@@ -25,6 +25,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from urllib.parse import unquote
 
+import mistune
 import yaml
 from mistune.block_parser import BLOCK_TAGS, PRE_TAGS
 from mistune.plugins.math import INLINE_MATH_PATTERN
@@ -2955,19 +2956,87 @@ def extract_asset_urls(content: str) -> set[str]:
     `list_asset_paths()` output. External URLs and non-file schemes are dropped:
     a scheme means the target is not in this vault.
     """
+    if not any(marker in content for marker in ("](", "][", "]:")):
+        # No form of a markdown link or image can exist without one of these,
+        # and skipping the parse for a page without any is most of the corpus.
+        return set()
+    return {
+        normalized
+        for dest in _parsed_destinations(content) | _regex_destinations(content)
+        if (normalized := _as_vault_path(dest))
+    }
+
+
+def _as_vault_path(dest: str) -> str | None:
+    """A link destination reduced to the vault-relative path it names, or None."""
+    dest = dest.split("#", 1)[0].split("?", 1)[0]
+    if not dest or "://" in dest or dest.startswith(("mailto:", "data:", "//")):
+        return None
+    if dest.startswith(_ASSET_URL_PREFIX):
+        dest = dest[len(_ASSET_URL_PREFIX) :]
+    dest = dest.removeprefix("./").lstrip("/")
+    return unicodedata.normalize("NFC", unquote(dest)) if dest else None
+
+
+def _parsed_destinations(content: str) -> set[str]:
+    """Every link/image destination mistune itself finds.
+
+    Asking the parser rather than matching text, because matching text kept
+    losing. Three separate rounds of regex refinement each shipped with a
+    different syntax still unhandled -- reference-style images whose definition
+    is written `[ref]: url` and so contains no `](` at all, collapsed
+    references, and a destination containing balanced parentheses. Each one
+    rendered on the page while the report called the file deletable. A parser
+    cannot disagree with the renderer about what a link is, because it is the
+    same parser.
+
+    Built with no plugins, which is deliberately MORE permissive than the app's
+    own renderer rather than less: without the table or footnote plugins those
+    constructs degrade to ordinary paragraphs whose inline content is still
+    parsed, so an image inside one is still found. Erring toward finding a
+    reference is the safe direction here.
+    """
+    try:
+        tokens = mistune.create_markdown(renderer=None)(content)
+    except Exception:  # noqa: BLE001 -- a parser failure must not lose references
+        return set()
+    found: set[str] = set()
+    _collect_destinations(tokens, found)
+    return found
+
+
+def _collect_destinations(node: object, found: set[str], depth: int = 0) -> None:
+    """Walks mistune's AST accumulating `image`/`link` destinations."""
+    if depth > 64:
+        return
+    if isinstance(node, list):
+        for item in node:
+            _collect_destinations(item, found, depth + 1)
+        return
+    if not isinstance(node, dict):
+        return
+    if node.get("type") in ("image", "link"):
+        url = (node.get("attrs") or {}).get("url")
+        if isinstance(url, str):
+            found.add(url)
+    for value in node.values():
+        if isinstance(value, list | dict):
+            _collect_destinations(value, found, depth + 1)
+
+
+def _regex_destinations(content: str) -> set[str]:
+    """The old text match, kept as the other half of a UNION with the parser.
+
+    Not redundancy for its own sake: a union can only ever over-retain, and the
+    one direction this function must never fail in is losing a reference. If a
+    future mistune release changes its AST shape, or a construct this app's own
+    plugins introduce never reaches the plain parser, the text match still sees
+    the ordinary `](...)` form.
+    """
     found: set[str] = set()
     for match in _MARKDOWN_DESTINATION_RE.finditer(content):
         dest = match.group(1) if match.group(1) is not None else match.group(2)
-        # A fragment or query is not part of the path on disk.
-        dest = dest.split("#", 1)[0].split("?", 1)[0]
-        if not dest or "://" in dest or dest.startswith(("mailto:", "data:", "//")):
-            continue
-        if dest.startswith(_ASSET_URL_PREFIX):
-            dest = dest[len(_ASSET_URL_PREFIX) :]
-        dest = dest.removeprefix("./").lstrip("/")
-        if not dest:
-            continue
-        found.add(unicodedata.normalize("NFC", unquote(dest)))
+        found.add(dest)
     return found
 
 
