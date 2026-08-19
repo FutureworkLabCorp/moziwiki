@@ -336,9 +336,12 @@ class OrphanAssetsRead(BaseModel):
     )
     complete: bool = Field(
         description=(
-            "`unscanned` is empty, so every page was read and `orphans` can be trusted. Carried "
-            "rather than left for the caller to derive: a property this dangerous to get wrong "
-            "should not be recomputed at each call site."
+            "`unscanned` is empty, so no page was skipped for being unreadable or over the scan "
+            "budget. Necessary for `orphans` to be trustworthy, NOT sufficient: a reference can "
+            "still live in a file this scan never opens (a `.canvas`, a `.txt`, a `NOTES.MD` whose "
+            "suffix case keeps it out of the page listing), and the answer is point-in-time -- a "
+            "page saved a second later can start using a file listed here. Carried rather than "
+            "derived: a property this dangerous to get wrong should not be recomputed per caller."
         ),
     )
 

@@ -3186,6 +3186,20 @@ def test_orphan_assets_endpoint_reports_unused_attachments(client, tmp_path):
     }
 
 
+def test_orphan_assets_endpoint_does_not_offer_up_a_displayed_image(client, tmp_path):
+    """The end-to-end shape of the bug this endpoint shipped with: the page
+    DISPLAYS the image and the asset route SERVES it, while the report called
+    it deletable. Asserted through HTTP rather than at the storage layer,
+    because that is the only place all three statements are visible at once."""
+    (tmp_path / "wiki" / "attachments").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "attachments" / "shown.png").write_bytes(b"realbytes")
+    client.put("/pages/Doc.md", json={"content": "![a](/assets/attachments/shown.png)\n", "author": "alice"})
+
+    assert client.get("/assets/attachments/shown.png").status_code == 200
+    assert "/assets/attachments/shown.png" in client.get("/wiki/Doc.md").text
+    assert client.get("/orphan-assets").json()["orphans"] == []
+
+
 def test_orphan_assets_endpoint_flags_itself_incomplete(client, tmp_path):
     """`complete` is the field that matters: this list gets read as "safe to
     delete", so a page whose embeds went unseen has to be visible in the

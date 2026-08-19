@@ -264,8 +264,22 @@ class OrphanReport:
 
     Read as "files you could delete", which is the whole reason its shape is
     defensive. Naming a referenced file here does not merely misinform, it
-    invites someone to delete something a page is using -- so every way this
-    answer can be INCOMPLETE has to be visible in the answer itself.
+    invites someone to delete something a page is using.
+
+    `complete` covers ONE class of incompleteness -- pages whose content this
+    call could not read -- and that is narrower than it sounds, so do not read
+    `complete: true` as a guarantee. Two limits survive it:
+
+    - A reference can live in a file this scan never opens. Only `.md` pages
+      are read; a `.canvas`, a `.txt`, or a `NOTES.MD` whose suffix case keeps
+      it out of the page listing is classified as an attachment and never
+      examined, so an embed written inside one is invisible here.
+    - The answer is point-in-time. It is computed from a snapshot, and a page
+      saved in Obsidian a second later can start using a file this report
+      already called an orphan.
+
+    Both are the report being wrong in the dangerous direction, so they are
+    stated here rather than left for a reader to discover.
 
     `complete` is stated, not left to be derived from `unscanned`. Its
     neighbour `ReconcileReport` documents `in_sync` as a subtraction the

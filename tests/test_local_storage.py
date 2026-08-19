@@ -5793,3 +5793,138 @@ def test_orphaned_assets_sees_an_embed_written_only_in_obsidian(storage: LocalFi
     (tmp_path / "wiki" / "Doc.md").write_text("![[photo.png]]\n", encoding="utf-8")
 
     assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_counts_ordinary_markdown_image_references(storage: LocalFileStorage) -> None:
+    """Found by exercising the finished feature end to end rather than by
+    reading it. `extract_wikilinks()` sees only `![[...]]`, so an image written
+    in plain CommonMark -- which mistune renders and `/assets/*` serves, i.e.
+    one the reader is looking at right now -- was reported as safe to delete.
+    That is precisely the outcome this report exists to prevent, so both
+    spellings of the destination count, and links count as well as images."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments").mkdir()
+    for name in ("wikilink.png", "absolute.png", "relative.png", "linked.pdf", "spaced name.png", "lonely.png"):
+        (storage.root / "attachments" / name).write_bytes(b"x")
+    storage.write_page(
+        "Doc.md",
+        "![[wikilink.png]]\n\n"
+        "![a](/assets/attachments/absolute.png)\n\n"
+        "![r](attachments/relative.png)\n\n"
+        "[d](/assets/attachments/linked.pdf)\n\n"
+        "![s](<attachments/spaced name.png>)\n",
+        author="alice",
+    )
+
+    assert storage.orphaned_assets().orphans == ["attachments/lonely.png"]
+
+
+def test_orphaned_assets_ignores_external_urls(storage: LocalFileStorage) -> None:
+    """An off-site image is not a use of anything in this vault, so it must not
+    keep a same-named local file alive."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "logo.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "![x](https://example.com/logo.png)\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == ["logo.png"]
+
+
+def test_orphaned_assets_matches_a_url_by_path_not_by_basename(storage: LocalFileStorage) -> None:
+    """A wikilink target is a NAME and resolves by basename; a URL is already a
+    LOCATION. Widening URLs to basename matching would let a link to one folder's
+    file keep an unrelated same-named file in another folder alive forever."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    for folder in ("notes", "other"):
+        (storage.root / folder).mkdir()
+        (storage.root / folder / "x.png").write_bytes(b"y")
+    storage.write_page("Doc.md", "![a](/assets/notes/x.png)\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == ["other/x.png"]
+
+
+def test_orphaned_assets_counts_a_frontmatter_image_property(storage: LocalFileStorage) -> None:
+    """Scans the whole content including frontmatter, unlike
+    `extract_wikilinks()` which splits it off. The asymmetry is deliberate: a
+    frontmatter link counted there produced a phantom graph edge, while missing
+    one here deletes a file, and a `cover:`/`banner:` property is ordinary
+    Obsidian-plugin usage."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "cover.png").write_bytes(b"x")
+    storage.write_page("Doc.md", '---\ncover: "![c](/assets/cover.png)"\n---\n\nbody\n', author="alice")
+
+    assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_counts_an_embed_reached_through_a_symlink_alias(storage: LocalFileStorage) -> None:
+    """`list_asset_paths()` drops an in-vault symlink alias (the round-21
+    duplicate guard), so the target index has no key for `![[mirror.png]]` --
+    but `_asset_src()` still emits a literal `/assets/mirror.png` and
+    `resolve_readable_path()` still serves the real bytes. The reader sees the
+    image; the report used to call it deletable.
+
+    Whether a file is in use is a question about REACHABILITY, so it is asked
+    of the filesystem, through the same resolver the serving route uses."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments").mkdir()
+    (storage.root / "attachments" / "real.png").write_bytes(b"x")
+    (storage.root / "mirror.png").symlink_to(storage.root / "attachments" / "real.png")
+    storage.write_page("Doc.md", "![[mirror.png]]\n", author="alice")
+
+    assert storage.list_asset_paths() == ["attachments/real.png"], "the alias is not listed -- that is the setup"
+    assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_follows_the_filesystems_own_case_rules(storage: LocalFileStorage, tmp_path: Path) -> None:
+    """A camera writes `PHOTO.JPG` and a person types `![[photo.jpg]]`. On a
+    case-insensitive volume that URL really is served, so the file is in use;
+    on a case-sensitive one it 404s and the file really is an orphan. The
+    report must agree with whichever filesystem it is running on, which is
+    exactly what asking through `resolve_readable_path()` gets for free."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "diagram.PNG").write_bytes(b"x")
+    storage.write_page("Doc.md", "![[diagram.png]]\n", author="alice")
+
+    probe = tmp_path / "CaseProbe"
+    probe.write_bytes(b"")
+    case_insensitive = (tmp_path / "caseprobe").exists()
+
+    orphans = storage.orphaned_assets().orphans
+
+    if case_insensitive:
+        assert orphans == [], "the embed's URL serves this file, so it is in use"
+    else:
+        assert orphans == ["diagram.PNG"], "the embed's URL 404s here, so the file really is unreferenced"
+
+
+def test_orphaned_assets_sees_an_embed_inside_a_footnote_definition(storage: LocalFileStorage) -> None:
+    """mistune parses a footnote definition's inline content and renders the
+    embed normally, but `extract_wikilinks()` blanks definitions wholesale
+    (round 44). That masking is right where a false positive means a phantom
+    graph edge and wrong here, where a false negative means a deleted file."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments").mkdir()
+    (storage.root / "attachments" / "chart.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "Revenue grew[^src]\n\n[^src]: Source: ![[chart.png]]\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_sees_a_wikilink_embed_in_frontmatter(storage: LocalFileStorage) -> None:
+    """`extract_wikilinks()` splits frontmatter off (round 26). A `banner:`
+    property is ordinary Obsidian-plugin usage, and the same asymmetry applies:
+    counting it wrongly costs a graph edge, missing it costs a file."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "photo.png").write_bytes(b"x")
+    storage.write_page("Doc.md", '---\nbanner: "![[photo.png]]"\n---\n\nbody\n', author="alice")
+
+    assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_still_reports_a_genuinely_unreachable_embed(storage: LocalFileStorage) -> None:
+    """The reachability fallback must not turn every embed into a keep-alive.
+    A target that names nothing keeps nothing alive."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "lonely.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "![[nothing-here.png]]\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == ["lonely.png"]

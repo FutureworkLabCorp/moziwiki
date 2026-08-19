@@ -23,6 +23,7 @@ import sys
 import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from urllib.parse import unquote
 
 import yaml
 from mistune.block_parser import BLOCK_TAGS, PRE_TAGS
@@ -2879,6 +2880,95 @@ def resolve_asset_path(target: str, asset_index: dict[str, list[str]]) -> str | 
     if len(candidates) == 1:
         return candidates[0]
     return None
+
+
+#: The destination of an ordinary markdown link or image -- `](dest)`, with the
+#: optional `<...>` wrapper CommonMark allows. Deliberately loose about what
+#: follows: this is used to decide that a file is IN USE, and over-matching
+#: only ever keeps a file alive.
+#: Two alternatives because CommonMark's `<...>` form is the one that may
+#: contain SPACES -- and a filename with a space is ordinary for an attachment
+#: someone dropped in from Finder, so collapsing the two would truncate exactly
+#: the destinations most likely to name a real file.
+_MARKDOWN_DESTINATION_RE = re.compile(r"\]\(\s*(?:<([^>\n]*)>|([^\s<>()]+))")
+
+#: URL prefix `routers/assets.py` serves the vault under.
+_ASSET_URL_PREFIX = "/assets/"
+
+
+def extract_asset_embed_targets(content: str) -> set[str]:
+    """Every `![[file.ext]]` attachment target in RAW content, masking nothing.
+
+    A deliberately blunter twin of `extract_wikilinks()`, and used only by
+    orphan detection. The careful masking that function does -- splitting off
+    frontmatter (round 26), blanking footnote DEFINITIONS (round 44), skipping
+    code spans and `%%comments%%` -- is right for its own callers, where a
+    false positive means a phantom graph edge or a spurious warning. It is
+    wrong here, where a false NEGATIVE deletes a file.
+
+    Two of those masks hide references that are genuinely live. mistune parses
+    the inline content of a footnote definition and renders an embed there
+    normally, so `[^src]: chart: ![[chart.png]]` displays the image while
+    `extract_wikilinks()` sees an empty line. And a frontmatter `banner:`
+    property is ordinary Obsidian-plugin usage even though the web view does
+    not render it.
+
+    Counting an embed inside a fenced code block too -- a documentation page
+    quoting `![[example.png]]` keeps that file alive -- is the same trade taken
+    knowingly. The cost is one file that stays; the cost of the other direction
+    is one file that goes.
+
+    Extension-filtered by `EMBEDDABLE_EXTENSIONS`, so a note transclusion
+    `![[Some Page]]` is not mistaken for an attachment.
+    """
+    return {
+        match.group("target").strip(_STRIP_CHARS)
+        for match in _WIKILINK_RE.finditer(content)
+        if match.group("embed") and match.group("target").strip(_STRIP_CHARS).lower().endswith(EMBEDDABLE_EXTENSIONS)
+    }
+
+
+def extract_asset_urls(content: str) -> set[str]:
+    """Vault-relative paths that ordinary markdown link/image syntax points at.
+
+    `![[diagram.png]]` is Obsidian's syntax and `extract_wikilinks()` finds it.
+    But `![alt](/assets/attachments/diagram.png)` is plain CommonMark, mistune
+    renders it, `/assets/*` serves it, and the page displays the image -- while
+    `extract_wikilinks()` sees nothing at all. Orphan detection that looked only
+    at wikilinks therefore reported a file the reader can SEE as safe to delete,
+    which is the one outcome that report exists to prevent (found by testing the
+    finished feature end to end, not by reading it).
+
+    Both spellings of the destination count. `/assets/<path>` is what actually
+    works today; a bare `attachments/x.png` currently resolves against the page
+    URL rather than the asset route and so does not display -- but counting it
+    costs nothing and errs the safe way, and the day that is fixed this needs no
+    change.
+
+    Scans the WHOLE content including frontmatter, unlike `extract_wikilinks()`
+    which splits it off (round 26). That asymmetry is deliberate, because the
+    consequences are not symmetric: there, counting a frontmatter link produced a
+    phantom graph edge; here, missing one deletes a file. A `cover:` or
+    `banner:` property pointing at an image is ordinary Obsidian-plugin usage.
+
+    Returns paths NFC-normalized and percent-decoded, ready to compare against
+    `list_asset_paths()` output. External URLs and non-file schemes are dropped:
+    a scheme means the target is not in this vault.
+    """
+    found: set[str] = set()
+    for match in _MARKDOWN_DESTINATION_RE.finditer(content):
+        dest = match.group(1) if match.group(1) is not None else match.group(2)
+        # A fragment or query is not part of the path on disk.
+        dest = dest.split("#", 1)[0].split("?", 1)[0]
+        if not dest or "://" in dest or dest.startswith(("mailto:", "data:", "//")):
+            continue
+        if dest.startswith(_ASSET_URL_PREFIX):
+            dest = dest[len(_ASSET_URL_PREFIX) :]
+        dest = dest.removeprefix("./").lstrip("/")
+        if not dest:
+            continue
+        found.add(unicodedata.normalize("NFC", unquote(dest)))
+    return found
 
 
 def asset_candidates(target: str, asset_index: dict[str, list[str]]) -> tuple[str, list[str]]:

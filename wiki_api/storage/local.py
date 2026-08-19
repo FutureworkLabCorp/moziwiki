@@ -2403,11 +2403,94 @@ class LocalFileStorage(WikiStorage):
                 unresolved.append(normalized)
         return unresolved
 
+    def _asset_identity_map(self, asset_paths: list[str]) -> dict[tuple[int, int], set[str]]:
+        """`(st_dev, st_ino)` -> the listed asset paths that are that file.
+
+        Identity, not string equality, is what "in use" means for orphan
+        detection. A reference keeps a file alive if the URL the renderer emits
+        can REACH it, and reachability is a filesystem question rather than a
+        string one: an in-vault symlink alias and a case-only difference on a
+        case-insensitive volume both serve real bytes through `/assets/*` while
+        matching no key in the target index. Asking the filesystem the same
+        question the serving route asks it is the only way those two agree.
+
+        A set per key because two listed paths can be hard links to one inode,
+        and a reference to either has to keep both alive.
+        """
+        identity: dict[tuple[int, int], set[str]] = {}
+        for asset_rel in asset_paths:
+            try:
+                stat_result = (self.root / asset_rel).stat()
+            except OSError:
+                continue
+            identity.setdefault((stat_result.st_dev, stat_result.st_ino), set()).add(asset_rel)
+        return identity
+
+    def _assets_reachable_from(self, candidate: str, identity: dict[tuple[int, int], set[str]]) -> set[str]:
+        """Which listed assets `GET /assets/<candidate>` would actually serve.
+
+        Goes through `resolve_readable_path()` -- the very function
+        `routers/assets.py` uses -- so this cannot answer differently from the
+        route. Every failure is an empty set: a path the route would reject is
+        a path that reaches nothing, which is exactly what the caller needs to
+        know.
+        """
+        try:
+            fs_path = self.resolve_readable_path(candidate)
+            if not fs_path.is_file():
+                return set()
+            stat_result = fs_path.stat()
+        except (WikiStorageError, OSError, ValueError):
+            return set()
+        return identity.get((stat_result.st_dev, stat_result.st_ino), set())
+
+    def _asset_references_in(
+        self,
+        content: str,
+        asset_index: dict[str, list[str]],
+        identity: dict[tuple[int, int], set[str]],
+    ) -> set[str]:
+        """Listed assets one page's content keeps alive, by every syntax that works.
+
+        Three ways a page can point at an attachment, and orphan detection has
+        to see all three because missing one deletes a file:
+
+        - `![[diagram.png]]`, resolved through the target index the renderer
+          uses -- and, when that finds nothing, through the SERVING path, since
+          `_asset_src()` falls back to a literal `/assets/<target>` that the
+          route will happily serve (an in-vault symlink alias, a case-only
+          difference on a case-insensitive volume);
+        - `![alt](/assets/diagram.png)`, ordinary CommonMark that mistune
+          renders and the route serves;
+        - the same as a plain link rather than an image.
+
+        Uses `extract_asset_embed_targets()` rather than `extract_wikilinks()`
+        deliberately -- see that function's docstring for why masking that is
+        correct for the graph is wrong here.
+        """
+        referenced: set[str] = set()
+        for target in markup.extract_asset_embed_targets(content):
+            key, candidates = markup.asset_candidates(target, asset_index)
+            if candidates:
+                referenced.update(candidates)
+            elif key:
+                referenced.update(self._assets_reachable_from(key, identity))
+        for url in markup.extract_asset_urls(content):
+            referenced.update(self._assets_reachable_from(url, identity))
+        return referenced
+
     def orphaned_assets(self) -> OrphanReport:
         """Attachments no page embeds. See `OrphanReport` for why its shape is defensive.
 
-        This answer gets read as "files you can delete", so the two ways it
-        could name a file that is actually in use are both closed explicitly.
+        This answer gets read as "files you can delete", so every way it could
+        name a file that is actually in use is closed explicitly -- and the two
+        that could not be closed are stated on `OrphanReport` rather than left
+        to be discovered. The list grew once already: verifying the finished
+        feature end to end turned up three more paths than the design
+        anticipated (ordinary CommonMark images, symlink aliases and case-only
+        differences that the serving route resolves but the index does not, and
+        embeds inside footnote definitions that `extract_wikilinks()` masks).
+        Treat any new syntax the renderer learns as a new path into this list.
 
         An AMBIGUOUS embed counts as referencing EVERY candidate, via
         `markup.asset_candidates()` rather than `resolve_asset_path()`. The
@@ -2435,6 +2518,7 @@ class LocalFileStorage(WikiStorage):
         """
         asset_paths = self.list_asset_paths()
         asset_index = markup.build_target_index(asset_paths)
+        asset_by_identity = self._asset_identity_map(asset_paths)
         referenced: set[str] = set()
         unscanned: list[str] = []
         scanned = 0
@@ -2458,10 +2542,15 @@ class LocalFileStorage(WikiStorage):
                     budget_dropped += 1
                 continue
             scanned += 1
-            for link in markup.extract_wikilinks(content):
-                if not markup.is_asset_embed(link):
-                    continue
-                referenced.update(markup.asset_candidates(link.target, asset_index)[1])
+            referenced |= self._asset_references_in(content, asset_index, asset_by_identity)
+            # Ordinary markdown `![alt](/assets/…)` counts too. Found by testing
+            # the finished feature end to end: `extract_wikilinks()` sees only
+            # `![[…]]`, so an image written in plain CommonMark -- which mistune
+            # renders and `/assets/*` serves, i.e. one the reader is looking at
+            # right now -- was reported as safe to delete. Matched by PATH, not
+            # through the suffix index: a URL already names a location, and
+            # widening it to basenames here would let `[link](notes/x.png)` keep
+            # an unrelated `other/x.png` alive.
 
         if budget_dropped:
             logger.error(
