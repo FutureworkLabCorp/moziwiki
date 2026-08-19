@@ -3023,7 +3023,18 @@ def _parsed_destinations(content: str) -> set[str]:
     over-retain, which is the same reasoning that keeps the text match below.
     """
     found: set[str] = set()
-    for plugins in ([], ["footnotes", "table"]):
+    # The second parse runs only when a footnote definition could exist. It is
+    # the one construct where the bare parser does not merely see less
+    # structure but actively CONSUMES the content -- `[^s]:` becomes a link
+    # reference definition that swallows the image -- and it costs about as
+    # much as the first parse, so paying it on every page would roughly double
+    # the whole scan for a corpus that (measured here: 0 of 110 pages) mostly
+    # has no footnotes at all. Every other plugin-dependent construct degrades
+    # to a paragraph whose inline content the bare parse still reads.
+    variants: list[list[str]] = [[]]
+    if "[^" in content:
+        variants.append(["footnotes", "table"])
+    for plugins in variants:
         try:
             tokens = mistune.create_markdown(renderer=None, plugins=plugins)(content)
         except Exception:  # noqa: BLE001, S112 -- one parse failing must not lose the other's findings
