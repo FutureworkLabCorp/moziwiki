@@ -6288,9 +6288,7 @@ def test_orphaned_assets_does_not_deadlock_on_a_self_transcluding_page(storage: 
 
 
 @pytest.mark.parametrize("climb", ["../", "../../", "../../../"])
-def test_orphaned_assets_clamps_a_destination_that_climbs_past_the_root(
-    storage: LocalFileStorage, climb: str
-) -> None:
+def test_orphaned_assets_clamps_a_destination_that_climbs_past_the_root(storage: LocalFileStorage, climb: str) -> None:
     """`urljoin` on a base with no authority does NOT apply RFC 3986 §5.2.4's
     rule that leftover `..` segments are discarded -- it returns a relative
     string, which then fails the `/assets/` test. A browser clamps at the root
@@ -6374,3 +6372,85 @@ def test_orphaned_assets_normalizes_dot_segments_from_an_absolute_url(storage: L
     storage.write_page("Doc.md", "![y](https://cdn.example.com/assets/notes/../a/hot.png)\n", author="alice")
 
     assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_resolves_a_transclusion_written_as_an_alias(storage: LocalFileStorage) -> None:
+    """The scan's docstring claimed it rendered "exactly as routers/views.py
+    does" while not passing the alias index that view passes. So a note
+    transcluded by its declared alias was never expanded, and an image the
+    reader is looking at on the host page was reported deletable.
+
+    Step 6 started actively teaching agents to write alias-form links, which is
+    what made an already-latent gap something the wiki invites."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments").mkdir(exist_ok=True)
+    (storage.root / "notes").mkdir(exist_ok=True)
+    (storage.root / "attachments" / "shot.png").write_bytes(b"x")
+    storage.write_page(
+        "notes/gallery.md",
+        '---\naliases: ["Gallery"]\n---\n\n![shot](../assets/attachments/shot.png)\n',
+        author="alice",
+    )
+    storage.write_page("index.md", "![[Gallery]]\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_bounds_what_transclusion_can_pull_in(storage: LocalFileStorage) -> None:
+    """The per-page render gate weighs a page's OWN bytes, which bounded
+    nothing once transclusion was on: embedded notes are read by the renderer,
+    never touching the aggregate scan budget, and MAX_EMBED_DEPTH limits depth
+    but not breadth. A 605-byte vault measured 2.3s on an unauthenticated GET
+    before this, and a per-page cap still left the total scaling with page
+    count, so the budget is scan-wide."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "x.png").write_bytes(b"y")
+    storage.write_page("Note.md", "![[x.png]]\n" + ("filler " * 2000), author="alice")
+    for i in range(40):
+        storage.write_page(f"H{i}.md", "![[Note]]\n" * 20, author="alice")
+
+    budget_seen = []
+    real = storage._embed_source_for_scan
+
+    def spy(budget):
+        budget_seen.append(budget)
+        return real(budget)
+
+    storage._embed_source_for_scan = spy
+
+    report = storage.orphaned_assets()
+
+    assert report.orphans == [], "the answer stays correct"
+    assert budget_seen, "the scan must actually budget its transclusion"
+    assert all(b is budget_seen[0] for b in budget_seen), "one budget shared across pages, not per page"
+
+
+def test_orphaned_assets_does_not_hide_a_broken_deployment_behind_an_embed(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The embed reader caught every WikiStorageError, so a deployment-level
+    failure while reading an embedded note let the host page render
+    "successfully" without any of that note's references -- and be reported
+    `complete: true`. Its sibling `_assets_reachable_from` documents exactly
+    this reasoning for its own except clause."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "x.png").write_bytes(b"y")
+    storage.write_page("Note.md", "![[x.png]]\n", author="alice")
+    storage.write_page("Host.md", "![[Note]]\n", author="alice")
+
+    real_read = storage.read_page
+
+    def fail_on_note(path: str):
+        if path == "Note.md":
+            raise StorageMisconfiguredError
+        return real_read(path)
+
+    monkeypatch.setattr(storage, "read_page", fail_on_note)
+
+    report = storage.orphaned_assets()
+
+    assert report.complete is False, "a broken deployment must not read as a clean answer"
+    assert "Host.md" in report.unscanned

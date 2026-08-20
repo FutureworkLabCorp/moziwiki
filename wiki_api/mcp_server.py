@@ -73,8 +73,10 @@ Markup conventions (this wiki, not generic Markdown):
 - `[[Page Name.md]]` links. A target resolves by FILENAME first, then by any
   trailing part of the path (`[[b/Deep]]` finds `a/b/Deep.md`), and last by a
   page's own `aliases:` frontmatter. What it does NOT do is treat `-` and a
-  space as interchangeable the way GitHub Wiki does: `[[System Overview.md]]`
-  finds `System-Overview.md` only if that page declares the alias. A link
+  space as interchangeable the way GitHub Wiki does: `[[System Overview]]`
+  finds `System-Overview.md` only if that page declares that alias -- and note
+  the missing `.md`, because an alias is a NAME rather than a filename and
+  `[[System Overview.md]]` matches nothing. A link
   resolving to nothing renders as a red link and is silently wrong, so run
   `check_links` before you write.
 - Write the SHORTEST form that names one page. Use the bare filename unless two
@@ -85,10 +87,17 @@ Markup conventions (this wiki, not generic Markdown):
 - `![[Page.md]]` embeds and actually pulls the content in (transclusion),
   so it is not a cheap cross-reference -- use a plain `[[link]]` unless
   you mean for the text to appear inline.
-- `![[diagram.png]]` with a media extension is an ATTACHMENT, not a page.
-  Images, PDFs, video and audio render inline; anything else is treated as a
-  page name. Ordinary markdown works too and is equivalent:
-  `![alt](/assets/attachments/diagram.png)`.
+- `![[diagram.png]]` with a media extension is an ATTACHMENT, not a page. The
+  extension has to be one of: png jpg jpeg gif svg webp avif pdf mp4 webm ogv
+  mp3 wav m4a ogg flac. Anything else -- `.heic`, `.mov`, `.zip` -- is read as
+  a PAGE name, so `![[photo.heic]]` asks for a page called `photo.heic.md`.
+- The `!` is what makes it an attachment. `[[report.pdf]]` without it is a link
+  to a page named `report.pdf.md`, which is almost never what you want. To
+  offer a file for download, write `[the report](/assets/attachments/report.pdf)`.
+- Ordinary markdown renders the same file: `![alt](/assets/attachments/x.png)`.
+  It is NOT equivalent for checking, though -- `check_links` only inspects the
+  `![[...]]` form, so a broken markdown image passes silently. Prefer
+  `![[...]]` for anything you want checked.
 - `> [!note]` / `> [!warning]` etc. callouts; a trailing `-` on the marker
   (`> [!note]-`) makes it start collapsed. Do NOT put markdown in a
   callout's TITLE line -- backticks there render literally. Put it in the
@@ -106,9 +115,15 @@ Attachments:
   drops them in, Obsidian saves them). Your job is to reference them
   correctly, not to create them.
 - `check_links` reports them on a SEPARATE list, `unresolved_assets`. A name
-  on that list is a missing FILE. Never "fix" it by creating a page named
-  after the image -- that page must not exist. Either the filename is wrong,
+  on that list is a missing FILE.
+- NEVER "fix" a name that looks like a filename by creating a page for it --
+  not from `unresolved_assets`, and not from `unresolved` either, where a
+  `photo.heic.md` or `report.pdf.md` will show up because the extension is not
+  one this wiki embeds. Such a page must not exist. Either the name is wrong,
   or the file is genuinely absent and a person has to add it.
+- `check_links` sees only `![[...]]` embeds. A broken `![alt](/assets/...)`
+  image is NOT reported by it, so do not read a clean result as proof that
+  every image on the page works.
 - `ok` is false when either list is non-empty. A page whose only problem is a
   broken image is not ok: nothing else will tell you, because a browser draws
   a broken image without complaining.

@@ -202,6 +202,20 @@ _MAX_AGGREGATE_SCAN_BYTES = 500_000_000
 # shape (see `get_version()`/`write_page()`'s own checks), so a
 # blank-authored capture commit would be indistinguishable from real
 # corruption on every subsequent read.
+#: Total content transclusion may pull in across ONE orphan scan. Embedded
+#: notes are read by the renderer, not by the scan loop, so they never touched
+#: `_MAX_AGGREGATE_SCAN_BYTES` -- and `MAX_EMBED_DEPTH` bounds depth, not
+#: breadth, so a host embedding one note twenty times pulls twenty copies and
+#: every page doing so multiplies again. A per-PAGE cap does not help: the work
+#: is already bounded per page by `_MAX_ORPHAN_RENDER_BYTES` and still scales
+#: with the number of pages. This is the scan-wide bound.
+#:
+#: 8MB: the measured corpus transcludes nothing at all, so this is orders of
+#: magnitude past any real vault, while capping the worst request at roughly
+#: five seconds of rendering rather than an unbounded amount. Chosen from
+#: measurement -- 12MB of embed expansion took ~8s on this machine.
+_MAX_ORPHAN_EMBED_BYTES = 8_000_000
+
 #: A page larger than this is not RENDERED during an orphan scan; its
 #: references come from the raw-text sweeps alone and it is reported
 #: `unscanned`. Rendering is unbounded work driven by page CONTENT --
@@ -2416,22 +2430,43 @@ class LocalFileStorage(WikiStorage):
                 unresolved.append(normalized)
         return unresolved
 
-    def _embed_source_for_scan(self) -> Callable[[str], str | None]:
-        """The page reader transclusion needs during an orphan scan.
+    def _embed_source_for_scan(self, budget: list[int]) -> Callable[[str], str | None]:
+        """The page reader transclusion needs while scanning ONE page.
 
-        Mirrors `routers/views.py`'s `_embed_source`: every storage failure
-        degrades to `None`, which the renderer turns into an in-place notice for
-        that one embed rather than failing the page. Called outside any page
-        lock -- `orphaned_assets` releases the lock before rendering, and a page
-        that transcludes itself would otherwise deadlock on a non-reentrant
-        `threading.Lock`.
+        Mirrors `routers/views.py`'s `_embed_source`, with a budget it does not
+        need. Called outside any page lock -- `orphaned_assets` releases the
+        lock before rendering, and a page that transcludes itself would
+        otherwise deadlock on a non-reentrant `threading.Lock`.
+
+        BUDGETED across the whole scan -- `budget` is a one-element list the
+        caller shares between pages. The `_MAX_ORPHAN_RENDER_BYTES` gate weighs
+        a page's OWN bytes and stopped bounding anything the moment
+        transclusion was switched on, because embedded notes are read here
+        rather than by the scan loop. Measured before this: a 605-byte vault
+        took 2.3 seconds on an unauthenticated GET, and a per-page cap still
+        left the total scaling with page count. Once the budget is spent this
+        returns `None` and the renderer shows an in-place notice, exactly as it
+        does for a note it cannot read -- the page still contributes its
+        raw-text references. See `_MAX_ORPHAN_EMBED_BYTES`.
         """
 
         def read(path: str) -> str | None:
-            try:
-                return self.read_page(path).content
-            except WikiStorageError:
+            if budget[0] <= 0:
                 return None
+            try:
+                content = self.read_page(path).content
+            except (PageNotFoundError, InvalidPagePathError, PageEncodingError, StorageCorruptionError):
+                # Page-level: this ONE embed cannot be read, which the renderer
+                # shows in place. Deliberately NOT `WikiStorageError`: a
+                # deployment-level failure caught here would let the host page
+                # render "successfully" while missing every reference the
+                # embedded note holds, and be reported `complete: true`. Left
+                # to propagate, it aborts the render and the page is honestly
+                # marked `unscanned` -- the same reasoning
+                # `_assets_reachable_from` spells out for its own except.
+                return None
+            budget[0] -= len(content.encode("utf-8"))
+            return content
 
         return read
 
@@ -2499,6 +2534,7 @@ class LocalFileStorage(WikiStorage):
         asset_index: dict[str, list[str]],
         page_index: dict[str, list[str]],
         embed_source: Callable[[str], str | None],
+        alias_index: Callable[[], dict[str, list[str]]],
         identity: dict[tuple[int, int], set[str]],
         listed: set[str],
     ) -> tuple[set[str], bool]:
@@ -2525,8 +2561,10 @@ class LocalFileStorage(WikiStorage):
           inside a code fence. `extract_asset_urls()` still sweeps the raw text
           for those. Over-retention, which is the harmless direction.
 
-        RENDERS WITH TRANSCLUSION, exactly as `routers/views.py` does. Without
-        it a host page shows a link where the reader sees an embedded note, and
+        RENDERS THE PAGE THE READER GETS, with the same arguments
+        `routers/views.py` uses -- transclusion context AND the alias index.
+        Both have cost a file. Without transclusion a host page shows a link
+        where the reader sees an embedded note, and
         a RELATIVE destination inside that note resolves against the note's own
         URL rather than the host's -- so an image the reader is looking at on
         the host page is reported unreferenced. The scan has to draw the page
@@ -2548,8 +2586,7 @@ class LocalFileStorage(WikiStorage):
         rendered_ok = True
         if len(content.encode("utf-8")) > _MAX_ORPHAN_RENDER_BYTES:
             logger.warning(
-                "orphaned_assets: %r is larger than %d bytes; skipping its render, so its "
-                "references are incomplete",
+                "orphaned_assets: %r is larger than %d bytes; skipping its render, so its references are incomplete",
                 page_path,
                 _MAX_ORPHAN_RENDER_BYTES,
             )
@@ -2560,6 +2597,7 @@ class LocalFileStorage(WikiStorage):
                     markup.split_frontmatter(content)[1],
                     known_paths,
                     embed=render.embed_context(embed_source),
+                    alias_index=alias_index,
                     asset_paths=sorted(listed),
                     prebuilt_indexes=(page_index, asset_index),
                 )
@@ -2659,7 +2697,11 @@ class LocalFileStorage(WikiStorage):
         # Built once for the whole scan. Letting each page's render rebuild them
         # made this O(P^2) -- see `render.build_markdown`'s `prebuilt_indexes`.
         page_index = markup.build_target_index(self.list_page_paths())
-        embed_source = self._embed_source_for_scan()
+        # A THUNK, memoized by `alias_index()` itself, so the wiki-wide
+        # frontmatter scan behind it happens at most once per report and only
+        # if some link actually fails to resolve by filename.
+        alias_index = self.alias_index()
+        embed_budget = [_MAX_ORPHAN_EMBED_BYTES]
         referenced: set[str] = set()
         unscanned: list[str] = []
         scanned = 0
@@ -2690,7 +2732,8 @@ class LocalFileStorage(WikiStorage):
                 page_paths,
                 asset_index,
                 page_index,
-                embed_source,
+                self._embed_source_for_scan(embed_budget),
+                alias_index,
                 asset_by_identity,
                 listed_assets,
             )

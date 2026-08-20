@@ -580,9 +580,9 @@ def test_the_documented_resolution_ladder_is_the_one_the_code_uses(wiki: Path):
     assert markup.resolve_target_path("Deep", index) == "a/b/Deep.md", "by filename"
     assert markup.resolve_target_path("b/Deep", index) == "a/b/Deep.md", "by trailing path"
     assert markup.resolve_target_path("System Overview", index) is None, "not by dash/space equivalence"
-    assert (
-        markup.resolve_target_path("System Overview", index, storage.alias_index()) == "System-Overview.md"
-    ), "by declared alias"
+    assert markup.resolve_target_path("System Overview", index, storage.alias_index()) == "System-Overview.md", (
+        "by declared alias"
+    )
 
 
 def test_a_full_write_cycle_over_the_wire(wiki: Path):

@@ -773,6 +773,11 @@ def _make_embed_block_renderer(
             used_ids=used_ids,
             id_counters=id_counters,
             asset_paths=asset_paths,
+            # Carried down, or a caller that handed indexes in to avoid
+            # rebuilding them per page pays for a rebuild per EMBED instead --
+            # the same complexity bug the parameter exists to remove, one level
+            # deeper.
+            prebuilt_indexes=(path_index, asset_index),
         )
         return f'<div class="wiki-embed">{inner}</div>\n'
 
@@ -1341,7 +1346,14 @@ def build_markdown(
             md.renderer.register(
                 "wikiembed_block",
                 _make_embed_block_renderer(
-                    path_index, known_paths, embed_ctx, used_ids, id_counters, alias_index, asset_index, asset_paths
+                    path_index,
+                    known_paths,
+                    embed_ctx,
+                    used_ids,
+                    id_counters,
+                    alias_index,
+                    asset_index,
+                    asset_paths,
                 ),
             )
 
