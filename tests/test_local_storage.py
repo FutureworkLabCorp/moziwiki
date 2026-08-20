@@ -31,7 +31,11 @@ from wiki_api.storage.exceptions import (
     VersionNotFoundError,
     WikiStorageError,
 )
-from wiki_api.storage.local import _MAX_ORPHAN_RENDER_BYTES, LocalFileStorage
+from wiki_api.storage.local import (
+    _MAX_ORPHAN_EMBED_EXPANSIONS,
+    _MAX_ORPHAN_RENDER_BYTES,
+    LocalFileStorage,
+)
 
 
 @pytest.fixture
@@ -6564,3 +6568,129 @@ def test_orphaned_assets_builds_each_target_index_once_for_the_whole_scan(
     # Two for the scan itself (pages and assets). Anything proportional to the
     # page or embed count means an index is being rebuilt inside the render.
     assert len(builds) <= 4, f"index built {len(builds)}x for 26 pages -- prebuilt_indexes is not reaching the render"
+
+
+def test_orphaned_assets_matches_a_url_against_a_differently_composed_filename(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Extraction NFC-normalizes; `list_asset_paths()` returns the bytes the
+    filesystem gave it, deliberately. A file saved NFD -- which is what macOS
+    writes, and Korean filenames make that ordinary here -- therefore never
+    meets the extracted URL as a STRING.
+
+    On APFS the filesystem rescued it, which is why this went unnoticed. ext4 is
+    what this app deploys onto, and there the rescue is absent: the reachability
+    fallback is disabled here to reproduce that platform, because a Korean vault
+    authored on a Mac and synced into a Linux container is this deployment's
+    ordinary case, not an exotic one."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments").mkdir(exist_ok=True)
+    on_disk = unicodedata.normalize("NFD", "도표.png")
+    typed = unicodedata.normalize("NFC", "도표.png")
+    assert on_disk != typed  # sanity
+    (storage.root / "attachments" / on_disk).write_bytes(b"x")
+    storage.write_page("Doc.md", f"![a](/assets/attachments/{typed})\n", author="alice")
+
+    monkeypatch.setattr(storage, "_assets_reachable_from", lambda candidate, identity: set())
+
+    assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_says_so_when_a_render_exceeds_its_expansion_cap(
+    storage: LocalFileStorage,
+) -> None:
+    """The expansion cap was added to stop a page embedding its own sections
+    from costing seconds, and it returned an in-place notice -- so the render
+    "succeeded", the page was not marked unscanned, and complete stayed true
+    while every embed past the cap went unread.
+
+    That is the exact state the byte budget was made to raise for, in the same
+    commit. The reference here lives only in a note reached AFTER the cap, and
+    resolves only from the host page, so nothing else can find it."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments").mkdir(exist_ok=True)
+    (storage.root / "notes").mkdir(exist_ok=True)
+    (storage.root / "attachments" / "shot.png").write_bytes(b"x")
+    storage.write_page("Filler.md", "nothing\n", author="alice")
+    storage.write_page("notes/gallery.md", "![shot](../assets/attachments/shot.png)\n", author="alice")
+    storage.write_page(
+        "host.md",
+        "![[Filler]]\n" * (_MAX_ORPHAN_EMBED_EXPANSIONS + 50) + "![[notes/gallery.md]]\n",
+        author="alice",
+    )
+
+    report = storage.orphaned_assets()
+
+    assert report.complete is False
+    assert report.unscanned == ["host.md"]
+
+
+def test_orphaned_assets_treats_a_page_that_vanished_mid_scan_as_unscanned(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page gone between the snapshot and its read used to be skipped on the
+    reasoning that a deleted page cannot hide a reference. True of a DELETE and
+    false of a RENAME: the renamed page still holds every reference it had,
+    under a name the snapshot does not contain, so it is scanned under neither.
+    Nothing here can tell the two apart, so it takes the conservative one."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "x.png").write_bytes(b"y")
+    storage.write_page("zzz.md", "![shot](/assets/a/x.png)\n", author="alice")
+    storage.write_page("Other.md", "nothing\n", author="alice")
+
+    real = storage.list_page_paths
+
+    def snapshot_then_rename():
+        paths = real()
+        os.rename(storage.root / "zzz.md", storage.root / "renamed.md")
+        return paths
+
+    monkeypatch.setattr(storage, "list_page_paths", snapshot_then_rename)
+
+    report = storage.orphaned_assets()
+
+    assert report.complete is False, "its references were never read under either name"
+    assert report.unscanned == ["zzz.md"]
+
+
+def test_orphaned_assets_rescues_a_url_only_the_filesystem_can_resolve(storage: LocalFileStorage) -> None:
+    """The reachability fallback had tests only in wikilink form, which takes a
+    different branch. The very first finding of this whole review was a plain
+    markdown URL, and the URL branch's filesystem rescue was the one part left
+    unguarded -- so removing it left the suite green."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments").mkdir(exist_ok=True)
+    (storage.root / "attachments" / "real.png").write_bytes(b"x")
+    (storage.root / "alias.png").symlink_to(storage.root / "attachments" / "real.png")
+    storage.write_page("Doc.md", "![a](/assets/alias.png)\n", author="alice")
+
+    assert storage.list_asset_paths() == ["attachments/real.png"], "the alias is not listed -- the setup"
+    assert storage.orphaned_assets().orphans == []
+
+
+def test_alias_index_does_not_return_a_partial_answer_on_a_broken_deployment(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The alias index swallowed every WikiStorageError, so a deployment-level
+    failure while reading one page dropped that page's aliases and returned an
+    index that looks complete.
+
+    That is worse than it sounds now that the orphan scan RENDERS with this
+    index: a link written in alias form stops resolving, an aliased
+    transclusion is never expanded, and an attachment reached only through it
+    is reported deletable with complete:true. A partial answer no caller can
+    tell apart from a correct one is the failure the whole report is built to
+    avoid."""
+    storage.write_page("System-Overview.md", '---\naliases: ["System Overview"]\n---\nx\n', author="alice")
+
+    def boom(_path: str):
+        raise StorageMisconfiguredError
+
+    monkeypatch.setattr(storage, "read_page", boom)
+
+    with pytest.raises(StorageMisconfiguredError):
+        storage.alias_index()()

@@ -627,7 +627,12 @@ def _embed_source_body(
         # never consulted. Counting expansions catches both shapes with one
         # number. Left at None for ordinary rendering, which is unchanged.
         if ctx.expansions[0] <= 0:
-            return None, "", _embed_notice("Embed limit reached", label) + "\n"
+            # RAISED, not rendered as a notice. A notice is right for a reader
+            # -- the page still shows -- and a lie to any caller that reads the
+            # output to learn what the page references: the render "succeeds"
+            # while silently missing every embed past this point. Only a caller
+            # that set a cap can reach this, and the page view sets none.
+            raise EmbedExpansionsExhausted
         ctx.expansions[0] -= 1
     if not target:
         # `![[#Heading]]` -- a section of the document being rendered.
@@ -1518,6 +1523,10 @@ def render_page_html(
         prebuilt_indexes=prebuilt_indexes,
     )
     return md(body)
+
+
+class EmbedExpansionsExhausted(Exception):  # noqa: N818 -- a signal, not an error state
+    """A capped render hit its expansion limit. Only raised when a cap is set."""
 
 
 def embed_context(source, max_expansions: int | None = None) -> _EmbedContext:

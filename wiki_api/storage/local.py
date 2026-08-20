@@ -2598,6 +2598,14 @@ class LocalFileStorage(WikiStorage):
                 asset_paths=sorted(listed),
                 prebuilt_indexes=(page_index, asset_index),
             )
+        except render.EmbedExpansionsExhausted:
+            logger.error(
+                "orphaned_assets: %r expanded more than %d embeds; the rest were not rendered, so "
+                "the report is INCOMPLETE",
+                page_path,
+                _MAX_ORPHAN_EMBED_EXPANSIONS,
+            )
+            return None
         except _EmbedBudgetSpent:
             logger.error(
                 "orphaned_assets: transclusion budget (%d bytes) spent while rendering %r; this page and every "
@@ -2621,6 +2629,7 @@ class LocalFileStorage(WikiStorage):
         alias_index: Callable[[], dict[str, list[str]]],
         identity: dict[tuple[int, int], set[str]],
         listed: set[str],
+        listed_by_nfc: dict[str, str],
     ) -> tuple[set[str], bool]:
         """Listed assets one page's content keeps alive, by every syntax that works.
 
@@ -2673,7 +2682,7 @@ class LocalFileStorage(WikiStorage):
         rendered_ok = html is not None
         if html is not None:
             for url in markup.extract_rendered_asset_urls(html, page_path):
-                self._note_asset_reference(url, referenced, identity, listed)
+                self._note_asset_reference(url, referenced, identity, listed, listed_by_nfc)
         for target in markup.extract_asset_embed_targets(content):
             key, candidates = markup.asset_candidates(target, asset_index)
             resolved = markup.resolve_asset_path(target, asset_index)
@@ -2694,7 +2703,7 @@ class LocalFileStorage(WikiStorage):
             elif key:
                 referenced.update(self._assets_reachable_from(key, identity))
         for url in markup.extract_asset_urls(content):
-            self._note_asset_reference(url, referenced, identity, listed)
+            self._note_asset_reference(url, referenced, identity, listed, listed_by_nfc)
         return referenced, rendered_ok
 
     def _note_asset_reference(
@@ -2703,6 +2712,7 @@ class LocalFileStorage(WikiStorage):
         referenced: set[str],
         identity: dict[tuple[int, int], set[str]],
         listed: set[str],
+        listed_by_nfc: dict[str, str],
     ) -> None:
         """Records whatever listed asset `url` reaches.
 
@@ -2717,6 +2727,15 @@ class LocalFileStorage(WikiStorage):
             referenced.add(url)
         elif normalized in listed:
             referenced.add(normalized)
+        elif (by_nfc := listed_by_nfc.get(unicodedata.normalize("NFC", normalized))) is not None:
+            # Extraction NFC-normalizes; `list_asset_paths()` returns the bytes
+            # the filesystem gave it, deliberately (see `resolve_asset_path`).
+            # A file saved NFD -- what macOS writes, and Korean filenames make
+            # that ordinary here -- therefore never matches as a STRING, and
+            # only a normalization-insensitive volume rescued it. ext4 is what
+            # this app deploys onto, so on the deployment target the rescue is
+            # not there and a displayed image lands on the deletion list.
+            referenced.add(by_nfc)
         else:
             referenced.update(self._assets_reachable_from(url, identity))
 
@@ -2759,11 +2778,20 @@ class LocalFileStorage(WikiStorage):
         """
         asset_paths = self.list_asset_paths()
         listed_assets = set(asset_paths)
+        # Keyed by NFC so an extracted URL (always NFC) can meet a path the
+        # filesystem handed back in whatever composition it stores -- see
+        # `_note_asset_reference`.
+        listed_by_nfc = {unicodedata.normalize("NFC", p): p for p in asset_paths}
         asset_index = markup.build_target_index(asset_paths)
         asset_by_identity = self._asset_identity_map(asset_paths)
         # Built once for the whole scan. Letting each page's render rebuild them
         # made this O(P^2) -- see `render.build_markdown`'s `prebuilt_indexes`.
-        page_index = markup.build_target_index(self.list_page_paths())
+        # ONE listing for the whole report. Two calls meant two full tree
+        # walks and, worse, two different snapshots: a page renamed between
+        # them appeared in one and not the other, so which behaviour you got
+        # depended on which call happened to run first.
+        page_paths = self.list_page_paths()
+        page_index = markup.build_target_index(page_paths)
         # A THUNK, memoized by `alias_index()` itself, so the wiki-wide
         # frontmatter scan behind it happens at most once per report and only
         # if some link actually fails to resolve by filename.
@@ -2775,14 +2803,18 @@ class LocalFileStorage(WikiStorage):
         total_bytes_read = 0
         budget_dropped = 0
 
-        page_paths = self.list_page_paths()
         for rel_path in page_paths:
             with self._lock_for(rel_path):
                 if not self._safe_exists(self._page_fs_path(rel_path), rel_path):
-                    # Deleted between the snapshot and now. Not "unscanned":
-                    # a page that no longer exists cannot be hiding a
-                    # reference, so its absence does not make this answer
-                    # incomplete.
+                    # Gone between the snapshot and now. Recorded as unscanned
+                    # rather than skipped, because this cannot tell a DELETE
+                    # from a RENAME: a deleted page really cannot be hiding a
+                    # reference, but a renamed one still holds every reference
+                    # it had -- under a name the snapshot does not contain, so
+                    # it is never scanned under either. Silently continuing
+                    # would report those references' attachments as unused with
+                    # `complete: true`.
+                    unscanned.append(rel_path)
                     continue
                 content, total_bytes_read, was_budget_drop = self._read_page_content_within_aggregate_budget(
                     rel_path, total_bytes_read
@@ -2803,6 +2835,7 @@ class LocalFileStorage(WikiStorage):
                 alias_index,
                 asset_by_identity,
                 listed_assets,
+                listed_by_nfc,
             )
             referenced |= page_references
             if not rendered_ok:
