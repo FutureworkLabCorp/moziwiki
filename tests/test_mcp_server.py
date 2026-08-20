@@ -585,6 +585,68 @@ def test_the_documented_resolution_ladder_is_the_one_the_code_uses(wiki: Path):
     )
 
 
+def test_the_documented_extension_list_is_the_constant_not_a_copy_of_it(wiki: Path):
+    """The instructions spell the embeddable extensions out by hand, which is a
+    second copy of a list this repo has already been bitten by keeping in more
+    than one place (SPEC section 4.8). Nothing bound the two: adding a format to
+    markup.EMBEDDABLE_EXTENSIONS left the suite green and the agent misinformed."""
+    import re  # noqa: PLC0415
+
+    from wiki_api import markup  # noqa: PLC0415
+    from wiki_api.mcp_server import INSTRUCTIONS  # noqa: PLC0415
+
+    listed = re.search(r"one of: ([a-z0-9\s]+?)\.", INSTRUCTIONS, re.S)
+    assert listed, "the instructions must still enumerate the set"
+    documented = tuple(f".{e}" for e in listed.group(1).split())
+
+    assert sorted(documented) == sorted(markup.EMBEDDABLE_EXTENSIONS)
+
+
+def test_the_documented_attachment_rules_are_the_ones_the_tools_apply(wiki: Path):
+    """Each assertion here is a sentence the instructions make. They were wrong
+    for months once, and wrong again in each of the two commits that tried to
+    correct them, every time because the prose was written without running it.
+
+    An agent reads only that block, so a false sentence there is not a
+    documentation defect but a behaviour defect."""
+    (wiki / "attachments").mkdir(parents=True, exist_ok=True)
+    (wiki / "attachments" / "report.pdf").write_bytes(b"%PDF-1.4")
+    (wiki / "attachments" / "logo.png").write_bytes(b"x")
+    (wiki / "design").mkdir(parents=True, exist_ok=True)
+    (wiki / "design" / "logo.png").write_bytes(b"x")
+
+    # A media extension makes an embed an attachment; one outside the set is a PAGE.
+    assert run(check_links(content="![[report.pdf]]\n"))["unresolved_assets"] == []
+    assert run(check_links(content="![[photo.heic]]\n"))["unresolved"] == ["photo.heic.md"]
+
+    # The bang is what makes it an attachment.
+    assert run(check_links(content="[[report.pdf]]\n"))["unresolved"] == ["report.pdf.md"]
+
+    # A name on unresolved_assets is not always a MISSING file -- an ambiguous
+    # basename lands there too, and qualifying the path is the answer.
+    assert run(check_links(content="![[logo.png]]\n"))["unresolved_assets"] == ["logo.png"]
+    assert run(check_links(content="![[design/logo.png]]\n"))["unresolved_assets"] == []
+
+    # check_links inspects ordinary page links as well -- the instruction that
+    # it "sees only ![[...]]" is true of ATTACHMENT references only.
+    assert run(check_links(content="[[Ghost]]\n"))["unresolved"] == ["Ghost.md"]
+
+    # And among attachment references it really does see only the embed form.
+    assert run(check_links(content="![alt](/assets/attachments/nope.png)\n"))["ok"] is True
+
+
+def test_every_tool_is_listed_in_the_readme(wiki: Path):
+    """orphan_assets shipped without being added to the tool list, which is
+    where a person looks to find out what this surface offers. Cheap to bind."""
+    import re  # noqa: PLC0415
+
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    line = next(ln for ln in readme.splitlines() if ln.startswith("툴:"))
+    documented = set(re.findall(r"`([a-z_]+)`", line))
+
+    assert documented == {t.name for t in asyncio.run(mcp.list_tools())}
+
+
 def test_a_full_write_cycle_over_the_wire(wiki: Path):
     """create -> read -> update, through the protocol rather than through
     Python calls, including that a tool's structured result survives the

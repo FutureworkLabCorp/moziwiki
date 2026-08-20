@@ -1659,3 +1659,27 @@ def test_image_embed_on_its_own_line_is_still_an_image():
     html = render_page_html("![[diagram.png]]", list(pages), embed=ctx)
     assert 'class="wiki-embed-image"' in html
     assert "/assets/diagram.png" in html
+
+
+def test_a_transcluded_note_resolves_its_own_alias_links():
+    """The recursive render carried the prebuilt indexes down but not the alias
+    index, so a link written in alias form resolved on the note's own page and
+    rendered as a red link the moment that note was embedded somewhere else.
+
+    The reader sees two different answers for the same link depending on which
+    page they are looking at."""
+    from wiki_api.markup import build_alias_index  # noqa: PLC0415
+    from wiki_api.render import embed_context  # noqa: PLC0415
+
+    pages = {
+        "System-Overview.md": '---\naliases: ["System Overview"]\n---\n\nbody\n',
+        "Note.md": "see [[System Overview]]\n",
+    }
+    alias_index = lambda: build_alias_index(list(pages.items()))  # noqa: E731
+
+    direct = render_page_html(pages["Note.md"], list(pages), alias_index=alias_index)
+    assert "wikilink-new" not in direct, "sanity: it resolves on its own page"
+
+    embedded = render_page_html("![[Note]]\n", list(pages), embed=embed_context(pages.get), alias_index=alias_index)
+    assert 'class="wiki-embed"' in embedded, "sanity: it really did transclude"
+    assert "wikilink-new" not in embedded, "the same link must resolve inside the embed too"

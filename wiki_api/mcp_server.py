@@ -95,9 +95,9 @@ Markup conventions (this wiki, not generic Markdown):
   to a page named `report.pdf.md`, which is almost never what you want. To
   offer a file for download, write `[the report](/assets/attachments/report.pdf)`.
 - Ordinary markdown renders the same file: `![alt](/assets/attachments/x.png)`.
-  It is NOT equivalent for checking, though -- `check_links` only inspects the
-  `![[...]]` form, so a broken markdown image passes silently. Prefer
-  `![[...]]` for anything you want checked.
+  It is NOT equivalent for checking, though -- among ATTACHMENT references
+  `check_links` inspects only the `![[...]]` form, so a broken markdown image
+  passes silently. Prefer `![[...]]` for anything you want checked.
 - `> [!note]` / `> [!warning]` etc. callouts; a trailing `-` on the marker
   (`> [!note]-`) makes it start collapsed. Do NOT put markdown in a
   callout's TITLE line -- backticks there render literally. Put it in the

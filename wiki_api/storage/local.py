@@ -223,12 +223,14 @@ class _EmbedBudgetSpent(Exception):  # noqa: N818 -- internal signal, never surf
 #: breadth, so a host embedding one note twenty times pulls twenty copies and
 #: every page doing so multiplies again. A per-PAGE cap does not help: the work
 #: is already bounded per page by `_MAX_ORPHAN_RENDER_BYTES` and still scales
-#: with the number of pages. This is the scan-wide bound.
+#: with the number of pages -- `_MAX_ORPHAN_RENDER_BYTES` weighs a page's OWN
+#: bytes and cannot see what its embeds drag in. This is the scan-wide bound.
 #:
-#: 8MB: the measured corpus transcludes nothing at all, so this is orders of
-#: magnitude past any real vault, while capping the worst request at roughly
-#: five seconds of rendering rather than an unbounded amount. Chosen from
-#: measurement -- 12MB of embed expansion took ~8s on this machine.
+#: 8MB because the measured corpus transcludes nothing at all, so it is orders
+#: of magnitude past any real vault. Deliberately NOT stated as a time limit:
+#: the same 8MB costs wildly different amounts depending on what is in it, so
+#: this bounds bytes, `_MAX_ORPHAN_EMBED_EXPANSIONS` bounds count, and neither
+#: promises a duration.
 _MAX_ORPHAN_EMBED_BYTES = 8_000_000
 
 #: How many embeds one page's scan render will expand. The byte budget above

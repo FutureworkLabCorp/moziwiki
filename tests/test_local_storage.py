@@ -6417,32 +6417,71 @@ def test_orphaned_assets_expands_transclusion_within_budget(storage: LocalFileSt
     assert report.complete is True
 
 
-def test_orphaned_assets_says_so_when_transclusion_exhausts_its_budget(storage: LocalFileStorage) -> None:
+def test_orphaned_assets_says_so_when_transclusion_exhausts_its_budget(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The per-page render gate weighs a page's OWN bytes, which bounds nothing
-    once transclusion is on: embedded notes are read by the renderer and never
-    touch the aggregate scan budget, and MAX_EMBED_DEPTH limits depth, not
-    breadth. So the budget is scan-wide.
+    once transclusion is on: embedded notes are read by the renderer, never
+    touching the aggregate scan budget, and MAX_EMBED_DEPTH limits depth rather
+    than breadth. So the budget is scan-wide.
 
-    Exhaustion must be LOUD. Returning empty content for later embeds would
-    leave each host rendering "successfully" while missing every reference its
-    notes hold, and the report would say complete:true -- which is the exact
-    failure the narrowed exception in `_embed_source_for_scan` exists to
-    prevent, arriving through a different door."""
+    Exhaustion must be LOUD. Returning empty content for later embeds leaves
+    each host rendering "successfully" while missing every reference its notes
+    hold, and the report says complete:true -- the exact failure the narrowed
+    exception in `_embed_source_for_scan` exists to prevent, arriving by
+    another door.
+
+    The budget is monkeypatched small rather than exhausted with a few hundred
+    real pages: the property under test is what happens AT exhaustion, and a
+    fixture big enough to reach 8MB made this the slowest test in the suite
+    while pinning nothing extra."""
+    monkeypatch.setattr("wiki_api.storage.local._MAX_ORPHAN_EMBED_BYTES", 8)
+
     storage.root.mkdir(parents=True, exist_ok=True)
     (storage.root / "attachments").mkdir(exist_ok=True)
     (storage.root / "notes").mkdir(exist_ok=True)
     (storage.root / "attachments" / "shot.png").write_bytes(b"x")
+    # The reference lives ONLY inside the note, reachable only by expanding it.
     storage.write_page("notes/gallery.md", "![shot](../assets/attachments/shot.png)\n", author="alice")
-    # Sorted after the filler, so the budget is already gone when it is reached.
-    storage.write_page("zhost.md", "![[notes/gallery.md]]\n", author="alice")
-    storage.write_page("Big.md", "filler " * 7000, author="alice")
-    for i in range(200):
-        storage.write_page(f"a{i:03}.md", "![[Big]]\n", author="alice")
+    # Two hosts, so the transition is what is tested: the first spends the
+    # budget, the second meets it already gone. A single host would pass the
+    # `<= 0` check on its first read and never exercise the raise.
+    storage.write_page("a-host.md", "![[notes/gallery.md]]\n", author="alice")
+    storage.write_page("z-host.md", "![[notes/gallery.md]]\n", author="alice")
 
     report = storage.orphaned_assets()
 
     assert report.complete is False, "a report missing references must never claim to be complete"
-    assert "zhost.md" in report.unscanned, "and must name the page whose embeds it lost"
+    assert report.unscanned == ["z-host.md"], "and must name the page whose embeds it lost"
+
+
+def test_orphaned_assets_stops_reading_embeds_once_the_budget_is_gone(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Counts the actual reads, because asserting on the report alone passed
+    with the budget check and its decrement deleted outright."""
+    monkeypatch.setattr("wiki_api.storage.local._MAX_ORPHAN_EMBED_BYTES", 40)
+
+    storage.root.mkdir(parents=True, exist_ok=True)
+    storage.write_page("Note.md", "x" * 30 + "\n", author="alice")
+    for i in range(12):
+        storage.write_page(f"H{i:02}.md", "![[Note]]\n", author="alice")
+
+    reads: list[str] = []
+    real = storage.read_page
+
+    def counting(path: str):
+        reads.append(path)
+        return real(path)
+
+    monkeypatch.setattr(storage, "read_page", counting)
+
+    storage.orphaned_assets()
+
+    note_reads = reads.count("Note.md")
+    assert note_reads <= 3, f"the budget should stop this after a couple of reads, saw {note_reads}"
 
 
 def test_orphaned_assets_does_not_hide_a_broken_deployment_behind_an_embed(
@@ -6494,3 +6533,34 @@ def test_orphaned_assets_bounds_a_page_that_embeds_its_own_sections(storage: Loc
 
     assert report.orphans == [], "the attachment is still seen"
     assert elapsed < 1.0, f"a {len(body)}-byte page took {elapsed:.1f}s -- the expansion bound is gone"
+
+
+def test_orphaned_assets_builds_each_target_index_once_for_the_whole_scan(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rendering every page in the vault rebuilt both target indexes per page,
+    and then per EMBED once transclusion was on -- the round-16 complexity bug
+    reappearing two layers up. `prebuilt_indexes` exists to stop that and had no
+    test: removing it from either call site left the suite green."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "x.png").write_bytes(b"y")
+    storage.write_page("Note.md", "![[x.png]]\n", author="alice")
+    for i in range(25):
+        storage.write_page(f"P{i:02}.md", "![[Note]]\n", author="alice")
+
+    builds = []
+    real = markup.build_target_index
+    counting = lambda paths: builds.append(len(paths)) or real(paths)  # noqa: E731
+    # BOTH names: render.py imported the function directly, so patching only the
+    # markup module leaves the render path using the original and the test
+    # passes with prebuilt_indexes removed.
+    monkeypatch.setattr(markup, "build_target_index", counting)
+    monkeypatch.setattr("wiki_api.render.build_target_index", counting)
+
+    storage.orphaned_assets()
+
+    # Two for the scan itself (pages and assets). Anything proportional to the
+    # page or embed count means an index is being rebuilt inside the render.
+    assert len(builds) <= 4, f"index built {len(builds)}x for 26 pages -- prebuilt_indexes is not reaching the render"

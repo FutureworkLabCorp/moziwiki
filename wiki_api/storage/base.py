@@ -16,7 +16,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from wiki_api import markup
-from wiki_api.storage.exceptions import WikiStorageError
+from wiki_api.storage.exceptions import (
+    InvalidPagePathError,
+    PageEncodingError,
+    PageNotFoundError,
+    StorageAccessError,
+    StorageCorruptionError,
+    WikiStorageError,
+)
 
 
 @dataclass(frozen=True)
@@ -772,7 +779,22 @@ class WikiStorage(ABC):
             for path in self.list_page_paths():
                 try:
                     pages.append((path, self.read_page(path).content))
-                except WikiStorageError:
+                except (
+                    PageNotFoundError,
+                    InvalidPagePathError,
+                    PageEncodingError,
+                    StorageCorruptionError,
+                    StorageAccessError,
+                ):
+                    # Page-level only, matching `_embed_source_for_scan`.
+                    # Swallowing a deployment-level failure here silently drops
+                    # that page's aliases, so a link written in alias form stops
+                    # resolving -- and the orphan scan now RENDERS with this
+                    # index, so an attachment reached only through an aliased
+                    # transclusion would be reported deletable with
+                    # `complete: true`. A partial answer that cannot be told
+                    # apart from a correct one is the failure that whole report
+                    # is built to avoid.
                     continue
             return markup.build_alias_index(pages)
 

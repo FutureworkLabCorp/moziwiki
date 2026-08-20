@@ -784,6 +784,7 @@ def _make_embed_block_renderer(
             ),
             used_ids=used_ids,
             id_counters=id_counters,
+            alias_index=alias_index,
             asset_paths=asset_paths,
             # Carried down, or a caller that handed indexes in to avoid
             # rebuilding them per page pays for a rebuild per EMBED instead --

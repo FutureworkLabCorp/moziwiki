@@ -86,7 +86,7 @@ WIKI_ROOT=./wiki_data WIKI_MCP_TOKEN=$(openssl rand -hex 32) \
 
    2번의 범위는 정확히 말해두는 게 낫다: 이건 **이 표면의** 성질이지 위키의 성질이 아니다. `PUT /pages/{path}`는 여전히 `If-Match` 없는 쓰기를 받으므로, MCP 대신 curl을 쓰는 에이전트는 그냥 우회한다. 전역으로 만들려면 HTTP 계층에서 강제해야 하고, 그건 별도 API 결정이다.
 
-툴: `search_wiki` / `read_page` / `list_pages` / `get_backlinks` / `get_recent_changes` / `check_links` / `reconcile` / `create_page` / `update_page` / `move_page`.
+툴: `search_wiki` / `read_page` / `list_pages` / `get_backlinks` / `get_recent_changes` / `check_links` / `orphan_assets` / `reconcile` / `create_page` / `update_page` / `move_page`.
 
 ### Claude Code에서 붙이기
 
@@ -169,7 +169,7 @@ wiki_api/
     exceptions.py                      # 스토리지 계층 예외 타입 (웹 프레임워크 비의존 — errors.py가 매핑)
   routers/
     pages.py                            # JSON API (/pages)
-    wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /search, /check-links, /reconcile)
+    wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /search, /check-links, /orphan-assets, /reconcile)
     views.py                              # 서버렌더 HTML 뷰 (/wiki/*)
     assets.py                              # /assets/* — WIKI_ROOT 아래 첨부 서빙(이미지·PDF·비디오·오디오)
   static/vendor/
