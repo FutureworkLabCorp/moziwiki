@@ -308,7 +308,8 @@ class OrphanReport:
 
     `unscanned` names the pages this call could not fully examine -- unreadable
     as text, dropped once the aggregate scan budget was spent, too large to
-    render, or a render that failed. In each case some of their references were
+    render, a render that failed, or a render that ran out of the budget
+    transclusion is allowed across one report. In each case some of their references were
     never seen, so an attachment only THEY use can look unreferenced. Names
     rather than a count, because the useful next action is to go look at them.
     A page can appear in `unscanned` and still be counted in `scanned`: the

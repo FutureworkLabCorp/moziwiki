@@ -619,6 +619,16 @@ def _embed_source_body(
     the content come from" question genuinely is separate from "how deep are
     we and what do we slice out of it".
     """
+    if ctx.expansions is not None:
+        # Bounded on request. A same-document `![[#Heading]]` never reaches the
+        # `source` callable at all, so a caller that budgets by BYTES READ -- as
+        # the orphan scan does -- bounds nothing against a page that embeds its
+        # own sections k times: expansion is quadratic in k and the source is
+        # never consulted. Counting expansions catches both shapes with one
+        # number. Left at None for ordinary rendering, which is unchanged.
+        if ctx.expansions[0] <= 0:
+            return None, "", _embed_notice("Embed limit reached", label) + "\n"
+        ctx.expansions[0] -= 1
     if not target:
         # `![[#Heading]]` -- a section of the document being rendered.
         return ctx.body, f"#{heading}", None
@@ -769,7 +779,9 @@ def _make_embed_block_renderer(
         inner = render_page_html(
             fragment,
             known_paths,
-            embed=_EmbedContext(source=ctx.source, stack=(*ctx.stack, key), body=source_body),
+            embed=_EmbedContext(
+                source=ctx.source, stack=(*ctx.stack, key), body=source_body, expansions=ctx.expansions
+            ),
             used_ids=used_ids,
             id_counters=id_counters,
             asset_paths=asset_paths,
@@ -1205,13 +1217,26 @@ class _EmbedContext:
     currently being rendered up the call chain. A page that embeds itself --
     directly, or through any number of intermediates -- finds its own key
     already on the stack and renders a notice instead of recursing forever.
+
+    `expansions` is an optional one-element list, shared down the whole render,
+    counting how many embeds are left to expand. `stack` bounds DEPTH; nothing
+    bounded BREADTH, and a same-document `![[#Heading]]` never reaches `source`
+    at all -- so a caller budgeting by bytes read (the orphan scan) could not
+    see it. None means unbounded, which is what ordinary page rendering uses.
     """
 
-    __slots__ = ("source", "stack", "body")
+    __slots__ = ("source", "stack", "body", "expansions")
 
-    def __init__(self, source=None, stack: tuple[str, ...] = (), body: str = "") -> None:
+    def __init__(
+        self,
+        source=None,
+        stack: tuple[str, ...] = (),
+        body: str = "",
+        expansions: list[int] | None = None,
+    ) -> None:
         self.source = source
         self.stack = stack
+        self.expansions = expansions
         # The document currently being rendered, so a same-note embed
         # (`![[#Heading]]`) has something to slice a section out of -- there
         # is no page to read for that form.
@@ -1481,7 +1506,7 @@ def render_page_html(
     ctx = embed if embed is not None else _EmbedContext()
     # `body` is what a same-note `![[#Heading]]` slices its section out of, so
     # the context always carries the document currently being rendered.
-    ctx = _EmbedContext(source=ctx.source, stack=ctx.stack, body=ctx.body or body)
+    ctx = _EmbedContext(source=ctx.source, stack=ctx.stack, body=ctx.body or body, expansions=ctx.expansions)
     md = build_markdown(
         known_paths,
         embed=ctx,
@@ -1494,7 +1519,13 @@ def render_page_html(
     return md(body)
 
 
-def embed_context(source) -> _EmbedContext:
+def embed_context(source, max_expansions: int | None = None) -> _EmbedContext:
     """Public constructor for the transclusion context -- `routers/views.py`
-    passes a `source(path) -> str | None` reader backed by `WikiStorage`."""
-    return _EmbedContext(source=source)
+    passes a `source(path) -> str | None` reader backed by `WikiStorage`.
+
+    `max_expansions` caps how many embeds one render will expand. Omit it for
+    ordinary page rendering; the orphan scan passes one because it renders every
+    page in the vault and a byte budget on the SOURCE cannot see a same-document
+    `![[#Heading]]`, which never consults the source at all.
+    """
+    return _EmbedContext(source=source, expansions=None if max_expansions is None else [max_expansions])

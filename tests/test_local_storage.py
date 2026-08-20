@@ -10,6 +10,7 @@ import os
 import shutil
 import stat
 import threading
+import time
 import unicodedata
 from pathlib import Path
 
@@ -6396,34 +6397,52 @@ def test_orphaned_assets_resolves_a_transclusion_written_as_an_alias(storage: Lo
     assert storage.orphaned_assets().orphans == []
 
 
-def test_orphaned_assets_bounds_what_transclusion_can_pull_in(storage: LocalFileStorage) -> None:
-    """The per-page render gate weighs a page's OWN bytes, which bounded
-    nothing once transclusion was on: embedded notes are read by the renderer,
-    never touching the aggregate scan budget, and MAX_EMBED_DEPTH limits depth
-    but not breadth. A 605-byte vault measured 2.3s on an unauthenticated GET
-    before this, and a per-page cap still left the total scaling with page
-    count, so the budget is scan-wide."""
+def test_orphaned_assets_expands_transclusion_within_budget(storage: LocalFileStorage) -> None:
+    """The reference here lives ONLY inside the transcluded note, so finding it
+    proves the note was actually expanded.
+
+    An earlier version of this test put the reference in the host's own raw
+    text, where the raw-text sweep found it whether or not transclusion ran at
+    all -- it passed with the budget machinery deleted outright."""
     storage.root.mkdir(parents=True, exist_ok=True)
-    (storage.root / "a").mkdir(exist_ok=True)
-    (storage.root / "a" / "x.png").write_bytes(b"y")
-    storage.write_page("Note.md", "![[x.png]]\n" + ("filler " * 2000), author="alice")
-    for i in range(40):
-        storage.write_page(f"H{i}.md", "![[Note]]\n" * 20, author="alice")
-
-    budget_seen = []
-    real = storage._embed_source_for_scan
-
-    def spy(budget):
-        budget_seen.append(budget)
-        return real(budget)
-
-    storage._embed_source_for_scan = spy
+    (storage.root / "attachments").mkdir(exist_ok=True)
+    (storage.root / "notes").mkdir(exist_ok=True)
+    (storage.root / "attachments" / "shot.png").write_bytes(b"x")
+    storage.write_page("notes/gallery.md", "![shot](../assets/attachments/shot.png)\n", author="alice")
+    storage.write_page("host.md", "![[notes/gallery.md]]\n", author="alice")
 
     report = storage.orphaned_assets()
 
-    assert report.orphans == [], "the answer stays correct"
-    assert budget_seen, "the scan must actually budget its transclusion"
-    assert all(b is budget_seen[0] for b in budget_seen), "one budget shared across pages, not per page"
+    assert report.orphans == []
+    assert report.complete is True
+
+
+def test_orphaned_assets_says_so_when_transclusion_exhausts_its_budget(storage: LocalFileStorage) -> None:
+    """The per-page render gate weighs a page's OWN bytes, which bounds nothing
+    once transclusion is on: embedded notes are read by the renderer and never
+    touch the aggregate scan budget, and MAX_EMBED_DEPTH limits depth, not
+    breadth. So the budget is scan-wide.
+
+    Exhaustion must be LOUD. Returning empty content for later embeds would
+    leave each host rendering "successfully" while missing every reference its
+    notes hold, and the report would say complete:true -- which is the exact
+    failure the narrowed exception in `_embed_source_for_scan` exists to
+    prevent, arriving through a different door."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments").mkdir(exist_ok=True)
+    (storage.root / "notes").mkdir(exist_ok=True)
+    (storage.root / "attachments" / "shot.png").write_bytes(b"x")
+    storage.write_page("notes/gallery.md", "![shot](../assets/attachments/shot.png)\n", author="alice")
+    # Sorted after the filler, so the budget is already gone when it is reached.
+    storage.write_page("zhost.md", "![[notes/gallery.md]]\n", author="alice")
+    storage.write_page("Big.md", "filler " * 7000, author="alice")
+    for i in range(200):
+        storage.write_page(f"a{i:03}.md", "![[Big]]\n", author="alice")
+
+    report = storage.orphaned_assets()
+
+    assert report.complete is False, "a report missing references must never claim to be complete"
+    assert "zhost.md" in report.unscanned, "and must name the page whose embeds it lost"
 
 
 def test_orphaned_assets_does_not_hide_a_broken_deployment_behind_an_embed(
@@ -6454,3 +6473,24 @@ def test_orphaned_assets_does_not_hide_a_broken_deployment_behind_an_embed(
 
     assert report.complete is False, "a broken deployment must not read as a clean answer"
     assert "Host.md" in report.unscanned
+
+
+def test_orphaned_assets_bounds_a_page_that_embeds_its_own_sections(storage: LocalFileStorage) -> None:
+    """The byte budget cannot see this shape at all. A same-document
+    `![[#Heading]]` is served from the page already in hand and never reaches
+    the source callable, so nothing was decremented -- and expansion is
+    quadratic in the number of them. Measured before the expansion bound: a
+    21KB page took 4 seconds and 198MB with the byte budget completely
+    untouched, inside an unauthenticated GET."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "x.png").write_bytes(b"y")
+    body = "# H\n\n" + ("filler " * 300) + "\n\n" + ("![[#H]]\n" * 60) + "\n![[x.png]]\n"
+    storage.write_page("Self.md", body, author="alice")
+
+    started = time.perf_counter()
+    report = storage.orphaned_assets()
+    elapsed = time.perf_counter() - started
+
+    assert report.orphans == [], "the attachment is still seen"
+    assert elapsed < 1.0, f"a {len(body)}-byte page took {elapsed:.1f}s -- the expansion bound is gone"

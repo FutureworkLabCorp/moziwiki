@@ -176,6 +176,7 @@ _MAX_PATH_BYTES = 400
 # feature for the ENTIRE wiki over one oversized corpus.
 _MAX_AGGREGATE_SCAN_BYTES = 500_000_000
 
+
 # Attribution for a capture commit -- the commit `write_page()`/
 # `delete_page()` make on their caller's behalf to record content that
 # reached the live `.md` file WITHOUT going through this API (a page
@@ -202,6 +203,20 @@ _MAX_AGGREGATE_SCAN_BYTES = 500_000_000
 # shape (see `get_version()`/`write_page()`'s own checks), so a
 # blank-authored capture commit would be indistinguishable from real
 # corruption on every subsequent read.
+class _EmbedBudgetSpent(Exception):  # noqa: N818 -- internal signal, never surfaces
+    """Raised inside a scan render when transclusion has used up its budget.
+
+    Raised rather than returned as `None`, and the distinction is the whole
+    point. `None` is what the reader gets for a note that cannot be read, and
+    the renderer shows it in place -- but the SCAN would then finish the page
+    "successfully", missing every reference the note held, and report
+    `complete: true`. That is the exact failure the narrowed except in
+    `_embed_source_for_scan` exists to prevent, arriving through a different
+    door. Raising routes it into the render-failure path instead, so the page
+    is honestly marked `unscanned`.
+    """
+
+
 #: Total content transclusion may pull in across ONE orphan scan. Embedded
 #: notes are read by the renderer, not by the scan loop, so they never touched
 #: `_MAX_AGGREGATE_SCAN_BYTES` -- and `MAX_EMBED_DEPTH` bounds depth, not
@@ -215,6 +230,14 @@ _MAX_AGGREGATE_SCAN_BYTES = 500_000_000
 #: five seconds of rendering rather than an unbounded amount. Chosen from
 #: measurement -- 12MB of embed expansion took ~8s on this machine.
 _MAX_ORPHAN_EMBED_BYTES = 8_000_000
+
+#: How many embeds one page's scan render will expand. The byte budget above
+#: cannot see a same-document `![[#Heading]]` -- that form is served from the
+#: page already in hand and never reaches the source callable -- and expansion
+#: is quadratic in the number of them, so a 21KB page measured 4 seconds and
+#: 198MB with the byte budget completely untouched. Counting expansions bounds
+#: both shapes with one number. 200 is far past any real page.
+_MAX_ORPHAN_EMBED_EXPANSIONS = 200
 
 #: A page larger than this is not RENDERED during an orphan scan; its
 #: references come from the raw-text sweeps alone and it is reported
@@ -2446,19 +2469,31 @@ class LocalFileStorage(WikiStorage):
         took 2.3 seconds on an unauthenticated GET, and a per-page cap still
         left the total scaling with page count. Once the budget is spent this
         returns `None` and the renderer shows an in-place notice, exactly as it
-        does for a note it cannot read -- the page still contributes its
-        raw-text references. See `_MAX_ORPHAN_EMBED_BYTES`.
+        does for a note it cannot read. Exhaustion RAISES rather than returning
+        `None` -- see `_EmbedBudgetSpent` for why that distinction is the
+        difference between an honest answer and a silently wrong one.
         """
 
         def read(path: str) -> str | None:
             if budget[0] <= 0:
-                return None
+                raise _EmbedBudgetSpent
             try:
                 content = self.read_page(path).content
-            except (PageNotFoundError, InvalidPagePathError, PageEncodingError, StorageCorruptionError):
-                # Page-level: this ONE embed cannot be read, which the renderer
-                # shows in place. Deliberately NOT `WikiStorageError`: a
-                # deployment-level failure caught here would let the host page
+            except (
+                PageNotFoundError,
+                InvalidPagePathError,
+                PageEncodingError,
+                StorageCorruptionError,
+                StorageAccessError,
+            ):
+                # Page-level, matching `routers/views.py`'s `_embed_source` and
+                # `read_page`'s own contract, which calls a permission error on
+                # ONE file a page-level problem. This embed cannot be read; the
+                # renderer shows that in place.
+                #
+                # Deliberately NOT `WikiStorageError`, which would also swallow
+                # `StorageMisconfiguredError`: a deployment-level failure caught
+                # here would let the host page
                 # render "successfully" while missing every reference the
                 # embedded note holds, and be reported `complete: true`. Left
                 # to propagate, it aborts the render and the page is honestly
@@ -2526,6 +2561,53 @@ class LocalFileStorage(WikiStorage):
             return set()
         return identity.get((stat_result.st_dev, stat_result.st_ino), set())
 
+    def _render_for_scan(  # noqa: PLR0913 -- every argument is one the page view also passes
+        self,
+        content: str,
+        page_path: str,
+        known_paths: list[str],
+        embed_source: Callable[[str], str | None],
+        alias_index: Callable[[], dict[str, list[str]]],
+        page_index: dict[str, list[str]],
+        asset_index: dict[str, list[str]],
+        listed: set[str],
+    ) -> str | None:
+        """The page as a reader would receive it, or None if it could not be produced.
+
+        None is the caller's signal to mark the page `unscanned`. Three ways to
+        get there, and each has to be one of them rather than a quiet empty
+        answer: the page is too large to be worth rendering, transclusion has
+        used up its scan-wide budget, or the render raised. In every case some
+        of this page's references were never seen.
+        """
+        if len(content.encode("utf-8")) > _MAX_ORPHAN_RENDER_BYTES:
+            logger.warning(
+                "orphaned_assets: %r is larger than %d bytes; skipping its render, so its references are incomplete",
+                page_path,
+                _MAX_ORPHAN_RENDER_BYTES,
+            )
+            return None
+        try:
+            return render.render_page_html(
+                markup.split_frontmatter(content)[1],
+                known_paths,
+                embed=render.embed_context(embed_source, _MAX_ORPHAN_EMBED_EXPANSIONS),
+                alias_index=alias_index,
+                asset_paths=sorted(listed),
+                prebuilt_indexes=(page_index, asset_index),
+            )
+        except _EmbedBudgetSpent:
+            logger.error(
+                "orphaned_assets: transclusion budget (%d bytes) spent while rendering %r; this page and every "
+                "page after it lose their embedded references, so the report is INCOMPLETE",
+                _MAX_ORPHAN_EMBED_BYTES,
+                page_path,
+            )
+            return None
+        except Exception:  # noqa: BLE001 -- degrade, never abort the whole report or lie about it
+            logger.exception("orphaned_assets: could not render %r; its references are incomplete", page_path)
+            return None
+
     def _asset_references_in(
         self,
         content: str,
@@ -2583,30 +2665,13 @@ class LocalFileStorage(WikiStorage):
         attachment that page uses on a deletion list. Degrade, and say so.
         """
         referenced: set[str] = set()
-        rendered_ok = True
-        if len(content.encode("utf-8")) > _MAX_ORPHAN_RENDER_BYTES:
-            logger.warning(
-                "orphaned_assets: %r is larger than %d bytes; skipping its render, so its references are incomplete",
-                page_path,
-                _MAX_ORPHAN_RENDER_BYTES,
-            )
-            rendered_ok = False
-        else:
-            try:
-                html = render.render_page_html(
-                    markup.split_frontmatter(content)[1],
-                    known_paths,
-                    embed=render.embed_context(embed_source),
-                    alias_index=alias_index,
-                    asset_paths=sorted(listed),
-                    prebuilt_indexes=(page_index, asset_index),
-                )
-            except Exception:  # noqa: BLE001 -- see the docstring: degrade, never abort or lie
-                logger.exception("orphaned_assets: could not render %r; its references are incomplete", page_path)
-                rendered_ok = False
-            else:
-                for url in markup.extract_rendered_asset_urls(html, page_path):
-                    self._note_asset_reference(url, referenced, identity, listed)
+        html = self._render_for_scan(
+            content, page_path, known_paths, embed_source, alias_index, page_index, asset_index, listed
+        )
+        rendered_ok = html is not None
+        if html is not None:
+            for url in markup.extract_rendered_asset_urls(html, page_path):
+                self._note_asset_reference(url, referenced, identity, listed)
         for target in markup.extract_asset_embed_targets(content):
             key, candidates = markup.asset_candidates(target, asset_index)
             resolved = markup.resolve_asset_path(target, asset_index)

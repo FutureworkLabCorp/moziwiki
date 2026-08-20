@@ -115,15 +115,17 @@ Attachments:
   drops them in, Obsidian saves them). Your job is to reference them
   correctly, not to create them.
 - `check_links` reports them on a SEPARATE list, `unresolved_assets`. A name
-  on that list is a missing FILE.
+  there means no ONE file answers to it: usually missing, sometimes ambiguous
+  because two folders hold that filename, in which case qualify it
+  (`![[design/logo.png]]`) rather than renaming anything.
 - NEVER "fix" a name that looks like a filename by creating a page for it --
-  not from `unresolved_assets`, and not from `unresolved` either, where a
-  `photo.heic.md` or `report.pdf.md` will show up because the extension is not
-  one this wiki embeds. Such a page must not exist. Either the name is wrong,
-  or the file is genuinely absent and a person has to add it.
-- `check_links` sees only `![[...]]` embeds. A broken `![alt](/assets/...)`
-  image is NOT reported by it, so do not read a clean result as proof that
-  every image on the page works.
+  not from `unresolved_assets`, and not from `unresolved`, where a
+  `photo.heic.md` or `report.pdf.md` appears when the extension is outside the
+  embeddable set or the `!` is missing. Such a page must not exist.
+- Among ATTACHMENT references `check_links` inspects only the `![[...]]` form
+  (it checks ordinary `[[page]]` links as usual). A broken
+  `![alt](/assets/...)` image is NOT reported, so a clean result is not proof
+  that every image on the page works.
 - `ok` is false when either list is non-empty. A page whose only problem is a
   broken image is not ok: nothing else will tell you, because a browser draws
   a broken image without complaining.
@@ -464,7 +466,8 @@ async def orphan_assets() -> dict[str, Any]:
     whole intended use.
 
     `complete: false` means a page could not be fully examined -- unreadable,
-    over the scan budget, too large to render, or a render that failed -- so
+    over the scan budget, too large to render, a failed render, or one that
+    used up the budget transclusion gets across a report -- so
     anything only that page references can appear here wrongly; `unscanned`
     names those pages. `true` is necessary and not sufficient -- these survive
     it:

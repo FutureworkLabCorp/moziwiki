@@ -338,7 +338,8 @@ class OrphanAssetsRead(BaseModel):
     unscanned: list[str] = Field(
         description=(
             "Pages this call could not fully examine -- not valid UTF-8, dropped once the "
-            "aggregate scan budget was spent, too large to render, or a render that failed. Some "
+            "aggregate scan budget was spent, too large to render, a render that failed, or a "
+            "render that exhausted the budget transclusion is allowed across one report. Some "
             "of their references were never seen, so an attachment only they use can appear in "
             "`orphans` wrongly. Names rather than a count, because the useful next step is to go "
             "look at them. A page here may still be counted in `scanned`."
