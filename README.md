@@ -171,7 +171,7 @@ wiki_api/
     pages.py                            # JSON API (/pages)
     wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /search, /check-links, /reconcile)
     views.py                              # 서버렌더 HTML 뷰 (/wiki/*)
-    assets.py                              # /assets/* — WIKI_ROOT 아래 위키 임베드 이미지 서빙
+    assets.py                              # /assets/* — WIKI_ROOT 아래 첨부 서빙(이미지·PDF·비디오·오디오)
   static/vendor/
     cytoscape.min.js                        # 그래프 뷰용, self-host (main.py가 /static에 마운트)
     mermaid.min.js                           # ```mermaid 다이어그램용, self-host — 3.5MB라 다이어그램 있는 페이지에서만 로드

@@ -1,10 +1,16 @@
-"""`/assets/{path}` — read-only static file serving for wiki-embedded images.
+"""`/assets/{path}` — read-only static file serving for wiki-embedded attachments.
 
-No upload endpoint exists for the POC: place image files directly under
-`WIKI_ROOT` the same way you'd add them via Finder/Explorer/Dropbox — the
-same "it's a real file on disk" philosophy pages themselves follow (see
-docs/SPEC.md's guiding principles). A future upload endpoint can reuse
-`LocalFileStorage.resolve_readable_path()`'s validation.
+Images, PDFs, video and audio: the exact set `![[embed]]` syntax promises to
+render, shared with the renderer as `markup.EMBEDDABLE_EXTENSIONS` rather than
+restated here (docs/SPEC.md §4.10 D5). Anything outside it is a 404 — serving a
+file this app cannot show would make this a general download endpoint, which is
+a different decision from embedding and not one that has been taken.
+
+No upload endpoint exists, and that is a decision rather than an omission
+(§4.10 D11): files arrive in the vault the same way pages do — dropped in via
+Finder/Explorer/Dropbox, or saved there by Obsidian — which is the same "it's a
+real file on disk" philosophy pages themselves follow. A future upload endpoint
+can reuse `LocalFileStorage.resolve_readable_path()`'s validation.
 
 `resolve_readable_path()` only validates the *path* (traversal, control
 characters, length) -- it deliberately has no extension/content-type

@@ -70,15 +70,25 @@ Prefer extending an existing page over creating a neighbour.
 
 Markup conventions (this wiki, not generic Markdown):
 
-- `[[Page Name.md]]` links. Resolution is by FILENAME, exactly -- unlike
-  GitHub Wiki, `-` and a space are NOT interchangeable, so `[[System
-  Overview.md]]` and `[[System-Overview.md]]` are different targets and
-  only one of them exists. A link that resolves to nothing renders as a
-  red link and is silently wrong, so run `check_links` before you write.
+- `[[Page Name.md]]` links. A target resolves by FILENAME first, then by any
+  trailing part of the path (`[[b/Deep]]` finds `a/b/Deep.md`), and last by a
+  page's own `aliases:` frontmatter. What it does NOT do is treat `-` and a
+  space as interchangeable the way GitHub Wiki does: `[[System Overview.md]]`
+  finds `System-Overview.md` only if that page declares the alias. A link
+  resolving to nothing renders as a red link and is silently wrong, so run
+  `check_links` before you write.
+- Write the SHORTEST form that names one page. Use the bare filename unless two
+  pages share it, and only then add enough leading path to disambiguate -- a
+  fully-qualified link is not safer, it is just longer, and it breaks when the
+  page moves.
 - `[[Page.md#Heading]]`, `[[#Heading]]` (same page), `[[#^block-id]]`.
 - `![[Page.md]]` embeds and actually pulls the content in (transclusion),
   so it is not a cheap cross-reference -- use a plain `[[link]]` unless
   you mean for the text to appear inline.
+- `![[diagram.png]]` with a media extension is an ATTACHMENT, not a page.
+  Images, PDFs, video and audio render inline; anything else is treated as a
+  page name. Ordinary markdown works too and is equivalent:
+  `![alt](/assets/attachments/diagram.png)`.
 - `> [!note]` / `> [!warning]` etc. callouts; a trailing `-` on the marker
   (`> [!note]-`) makes it start collapsed. Do NOT put markdown in a
   callout's TITLE line -- backticks there render literally. Put it in the
@@ -89,6 +99,22 @@ Markup conventions (this wiki, not generic Markdown):
   work on a list item -- it renders as literal visible text there.
 - In a GFM table cell, escape a wikilink's display pipe
   (`[[Page.md#H\\|shown]]`), or the table parser splits the cell first.
+
+Attachments:
+
+- You cannot upload one. Files arrive in the vault by other means (someone
+  drops them in, Obsidian saves them). Your job is to reference them
+  correctly, not to create them.
+- `check_links` reports them on a SEPARATE list, `unresolved_assets`. A name
+  on that list is a missing FILE. Never "fix" it by creating a page named
+  after the image -- that page must not exist. Either the filename is wrong,
+  or the file is genuinely absent and a person has to add it.
+- `ok` is false when either list is non-empty. A page whose only problem is a
+  broken image is not ok: nothing else will tell you, because a browser draws
+  a broken image without complaining.
+- `orphan_assets` lists attachments no page appears to reference. It is
+  ADVISORY -- see that tool's own description before you repeat its output,
+  and never recommend deleting from it.
 
 Writing:
 

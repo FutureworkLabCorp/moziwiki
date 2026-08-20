@@ -547,9 +547,42 @@ def test_the_writing_conventions_reach_the_client_over_the_wire(wiki: Path):
 
     instructions = asyncio.run(go())
 
-    assert "aliases" not in instructions or True  # content is free to change
     assert "check_links" in instructions, "the pre-write link check has to be discoverable"
     assert "search" in instructions, "search-before-writing is the duplicate-page defence"
+
+    # Attachments. An agent that does not know these exist will "fix" a broken
+    # image by creating a page named after it -- the exact misreport SPEC §4.8
+    # removed, arriving from the other direction.
+    assert "unresolved_assets" in instructions, "the separate broken-attachment list must be findable"
+    assert "orphan_assets" in instructions, "so must the tool, along with its advisory framing"
+
+    # The resolution rule was WRONG here for months -- it claimed matching was
+    # by filename exactly, after path-suffix resolution had already shipped.
+    # The claim is pinned against the code by the test below.
+    assert "FILENAME, exactly" not in instructions, "path suffixes and aliases resolve too"
+
+
+def test_the_documented_resolution_ladder_is_the_one_the_code_uses(wiki: Path):
+    """The instructions describe three rungs -- filename, then any trailing
+    part of the path, then `aliases:`. This exercises each against the real
+    resolver, because prose about behaviour drifts from behaviour silently:
+    the previous version claimed matching was by filename EXACTLY, which had
+    been false since path-suffix resolution shipped, and nothing caught it."""
+    from wiki_api import markup  # noqa: PLC0415
+    from wiki_api.mcp_server import _storage  # noqa: PLC0415
+
+    storage = _storage()
+    run(create_page(path="a/b/Deep.md", content="x\n", author="mingi"))
+    run(create_page(path="System-Overview.md", content='---\naliases: ["System Overview"]\n---\nx\n', author="mingi"))
+
+    index = markup.build_target_index(storage.list_page_paths())
+
+    assert markup.resolve_target_path("Deep", index) == "a/b/Deep.md", "by filename"
+    assert markup.resolve_target_path("b/Deep", index) == "a/b/Deep.md", "by trailing path"
+    assert markup.resolve_target_path("System Overview", index) is None, "not by dash/space equivalence"
+    assert (
+        markup.resolve_target_path("System Overview", index, storage.alias_index()) == "System-Overview.md"
+    ), "by declared alias"
 
 
 def test_a_full_write_cycle_over_the_wire(wiki: Path):
