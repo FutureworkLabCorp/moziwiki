@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from simple_rcs.simple_rcs import SimpleRCS
 
-from wiki_api import markup
+from wiki_api import markup, render
 from wiki_api.storage.base import PageInfo
 from wiki_api.storage.exceptions import (
     DestinationExistsError,
@@ -6222,3 +6222,36 @@ def test_orphaned_assets_still_sees_a_destination_the_renderer_does_not_emit(
     storage.write_page("Doc.md", "```\n![a](/assets/a/x.png)\n```\n", author="alice")
 
     assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_degrades_when_one_page_cannot_be_rendered(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reading references from the rendered page introduced a failure mode the
+    text-based version did not have: a render that raises.
+
+    Both wrong answers are closed. Letting it propagate would take the whole
+    report down over one bad file, and treating a failed render as "no
+    references here" would put every attachment that page uses on a deletion
+    list. It degrades to the raw-text sweeps and reports itself incomplete."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "x.png").write_bytes(b"x")
+    storage.write_page("Good.md", "nothing here\n", author="alice")
+    storage.write_page("Bad.md", "![b](/assets/a/x.png)\n", author="alice")
+
+    real = render.render_page_html
+
+    def explode_on_bad(body, known_paths, **kwargs):
+        if "/assets/a/x.png" in body:
+            raise RuntimeError("simulated renderer failure")
+        return real(body, known_paths, **kwargs)
+
+    monkeypatch.setattr(render, "render_page_html", explode_on_bad)
+
+    report = storage.orphaned_assets()
+
+    assert report.unscanned == ["Bad.md"]
+    assert report.complete is False
+    assert report.orphans == [], "the raw-text net still saw the reference"

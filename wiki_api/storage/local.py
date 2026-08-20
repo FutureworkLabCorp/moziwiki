@@ -2468,7 +2468,7 @@ class LocalFileStorage(WikiStorage):
         asset_index: dict[str, list[str]],
         identity: dict[tuple[int, int], set[str]],
         listed: set[str],
-    ) -> set[str]:
+    ) -> tuple[set[str], bool]:
         """Listed assets one page's content keeps alive, by every syntax that works.
 
         RENDERS the page and reads the URLs it emits. That is the primary
@@ -2495,13 +2495,27 @@ class LocalFileStorage(WikiStorage):
         A URL the vault does not list verbatim falls back to the SERVING path,
         because `/assets/*` resolves symlink aliases and case-insensitive
         spellings no string comparison here would match.
+
+        Returns `(references, rendered)`. A page whose render RAISES still
+        contributes whatever the raw-text sweeps found, but reports
+        `rendered=False` so the caller can mark it unscanned. Both halves of
+        that matter: letting one unrenderable page abort the whole request
+        would take the report down over a single bad file, and silently
+        treating a failed render as "no references here" would put every
+        attachment that page uses on a deletion list. Degrade, and say so.
         """
         referenced: set[str] = set()
-        rendered = render.render_page_html(
-            markup.split_frontmatter(content)[1], known_paths, asset_paths=sorted(listed)
-        )
-        for url in markup.extract_rendered_asset_urls(rendered, page_path):
-            self._note_asset_reference(url, referenced, identity, listed)
+        rendered_ok = True
+        try:
+            html = render.render_page_html(
+                markup.split_frontmatter(content)[1], known_paths, asset_paths=sorted(listed)
+            )
+        except Exception:  # noqa: BLE001 -- see the docstring: degrade, never abort or lie
+            logger.exception("orphaned_assets: could not render %r; its references are incomplete", page_path)
+            rendered_ok = False
+        else:
+            for url in markup.extract_rendered_asset_urls(html, page_path):
+                self._note_asset_reference(url, referenced, identity, listed)
         for target in markup.extract_asset_embed_targets(content):
             key, candidates = markup.asset_candidates(target, asset_index)
             if candidates:
@@ -2510,7 +2524,7 @@ class LocalFileStorage(WikiStorage):
                 referenced.update(self._assets_reachable_from(key, identity))
         for url in markup.extract_asset_urls(content):
             self._note_asset_reference(url, referenced, identity, listed)
-        return referenced
+        return referenced, rendered_ok
 
     def _note_asset_reference(
         self,
@@ -2600,9 +2614,12 @@ class LocalFileStorage(WikiStorage):
                     budget_dropped += 1
                 continue
             scanned += 1
-            referenced |= self._asset_references_in(
+            page_references, rendered_ok = self._asset_references_in(
                 content, rel_path, page_paths, asset_index, asset_by_identity, listed_assets
             )
+            referenced |= page_references
+            if not rendered_ok:
+                unscanned.append(rel_path)
             # Ordinary markdown `![alt](/assets/…)` counts too. Found by testing
             # the finished feature end to end: `extract_wikilinks()` sees only
             # `![[…]]`, so an image written in plain CommonMark -- which mistune
