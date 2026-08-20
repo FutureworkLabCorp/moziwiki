@@ -30,7 +30,7 @@ from wiki_api.storage.exceptions import (
     VersionNotFoundError,
     WikiStorageError,
 )
-from wiki_api.storage.local import LocalFileStorage
+from wiki_api.storage.local import _MAX_ORPHAN_RENDER_BYTES, LocalFileStorage
 
 
 @pytest.fixture
@@ -6255,3 +6255,122 @@ def test_orphaned_assets_degrades_when_one_page_cannot_be_rendered(
     assert report.unscanned == ["Bad.md"]
     assert report.complete is False
     assert report.orphans == [], "the raw-text net still saw the reference"
+
+
+def test_orphaned_assets_renders_transclusion_the_way_the_reader_sees_it(storage: LocalFileStorage) -> None:
+    """A relative destination inside a transcluded note resolves against the
+    HOST page's URL, because that is the page the browser is on.
+
+    The scan used to render without an embed context, so the host showed a link
+    where the reader sees an embedded note, and the note's own scan resolved
+    `../assets/...` against the note's URL instead -- reporting an image the
+    reader is looking at as unreferenced."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments").mkdir(exist_ok=True)
+    (storage.root / "notes").mkdir(exist_ok=True)
+    (storage.root / "attachments" / "shot.png").write_bytes(b"x")
+    storage.write_page("notes/gallery.md", "![shot](../assets/attachments/shot.png)\n", author="alice")
+    storage.write_page("index.md", "![[notes/gallery.md]]\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_does_not_deadlock_on_a_self_transcluding_page(storage: LocalFileStorage) -> None:
+    """Transclusion reads pages, and the page lock is not reentrant. The scan
+    renders OUTSIDE the lock for exactly this reason; pinning it because the
+    failure would be a hang rather than an error."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "x.png").write_bytes(b"x")
+    storage.write_page("Loop.md", "![[Loop]]\n\n![[x.png]]\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == []
+
+
+@pytest.mark.parametrize("climb", ["../", "../../", "../../../"])
+def test_orphaned_assets_clamps_a_destination_that_climbs_past_the_root(
+    storage: LocalFileStorage, climb: str
+) -> None:
+    """`urljoin` on a base with no authority does NOT apply RFC 3986 §5.2.4's
+    rule that leftover `..` segments are discarded -- it returns a relative
+    string, which then fails the `/assets/` test. A browser clamps at the root
+    and fetches the file. The base carries a dummy host so every depth agrees."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "x.png").write_bytes(b"x")
+    storage.write_page("pg.md", f"![shot]({climb}assets/a/x.png)\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_skips_rendering_a_page_too_large_to_be_worth_it(storage: LocalFileStorage) -> None:
+    """Rendering is unbounded work driven by page CONTENT, and the aggregate
+    budget bounds bytes READ rather than what those bytes cost -- a 2MB page of
+    pathological markup measured 86 seconds inside an unauthenticated GET. Over
+    the gate the page keeps its raw-text sweeps and is reported `unscanned`,
+    which is the same degrade the method already uses elsewhere."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "x.png").write_bytes(b"x")
+    storage.write_page("Big.md", "![a](/assets/a/x.png)\n" + "x" * (_MAX_ORPHAN_RENDER_BYTES + 1), author="alice")
+
+    report = storage.orphaned_assets()
+
+    assert report.unscanned == ["Big.md"]
+    assert report.complete is False
+    assert report.orphans == [], "the raw-text net still saw the reference"
+
+
+def test_orphaned_assets_does_not_pin_a_file_an_unambiguous_embed_never_reaches(
+    storage: LocalFileStorage,
+) -> None:
+    """Unioning every same-suffix candidate is only right when resolution
+    actually FAILS. `![[dup.png]]` with a root `dup.png` present resolves to
+    that one -- the renderer emits it and the browser fetches it -- so keeping
+    `a/dup.png` alive too would mean the report could never name a file no page
+    can reach."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "dup.png").write_bytes(b"x")
+    (storage.root / "a" / "dup.png").write_bytes(b"y")
+    storage.write_page("Doc.md", "![[dup.png]]\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == ["a/dup.png"]
+
+
+def test_orphaned_assets_undoes_html_escaping_in_a_destination(storage: LocalFileStorage) -> None:
+    """The renderer escapes `&` into `&amp;` inside an attribute, so a path
+    compared without undoing that matches nothing. Written as a reference-style
+    destination on purpose: the raw-text net needs `](` and finds none here, so
+    this one `unescape` call is the only thing covering the case."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "a&b.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "| c |\n|---|\n| ![c][r] |\n\n[r]: /assets/a/a&b.png\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_sees_a_plain_markdown_link_to_an_attachment(storage: LocalFileStorage) -> None:
+    """`href`, not just `src`. A reference-style LINK to a PDF carries no `](`
+    for the raw-text net, so dropping href from the attribute list would put a
+    file the page links to on a deletion list."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "doc.pdf").write_bytes(b"x")
+    storage.write_page("Doc.md", "see [the spec][s]\n\n[s]: /assets/a/doc.pdf\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == []
+
+
+def test_orphaned_assets_normalizes_dot_segments_from_an_absolute_url(storage: LocalFileStorage) -> None:
+    """`urljoin` leaves dot segments in place when the destination carries a
+    scheme and host, so this reaches `_note_asset_reference`'s normpath branch
+    through the RENDERED path rather than only the raw-text net."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "notes").mkdir(exist_ok=True)
+    (storage.root / "a" / "hot.png").write_bytes(b"x")
+    storage.write_page("Doc.md", "![y](https://cdn.example.com/assets/notes/../a/hot.png)\n", author="alice")
+
+    assert storage.orphaned_assets().orphans == []

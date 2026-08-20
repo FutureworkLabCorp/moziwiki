@@ -1278,6 +1278,7 @@ def build_markdown(
     id_counters: dict[str, int] | None = None,
     alias_index: AliasIndex = None,
     asset_paths: list[str] | None = None,
+    prebuilt_indexes: tuple[dict[str, list[str]], dict[str, list[str]] | None] | None = None,
 ) -> mistune.Markdown:
     """Builds a `mistune.Markdown` for one render call. See the module
     docstring for why this is built fresh per call rather than cached.
@@ -1300,15 +1301,23 @@ def build_markdown(
     # separately in each meant every render did the O(known_paths) index
     # build TWICE for the identical `known_paths` list -- see
     # `_make_wikilink_renderer`'s own comment for the full reasoning.
-    path_index = build_target_index(known_paths)
-    # Built once per render for the same reason `path_index` is, and with the
-    # same builder -- `build_target_index()` indexes path suffixes and knows
-    # nothing about `.md`, so an attachment list goes through unchanged. None
-    # (rather than an empty index) when the caller supplied no list, so
-    # "backend cannot enumerate attachments" stays distinguishable from "this
-    # Vault has none": the first keeps today's literal paths, the second
-    # correctly resolves nothing.
-    asset_index = build_target_index(asset_paths) if asset_paths is not None else None
+    #
+    # `asset_index` is built once here for the same reason, from the same
+    # builder -- `build_target_index()` indexes path suffixes and knows nothing
+    # about `.md`, so an attachment list goes through unchanged. None (rather
+    # than an empty index) when the caller supplied no list, so "backend cannot
+    # enumerate attachments" stays distinguishable from "this Vault has none":
+    # the first keeps literal paths, the second correctly resolves nothing.
+    #
+    # `prebuilt_indexes` lets a caller rendering MANY pages against ONE
+    # unchanging corpus hand both in. Orphan detection renders every page in the
+    # vault, and rebuilding them per page made that O(P^2) -- the same
+    # complexity bug round 16 fixed one layer down for `resolve_target_path`,
+    # reappearing a layer up. An ordinary single-page render passes nothing.
+    path_index, asset_index = prebuilt_indexes or (
+        build_target_index(known_paths),
+        build_target_index(asset_paths) if asset_paths is not None else None,
+    )
 
     def wikilink_plugin(md: mistune.Markdown) -> None:
         md.inline.register("wikilink", _WIKILINK_PATTERN, _parse_wikilink, before="link")
@@ -1422,6 +1431,7 @@ def render_page_html(
     id_counters: dict[str, int] | None = None,
     alias_index: AliasIndex = None,
     asset_paths: list[str] | None = None,
+    prebuilt_indexes: tuple[dict[str, list[str]], dict[str, list[str]] | None] | None = None,
 ) -> str:
     """Renders a page's markdown *body* (frontmatter already split off via
     `markup.split_frontmatter`) to HTML. `known_paths` should be every page
@@ -1467,6 +1477,7 @@ def render_page_html(
         id_counters=id_counters,
         alias_index=alias_index,
         asset_paths=asset_paths,
+        prebuilt_indexes=prebuilt_indexes,
     )
     return md(body)
 

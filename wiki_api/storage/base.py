@@ -306,11 +306,13 @@ class OrphanReport:
     which is fine until a field is added and both are quietly wrong. A
     property this dangerous to get wrong is carried, not recomputed.
 
-    `unscanned` names the pages whose content could not be read this call --
-    unreadable as text, or dropped once the aggregate scan budget was spent.
-    Their embeds were never seen, so an attachment only THEY reference looks
-    unreferenced here. Names rather than a count, because the useful next
-    action is to go look at them.
+    `unscanned` names the pages this call could not fully examine -- unreadable
+    as text, dropped once the aggregate scan budget was spent, too large to
+    render, or a render that failed. In each case some of their references were
+    never seen, so an attachment only THEY use can look unreferenced. Names
+    rather than a count, because the useful next action is to go look at them.
+    A page can appear in `unscanned` and still be counted in `scanned`: the
+    raw-text sweeps run either way and may have contributed references.
 
     An AMBIGUOUS embed counts as referencing every candidate it could name,
     not none of them -- see `markup.asset_candidates`. Rendering refuses to

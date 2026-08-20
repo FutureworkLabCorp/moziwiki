@@ -337,10 +337,11 @@ class OrphanAssetsRead(BaseModel):
     scanned: int = Field(description="Pages whose content was read to build the reference set.")
     unscanned: list[str] = Field(
         description=(
-            "Pages whose content could NOT be read this call -- not valid UTF-8, or dropped once "
-            "the aggregate scan budget was spent. Their embeds were never seen, so an attachment "
-            "only they reference appears in `orphans` wrongly. Names rather than a count, because "
-            "the useful next step is to go look at them."
+            "Pages this call could not fully examine -- not valid UTF-8, dropped once the "
+            "aggregate scan budget was spent, too large to render, or a render that failed. Some "
+            "of their references were never seen, so an attachment only they use can appear in "
+            "`orphans` wrongly. Names rather than a count, because the useful next step is to go "
+            "look at them. A page here may still be counted in `scanned`."
         ),
     )
     complete: bool = Field(

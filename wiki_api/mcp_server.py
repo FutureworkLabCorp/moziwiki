@@ -422,9 +422,11 @@ async def orphan_assets() -> dict[str, Any]:
     candidates for a person to verify, with the caveats below. That is the
     whole intended use.
 
-    `complete: false` means a page went unread, so anything only that page
-    references appears here wrongly; `unscanned` names those pages. `true` is
-    necessary and not sufficient -- these survive it:
+    `complete: false` means a page could not be fully examined -- unreadable,
+    over the scan budget, too large to render, or a render that failed -- so
+    anything only that page references can appear here wrongly; `unscanned`
+    names those pages. `true` is necessary and not sufficient -- these survive
+    it:
 
     - a reference can live in a file this scan never opens: a `.canvas`, a
       `.txt`, a `NOTES.MD` whose suffix case keeps it out of the page listing;

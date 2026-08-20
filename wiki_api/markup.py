@@ -2909,7 +2909,10 @@ _MARKDOWN_DESTINATION_RE = re.compile(r"\]\(\s*(?:<([^>\n]{0,400})>|([^\s<>()]+)
 _ASSET_URL_PREFIX = "/assets/"
 
 #: The attributes a rendered page uses to reach a file: `src` on img/video/
-#: audio, `data` on the PDF object, `href` on its fallback link.
+#: audio, `data` on the PDF object, and `href` -- which is NOT only the PDF
+#: object's fallback link. It is the sole cover for an ordinary markdown LINK
+#: to an attachment (`[spec](/assets/a/doc.pdf)`), including the reference-style
+#: form whose definition carries no `](` for the raw-text net to find.
 _HTML_URL_ATTR_RE = re.compile(r'(?:src|href|data)="([^"]*)"')
 
 
@@ -2991,7 +2994,8 @@ def extract_rendered_asset_urls(html: str, page_path: str) -> set[str]:
 
     - relative destinations resolve against the page's own URL, `/wiki/<path>`,
       so `../assets/x.png` from a root page really does reach the asset route
-      while the same text from a nested page does not;
+      while the same text from a nested page does not -- and one that climbs
+      PAST the root clamps there, as a browser does, rather than being dropped;
     - a URL carrying a scheme or host is NOT discarded as external. Its path is
       taken and checked like any other. This layer cannot know its own
       hostname, so `https://anywhere/assets/x.png` counts as a reference it
@@ -3004,7 +3008,13 @@ def extract_rendered_asset_urls(html: str, page_path: str) -> set[str]:
     Attribute values are HTML-unescaped first: the renderer escapes `&` into
     `&amp;`, and a path compared without undoing that matches nothing.
     """
-    base = f"/wiki/{page_path}"
+    # A base WITH an authority, even though the host is thrown away two lines
+    # later. Without one, `urljoin` does not apply RFC 3986 section 5.2.4's rule
+    # that leftover `..` segments are discarded: `/wiki/p.md` + `../../a/x.png`
+    # yields the RELATIVE `a/x.png`, which then fails the `/assets/` test and the
+    # file is called an orphan. A browser clamps at the root and fetches it.
+    # Measured across depths; the dummy host makes every one of them agree.
+    base = f"http://wiki.invalid/wiki/{page_path}"
     found: set[str] = set()
     for raw in _HTML_URL_ATTR_RE.findall(html):
         path = urlsplit(urljoin(base, unescape(raw))).path

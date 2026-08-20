@@ -202,6 +202,18 @@ _MAX_AGGREGATE_SCAN_BYTES = 500_000_000
 # shape (see `get_version()`/`write_page()`'s own checks), so a
 # blank-authored capture commit would be indistinguishable from real
 # corruption on every subsequent read.
+#: A page larger than this is not RENDERED during an orphan scan; its
+#: references come from the raw-text sweeps alone and it is reported
+#: `unscanned`. Rendering is unbounded work driven by page CONTENT --
+#: `_MAX_AGGREGATE_SCAN_BYTES` bounds bytes READ, not what those bytes cost --
+#: and a 2MB page of pathological markup measured 86 seconds inside an
+#: unauthenticated GET. 1MB against a corpus whose largest real page is 92KB:
+#: an order of magnitude of headroom over anything genuine, and a twentieth of
+#: what the 20MB write cap would otherwise let through. The same page costs the
+#: same to VIEW, so this is not a new class of exposure -- only one paid on
+#: every scan whether or not anybody opens that page.
+_MAX_ORPHAN_RENDER_BYTES = 1_000_000
+
 _CAPTURE_AUTHOR = "(external edit)"
 _CAPTURE_LOG = "[external edit]"
 
@@ -2404,6 +2416,25 @@ class LocalFileStorage(WikiStorage):
                 unresolved.append(normalized)
         return unresolved
 
+    def _embed_source_for_scan(self) -> Callable[[str], str | None]:
+        """The page reader transclusion needs during an orphan scan.
+
+        Mirrors `routers/views.py`'s `_embed_source`: every storage failure
+        degrades to `None`, which the renderer turns into an in-place notice for
+        that one embed rather than failing the page. Called outside any page
+        lock -- `orphaned_assets` releases the lock before rendering, and a page
+        that transcludes itself would otherwise deadlock on a non-reentrant
+        `threading.Lock`.
+        """
+
+        def read(path: str) -> str | None:
+            try:
+                return self.read_page(path).content
+            except WikiStorageError:
+                return None
+
+        return read
+
     def _asset_identity_map(self, asset_paths: list[str]) -> dict[tuple[int, int], set[str]]:
         """`(st_dev, st_ino)` -> the listed asset paths that are that file.
 
@@ -2466,6 +2497,8 @@ class LocalFileStorage(WikiStorage):
         page_path: str,
         known_paths: list[str],
         asset_index: dict[str, list[str]],
+        page_index: dict[str, list[str]],
+        embed_source: Callable[[str], str | None],
         identity: dict[tuple[int, int], set[str]],
         listed: set[str],
     ) -> tuple[set[str], bool]:
@@ -2492,6 +2525,13 @@ class LocalFileStorage(WikiStorage):
           inside a code fence. `extract_asset_urls()` still sweeps the raw text
           for those. Over-retention, which is the harmless direction.
 
+        RENDERS WITH TRANSCLUSION, exactly as `routers/views.py` does. Without
+        it a host page shows a link where the reader sees an embedded note, and
+        a RELATIVE destination inside that note resolves against the note's own
+        URL rather than the host's -- so an image the reader is looking at on
+        the host page is reported unreferenced. The scan has to draw the page
+        the reader actually gets, not a cheaper approximation of it.
+
         A URL the vault does not list verbatim falls back to the SERVING path,
         because `/assets/*` resolves symlink aliases and case-insensitive
         spellings no string comparison here would match.
@@ -2506,19 +2546,45 @@ class LocalFileStorage(WikiStorage):
         """
         referenced: set[str] = set()
         rendered_ok = True
-        try:
-            html = render.render_page_html(
-                markup.split_frontmatter(content)[1], known_paths, asset_paths=sorted(listed)
+        if len(content.encode("utf-8")) > _MAX_ORPHAN_RENDER_BYTES:
+            logger.warning(
+                "orphaned_assets: %r is larger than %d bytes; skipping its render, so its "
+                "references are incomplete",
+                page_path,
+                _MAX_ORPHAN_RENDER_BYTES,
             )
-        except Exception:  # noqa: BLE001 -- see the docstring: degrade, never abort or lie
-            logger.exception("orphaned_assets: could not render %r; its references are incomplete", page_path)
             rendered_ok = False
         else:
-            for url in markup.extract_rendered_asset_urls(html, page_path):
-                self._note_asset_reference(url, referenced, identity, listed)
+            try:
+                html = render.render_page_html(
+                    markup.split_frontmatter(content)[1],
+                    known_paths,
+                    embed=render.embed_context(embed_source),
+                    asset_paths=sorted(listed),
+                    prebuilt_indexes=(page_index, asset_index),
+                )
+            except Exception:  # noqa: BLE001 -- see the docstring: degrade, never abort or lie
+                logger.exception("orphaned_assets: could not render %r; its references are incomplete", page_path)
+                rendered_ok = False
+            else:
+                for url in markup.extract_rendered_asset_urls(html, page_path):
+                    self._note_asset_reference(url, referenced, identity, listed)
         for target in markup.extract_asset_embed_targets(content):
             key, candidates = markup.asset_candidates(target, asset_index)
-            if candidates:
+            resolved = markup.resolve_asset_path(target, asset_index)
+            if resolved is not None:
+                # Record the ONE file this names, not every same-suffix
+                # candidate: keeping siblings alive would mean the report could
+                # never name a file no page can reach. Recorded rather than
+                # skipped because this sweep reads the RAW text -- an embed in
+                # frontmatter is split off before rendering, so the rendered
+                # pass never saw it.
+                referenced.add(resolved)
+            elif candidates:
+                # Ambiguous: D4 has the renderer refuse to choose, so it emits a
+                # literal reaching none of them while a reader sees one. Every
+                # candidate counts, or two files a page is using land on a
+                # deletion list.
                 referenced.update(candidates)
             elif key:
                 referenced.update(self._assets_reachable_from(key, identity))
@@ -2590,6 +2656,10 @@ class LocalFileStorage(WikiStorage):
         listed_assets = set(asset_paths)
         asset_index = markup.build_target_index(asset_paths)
         asset_by_identity = self._asset_identity_map(asset_paths)
+        # Built once for the whole scan. Letting each page's render rebuild them
+        # made this O(P^2) -- see `render.build_markdown`'s `prebuilt_indexes`.
+        page_index = markup.build_target_index(self.list_page_paths())
+        embed_source = self._embed_source_for_scan()
         referenced: set[str] = set()
         unscanned: list[str] = []
         scanned = 0
@@ -2615,7 +2685,14 @@ class LocalFileStorage(WikiStorage):
                 continue
             scanned += 1
             page_references, rendered_ok = self._asset_references_in(
-                content, rel_path, page_paths, asset_index, asset_by_identity, listed_assets
+                content,
+                rel_path,
+                page_paths,
+                asset_index,
+                page_index,
+                embed_source,
+                asset_by_identity,
+                listed_assets,
             )
             referenced |= page_references
             if not rendered_ok:
