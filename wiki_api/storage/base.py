@@ -10,18 +10,13 @@ interface sync means callers don't need to think about that; they just
 avoid declaring their route as `async def`.
 """
 
-import functools
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from wiki_api import markup
 from wiki_api.storage.exceptions import (
-    InvalidPagePathError,
-    PageEncodingError,
-    PageNotFoundError,
-    StorageAccessError,
-    StorageCorruptionError,
+    PAGE_LEVEL_READ_ERRORS,
     WikiStorageError,
 )
 
@@ -315,12 +310,15 @@ class OrphanReport:
 
     `unscanned` names the pages this call could not fully examine -- unreadable
     as text, dropped once the aggregate scan budget was spent, too large to
-    render, a render that failed, or a render that ran out of the budget
-    transclusion is allowed across one report. In each case some of their references were
-    never seen, so an attachment only THEY use can look unreferenced. Names
-    rather than a count, because the useful next action is to go look at them.
-    A page can appear in `unscanned` and still be counted in `scanned`: the
-    raw-text sweeps run either way and may have contributed references.
+    render, a render that failed, a render that exhausted the scan-wide
+    transclusion budget, or a page gone from disk between the list-pages
+    snapshot and its read (round 46 -- a delete and a rename look identical
+    from here, so both land here; see `LocalFileStorage.orphaned_assets()`'s
+    own loop). In each case some of their references were never seen, so an
+    attachment only THEY use can look unreferenced. Names rather than a
+    count, because the useful next action is to go look at them. A page can
+    appear in `unscanned` and still be counted in `scanned`: the raw-text
+    sweeps run either way and may have contributed references.
 
     An AMBIGUOUS embed counts as referencing every candidate it could name,
     not none of them -- see `markup.asset_candidates`. Rendering refuses to
@@ -761,42 +759,67 @@ class WikiStorage(ABC):
         reading every page, and the callers that want it (page render, the
         `links` field of `GET /pages/{path}`) resolve almost everything by
         filename first -- see `markup.AliasIndex`. Call it at most once per
-        request and pass it down; it memoizes, so repeated calls within one
-        request are free.
+        request and pass it down; it memoizes -- a raised deployment-level
+        failure included, not just a successful build (round 46, see
+        `_outcome` below) -- so repeated calls within one request are free.
 
-        A page that can't be read is skipped rather than failing the whole
-        index: it stays a perfectly good resolution target by filename, and
-        one unreadable page shouldn't turn every alias in the wiki into a
-        red link. Unlike `get_link_graph()`, this has no aggregate byte
-        budget -- at POC scale (~100 pages) it doesn't need one, and adding
-        a second budget mechanism before anything has hit the first is
-        exactly the speculative work docs/SPEC.md §4.1 argues against.
+        A page-level failure to read one page (`PAGE_LEVEL_READ_ERRORS`) is
+        skipped rather than failing the whole index: it stays a perfectly
+        good resolution target by filename, and one unreadable page
+        shouldn't turn every alias in the wiki into a red link. A
+        DEPLOYMENT-level failure is different and deliberately NOT skipped
+        -- matching `_embed_source_for_scan`'s identical distinction -- so
+        it propagates and fails the whole build; see `_outcome` for why
+        that failure is then remembered rather than retried. Unlike
+        `get_link_graph()`, this has no aggregate byte budget -- at POC
+        scale (~100 pages) it doesn't need one, and adding a second budget
+        mechanism before anything has hit the first is exactly the
+        speculative work docs/SPEC.md §4.1 argues against.
         """
 
-        @functools.cache
+        # A bare `@functools.cache` memoizes only a NORMAL return, never a
+        # raised exception (round 46) -- and the loop below deliberately lets
+        # a deployment-level failure propagate out of `build()` uncached.
+        # `orphaned_assets()` shares ONE thunk across every page in the scan,
+        # so once a broken deployment raised here, every LATER page needing
+        # alias fallback re-ran this same `list_page_paths()` + `read_page()`
+        # walk from scratch, hit the identical failure, and raised again --
+        # turning one O(pages) walk into as many repeats as the scan has
+        # pages needing alias resolution, silently absorbed by
+        # `_render_for_scan`'s own broad except each time. `_outcome` holds
+        # whichever happens FIRST -- the built index, or the exception that
+        # stopped it -- so every call after the first genuinely costs
+        # nothing, matching this method's own docstring above.
+        _outcome: list[dict[str, list[str]] | Exception] = []
+
         def build() -> dict[str, list[str]]:
+            if _outcome:
+                cached = _outcome[0]
+                if isinstance(cached, Exception):
+                    raise cached
+                return cached
             pages = []
-            for path in self.list_page_paths():
-                try:
-                    pages.append((path, self.read_page(path).content))
-                except (
-                    PageNotFoundError,
-                    InvalidPagePathError,
-                    PageEncodingError,
-                    StorageCorruptionError,
-                    StorageAccessError,
-                ):
-                    # Page-level only, matching `_embed_source_for_scan`.
-                    # Swallowing a deployment-level failure here silently drops
-                    # that page's aliases, so a link written in alias form stops
-                    # resolving -- and the orphan scan now RENDERS with this
-                    # index, so an attachment reached only through an aliased
-                    # transclusion would be reported deletable with
-                    # `complete: true`. A partial answer that cannot be told
-                    # apart from a correct one is the failure that whole report
-                    # is built to avoid.
-                    continue
-            return markup.build_alias_index(pages)
+            try:
+                for path in self.list_page_paths():
+                    try:
+                        pages.append((path, self.read_page(path).content))
+                    except PAGE_LEVEL_READ_ERRORS:
+                        # Page-level only, matching `_embed_source_for_scan`.
+                        # Swallowing a deployment-level failure here silently drops
+                        # that page's aliases, so a link written in alias form stops
+                        # resolving -- and the orphan scan now RENDERS with this
+                        # index, so an attachment reached only through an aliased
+                        # transclusion would be reported deletable with
+                        # `complete: true`. A partial answer that cannot be told
+                        # apart from a correct one is the failure that whole report
+                        # is built to avoid.
+                        continue
+                index = markup.build_alias_index(pages)
+            except Exception as exc:  # noqa: BLE001 -- cached and re-raised as-is, never swallowed
+                _outcome.append(exc)
+                raise
+            _outcome.append(index)
+            return index
 
         return build
 

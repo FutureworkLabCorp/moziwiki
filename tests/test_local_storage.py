@@ -6439,18 +6439,26 @@ def test_orphaned_assets_says_so_when_transclusion_exhausts_its_budget(
     The budget is monkeypatched small rather than exhausted with a few hundred
     real pages: the property under test is what happens AT exhaustion, and a
     fixture big enough to reach 8MB made this the slowest test in the suite
-    while pinning nothing extra."""
-    monkeypatch.setattr("wiki_api.storage.local._MAX_ORPHAN_EMBED_BYTES", 8)
+    while pinning nothing extra.
+
+    50, not something smaller than the 40-byte note itself (round 46): the
+    embed reader now checks a candidate's SIZE against the remaining budget
+    BEFORE reading it (`_embed_source_for_scan`'s own `stat()`-first fix), so
+    a budget too small for even one read would raise on `a-host.md` too and
+    never exercise the transition this test is actually about."""
+    monkeypatch.setattr("wiki_api.storage.local._MAX_ORPHAN_EMBED_BYTES", 50)
 
     storage.root.mkdir(parents=True, exist_ok=True)
     (storage.root / "attachments").mkdir(exist_ok=True)
     (storage.root / "notes").mkdir(exist_ok=True)
     (storage.root / "attachments" / "shot.png").write_bytes(b"x")
     # The reference lives ONLY inside the note, reachable only by expanding it.
+    # 40 bytes: fits once in the 50-byte budget (leaving 10), not twice.
     storage.write_page("notes/gallery.md", "![shot](../assets/attachments/shot.png)\n", author="alice")
     # Two hosts, so the transition is what is tested: the first spends the
-    # budget, the second meets it already gone. A single host would pass the
-    # `<= 0` check on its first read and never exercise the raise.
+    # budget down to a remainder too small for the SAME note's own size, and
+    # the second meets that remainder already too small to read. A single
+    # host would pass on its first read and never exercise the raise.
     storage.write_page("a-host.md", "![[notes/gallery.md]]\n", author="alice")
     storage.write_page("z-host.md", "![[notes/gallery.md]]\n", author="alice")
 
@@ -6486,6 +6494,39 @@ def test_orphaned_assets_stops_reading_embeds_once_the_budget_is_gone(
 
     note_reads = reads.count("Note.md")
     assert note_reads <= 3, f"the budget should stop this after a couple of reads, saw {note_reads}"
+
+
+def test_orphaned_assets_never_reads_a_single_embed_too_big_for_the_budget(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The budget used to be checked BEFORE reading but only DECREMENTED
+    after, so nothing bounded the size of a single read: a note bigger than
+    the entire remaining budget was still read whole into memory before the
+    decrement ever got a chance to notice the overrun (round 46). `read_page`
+    is monkeypatched to prove the read itself never happens, not just that
+    the report ends up incomplete -- a fixture actually large enough to
+    matter would make this the slowest test in the suite for no extra
+    coverage."""
+    monkeypatch.setattr("wiki_api.storage.local._MAX_ORPHAN_EMBED_BYTES", 10)
+
+    storage.root.mkdir(parents=True, exist_ok=True)
+    storage.write_page("Note.md", "x" * 100 + "\n", author="alice")  # far over the 10-byte budget
+    storage.write_page("Host.md", "![[Note]]\n", author="alice")
+
+    reads: list[str] = []
+    real = storage.read_page
+
+    def counting(path: str):
+        reads.append(path)
+        return real(path)
+
+    monkeypatch.setattr(storage, "read_page", counting)
+
+    report = storage.orphaned_assets()
+
+    assert "Note.md" not in reads, "a single oversized embed must be rejected by size, never read"
+    assert report.complete is False
 
 
 def test_orphaned_assets_does_not_hide_a_broken_deployment_behind_an_embed(
@@ -6597,6 +6638,49 @@ def test_orphaned_assets_matches_a_url_against_a_differently_composed_filename(
     assert storage.orphaned_assets().orphans == []
 
 
+def test_orphaned_assets_credits_both_files_that_collide_under_nfc_normalization(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two distinct on-disk files CAN share one NFC-normalized form on a
+    composition-preserving filesystem (ext4, this app's deployment target) --
+    not reproducible on THIS suite's own macOS/APFS, which silently merges
+    two differently-composed spellings of one name into a single directory
+    entry (confirmed: writing both an NFC and an NFD form of the same name
+    here leaves exactly one file on disk, the same platform gap the test
+    above documents). The collision is forced instead by faking what
+    `unicodedata.normalize` reports for these specific paths, so the dict
+    logic itself is exercised regardless of what this filesystem allows.
+
+    Crediting only ONE twin -- what a single-path `dict` used to do,
+    silently keeping whichever path happened to iterate last -- risks
+    calling the genuinely-referenced twin an orphan. Every candidate must
+    count, the same rule `asset_candidates()` already applies to a
+    same-basename ambiguous embed elsewhere in this file (round 46)."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "attachments").mkdir(exist_ok=True)
+    (storage.root / "attachments" / "twin-a.png").write_bytes(b"a")
+    (storage.root / "attachments" / "twin-b.png").write_bytes(b"b")
+    # A THIRD name -- not itself listed -- so the reference cannot match
+    # `listed` exactly or by normpath, and must fall all the way through to
+    # the NFC lookup this test targets.
+    storage.write_page("Doc.md", "![x](/assets/attachments/reference.png)\n", author="alice")
+
+    real_normalize = unicodedata.normalize
+    collided = {"attachments/twin-a.png", "attachments/twin-b.png", "attachments/reference.png"}
+
+    def colliding_normalize(form: str, value: str) -> str:
+        if form == "NFC" and value in collided:
+            return "attachments/COLLISION.png"
+        return real_normalize(form, value)
+
+    monkeypatch.setattr("wiki_api.storage.local.unicodedata.normalize", colliding_normalize)
+
+    report = storage.orphaned_assets()
+
+    assert report.orphans == [], "neither twin may be called unused when the reference could mean either"
+
+
 def test_orphaned_assets_says_so_when_a_render_exceeds_its_expansion_cap(
     storage: LocalFileStorage,
 ) -> None:
@@ -6656,6 +6740,73 @@ def test_orphaned_assets_treats_a_page_that_vanished_mid_scan_as_unscanned(
     assert report.unscanned == ["zzz.md"]
 
 
+def test_orphaned_assets_marks_an_ordinary_deleted_page_unscanned_too(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deliberately conservative (round 46): nothing here distinguishes an
+    ordinary DELETE, which really cannot be hiding a reference, from the
+    RENAME the test above guards against -- both look identical from here, a
+    page gone from under the name the snapshot recorded. So both are marked
+    unscanned, even though for a plain delete the answer would in fact still
+    have been complete. Pinned explicitly because the reasoning above had a
+    test only for the rename shape; an ordinary delete never had its own."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    storage.write_page("zzz.md", "nothing\n", author="alice")
+    storage.write_page("Other.md", "nothing\n", author="alice")
+
+    real = storage.list_page_paths
+
+    def snapshot_then_delete():
+        paths = real()
+        os.remove(storage.root / "zzz.md")
+        return paths
+
+    monkeypatch.setattr(storage, "list_page_paths", snapshot_then_delete)
+
+    report = storage.orphaned_assets()
+
+    assert report.complete is False, "conservative by design -- see the rename case above"
+    assert report.unscanned == ["zzz.md"]
+
+
+def test_orphaned_assets_marks_the_host_unscanned_when_an_embedded_note_vanishes_mid_scan(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The outer loop above already marks a vanished PAGE unscanned for this
+    exact delete/rename ambiguity. Before this fix, the identical race for an
+    EMBEDDED page took a different, silent path: `_embed_source_for_scan`
+    swallowed `PageNotFoundError` as an ordinary "this embed cannot be read"
+    -- correct for a target that never existed (that case is handled earlier,
+    by `_embed_source_body`'s own "Page not created yet" branch, and never
+    reaches here) but wrong for a target that DID exist in this scan's own
+    snapshot and vanished since: the host page rendered "successfully" with
+    an in-place notice, was never marked unscanned, and every reference the
+    vanished note held went missing from a report that still claimed
+    `complete: true` (round 46)."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "a").mkdir(exist_ok=True)
+    (storage.root / "a" / "x.png").write_bytes(b"y")
+    # The reference lives ONLY inside the embedded note.
+    storage.write_page("Note.md", "![shot](/assets/a/x.png)\n", author="alice")
+    storage.write_page("Host.md", "![[Note]]\n", author="alice")
+
+    real = storage.list_page_paths
+
+    def snapshot_then_delete():
+        paths = real()
+        os.remove(storage.root / "Note.md")
+        return paths
+
+    monkeypatch.setattr(storage, "list_page_paths", snapshot_then_delete)
+
+    report = storage.orphaned_assets()
+
+    assert report.complete is False, "the host lost every reference the vanished note held"
+    assert report.unscanned == ["Host.md", "Note.md"]
+
+
 def test_orphaned_assets_rescues_a_url_only_the_filesystem_can_resolve(storage: LocalFileStorage) -> None:
     """The reachability fallback had tests only in wikilink form, which takes a
     different branch. The very first finding of this whole review was a plain
@@ -6694,3 +6845,40 @@ def test_alias_index_does_not_return_a_partial_answer_on_a_broken_deployment(
 
     with pytest.raises(StorageMisconfiguredError):
         storage.alias_index()()
+
+
+def test_alias_index_memoizes_a_broken_deployment_instead_of_retrying_it(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bare `functools.cache` -- what this thunk used to be built on --
+    never memoizes a RAISED call, only a returned one. `orphaned_assets()`
+    shares ONE thunk across its whole scan, so every page after the first
+    that needed alias fallback re-ran the entire `list_page_paths()` +
+    `read_page()` walk from scratch, hit the identical failure, and raised
+    again -- this method's own docstring claims repeated calls within one
+    request are free, and before this fix that was false exactly when it
+    mattered most: while a deployment was already broken (round 46)."""
+    storage.write_page("A.md", "x\n", author="alice")
+    storage.write_page("B.md", "x\n", author="alice")
+
+    calls: list[int] = []
+    real_list = storage.list_page_paths
+
+    def counting_list():
+        calls.append(1)
+        return real_list()
+
+    def boom(_path: str):
+        raise StorageMisconfiguredError
+
+    monkeypatch.setattr(storage, "list_page_paths", counting_list)
+    monkeypatch.setattr(storage, "read_page", boom)
+
+    thunk = storage.alias_index()
+    with pytest.raises(StorageMisconfiguredError):
+        thunk()
+    with pytest.raises(StorageMisconfiguredError):
+        thunk()
+
+    assert calls == [1], "the second call re-walked list_page_paths() instead of reusing the cached failure"

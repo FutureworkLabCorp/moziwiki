@@ -206,3 +206,27 @@ class DestinationExistsError(WikiStorageError):
             else "a page already exists there"
         )
         super().__init__(f"Cannot move to {path!r}: {detail}.")
+
+
+#: Failures reading ONE page that a wiki-wide sweep can shrug off -- the page
+#: just doesn't contribute what it would have, and stays a valid resolution
+#: TARGET by filename/path even though it wasn't read as a link/tag SOURCE.
+#: Named once, here, rather than as a literal tuple at each call site (round
+#: 46) -- `WikiStorage.alias_index()`'s `build()` and
+#: `LocalFileStorage._embed_source_for_scan()` each classified this set
+#: independently, and a scan that lets a NEW `WikiStorageError` subclass
+#: through unclassified either wrongly aborts a sweep that should have
+#: degraded, or wrongly degrades one that should have aborted (the exact
+#: distinction `StorageMisconfiguredError`'s absence from this tuple exists
+#: to draw -- a deployment-level failure must propagate, not be swallowed
+#: here, or the caller reports a broken deployment as a clean, complete
+#: answer). `_embed_source_for_scan()` deliberately narrows this FURTHER by
+#: also excluding `PageNotFoundError` -- see that method's own comment for
+#: why a page vanishing there cannot mean the same thing it means here.
+PAGE_LEVEL_READ_ERRORS = (
+    PageNotFoundError,
+    InvalidPagePathError,
+    PageEncodingError,
+    StorageCorruptionError,
+    StorageAccessError,
+)

@@ -80,6 +80,7 @@ import unicodedata
 import uuid
 import weakref
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from simple_rcs.simple_rcs import SimpleRCS, SimpleRCSCorruptionError
@@ -203,6 +204,10 @@ _MAX_AGGREGATE_SCAN_BYTES = 500_000_000
 # shape (see `get_version()`/`write_page()`'s own checks), so a
 # blank-authored capture commit would be indistinguishable from real
 # corruption on every subsequent read.
+_CAPTURE_AUTHOR = "(external edit)"
+_CAPTURE_LOG = "[external edit]"
+
+
 class _EmbedBudgetSpent(Exception):  # noqa: N818 -- internal signal, never surfaces
     """Raised inside a scan render when transclusion has used up its budget.
 
@@ -215,6 +220,29 @@ class _EmbedBudgetSpent(Exception):  # noqa: N818 -- internal signal, never surf
     door. Raising routes it into the render-failure path instead, so the page
     is honestly marked `unscanned`.
     """
+
+
+@dataclass(frozen=True)
+class _ScanContext:
+    """Everything about ONE `orphaned_assets()` scan that a per-page render
+    needs but does not itself own -- built once in `orphaned_assets()` and
+    threaded through `_render_for_scan()`/`_asset_references_in()`/
+    `_note_asset_reference()` as a single object (round 46), replacing an
+    8-positional-parameter `_render_for_scan()` signature (`noqa: PLR0913`)
+    and a 10-parameter `_asset_references_in()` that each grew one argument
+    every time a new scan-wide concern (most recently `alias_index`) needed a
+    way in. A future scan-wide addition is now one field here, not one more
+    parameter threaded through three signatures.
+    """
+
+    known_paths: list[str]
+    embed_source: Callable[[str], str | None]
+    alias_index: Callable[[], dict[str, list[str]]]
+    page_index: dict[str, list[str]]
+    asset_index: dict[str, list[str]]
+    identity: dict[tuple[int, int], set[str]]
+    listed: set[str]
+    listed_by_nfc: dict[str, list[str]]
 
 
 #: Total content transclusion may pull in across ONE orphan scan. Embedded
@@ -239,6 +267,18 @@ _MAX_ORPHAN_EMBED_BYTES = 8_000_000
 #: is quadratic in the number of them, so a 21KB page measured 4 seconds and
 #: 198MB with the byte budget completely untouched. Counting expansions bounds
 #: both shapes with one number. 200 is far past any real page.
+#:
+#: Measured against pathological same-document repetition, NOT against a
+#: legitimate MOC/index page transcluding many DISTINCT notes once each
+#: (round 46) -- this number bounds both shapes with one count, but their
+#: actual cost is not the same shape: a page repeating ONE note k times is
+#: quadratic (what the 4-second/198MB measurement above is FROM), while a
+#: page transcluding k DIFFERENT notes once each is linear, closer in cost to
+#: k separate page reads. Not yet observed in this wiki's own corpus
+#: (docs/SPEC.md §4.10 measured zero transclusion at all), so there is no
+#: data yet to say whether 200 is generous or cramped for that second shape.
+#: If it turns out to be real, the fix is separating the two shapes into
+#: their own counts, not raising this one number for both.
 _MAX_ORPHAN_EMBED_EXPANSIONS = 200
 
 #: A page larger than this is not RENDERED during an orphan scan; its
@@ -252,9 +292,6 @@ _MAX_ORPHAN_EMBED_EXPANSIONS = 200
 #: same to VIEW, so this is not a new class of exposure -- only one paid on
 #: every scan whether or not anybody opens that page.
 _MAX_ORPHAN_RENDER_BYTES = 1_000_000
-
-_CAPTURE_AUTHOR = "(external edit)"
-_CAPTURE_LOG = "[external edit]"
 
 
 def _unquote_etag(value: str) -> str:
@@ -2474,15 +2511,40 @@ class LocalFileStorage(WikiStorage):
         does for a note it cannot read. Exhaustion RAISES rather than returning
         `None` -- see `_EmbedBudgetSpent` for why that distinction is the
         difference between an honest answer and a silently wrong one.
+
+        Checked against the file's SIZE before ever reading it (round 46),
+        the identical `stat()`-first fix
+        `_read_page_content_within_aggregate_budget()` already applies to the
+        aggregate scan budget -- see that method's own docstring for the full
+        reasoning. Before this, the `budget[0] <= 0` check only ever looked at
+        what PREVIOUS reads had spent, with nothing bounding THIS read's own
+        size: a single oversized embedded note -- this module's own docstring
+        already treats a page placed directly on disk, bypassing
+        `write_page()`'s ~20MB cap entirely, as a first-class scenario -- was
+        read whole into memory before the decrement (which only ran AFTER the
+        read) ever got a chance to notice the overrun, defeating the entire
+        8MB budget in one call regardless of how little of it was left.
         """
 
         def read(path: str) -> str | None:
             if budget[0] <= 0:
                 raise _EmbedBudgetSpent
+            # `stat().st_size` (raw on-disk bytes) is a safe OVER-estimate of
+            # what `.content` will measure after `read_page()`'s universal-
+            # newline translation -- same reasoning as
+            # `_read_page_content_within_aggregate_budget()`. A stat that
+            # fails is left to `read_page()` below to raise the right
+            # page-level error for; it is not this check's job to classify
+            # that.
+            try:
+                file_size = self._page_fs_path(path).stat().st_size
+            except OSError:
+                file_size = None
+            if file_size is not None and file_size > budget[0]:
+                raise _EmbedBudgetSpent
             try:
                 content = self.read_page(path).content
             except (
-                PageNotFoundError,
                 InvalidPagePathError,
                 PageEncodingError,
                 StorageCorruptionError,
@@ -2492,6 +2554,23 @@ class LocalFileStorage(WikiStorage):
                 # `read_page`'s own contract, which calls a permission error on
                 # ONE file a page-level problem. This embed cannot be read; the
                 # renderer shows that in place.
+                #
+                # Deliberately NOT `PageNotFoundError` (round 46) -- unlike the
+                # fresh listing `PAGE_LEVEL_READ_ERRORS` classifies for (see
+                # `alias_index()`), `path` here only ever reaches this call
+                # after `resolve_target_path()` already matched it against THIS
+                # SCAN's pre-render `page_index` snapshot; a target that never
+                # existed is handled earlier, by `_embed_source_body`'s separate
+                # "Page not created yet" branch, and never reaches `read()` at
+                # all. A `PageNotFoundError` here can therefore only mean the
+                # page EXISTED at snapshot time and vanished since -- the
+                # identical delete/rename race the outer scan loop already
+                # guards against by marking a vanished page unscanned (see
+                # `orphaned_assets()`'s own loop). Swallowing it here would
+                # repeat, for an EMBEDDED page, exactly the silent miss that
+                # outer-loop fix was built to close for a HOST page: this host
+                # would "succeed" and never be marked unscanned, quietly losing
+                # every reference the vanished note held.
                 #
                 # Deliberately NOT `WikiStorageError`, which would also swallow
                 # `StorageMisconfiguredError`: a deployment-level failure caught
@@ -2563,17 +2642,7 @@ class LocalFileStorage(WikiStorage):
             return set()
         return identity.get((stat_result.st_dev, stat_result.st_ino), set())
 
-    def _render_for_scan(  # noqa: PLR0913 -- every argument is one the page view also passes
-        self,
-        content: str,
-        page_path: str,
-        known_paths: list[str],
-        embed_source: Callable[[str], str | None],
-        alias_index: Callable[[], dict[str, list[str]]],
-        page_index: dict[str, list[str]],
-        asset_index: dict[str, list[str]],
-        listed: set[str],
-    ) -> str | None:
+    def _render_for_scan(self, content: str, page_path: str, ctx: _ScanContext) -> str | None:
         """The page as a reader would receive it, or None if it could not be produced.
 
         None is the caller's signal to mark the page `unscanned`. Three ways to
@@ -2592,11 +2661,11 @@ class LocalFileStorage(WikiStorage):
         try:
             return render.render_page_html(
                 markup.split_frontmatter(content)[1],
-                known_paths,
-                embed=render.embed_context(embed_source, _MAX_ORPHAN_EMBED_EXPANSIONS),
-                alias_index=alias_index,
-                asset_paths=sorted(listed),
-                prebuilt_indexes=(page_index, asset_index),
+                ctx.known_paths,
+                embed=render.embed_context(ctx.embed_source, _MAX_ORPHAN_EMBED_EXPANSIONS),
+                alias_index=ctx.alias_index,
+                asset_paths=sorted(ctx.listed),
+                prebuilt_indexes=(ctx.page_index, ctx.asset_index),
             )
         except render.EmbedExpansionsExhausted:
             logger.error(
@@ -2618,19 +2687,7 @@ class LocalFileStorage(WikiStorage):
             logger.exception("orphaned_assets: could not render %r; its references are incomplete", page_path)
             return None
 
-    def _asset_references_in(
-        self,
-        content: str,
-        page_path: str,
-        known_paths: list[str],
-        asset_index: dict[str, list[str]],
-        page_index: dict[str, list[str]],
-        embed_source: Callable[[str], str | None],
-        alias_index: Callable[[], dict[str, list[str]]],
-        identity: dict[tuple[int, int], set[str]],
-        listed: set[str],
-        listed_by_nfc: dict[str, str],
-    ) -> tuple[set[str], bool]:
+    def _asset_references_in(self, content: str, page_path: str, ctx: _ScanContext) -> tuple[set[str], bool]:
         """Listed assets one page's content keeps alive, by every syntax that works.
 
         RENDERS the page and reads the URLs it emits. That is the primary
@@ -2676,16 +2733,14 @@ class LocalFileStorage(WikiStorage):
         attachment that page uses on a deletion list. Degrade, and say so.
         """
         referenced: set[str] = set()
-        html = self._render_for_scan(
-            content, page_path, known_paths, embed_source, alias_index, page_index, asset_index, listed
-        )
+        html = self._render_for_scan(content, page_path, ctx)
         rendered_ok = html is not None
         if html is not None:
             for url in markup.extract_rendered_asset_urls(html, page_path):
-                self._note_asset_reference(url, referenced, identity, listed, listed_by_nfc)
+                self._note_asset_reference(url, referenced, ctx)
         for target in markup.extract_asset_embed_targets(content):
-            key, candidates = markup.asset_candidates(target, asset_index)
-            resolved = markup.resolve_asset_path(target, asset_index)
+            key, candidates = markup.asset_candidates(target, ctx.asset_index)
+            resolved = markup.resolve_asset_path(target, ctx.asset_index)
             if resolved is not None:
                 # Record the ONE file this names, not every same-suffix
                 # candidate: keeping siblings alive would mean the report could
@@ -2701,19 +2756,12 @@ class LocalFileStorage(WikiStorage):
                 # deletion list.
                 referenced.update(candidates)
             elif key:
-                referenced.update(self._assets_reachable_from(key, identity))
+                referenced.update(self._assets_reachable_from(key, ctx.identity))
         for url in markup.extract_asset_urls(content):
-            self._note_asset_reference(url, referenced, identity, listed, listed_by_nfc)
+            self._note_asset_reference(url, referenced, ctx)
         return referenced, rendered_ok
 
-    def _note_asset_reference(
-        self,
-        url: str,
-        referenced: set[str],
-        identity: dict[tuple[int, int], set[str]],
-        listed: set[str],
-        listed_by_nfc: dict[str, str],
-    ) -> None:
+    def _note_asset_reference(self, url: str, referenced: set[str], ctx: _ScanContext) -> None:
         """Records whatever listed asset `url` reaches.
 
         An exact listed path needs no filesystem question, and asking one would
@@ -2723,11 +2771,11 @@ class LocalFileStorage(WikiStorage):
         stops counting -- while the reference itself existed throughout.
         """
         normalized = posixpath.normpath(url)
-        if url in listed:
+        if url in ctx.listed:
             referenced.add(url)
-        elif normalized in listed:
+        elif normalized in ctx.listed:
             referenced.add(normalized)
-        elif (by_nfc := listed_by_nfc.get(unicodedata.normalize("NFC", normalized))) is not None:
+        elif by_nfc := ctx.listed_by_nfc.get(unicodedata.normalize("NFC", normalized)):
             # Extraction NFC-normalizes; `list_asset_paths()` returns the bytes
             # the filesystem gave it, deliberately (see `resolve_asset_path`).
             # A file saved NFD -- what macOS writes, and Korean filenames make
@@ -2735,9 +2783,16 @@ class LocalFileStorage(WikiStorage):
             # only a normalization-insensitive volume rescued it. ext4 is what
             # this app deploys onto, so on the deployment target the rescue is
             # not there and a displayed image lands on the deletion list.
-            referenced.add(by_nfc)
+            #
+            # A LIST, every entry credited (round 46): two distinct on-disk
+            # files can share one NFC-normalized form on a
+            # composition-preserving filesystem, and picking only one -- as a
+            # single-path dict used to -- risked calling the genuinely-
+            # referenced twin an orphan. Same "every candidate counts" rule
+            # `asset_candidates()` already applies to a same-basename tie.
+            referenced.update(by_nfc)
         else:
-            referenced.update(self._assets_reachable_from(url, identity))
+            referenced.update(self._assets_reachable_from(url, ctx.identity))
 
     def orphaned_assets(self) -> OrphanReport:
         """Attachments no page embeds. See `OrphanReport` for why its shape is defensive.
@@ -2780,8 +2835,14 @@ class LocalFileStorage(WikiStorage):
         listed_assets = set(asset_paths)
         # Keyed by NFC so an extracted URL (always NFC) can meet a path the
         # filesystem handed back in whatever composition it stores -- see
-        # `_note_asset_reference`.
-        listed_by_nfc = {unicodedata.normalize("NFC", p): p for p in asset_paths}
+        # `_note_asset_reference`. A LIST of paths per key, not one path
+        # (round 46): two distinct on-disk files can share one
+        # NFC-normalized form on a composition-preserving filesystem (ext4,
+        # this app's deployment target), and a single-path dict silently
+        # kept whichever one happened to iterate last.
+        listed_by_nfc: dict[str, list[str]] = {}
+        for asset_path in asset_paths:
+            listed_by_nfc.setdefault(unicodedata.normalize("NFC", asset_path), []).append(asset_path)
         asset_index = markup.build_target_index(asset_paths)
         asset_by_identity = self._asset_identity_map(asset_paths)
         # Built once for the whole scan. Letting each page's render rebuild them
@@ -2797,6 +2858,19 @@ class LocalFileStorage(WikiStorage):
         # if some link actually fails to resolve by filename.
         alias_index = self.alias_index()
         embed_budget = [_MAX_ORPHAN_EMBED_BYTES]
+        # Built ONCE, not per page: the closure only ever reads `embed_budget`
+        # by reference, so a fresh one every iteration bought nothing but an
+        # extra allocation per page.
+        scan_ctx = _ScanContext(
+            known_paths=page_paths,
+            embed_source=self._embed_source_for_scan(embed_budget),
+            alias_index=alias_index,
+            page_index=page_index,
+            asset_index=asset_index,
+            identity=asset_by_identity,
+            listed=listed_assets,
+            listed_by_nfc=listed_by_nfc,
+        )
         referenced: set[str] = set()
         unscanned: list[str] = []
         scanned = 0
@@ -2825,18 +2899,7 @@ class LocalFileStorage(WikiStorage):
                     budget_dropped += 1
                 continue
             scanned += 1
-            page_references, rendered_ok = self._asset_references_in(
-                content,
-                rel_path,
-                page_paths,
-                asset_index,
-                page_index,
-                self._embed_source_for_scan(embed_budget),
-                alias_index,
-                asset_by_identity,
-                listed_assets,
-                listed_by_nfc,
-            )
+            page_references, rendered_ok = self._asset_references_in(content, rel_path, scan_ctx)
             referenced |= page_references
             if not rendered_ok:
                 unscanned.append(rel_path)

@@ -82,7 +82,12 @@ Markup conventions (this wiki, not generic Markdown):
 - Write the SHORTEST form that names one page. Use the bare filename unless two
   pages share it, and only then add enough leading path to disambiguate -- a
   fully-qualified link is not safer, it is just longer, and it breaks when the
-  page moves.
+  page moves. Under-qualifying is not caught: two tied candidates (same
+  filename in two folders, or the same trailing path) resolve to whichever
+  sorts first alphabetically, silently -- not an error, and not something
+  `check_links` catches either, since the link DOES resolve. A link that
+  works today can point at the wrong one of two same-named pages tomorrow if
+  a third one is added ahead of it in sort order.
 - `[[Page.md#Heading]]`, `[[#Heading]]` (same page), `[[#^block-id]]`.
 - `![[Page.md]]` embeds and actually pulls the content in (transclusion),
   so it is not a cheap cross-reference -- use a plain `[[link]]` unless
@@ -466,11 +471,11 @@ async def orphan_assets() -> dict[str, Any]:
     whole intended use.
 
     `complete: false` means a page could not be fully examined -- unreadable,
-    over the scan budget, too large to render, a failed render, or one that
-    used up the budget transclusion gets across a report -- so
-    anything only that page references can appear here wrongly; `unscanned`
-    names those pages. `true` is necessary and not sufficient -- these survive
-    it:
+    over the scan budget, too large to render, a failed render, a render that
+    exhausted the scan-wide transclusion budget, or a page gone from disk
+    between the snapshot and its read -- so anything only that page
+    references can appear here wrongly; `unscanned` names those pages. `true`
+    is necessary and not sufficient -- these survive it:
 
     - a reference can live in a file this scan never opens: a `.canvas`, a
       `.txt`, a `NOTES.MD` whose suffix case keeps it out of the page listing;
