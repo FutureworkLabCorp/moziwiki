@@ -778,26 +778,49 @@ class WikiStorage(ABC):
         """
 
         # A bare `@functools.cache` memoizes only a NORMAL return, never a
-        # raised exception (round 46) -- and the loop below deliberately lets
-        # a deployment-level failure propagate out of `build()` uncached.
+        # raised exception (round 46). The loop below still deliberately lets
+        # a deployment-level failure PROPAGATE -- that part is unchanged, and
+        # intentional, matching `_embed_source_for_scan`'s identical choice --
+        # but before this fix, nothing then remembered that it had happened:
         # `orphaned_assets()` shares ONE thunk across every page in the scan,
         # so once a broken deployment raised here, every LATER page needing
         # alias fallback re-ran this same `list_page_paths()` + `read_page()`
         # walk from scratch, hit the identical failure, and raised again --
         # turning one O(pages) walk into as many repeats as the scan has
         # pages needing alias resolution, silently absorbed by
-        # `_render_for_scan`'s own broad except each time. `_outcome` holds
-        # whichever happens FIRST -- the built index, or the exception that
-        # stopped it -- so every call after the first genuinely costs
+        # `_render_for_scan`'s own broad except each time. `_index`/`_error`
+        # hold whichever happens FIRST -- the built index, or the exception
+        # that stopped it -- so every call after the first genuinely costs
         # nothing, matching this method's own docstring above.
-        _outcome: list[dict[str, list[str]] | Exception] = []
+        _index: dict[str, list[str]] | None = None
+        _error: Exception | None = None
 
         def build() -> dict[str, list[str]]:
-            if _outcome:
-                cached = _outcome[0]
-                if isinstance(cached, Exception):
-                    raise cached
-                return cached
+            nonlocal _index, _error
+            if _error is not None:
+                # The SAME exception instance, deliberately, not a fresh copy
+                # -- but reset to a blank traceback right before every raise
+                # (round 46, found empirically): Python extends an exception
+                # object's OWN `__traceback__` chain by one frame on every
+                # `raise`, whether or not it is the same `raise` statement
+                # that first created it. Re-raising `_error` as-is on each of
+                # N later calls therefore grows a single shared traceback
+                # without bound (measured: 5 replays through one wrapper
+                # frame reached 11 accumulated frames), which both bloats
+                # `_render_for_scan`'s `logger.exception()` output and keeps
+                # every earlier call's stack frames -- including the partial
+                # `pages` list below -- alive for the traceback's whole
+                # lifetime. `.with_traceback(None)` clears that chain first,
+                # so each replay's traceback is bounded to its OWN call depth
+                # rather than accumulating every replay before it. A fresh
+                # exception INSTANCE was deliberately not built instead:
+                # several `WikiStorageError` subclasses take constructor
+                # arguments that don't round-trip through `.args`
+                # (`StorageMisconfiguredError` takes none at all), so
+                # reconstructing one generically is not safe to do here.
+                raise _error.with_traceback(None)
+            if _index is not None:
+                return _index
             pages = []
             try:
                 for path in self.list_page_paths():
@@ -814,12 +837,11 @@ class WikiStorage(ABC):
                         # apart from a correct one is the failure that whole report
                         # is built to avoid.
                         continue
-                index = markup.build_alias_index(pages)
+                _index = markup.build_alias_index(pages)
             except Exception as exc:  # noqa: BLE001 -- cached and re-raised as-is, never swallowed
-                _outcome.append(exc)
+                _error = exc
                 raise
-            _outcome.append(index)
-            return index
+            return _index
 
         return build
 

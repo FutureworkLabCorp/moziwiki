@@ -6882,3 +6882,61 @@ def test_alias_index_memoizes_a_broken_deployment_instead_of_retrying_it(
         thunk()
 
     assert calls == [1], "the second call re-walked list_page_paths() instead of reusing the cached failure"
+
+
+def test_alias_index_replaying_a_cached_failure_does_not_grow_its_traceback(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Caching the SAME exception instance (round 46, the test above) has a
+    trap of its own: a bare `raise cached` on every replay APPENDS the
+    current frame onto that instance's own `__traceback__` chain, because
+    Python never resets it just for being raised again -- confirmed
+    empirically, five replays through one wrapper frame reached eleven
+    accumulated frames. Left unguarded, a long-running orphan scan against a
+    broken deployment would grow one exception's traceback by a frame (and
+    keep every one of those frames' locals -- including the partial `pages`
+    list from the original failed walk -- alive) for every remaining page
+    needing alias fallback, then log that ever-growing chain via
+    `_render_for_scan`'s `logger.exception()` once per page."""
+    storage.write_page("A.md", "x\n", author="alice")
+
+    def boom(_path: str):
+        raise StorageMisconfiguredError
+
+    monkeypatch.setattr(storage, "read_page", boom)
+
+    thunk = storage.alias_index()
+
+    def call_through_a_wrapper() -> None:
+        thunk()
+
+    def frame_count(exc: BaseException) -> int:
+        n = 0
+        tb = exc.__traceback__
+        while tb is not None:
+            n += 1
+            tb = tb.tb_next
+        return n
+
+    # Measured INSIDE the loop, at each catch -- the cached instance is the
+    # SAME object every time (asserted below), so comparing its frame count
+    # after the fact against itself would trivially always match; only a
+    # reading taken at each individual catch point can show growth.
+    counts: list[int] = []
+    seen: list[StorageMisconfiguredError] = []
+    for _ in range(5):
+        try:
+            call_through_a_wrapper()
+        except StorageMisconfiguredError as exc:
+            seen.append(exc)
+            counts.append(frame_count(exc))
+
+    assert all(exc is seen[0] for exc in seen), "expected the same cached instance every time"
+    # The FIRST call's traceback runs through build()'s own failing attempt
+    # (deeper: list_page_paths()/read_page()) and is expectedly different in
+    # shape from every REPLAY, which all raise from the same one-line "cache
+    # says no" branch -- so only the replays (index 1 on) need to agree with
+    # each other; growth would show up as each one being bigger than the last.
+    replay_counts = counts[1:]
+    assert len(set(replay_counts)) == 1, f"traceback frame count grew across replays: {counts}"

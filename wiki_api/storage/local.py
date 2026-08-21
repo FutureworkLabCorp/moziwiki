@@ -233,6 +233,14 @@ class _ScanContext:
     every time a new scan-wide concern (most recently `alias_index`) needed a
     way in. A future scan-wide addition is now one field here, not one more
     parameter threaded through three signatures.
+
+    `frozen=True` guards against a FIELD being reassigned, not against what
+    `embed_source`/`alias_index` close over (a shared `embed_budget` list, an
+    `alias_index()` thunk with its own internal check-then-act cache) being
+    mutated -- neither is safe to share across concurrent scans. That is not
+    a new constraint this object introduces: this app pins a single-worker
+    process (docs/SPEC.md), and `orphaned_assets()`'s own page loop that
+    builds this context is already, and always was, sequential.
     """
 
     known_paths: list[str]
@@ -243,6 +251,7 @@ class _ScanContext:
     identity: dict[tuple[int, int], set[str]]
     listed: set[str]
     listed_by_nfc: dict[str, list[str]]
+    listed_sorted: list[str]
 
 
 #: Total content transclusion may pull in across ONE orphan scan. Embedded
@@ -2512,34 +2521,39 @@ class LocalFileStorage(WikiStorage):
         `None` -- see `_EmbedBudgetSpent` for why that distinction is the
         difference between an honest answer and a silently wrong one.
 
-        Checked against the file's SIZE before ever reading it (round 46),
-        the identical `stat()`-first fix
-        `_read_page_content_within_aggregate_budget()` already applies to the
-        aggregate scan budget -- see that method's own docstring for the full
-        reasoning. Before this, the `budget[0] <= 0` check only ever looked at
-        what PREVIOUS reads had spent, with nothing bounding THIS read's own
-        size: a single oversized embedded note -- this module's own docstring
-        already treats a page placed directly on disk, bypassing
-        `write_page()`'s ~20MB cap entirely, as a first-class scenario -- was
-        read whole into memory before the decrement (which only ran AFTER the
-        read) ever got a chance to notice the overrun, defeating the entire
-        8MB budget in one call regardless of how little of it was left.
+        Checked against the file's SIZE before ever reading it (round 46), via
+        the same `_stat_size_or_none()` helper
+        `_read_page_content_within_aggregate_budget()` uses for the identical
+        aggregate-budget check -- see that helper's own docstring. Before
+        this, the `budget[0] <= 0` check only ever looked at what PREVIOUS
+        reads had spent, with nothing bounding THIS read's own size: a single
+        oversized embedded note -- this module's own docstring already treats
+        a page placed directly on disk, bypassing `write_page()`'s ~20MB cap
+        entirely, as a first-class scenario -- was read whole into memory
+        before the decrement (which only ran AFTER the read) ever got a
+        chance to notice the overrun, defeating the entire 8MB budget in one
+        call regardless of how little of it was left.
+
+        The `stat()` and the `read_page()` a few lines down are NOT one
+        atomic operation -- this method runs with no lock held (see above),
+        so a concurrent write growing the same page between the two could
+        still let an over-budget read through. Left open deliberately: the
+        worst case is exactly what this method already tolerated before this
+        fix existed for every OTHER page (the budget going slightly negative
+        for one read), not a new failure mode, and closing it needs either
+        holding this page's lock across both calls -- `read_page()` already
+        acquires that SAME lock internally, so nesting a second acquisition
+        around it would deadlock on the non-reentrant `threading.Lock` -- or
+        re-implementing `read_page()`'s own error handling inline the way
+        `_read_page_content_within_aggregate_budget()` does. Worth revisiting
+        if that budget ever needs to be adversarially tight rather than
+        best-effort.
         """
 
         def read(path: str) -> str | None:
             if budget[0] <= 0:
                 raise _EmbedBudgetSpent
-            # `stat().st_size` (raw on-disk bytes) is a safe OVER-estimate of
-            # what `.content` will measure after `read_page()`'s universal-
-            # newline translation -- same reasoning as
-            # `_read_page_content_within_aggregate_budget()`. A stat that
-            # fails is left to `read_page()` below to raise the right
-            # page-level error for; it is not this check's job to classify
-            # that.
-            try:
-                file_size = self._page_fs_path(path).stat().st_size
-            except OSError:
-                file_size = None
+            file_size = self._stat_size_or_none(path)
             if file_size is not None and file_size > budget[0]:
                 raise _EmbedBudgetSpent
             try:
@@ -2664,7 +2678,7 @@ class LocalFileStorage(WikiStorage):
                 ctx.known_paths,
                 embed=render.embed_context(ctx.embed_source, _MAX_ORPHAN_EMBED_EXPANSIONS),
                 alias_index=ctx.alias_index,
-                asset_paths=sorted(ctx.listed),
+                asset_paths=ctx.listed_sorted,
                 prebuilt_indexes=(ctx.page_index, ctx.asset_index),
             )
         except render.EmbedExpansionsExhausted:
@@ -2775,7 +2789,7 @@ class LocalFileStorage(WikiStorage):
             referenced.add(url)
         elif normalized in ctx.listed:
             referenced.add(normalized)
-        elif by_nfc := ctx.listed_by_nfc.get(unicodedata.normalize("NFC", normalized)):
+        elif (by_nfc := ctx.listed_by_nfc.get(unicodedata.normalize("NFC", normalized))) is not None:
             # Extraction NFC-normalizes; `list_asset_paths()` returns the bytes
             # the filesystem gave it, deliberately (see `resolve_asset_path`).
             # A file saved NFD -- what macOS writes, and Korean filenames make
@@ -2832,7 +2846,6 @@ class LocalFileStorage(WikiStorage):
         have opinions about.
         """
         asset_paths = self.list_asset_paths()
-        listed_assets = set(asset_paths)
         # Keyed by NFC so an extracted URL (always NFC) can meet a path the
         # filesystem handed back in whatever composition it stores -- see
         # `_note_asset_reference`. A LIST of paths per key, not one path
@@ -2843,6 +2856,14 @@ class LocalFileStorage(WikiStorage):
         listed_by_nfc: dict[str, list[str]] = {}
         for asset_path in asset_paths:
             listed_by_nfc.setdefault(unicodedata.normalize("NFC", asset_path), []).append(asset_path)
+        # Derived from `listed_by_nfc`, not a second independent pass over
+        # `asset_paths` (round 46): every listed path lands in exactly one
+        # group above, so re-walking `asset_paths` a second time to build an
+        # equivalent set duplicated the O(n) work and, worse, kept the two in
+        # sync only because both loops happened to iterate the identical
+        # list -- a future change to either would have desynced them with
+        # nothing to catch it.
+        listed_assets = {p for group in listed_by_nfc.values() for p in group}
         asset_index = markup.build_target_index(asset_paths)
         asset_by_identity = self._asset_identity_map(asset_paths)
         # Built once for the whole scan. Letting each page's render rebuild them
@@ -2870,6 +2891,10 @@ class LocalFileStorage(WikiStorage):
             identity=asset_by_identity,
             listed=listed_assets,
             listed_by_nfc=listed_by_nfc,
+            # Sorted ONCE here, not per page (round 46): `listed_assets` is
+            # the same set for the whole scan, and `_render_for_scan` used to
+            # re-sort it fresh on every one of the scan's P page renders.
+            listed_sorted=sorted(listed_assets),
         )
         referenced: set[str] = set()
         unscanned: list[str] = []
@@ -5120,18 +5145,34 @@ class LocalFileStorage(WikiStorage):
         """
         if total_bytes_read >= _MAX_AGGREGATE_SCAN_BYTES:
             return None, total_bytes_read, True
-        page_path = self._page_fs_path(path)
-        try:
-            file_size = page_path.stat().st_size
-        except OSError:
+        file_size = self._stat_size_or_none(path)
+        if file_size is None:
             return None, total_bytes_read, False
         if total_bytes_read + file_size > _MAX_AGGREGATE_SCAN_BYTES:
             return None, total_bytes_read, True
         try:
-            content = page_path.read_text(encoding="utf-8")
+            content = self._page_fs_path(path).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return None, total_bytes_read, False
         return content, total_bytes_read + len(content.encode("utf-8")), False
+
+    def _stat_size_or_none(self, path: str) -> int | None:
+        """`path`'s on-disk byte size, or `None` if it cannot be `stat()`'d.
+
+        Shared by `_read_page_content_within_aggregate_budget()` and
+        `_embed_source_for_scan()`'s size-before-read budget checks (round
+        46) -- both need the identical "ask the filesystem how big this is,
+        without reading it" step, and had grown two independent copies of
+        it (the embed-budget one written three rounds behind the
+        aggregate-budget one it mirrors, during which the bug that gap left
+        open stayed live). An `OSError` here is left to the caller's own
+        subsequent `read_page()`/`read_text()` call to raise the right error
+        for; classifying it is not this helper's job.
+        """
+        try:
+            return self._page_fs_path(path).stat().st_size
+        except OSError:
+            return None
 
     def _own_content_for_alias_index(self, rel_path: str) -> list[tuple[str, str]]:
         """`get_backlinks`'s target page as one `(path, content)` pair, or `[]`.

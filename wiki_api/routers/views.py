@@ -60,6 +60,7 @@ from wiki_api.dependencies import get_storage
 from wiki_api.routers.pages import _clarify_error_for_malformed_version
 from wiki_api.storage.base import LinkGraph, WikiStorage
 from wiki_api.storage.exceptions import (
+    PAGE_LEVEL_READ_ERRORS,
     InvalidPagePathError,
     PageEncodingError,
     PageNotFoundError,
@@ -1017,7 +1018,7 @@ def tag_view(tag: str, storage: Annotated[WikiStorage, Depends(get_storage)]) ->
             # round 14; this was the one remaining call site in this file
             # that never caught this exception at all).
             return error_response(500, str(exc))
-        except (PageNotFoundError, InvalidPagePathError, PageEncodingError, StorageAccessError):
+        except PAGE_LEVEL_READ_ERRORS:
             # Unlike the single-page routes above, this loop scans every
             # page in the wiki, so a page vanishing between
             # list_page_paths() and this read_page() call (deleted by a
@@ -1039,6 +1040,15 @@ def tag_view(tag: str, storage: Annotated[WikiStorage, Depends(get_storage)]) ->
             # index for the whole wiki with an uncaught exception, instead
             # of this loop's whole point -- skip the one bad page, keep
             # going for everything else.
+            #
+            # `PAGE_LEVEL_READ_ERRORS` (round 46), not this file's own literal
+            # tuple: the hand-rolled version above was missing
+            # StorageCorruptionError -- dormant today (read_page() cannot
+            # currently raise it), but the exact "one call site updated, a
+            # sibling one left behind" drift the shared constant exists to
+            # rule out, found auditing this alongside `alias_index()` and
+            # `_embed_source_for_scan()`, the two call sites the constant was
+            # introduced for.
             continue
         if tag in markup.extract_tags(content):
             matches.append(p)
