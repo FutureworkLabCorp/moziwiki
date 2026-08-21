@@ -241,6 +241,15 @@ class _ScanContext:
     a new constraint this object introduces: this app pins a single-worker
     process (docs/SPEC.md), and `orphaned_assets()`'s own page loop that
     builds this context is already, and always was, sequential.
+
+    `listed_sorted` is likewise ONE list, built once and handed to `render
+    .render_page_html()` for every page in the scan by reference, not a fresh
+    `sorted()` copy per page as the call site used to build (round 46). No
+    current renderer mutates the `asset_paths` it is given -- verified down
+    through `build_markdown()`'s recursive embedded-note renders too -- so
+    this is safe today; it would stop being safe the moment any future
+    render path started sorting/appending to that list in place, since every
+    remaining page in the scan aliases the identical object.
     """
 
     known_paths: list[str]
@@ -2553,7 +2562,7 @@ class LocalFileStorage(WikiStorage):
         def read(path: str) -> str | None:
             if budget[0] <= 0:
                 raise _EmbedBudgetSpent
-            file_size = self._stat_size_or_none(path)
+            file_size = self._stat_size_or_none(self._page_fs_path(path))
             if file_size is not None and file_size > budget[0]:
                 raise _EmbedBudgetSpent
             try:
@@ -5145,19 +5154,20 @@ class LocalFileStorage(WikiStorage):
         """
         if total_bytes_read >= _MAX_AGGREGATE_SCAN_BYTES:
             return None, total_bytes_read, True
-        file_size = self._stat_size_or_none(path)
+        page_path = self._page_fs_path(path)
+        file_size = self._stat_size_or_none(page_path)
         if file_size is None:
             return None, total_bytes_read, False
         if total_bytes_read + file_size > _MAX_AGGREGATE_SCAN_BYTES:
             return None, total_bytes_read, True
         try:
-            content = self._page_fs_path(path).read_text(encoding="utf-8")
+            content = page_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return None, total_bytes_read, False
         return content, total_bytes_read + len(content.encode("utf-8")), False
 
-    def _stat_size_or_none(self, path: str) -> int | None:
-        """`path`'s on-disk byte size, or `None` if it cannot be `stat()`'d.
+    def _stat_size_or_none(self, fs_path: Path) -> int | None:
+        """`fs_path`'s on-disk byte size, or `None` if it cannot be `stat()`'d.
 
         Shared by `_read_page_content_within_aggregate_budget()` and
         `_embed_source_for_scan()`'s size-before-read budget checks (round
@@ -5165,12 +5175,20 @@ class LocalFileStorage(WikiStorage):
         without reading it" step, and had grown two independent copies of
         it (the embed-budget one written three rounds behind the
         aggregate-budget one it mirrors, during which the bug that gap left
-        open stayed live). An `OSError` here is left to the caller's own
-        subsequent `read_page()`/`read_text()` call to raise the right error
-        for; classifying it is not this helper's job.
+        open stayed live).
+
+        Takes the already-resolved `Path`, not a page-relative `str` (round
+        46, found on review): the caller above already builds one via
+        `_page_fs_path()` to pass to its OWN subsequent `read_text()` call,
+        and taking a `str` here would force it to throw that away and
+        rebuild an equivalent `Path` a second time for the same read.
+
+        An `OSError` here is left to the caller's own subsequent
+        `read_page()`/`read_text()` call to raise the right error for;
+        classifying it is not this helper's job.
         """
         try:
-            return self._page_fs_path(path).stat().st_size
+            return fs_path.stat().st_size
         except OSError:
             return None
 

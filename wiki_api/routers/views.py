@@ -443,14 +443,16 @@ def _embed_source(storage: WikiStorage):
     def read(path: str) -> str | None:
         try:
             return storage.read_page(path).content
-        except (
-            PageNotFoundError,
-            InvalidPagePathError,
-            PageEncodingError,
-            StorageAccessError,
-            StorageCorruptionError,
-            StorageMisconfiguredError,
-        ):
+        except (*PAGE_LEVEL_READ_ERRORS, StorageMisconfiguredError):
+            # Deliberately WIDER than `PAGE_LEVEL_READ_ERRORS` alone (round
+            # 46) -- expressed as an extension of it, not a fully independent
+            # literal tuple, so a future addition to that shared constant
+            # reaches this except too instead of needing separate, easy-to-
+            # forget upkeep here. `StorageMisconfiguredError` is added on top
+            # deliberately: this is a single-embed, view-time degrade-
+            # everything policy (this function's own docstring above), unlike
+            # the orphan scan's page-level/deployment-level split that
+            # `PAGE_LEVEL_READ_ERRORS` itself exists to draw.
             return None
 
     return read
@@ -651,15 +653,13 @@ def history_view(
     # history page over a cosmetic sidebar-highlight lookup.
     try:
         path = storage.get_version(path, entries[0].version).path if entries else storage.read_page(path).path
-    except (
-        PageNotFoundError,
-        VersionNotFoundError,
-        InvalidPagePathError,
-        PageEncodingError,
-        StorageCorruptionError,
-        StorageAccessError,
-        StorageMisconfiguredError,
-    ):
+    # `PAGE_LEVEL_READ_ERRORS` extended with the two this best-effort lookup
+    # additionally shrugs off (round 46) -- `VersionNotFoundError` (the
+    # version named above can itself have vanished) and
+    # `StorageMisconfiguredError` (a deployment failure here just leaves
+    # `path` as the raw URL value, same as every other exception this
+    # sub-lookup swallows; see the comment above for why that is fine here).
+    except (*PAGE_LEVEL_READ_ERRORS, VersionNotFoundError, StorageMisconfiguredError):
         pass
 
     # "Delta spine": entries render newest-first (get_history's contract),

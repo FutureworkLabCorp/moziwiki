@@ -818,6 +818,13 @@ class WikiStorage(ABC):
                 # arguments that don't round-trip through `.args`
                 # (`StorageMisconfiguredError` takes none at all), so
                 # reconstructing one generically is not safe to do here.
+                # This mutates the SAME shared instance every replay, so a
+                # caller that catches it and holds the reference across this
+                # thunk's NEXT call (unlike today's only caller, which logs
+                # and discards synchronously) would see its `__traceback__`
+                # truncated out from under it. Not a concern today; would be
+                # if a future caller ever collected several of these to
+                # summarize at the end of a scan.
                 raise _error.with_traceback(None)
             if _index is not None:
                 return _index
