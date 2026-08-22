@@ -5178,10 +5178,19 @@ class LocalFileStorage(WikiStorage):
         open stayed live).
 
         Takes the already-resolved `Path`, not a page-relative `str` (round
-        46, found on review): the caller above already builds one via
-        `_page_fs_path()` to pass to its OWN subsequent `read_text()` call,
-        and taking a `str` here would force it to throw that away and
-        rebuild an equivalent `Path` a second time for the same read.
+        46, found on review): `_read_page_content_within_aggregate_budget()`
+        already builds one via `_page_fs_path()` to pass to its OWN
+        subsequent `read_text()` call, and taking a `str` here would force it
+        to throw that away and rebuild an equivalent `Path` a second time for
+        the same read. `_embed_source_for_scan()` does NOT get the same
+        win -- it builds a `Path` here only to hand this helper, then still
+        calls the string-taking `self.read_page(path)` for the actual read,
+        which independently re-resolves the same path internally
+        (`_normalize_rel_path()` + `_page_fs_path()`) -- because unlike a raw
+        `read_text()`, `read_page()` also owns this page's lock and history
+        metadata, so there is no lower-level, Path-accepting read to hand the
+        already-built one to without reimplementing that method's own error
+        handling here. Asymmetric on purpose, not an oversight left behind.
 
         An `OSError` here is left to the caller's own subsequent
         `read_page()`/`read_text()` call to raise the right error for;
