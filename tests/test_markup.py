@@ -2939,34 +2939,95 @@ def test_quoted_text_that_is_not_code_still_yields_its_links(content: str):
     assert [link.target for link in markup.extract_wikilinks(content)] == ["Target"]
 
 
-def test_indented_code_inside_a_list_item_is_still_read_as_content():
-    """Pinning the ONE case this deliberately does not close, so it stays a
-    recorded choice rather than a surprise.
+def test_indented_code_inside_a_list_item_is_read_as_code():
+    """The case this file pinned as a KNOWN BUG until 2026-08-25.
 
-    Eight spaces inside a list item is real indented code to the renderer,
-    and the extractors still report a phantom link there. This is a bug,
-    not a non-bug -- what makes it the right one to leave is the shape of
-    the available fix, not how rarely it occurs.
+    Eight spaces under `- item` is real indented code to the renderer, and
+    the extractors used to report a phantom link there -- reaching
+    `PageRead.links`, `get_backlinks()` and the graph as a red node for a
+    page nobody ever linked.
 
-    Closing it means tracking each list item's own content indent (marker
-    width + 4), through nesting and lazy continuation -- real list parsing,
-    which `_mask_code()` has always declined to reimplement. Getting that
-    wrong misreads list CONTENT as code, which silently deletes a real,
-    rendered link from `PageRead.links`/`get_backlinks()`/the graph with no
-    symptom at all. The bug being left, by contrast, shows up as a visible
-    red link. Trading a visible failure for an invisible one is a bad
-    trade at any frequency.
-
-    The blockquote half of this pair WAS closed (see above): a blockquote
-    is a clean container that recurses, so the same argument did not apply
-    to it. If this one ever needs closing, the answer is extracting from
-    mistune's own block AST -- which already reports `block_code` here
-    exactly -- not a hand-rolled imitation of its list parser.
-    """
+    What kept it open was the shape of the fix, not the frequency: closing
+    it needs each list item's own content indent, and getting that wrong
+    misreads item CONTENT as code, which deletes a real rendered link with
+    no symptom at all. The fix takes that constraint as its design rather
+    than working around it -- every choice in `_mask_indented_code_blocks`
+    rounds the content indent UP (deepest item seen, never reduced; list
+    held open as long as possible; tabs suspend masking), and a larger
+    content indent can only mask less. See the property test below, which
+    is what actually holds the line."""
     content = "- item\n\n        [[Target]]\n"
 
     assert _renders_as_code(content), "premise: the renderer says code"
+    assert markup.extract_wikilinks(content) == []
+
+
+def test_content_indented_less_than_four_past_the_marker_is_still_content():
+    """The other side of the same line, and the one that must never break.
+    `- item` puts content at column 2, so the code threshold is 6 and five
+    spaces is still content -- measured against the renderer, not assumed
+    (a first draft of this test guessed six and was wrong)."""
+    content = "- item\n\n     [[Target]]\n"
+
+    assert not _renders_as_code(content), "premise: the renderer says content"
     assert [link.target for link in markup.extract_wikilinks(content)] == ["Target"]
+
+
+def test_a_nested_item_raises_the_bar_for_calling_something_code():
+    """Content indent is the DEEPEST open item's, so eight spaces under a
+    twice-nested item is still content. Tracking only the outer item would
+    put the bar at 6 and silently swallow this link."""
+    content = "- a\n\n  - b\n\n    - c\n\n        [[Target]]\n"
+
+    assert not _renders_as_code(content), "premise: the renderer says content"
+    assert [link.target for link in markup.extract_wikilinks(content)] == ["Target"]
+
+
+def test_a_tab_in_a_list_marker_suspends_masking_rather_than_guessing():
+    """CommonMark expands tabs to four-column stops, so a marker's width
+    depends on where its tab lands. Rather than reimplement that, masking
+    stops for the rest of the list -- which leaves a phantom rather than
+    risking a deleted link."""
+    content = "-\titem\n\n        [[Target]]\n"
+
+    assert [link.target for link in markup.extract_wikilinks(content)] == ["Target"]
+
+
+def test_top_level_indented_code_that_looks_like_a_marker_is_still_code():
+    """A nested marker is only believed once a list is already open. At
+    document level `    - x` IS indented code, and reading it as a list item
+    would stop masking a block that was masked correctly before this change."""
+    content = "paragraph\n\n    - looks like a marker\n    [[Target]]\n"
+
+    assert _renders_as_code(content), "premise: the renderer says code"
+    assert markup.extract_wikilinks(content) == []
+
+
+_LIST_SHAPES = [
+    f"{marker}{' ' * gap}item\n\n{' ' * indent}[[Target]]\n"
+    for marker in ("-", "*", "1.", "10.")
+    for gap in (1, 2, 5)
+    for indent in range(0, 13)
+] + [f"- a\n\n{' ' * inner}- b\n\n{' ' * indent}[[Target]]\n" for inner in (2, 4) for indent in range(0, 15)]
+
+
+@pytest.mark.parametrize("content", _LIST_SHAPES)
+def test_a_link_the_renderer_shows_is_never_dropped_by_list_masking(content: str):
+    """The safety property, asserted one-directionally on purpose.
+
+    The masking rule is allowed to be conservative -- leaving a phantom is
+    the failure this whole change is narrowing, and one left behind is
+    visible as a red link. What it must NEVER do is the opposite: mask a
+    line the renderer shows, which removes a real link from
+    `PageRead.links`/`get_backlinks()`/the graph with nothing to notice.
+
+    So this asserts only that direction, across the shapes that decide it:
+    marker kinds, gap widths past the marker, and one level of nesting. The
+    renderer is the oracle, since agreeing with it is the only thing the
+    masking is for."""
+    if _renders_as_code(content):
+        return
+    assert [link.target for link in markup.extract_wikilinks(content)] == ["Target"], content
 
 
 # --- attachments are not pages --------------------------------------------

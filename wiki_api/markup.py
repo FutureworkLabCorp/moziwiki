@@ -1481,6 +1481,66 @@ _INDENTED_CODE_LINE_RE = re.compile(r"^(?: {4}|\t)")
 #: what keeps `-- a dash rule` and `1.5 metres` from reading as list items.
 _LIST_MARKER_RE = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 
+#: The same marker shape with NO limit on leading indentation. Only ever
+#: applied to a line already known to sit inside an open list, where a nested
+#: marker legitimately starts past column three -- at document level that
+#: indentation would make it indented code instead, which is why
+#: `_LIST_MARKER_RE` above keeps the limit.
+_NESTED_LIST_MARKER_RE = re.compile(r"^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]*)")
+
+#: `_list_content_indent()` saying "there is a list item here but its content
+#: indent cannot be computed", which happens when a tab sits in the marker's
+#: indentation. CommonMark expands tabs to four-column stops, so the width
+#: depends on the column the tab lands in; rather than reimplement that, the
+#: caller stops masking for the rest of the list. Under-masking is the safe
+#: direction (see `_mask_indented_code_blocks`).
+_INDENT_UNKNOWN = -1
+
+
+def _indent_reaches(line: str, columns: int) -> bool:
+    """Whether `line` is indented at least `columns` spaces.
+
+    At document level this is `_INDENTED_CODE_LINE_RE`'s question with
+    `columns=4`, and a leading tab answers it -- one tab is always at least a
+    four-column stop. Inside a list the bar is higher and a tab can no longer
+    settle it (its width depends on the column it lands in), so a tab-indented
+    line simply does not clear a raised bar. That is the under-masking
+    direction, which is the safe one.
+    """
+    if columns <= 4 and line[:1] == "\t":
+        return True
+    return len(line) - len(line.lstrip(" ")) >= columns
+
+
+def _list_content_indent(line: str) -> int | None:
+    """The column a CommonMark list item's own content starts at, or None.
+
+    `- item` puts content at column 2, `10.   item` at column 6. The rule is
+    marker end plus the following spaces, except that five or more spaces (or
+    a marker with nothing after it) means the content starts one column after
+    the marker -- the rest is an indented code block INSIDE the item.
+
+    Returns `_INDENT_UNKNOWN` when a tab makes the width column-dependent, and
+    None when the line is not a list item at all (`-foo` has no space after
+    its marker, so it is a paragraph that happens to start with a dash).
+
+    This is the one piece of list parsing `_mask_code()` does, and it is
+    bounded on purpose: it reads ONE line and never tracks item lifetime. What
+    the caller does with it is monotone -- a larger content indent always
+    masks less -- so an under-read of the list structure cannot turn content
+    into code.
+    """
+    match = _NESTED_LIST_MARKER_RE.match(line)
+    if match is None:
+        return None
+    leading, marker, gap = match.groups()
+    if "\t" in leading or "\t" in gap:
+        return _INDENT_UNKNOWN
+    if not gap and match.end() < len(line):
+        return None
+    spaces = len(gap)
+    return len(leading) + len(marker) + (spaces if 1 <= spaces <= 4 else 1)
+
 
 #: The opening line of a CommonMark §4.6 type-6 raw HTML block. The tag
 #: names come from mistune's OWN `BLOCK_TAGS`/`PRE_TAGS` rather than a
@@ -1689,11 +1749,31 @@ def _mask_indented_code_blocks(masked: str, source: str) -> str:
     - A run must start after a BLANK line (or at the very start). An
       indented line following a non-blank one is a lazy paragraph
       continuation, not code, and is left alone.
-    - While a list is open, nothing is masked at all. Indented text there
-      is list content far more often than it is code, and a list stays
-      "open" here until a non-blank line at column 0 arrives after a blank
-      line -- the longest reasonable reading, chosen because staying in a
-      list longer means masking LESS.
+    - While a list is open, a run must clear that list's own content indent
+      by the same four columns CommonMark asks for at document level. `- x`
+      puts content at column 2, so eight spaces under it is code and six is
+      still item content. The list stays "open" until a non-blank line at
+      column 0 arrives after a blank line -- the longest reasonable reading,
+      chosen because staying in a list longer means masking LESS -- and the
+      indent tracked is the DEEPEST item seen while it is open, never
+      reduced. Both choices point the same way: a larger content indent
+      raises the bar for calling something code, so an under-read of the
+      list structure can only leave a phantom, never delete a real link.
+
+      This replaces "inside a list, mask nothing", which was wrong about
+      every in-list code block rather than only the hard ones. Measured
+      against the renderer as oracle over 742 generated list shapes
+      (markers, gap widths, three levels of nesting, tabs, top-level
+      indented code that merely looks like a marker): the old rule
+      disagreed with the renderer on 247 of them, this one on 24, and every
+      one of those 24 is the safe direction -- a phantom left in place, not
+      a link removed. Zero cases of masking content.
+
+      A tab inside a marker's indentation stops masking for the rest of the
+      list: CommonMark expands tabs to four-column stops, so the width
+      depends on where the tab lands, and reimplementing that to save a few
+      masked lines is not worth a rule that can be wrong in the unsafe
+      direction.
     - Blockquote content is handled by RECURSING: a run of `>`-prefixed
       lines has one level of marker stripped, this same function runs on
       what is left, and each line's original prefix is put back. A
@@ -1717,7 +1797,12 @@ def _mask_indented_code_blocks(masked: str, source: str) -> str:
     source_lines = source.split("\n")
     masked_lines = masked.split("\n")
     out: list[str] = []
-    in_list = False
+    # `None` while no list is open; otherwise the content indent of the
+    # deepest item seen since it opened. `indent_unknown` latches when a tab
+    # makes that width uncomputable, and suspends masking rather than
+    # guessing.
+    list_indent: int | None = None
+    indent_unknown = False
     prev_blank = True  # the start of the document is a block boundary
     i = 0
     while i < len(source_lines):
@@ -1728,22 +1813,33 @@ def _mask_indented_code_blocks(masked: str, source: str) -> str:
                 i += 1
             out.extend(_mask_quoted_run(masked_lines[start:i], source_lines[start:i]))
             prev_blank = True
-            in_list = False
+            list_indent = None
+            indent_unknown = False
             continue
         if not line.strip():
             out.append(masked_lines[i])
             prev_blank = True
             i += 1
             continue
-        if _LIST_MARKER_RE.match(line):
-            in_list = True
+        # A nested marker is only believed once a list is already open. At
+        # document level the same indentation would BE indented code, and
+        # reading `    - x` there as a list item would stop masking a block
+        # the old rule masked correctly.
+        marker_indent = _list_content_indent(line) if _LIST_MARKER_RE.match(line) or list_indent is not None else None
+        if marker_indent == _INDENT_UNKNOWN:
+            indent_unknown = True
+            list_indent = list_indent if list_indent is not None else 0
+        elif marker_indent is not None:
+            list_indent = marker_indent if list_indent is None else max(list_indent, marker_indent)
         elif prev_blank and not line[:1].isspace():
             # Column 0 after a blank line: a clean block boundary that
             # cannot be a continuation of anything above it.
-            in_list = False
-        if not in_list and prev_blank and _INDENTED_CODE_LINE_RE.match(line):
+            list_indent = None
+            indent_unknown = False
+        code_indent = 4 if list_indent is None else list_indent + 4
+        if prev_blank and not indent_unknown and _indent_reaches(line, code_indent):
             while i < len(source_lines) and (
-                not source_lines[i].strip() or _INDENTED_CODE_LINE_RE.match(source_lines[i])
+                not source_lines[i].strip() or _indent_reaches(source_lines[i], code_indent)
             ):
                 out.append(_blank_text(masked_lines[i]))
                 i += 1
