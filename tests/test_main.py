@@ -204,3 +204,33 @@ def test_no_endpoint_accepts_an_upload(client) -> None:
 
     asset_routes = {path: sorted(methods) for path, methods in schema["paths"].items() if path.startswith("/assets")}
     assert asset_routes == {"/assets/{path}": ["get"]}, "the attachment surface stays read-only"
+
+
+def test_every_markup_call_is_a_declared_trust_boundary() -> None:
+    """`Markup(...)` is the one way to put a string into a template WITHOUT
+    escaping it, so each call is a place XSS has to be argued away rather than
+    prevented. AGENTS.md records the invariant: they all live in
+    `templating.py`, and each carries a `# noqa: S704` explaining itself.
+
+    Enforced here rather than counted in prose. That note said "four" and
+    there are six -- the count rots every time a static asset is added, while
+    the property it was standing in for does not. What matters is that a fifth
+    (or seventh) cannot appear somewhere else, or appear unexplained, without
+    something noticing."""
+    import re
+
+    root = Path(__file__).resolve().parent.parent / "wiki_api"
+    call = re.compile(r"\bMarkup\(")
+
+    offenders = []
+    for source in sorted(root.rglob("*.py")):
+        for number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), start=1):
+            if not call.search(line):
+                continue
+            where = source.relative_to(root)
+            if where.as_posix() != "templating.py":
+                offenders.append(f"{where}:{number} builds Markup outside the template layer")
+            elif "noqa: S704" not in line:
+                offenders.append(f"{where}:{number} builds Markup with no S704 justification")
+
+    assert offenders == [], offenders
