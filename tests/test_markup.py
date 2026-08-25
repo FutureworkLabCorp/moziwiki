@@ -2993,6 +2993,22 @@ def test_a_tab_in_a_list_marker_suspends_masking_rather_than_guessing():
     assert [link.target for link in markup.extract_wikilinks(content)] == ["Target"]
 
 
+def test_a_leading_tab_at_document_level_is_code_not_a_suspended_list():
+    """The distinction a comment got wrong before this test existed. A tab
+    AFTER a marker suspends masking (its width is column-dependent), but a tab
+    BEFORE one at document level means there is no marker at all -- CommonMark
+    reads the line as indented code. Treating it as an unreadable list item
+    would stop masking a block that masks correctly."""
+    content = "paragraph\n\n\t[[Target]]\n"
+
+    assert _renders_as_code(content), "premise: the renderer says code"
+    assert markup.extract_wikilinks(content) == []
+
+    with_marker = "paragraph\n\n\t- [[Target]]\n"
+    assert _renders_as_code(with_marker), "premise: still code, marker or not"
+    assert markup.extract_wikilinks(with_marker) == []
+
+
 def test_top_level_indented_code_that_looks_like_a_marker_is_still_code():
     """A nested marker is only believed once a list is already open. At
     document level `    - x` IS indented code, and reading it as a list item

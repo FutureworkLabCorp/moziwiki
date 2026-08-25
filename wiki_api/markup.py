@@ -1489,11 +1489,17 @@ _LIST_MARKER_RE = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 _NESTED_LIST_MARKER_RE = re.compile(r"^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]*)")
 
 #: `_list_content_indent()` saying "there is a list item here but its content
-#: indent cannot be computed", which happens when a tab sits in the marker's
-#: indentation. CommonMark expands tabs to four-column stops, so the width
-#: depends on the column the tab lands in; rather than reimplement that, the
-#: caller stops masking for the rest of the list. Under-masking is the safe
-#: direction (see `_mask_indented_code_blocks`).
+#: indent cannot be computed". CommonMark expands tabs to four-column stops,
+#: so a tab's width depends on the column it lands in; rather than reimplement
+#: that, the caller stops masking for the rest of the list. Under-masking is
+#: the safe direction (see `_mask_indented_code_blocks`).
+#:
+#: Reached by a tab AFTER the marker (`-<tab>item`) at any level, and by a tab
+#: BEFORE it only once a list is already open. At document level a leading tab
+#: means `_LIST_MARKER_RE` does not match at all, so the line is not a list
+#: item -- it is indented code, and saying "unknown" there would stop masking
+#: a block that masks correctly. Measured; the obvious reading of this comment
+#: was wrong before it said so.
 _INDENT_UNKNOWN = -1
 
 
@@ -1503,8 +1509,16 @@ def _indent_reaches(line: str, columns: int) -> bool:
     At document level the question is `_INDENTED_CODE_LINE_RE`'s, and it is
     ASKED of that pattern rather than reimplemented -- otherwise the constant
     naming "what counts as indented code" would still sit there for a reader
-    to trust while nothing consulted it. Verified equivalent over every
-    space/tab prefix up to five characters.
+    to trust while nothing consulted it. (A hand-written version came first
+    and was checked equivalent across every space/tab prefix up to five
+    characters; delegating made that check moot, which is the point.)
+
+    `columns` is only ever exactly 4 or at least 6 -- a list item's content
+    starts at column 2 at the shallowest, so the raised bar starts at 6. The
+    comparison is written `<= 4` rather than `== 4` so that a future caller
+    passing something smaller still gets the document-level answer instead of
+    falling into the space-counting branch, where a tab would stop counting
+    as code.
 
     Inside a list the bar is higher and a tab can no longer settle it (its
     width depends on the column it lands in), so a tab-indented line simply
@@ -1538,9 +1552,9 @@ def _list_content_indent(line: str, *, nested: bool) -> int | None:
     is what keeps it off the hot path: an ordinary prose line costs one regex
     here, not two. The first version of this ran both on every line, and the
     difference is worth stating in the units that are actually measurable --
-    over this wiki's 60 largest pages, `extract_wikilinks` went from 10,834
-    regex matches to 11,192 (+3.3%), the whole increase being 358 calls on
-    lines that already look like a marker. Wall clock moved by roughly 5%,
+    over 60 of this wiki's pages (the first 60 by path, ~816K characters),
+    `extract_wikilinks` went from 10,834 regex matches to 11,192 (+3.3%), the
+    whole increase being 358 calls on lines that already look like a marker. Wall clock moved by roughly 5%,
     which on this machine is at the noise floor and should not be quoted more
     precisely than that. It is a constant factor on a per-request O(pages)
     cost the design already accepts (§4.1), spent to stop the graph reporting
