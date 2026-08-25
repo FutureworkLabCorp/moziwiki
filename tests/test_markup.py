@@ -3003,6 +3003,49 @@ def test_top_level_indented_code_that_looks_like_a_marker_is_still_code():
     assert markup.extract_wikilinks(content) == []
 
 
+def test_masking_a_list_item_code_block_also_protects_it_from_a_page_move():
+    """The harm this masking exists to prevent, on the path where it costs
+    something to get wrong. `retarget_wikilinks()` rewrites links when a page
+    moves, and before this it would edit the EXAMPLE inside an indented block
+    -- silently changing what a page documenting this wiki's own syntax says.
+    Extraction and rewriting share `_mask_code()`, and this pins that they
+    stay shared."""
+    content = "- item\n\n        [[Target]]\n\noutside [[Target]]\n"
+    index = markup.build_target_index(["Target.md", "New.md"])
+
+    rewritten, count = markup.retarget_wikilinks(content, old_path="Target.md", new_path="New.md", path_index=index)
+
+    assert count == 1, "only the real link outside the code block"
+    assert "        [[Target]]" in rewritten, "the example inside the block is untouched"
+    assert "outside [[New]]" in rewritten
+
+
+def test_a_tag_inside_a_list_item_code_block_is_not_a_tag():
+    """`extract_tags()` runs through the same masking, so the fix has to reach
+    it too -- a `#tag` in a code example was landing in the tag index."""
+    content = "- item\n\n        #incode\n\noutside #outside\n"
+
+    assert markup.extract_tags(content) == {"outside"}
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "expect_masked"),
+    [
+        ("blockquote list, code", "> - item\n>\n>         [[Target]]\n", True),
+        ("blockquote list, content", "> - item\n>\n>      [[Target]]\n", False),
+        ("callout list, code", "> [!note] Title\n> - item\n>\n>         [[Target]]\n", True),
+        ("fence inside a list", "- item\n\n  ```\n  [[Target]]\n  ```\n", True),
+        ("top-level code after the list ends", "- item\n\nparagraph\n\n    [[Target]]\n", True),
+    ],
+)
+def test_list_indent_tracking_survives_the_containers_around_it(name: str, content: str, expect_masked: bool):
+    """The list rule is applied inside the blockquote recursion too, and a
+    callout is just a blockquote here. Each case asserts the renderer's own
+    verdict first, so the expectation cannot drift away from it."""
+    assert _renders_as_code(content) is expect_masked, f"premise: {name}"
+    assert (markup.extract_wikilinks(content) == []) is expect_masked, name
+
+
 _LIST_SHAPES = [
     f"{marker}{' ' * gap}item\n\n{' ' * indent}[[Target]]\n"
     for marker in ("-", "*", "1.", "10.")
