@@ -535,12 +535,14 @@ def test_pdf_embed_renders_an_object_with_a_link_fallback():
 
 
 def test_video_and_audio_embeds_render_players_carrying_the_label():
-    """Pins the markup, and deliberately does NOT claim the label is shown
-    when the file is missing -- it is not. `<video>`/`<audio>` child content
-    is fallback for a UA that does not support the element, never for a
-    source that fails to load, so a broken recording renders an empty player.
-    An earlier version of this test was named as though it proved otherwise
-    while only ever inspecting the HTML string. See `_asset_embed_element`."""
+    """Pins the markup for a recording that RESOLVES. The label in the child
+    position is fallback for a UA that does not support the element, never
+    for a source that fails to load -- so it is not what a reader sees when
+    the file is gone. An earlier version of this test was named as though it
+    proved otherwise while only ever inspecting the HTML string.
+
+    What a reader sees when it IS gone is the notice tested below; this test
+    stays about the player so the two cases cannot drift into one."""
     video = render("![[clip.mp4]]", asset_paths=["clip.mp4"])
     assert (
         '<video class="wiki-embed-video" src="/assets/clip.mp4" controls preload="metadata">clip.mp4</video>' in video
@@ -555,6 +557,75 @@ def test_video_and_audio_embeds_render_players_carrying_the_label():
 def test_an_attachment_embed_uses_its_display_text_as_the_fallback():
     html = render("![[clip.mp4|The demo recording]]", asset_paths=["clip.mp4"])
     assert ">The demo recording</video>" in html
+
+
+def test_an_unresolvable_recording_renders_a_notice_instead_of_an_empty_player():
+    """The one embed kind that used to fail invisibly. `<img>` shows `alt`
+    and `<object>` shows its child link, but a `<video>`/`<audio>` whose
+    source 404s is an empty box -- so with an authoritative index saying the
+    file is not there, the renderer says so in words instead."""
+    video = render("![[gone.mp4]]", asset_paths=[])
+    assert '<span class="wiki-embed-missing">No such attachment: gone.mp4</span>' in video
+    assert "<video" not in video
+
+    audio = render("![[gone.mp3]]", asset_paths=["other.mp3"])
+    assert '<span class="wiki-embed-missing">No such attachment: gone.mp3</span>' in audio
+    assert "<audio" not in audio
+
+
+def test_an_ambiguous_recording_says_ambiguous_not_missing():
+    """D4 makes the renderer refuse to choose between two same-named
+    attachments, so the embed really is broken -- but the file is not
+    missing, it is doubled. Calling that "No such attachment" would send a
+    reader hunting for something sitting right there in the Vault."""
+    html = render("![[dup.mp4]]", asset_paths=["a/dup.mp4", "b/dup.mp4"])
+    assert '<span class="wiki-embed-missing">Ambiguous attachment name: dup.mp4</span>' in html
+    assert "<video" not in html
+
+
+def test_a_recording_says_nothing_when_attachments_could_not_be_listed():
+    """`asset_paths=None` is "this backend cannot enumerate attachments",
+    which is not evidence that anything is missing -- step 2 of SPEC section
+    4.10 keeps that apart from "this Vault has none" precisely so a check
+    like this cannot confuse them. Accusing every embed on such a backend of
+    being broken is worse than the silence it replaces."""
+    html = render("![[clip.mp4]]")
+    assert '<video class="wiki-embed-video" src="/assets/clip.mp4"' in html
+    assert "wiki-embed-missing" not in html
+
+
+def test_images_and_pdfs_keep_the_literal_path_when_unresolved():
+    """The reversal is narrow on purpose: these two already degrade where a
+    reader can see it, so step 2's literal-path rule still governs them."""
+    image = render("![[gone.png]]", asset_paths=[])
+    assert '<img class="wiki-embed-image" src="/assets/gone.png"' in image
+    assert "wiki-embed-missing" not in image
+
+    pdf = render("![[gone.pdf]]", asset_paths=[])
+    assert '<object class="wiki-embed-pdf" data="/assets/gone.pdf"' in pdf
+    assert "wiki-embed-missing" not in pdf
+
+
+def test_the_unresolved_recording_notice_is_inline_safe_in_both_renderers():
+    """One helper serves both embed renderers, and the block one wraps what
+    it gets in `<p>`. A `<div>` there would be a block element inside a
+    paragraph, which the parser closes early -- so the notice is a `<span>`
+    and both call sites agree on it."""
+    block = render("![[gone.mp4]]", asset_paths=[])
+    inline = render("see ![[gone.mp4]] here", asset_paths=[])
+    assert "<div" not in block
+    assert block.count("wiki-embed-missing") == inline.count("wiki-embed-missing") == 1
+    assert '<p><span class="wiki-embed-missing">No such attachment: gone.mp4</span></p>' in block
+
+
+def test_the_unresolved_recording_notice_escapes_its_label():
+    """The label reaches `_asset_notice` already escaped, so the danger here
+    is the opposite of the usual one: escaping it a second time would render
+    the entities visibly. Pins that it is escaped exactly once."""
+    html = render("![[gone.mp4|<script>x</script>]]", asset_paths=[])
+    assert "<script>" not in html
+    assert "&lt;script&gt;x&lt;/script&gt;" in html
+    assert "&amp;lt;" not in html
 
 
 def test_a_format_this_app_cannot_show_is_not_embedded():

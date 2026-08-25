@@ -55,6 +55,7 @@ from wiki_api.markup import (
     WIKILINK_TEXT_DISPLAY,
     WIKILINK_TEXT_HEADING,
     AliasIndex,
+    asset_candidates,
     build_target_index,
     extend_past_combining_marks,
     normalize_wikilink_target,
@@ -599,6 +600,49 @@ def _embed_notice(message: str, label: str) -> str:
     return f'<div class="wiki-embed wiki-embed-missing"><p>{escape(message)}: {escape(label)}</p></div>'
 
 
+def _asset_notice(message: str, escaped_label: str) -> str:
+    """The attachment flavour of `_embed_notice`, and deliberately a `<span>`.
+
+    Kept adjacent to its sibling so a change to how this wiki says "that
+    embed is broken" sees both, because they differ in two ways that make
+    one function serving both wrong:
+
+    - **Shape.** A note embed is block-level and its caller emits it as-is.
+      An attachment embed renders in BOTH contexts from one helper
+      (`_asset_embed_element`), and the block caller wraps whatever it gets
+      in `<p>` -- so a `<div>` here would be a `<div>` inside a `<p>`, which
+      the parser closes early. `<span>` is valid in both, and
+      `.wiki-embed-missing` is colour and font-style only, so it needs no
+      block box to look right.
+    - **Escaping.** `_embed_notice` takes a RAW label and escapes it;
+      `_asset_embed_element`'s contract is that its label arrives already
+      escaped. Passing one to the other would double-escape, so the
+      difference is in the signature rather than left to be remembered.
+    """
+    return f'<span class="wiki-embed-missing">{escape(message)}: {escaped_label}</span>'
+
+
+def _unresolved_asset_message(target: str, asset_index: dict[str, list[str]]) -> str:
+    """Why an embed target that FAILED to resolve did so.
+
+    Called only once the caller has an authoritative index AND resolution
+    against it came back empty, so this decides between the two ways that
+    happens rather than re-deciding whether it happened.
+
+    They get different sentences because they need different fixes, and one
+    of them is not about a missing file at all. `asset_candidates()` is what
+    tells them apart -- the same split its docstring describes for orphan
+    detection, asked here by a third caller with a third question. An
+    ambiguous target is a file that EXISTS, more than once; calling that "no
+    such attachment" would send someone looking for a file that is sitting
+    right there.
+    """
+    _key, candidates = asset_candidates(target, asset_index)
+    if len(candidates) > 1:
+        return "Ambiguous attachment name"
+    return "No such attachment"
+
+
 def _embed_source_body(
     target: str,
     heading: str,
@@ -661,8 +705,15 @@ def _embed_source_body(
     return source_body, f"{resolved}#{heading}", None
 
 
-def _asset_src(target: str, asset_index: dict[str, list[str]] | None) -> str:
-    """The `src` for an `![[image.png]]` embed.
+def _asset_src(target: str, resolved: str | None) -> str:
+    """The `src` for an `![[image.png]]` embed, given what resolution already answered.
+
+    Takes the ALREADY-resolved path rather than the index, because its one
+    caller now needs that answer for a second purpose (whether to render a
+    notice at all) and resolving twice for one embed is the duplicated-work
+    shape this file keeps having to remove. `None` means resolution was not
+    attempted (no index) or did not succeed -- both keep the literal path,
+    and the two are told apart by the caller, not here.
 
     ONE helper for both embed renderers -- the inline one and the block one
     -- because two copies of "how an attachment becomes a URL" is how the
@@ -682,9 +733,10 @@ def _asset_src(target: str, asset_index: dict[str, list[str]] | None) -> str:
 
     An unresolved target keeps the old behaviour rather than becoming an
     error: making a broken attachment VISIBLE belongs to `check_links` and
-    the graph, not to a silent change in what the renderer emits.
+    the graph, not to a silent change in what the renderer emits. The one
+    exception is recordings, which show nothing at all -- see
+    `_asset_embed_element`.
     """
-    resolved = resolve_asset_path(target, asset_index) if asset_index is not None else None
     if resolved is not None:
         return escape(f"/assets/{quote(resolved)}")
     return escape(f"/assets/{quote(unicodedata.normalize('NFC', target))}")
@@ -716,18 +768,47 @@ def _asset_embed_element(target: str, label: str, asset_index: dict[str, list[st
       300x150 player, `innerText` empty, `error` MEDIA_ELEMENT_ERROR.
 
     The label is still passed as that child, because it costs nothing and is
-    correct for the case it actually covers. But a broken recording IS
-    currently silent on the page -- reported by `check_links` (SPEC section
-    4.10 step 3) and by nothing the reader can see. Closing that means
-    rendering a visible marker when the index says the target does not
-    resolve, which is a change to what the renderer emits and therefore a
-    decision SPEC section 4.10 step 2 deliberately left alone; it is recorded
-    there as an open gap rather than fixed quietly here.
+    correct for the case it actually covers.
+
+    **That last case is closed here (SPEC section 4.10, step 4's open gap,
+    2026-08-25):**
+    when the asset index is authoritative and says the target resolves to
+    nothing, a video or audio embed renders a visible notice INSTEAD of a
+    player that would show nothing. This does reverse a piece of step 2 --
+    "an unresolved target keeps today's literal path" -- and the reversal is
+    deliberately narrow:
+
+    - Only `<video>`/`<audio>`. The other two already degrade where a reader
+      can see it, so marking them would be cosmetic rather than closing a
+      silence, and it would churn the common case (images) for no gain. The
+      wiki's own stylesheet already states the policy this restores: a
+      missing embed "states what happened in place, rather than rendering
+      nothing -- a silently empty gap is indistinguishable from content that
+      simply isn't there". Recordings were the one embed kind not obeying it.
+    - Only when `asset_index is not None`. A backend that cannot enumerate
+      attachments has not established that anything is missing, and step 2
+      keeps those two states apart precisely so this kind of check cannot
+      confuse them.
+
+    `_asset_src()`'s literal-path behaviour is untouched and still applies to
+    images and PDFs, so the step 2 rule stands everywhere it was actually
+    load-bearing.
     """
     lowered = target.lower()
     if not lowered.endswith(EMBEDDABLE_EXTENSIONS):
         return None
-    src = _asset_src(target, asset_index)
+    # Resolved ONCE, here, and handed to everything below. Two questions are
+    # asked of the same answer -- "does this render a notice" and "what is the
+    # src" -- and asking the index twice for one embed is the duplicated-work
+    # shape this file keeps having to remove.
+    resolved = resolve_asset_path(target, asset_index) if asset_index is not None else None
+    # A recording that resolves to nothing renders a player with no content and
+    # no error a reader can see, so it says so instead. Images and PDFs fall
+    # through -- they already show something. `asset_index is not None` is the
+    # load-bearing half: without an index nothing has been established.
+    if resolved is None and asset_index is not None and lowered.endswith(VIDEO_EXTENSIONS + AUDIO_EXTENSIONS):
+        return _asset_notice(_unresolved_asset_message(target, asset_index), label)
+    src = _asset_src(target, resolved)
     if lowered.endswith(IMAGE_EXTENSIONS):
         return f'<img class="wiki-embed-image" src="{src}" alt="{label}">'
     # `preload="metadata"`, not the browser default of "auto": a page can
