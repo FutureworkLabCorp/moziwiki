@@ -5620,6 +5620,81 @@ def test_attachments_do_not_leak_into_the_page_listing_or_reconcile(
     assert storage.list_asset_paths() == ["attachments/diagram.png"], "and it is still there afterwards"
 
 
+# -- ambiguous_targets(): GPC-185's tie-break, made visible -----------------
+
+
+def test_ambiguous_targets_is_empty_while_every_name_is_unique(storage: LocalFileStorage) -> None:
+    """The expected answer, and the reason to have this before the first
+    collision rather than after."""
+    storage.write_page("notes/Alpha.md", "a\n", author="alice")
+    storage.write_page("archive/Beta.md", "b\n", author="alice")
+
+    report = storage.ambiguous_targets()
+
+    assert report.targets == []
+    assert report.pages == 2
+
+
+def test_ambiguous_targets_names_a_collision_and_who_currently_wins(storage: LocalFileStorage) -> None:
+    """`[[Overview]]` resolves -- every time, to the same page. Which page is
+    decided by whichever path sorts first, so alphabetical accident settles
+    what the link means. That is what this reports."""
+    storage.write_page("linkbrain/Overview.md", "a\n", author="alice")
+    storage.write_page("archive/Overview.md", "b\n", author="alice")
+
+    report = storage.ambiguous_targets()
+
+    assert len(report.targets) == 1
+    entry = report.targets[0]
+    assert entry.target == "Overview.md"
+    assert entry.candidates == ["archive/Overview.md", "linkbrain/Overview.md"]
+    assert entry.resolves_to == "archive/Overview.md", "`a` sorts before `l`, and that is the whole basis"
+
+
+def test_ambiguous_targets_agrees_with_what_resolution_actually_does(storage: LocalFileStorage) -> None:
+    """The one property that makes this report worth reading: `resolves_to`
+    has to be what a link ACTUALLY reaches, not a second guess at it. A report
+    that described a different rule than the renderer follows would be worse
+    than no report."""
+    storage.write_page("zeta/Dup.md", "a\n", author="alice")
+    storage.write_page("alpha/Dup.md", "b\n", author="alice")
+    storage.write_page("mid/Dup.md", "c\n", author="alice")
+
+    report = storage.ambiguous_targets()
+    index = markup.build_target_index(storage.list_page_paths())
+
+    for entry in report.targets:
+        assert entry.resolves_to == markup.resolve_target_path(entry.target, index)
+
+
+def test_a_spelling_that_names_one_page_exactly_is_not_reported(storage: LocalFileStorage) -> None:
+    """A full path is a key in the same index, and an exact match beats a
+    suffix match -- so `[[notes/Foo]]` names `notes/Foo.md` outright even
+    while `a/notes/Foo.md` also ends that way. Unambiguous by construction,
+    so it does not belong on a list of things to decide."""
+    storage.write_page("notes/Foo.md", "a\n", author="alice")
+    storage.write_page("a/notes/Foo.md", "b\n", author="alice")
+
+    reported = {t.target for t in storage.ambiguous_targets().targets}
+
+    assert "notes/Foo.md" not in reported, "this spelling resolves exactly, with no tie to break"
+    assert "Foo.md" in reported, "while the bare name is still decided by the tie-break"
+
+
+def test_ambiguous_targets_leaves_attachments_out(storage: LocalFileStorage) -> None:
+    """Their side of the same index refuses to choose (§4.10 D4) rather than
+    picking one, so an ambiguous attachment fails visibly at the point of use.
+    Listing both would make this report's single claim -- something is being
+    decided for you silently -- false for half its entries."""
+    storage.write_page("Page.md", "x\n", author="alice")
+    for folder in ("a", "b"):
+        (storage.root / folder).mkdir(parents=True, exist_ok=True)
+        (storage.root / folder / "dup.png").write_bytes(b"png")
+
+    assert storage.ambiguous_targets().targets == []
+    assert len(storage.list_asset_paths()) == 2, "the collision is real, it just is not this report's subject"
+
+
 # -- external_changes(): the gap reconcile cannot see (SPEC §9.3 G3) --------
 
 

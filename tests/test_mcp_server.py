@@ -30,6 +30,7 @@ from wiki_api.dependencies import _local_storage
 from wiki_api.main import mcp_session_manager, mount_mcp
 from wiki_api.mcp_server import (
     BearerTokenMiddleware,
+    ambiguous_targets,
     check_links,
     create_page,
     external_changes,
@@ -219,6 +220,33 @@ def test_orphan_assets_tool_reports_unused_attachments(wiki: Path):
 
     assert result["orphans"] == ["attachments/lonely.png"]
     assert result["complete"] is True
+
+
+# --- ambiguous_targets ----------------------------------------------------
+
+
+def test_ambiguous_targets_tool_tells_an_agent_which_bare_names_are_unsafe(wiki: Path):
+    """An agent writes links by bare name, which is this wiki's house style --
+    so it is the caller most likely to produce a link that resolves to the
+    wrong page without anything looking wrong."""
+    run(create_page(path="linkbrain/Overview.md", content="a\n", author="mingi"))
+    run(create_page(path="archive/Overview.md", content="b\n", author="mingi"))
+
+    result = run(ambiguous_targets())
+
+    assert result["targets"] == [
+        {
+            "target": "Overview.md",
+            "candidates": ["archive/Overview.md", "linkbrain/Overview.md"],
+            "resolves_to": "archive/Overview.md",
+        }
+    ]
+
+
+def test_ambiguous_targets_tool_is_empty_on_a_vault_with_unique_names(wiki: Path):
+    run(create_page(path="Only.md", content="a\n", author="mingi"))
+
+    assert run(ambiguous_targets()) == {"targets": [], "pages": 1}
 
 
 # --- external_changes -----------------------------------------------------
@@ -611,6 +639,9 @@ def test_the_writing_conventions_reach_the_client_over_the_wire(wiki: Path):
     # removed, arriving from the other direction.
     assert "unresolved_assets" in instructions, "the separate broken-attachment list must be findable"
     assert "orphan_assets" in instructions, "so must the tool, along with its advisory framing"
+    assert "ambiguous_targets" in instructions, (
+        "an agent writing bare-name links needs to know which names no longer identify one page"
+    )
     assert "external_changes" in instructions, (
         "and so must the one surface that explains a check_links result an agent cannot otherwise account for"
     )

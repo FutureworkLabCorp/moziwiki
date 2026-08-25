@@ -312,6 +312,40 @@ class CheckLinksRead(BaseModel):
     )
 
 
+class AmbiguousTargetRead(BaseModel):
+    """One wikilink spelling that names more than one page."""
+
+    target: str = Field(
+        description=(
+            "The spelling as resolution sees it, carrying `.md` -- that is what `[[Foo]]` "
+            "becomes. Writing either form reaches this same entry."
+        )
+    )
+    candidates: list[str] = Field(description="Every page this spelling could name, sorted.")
+    resolves_to: str = Field(
+        description=(
+            "The one it actually resolves to today: whichever path sorts first. Deterministic "
+            "and arbitrary -- that is the point of reporting it."
+        )
+    )
+
+
+class AmbiguousTargetsRead(BaseModel):
+    """Response of `GET /ambiguous-targets`."""
+
+    targets: list[AmbiguousTargetRead] = Field(
+        description=(
+            "Link spellings the tie-break decides. These links are NOT broken -- they resolve, "
+            "every time, to the same page -- and that is the problem: alphabetical accident "
+            "decides which one. GPC-185's open tie-break (docs/SPEC.md §8). Empty is the "
+            "expected answer; it stops being empty the moment two pages share a name. "
+            "Attachments are excluded on purpose: their side refuses to choose rather than "
+            "picking (§4.10 D4), so they fail visibly at the point of use instead."
+        )
+    )
+    pages: int = Field(description="Pages considered.")
+
+
 class ExternalChangeRead(BaseModel):
     """One page whose history outlived its file."""
 

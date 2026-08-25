@@ -7,6 +7,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from wiki_api.dependencies import get_storage
 from wiki_api.schemas import (
+    AmbiguousTargetRead,
+    AmbiguousTargetsRead,
     CheckLinksRead,
     CheckLinksRequest,
     ErrorDetail,
@@ -179,6 +181,34 @@ def reconcile(storage: Annotated[WikiStorage, Depends(get_storage)]) -> Reconcil
         skipped=report.skipped,
         failed=[ReconcileFailureRead(**asdict(failure)) for failure in report.failed],
         in_sync=report.scanned - len(report.captured) - len(report.skipped) - len(report.failed),
+    )
+
+
+@router.get("/ambiguous-targets")
+def ambiguous_targets(storage: Annotated[WikiStorage, Depends(get_storage)]) -> AmbiguousTargetsRead:
+    """Link spellings that name more than one page, so a tie-break decides them.
+
+    Not a list of broken links -- the opposite. Every spelling here resolves,
+    every time, to the same page. What decides which page is `min()` over the
+    candidates: the path that sorts first wins, so alphabetical accident
+    settles what a link means. That is GPC-185's open tie-break, deferred
+    until this wiki has a hierarchy convention (docs/SPEC.md §8).
+
+    Deferring it is only safe while nothing collides. Measured on 2026-08-25,
+    111 pages had 111 unique basenames, so the tie-break had never run -- and
+    nothing was going to say when that stopped being true. This is that.
+
+    An empty list is the expected answer, and the reason to have this before
+    the first collision rather than after: a convention settled while nothing
+    is at stake is a decision; settled afterwards it is a migration.
+
+    No 501 branch, unlike `orphan-assets`/`external-changes`: this needs only
+    the page listing, which every backend answers.
+    """
+    report = storage.ambiguous_targets()
+    return AmbiguousTargetsRead(
+        targets=[AmbiguousTargetRead(**asdict(target)) for target in report.targets],
+        pages=report.pages,
     )
 
 

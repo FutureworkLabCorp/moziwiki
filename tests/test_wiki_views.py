@@ -3166,6 +3166,55 @@ def test_check_links_endpoint_never_writes_anything(client):
     assert client.get("/pages/Draft.md").status_code == 404
 
 
+# --- ambiguous-targets ----------------------------------------------------
+
+
+def test_ambiguous_targets_endpoint_reports_the_collision_and_the_winner(client):
+    client.put("/pages/linkbrain/Overview.md", json={"content": "a\n", "author": "alice"})
+    client.put("/pages/archive/Overview.md", json={"content": "b\n", "author": "alice"})
+
+    body = client.get("/ambiguous-targets").json()
+
+    assert body["pages"] == 2
+    assert body["targets"] == [
+        {
+            "target": "Overview.md",
+            "candidates": ["archive/Overview.md", "linkbrain/Overview.md"],
+            "resolves_to": "archive/Overview.md",
+        }
+    ]
+
+
+def test_ambiguous_targets_endpoint_needs_no_filesystem_backend(client):
+    """No 501 branch, unlike its two neighbours: this needs only the page
+    listing, which every backend has to answer."""
+    from unittest.mock import MagicMock
+
+    from wiki_api.dependencies import get_storage
+    from wiki_api.storage.base import WikiStorage
+
+    stub = MagicMock(spec=WikiStorage)
+    stub.list_page_paths.return_value = ["zeta/Dup.md", "alpha/Dup.md"]
+    # The CONCRETE method off the ABC, driven by nothing but that listing --
+    # a `return_value` computed before the listing was set would have passed
+    # on MagicMock's empty default `__iter__` while proving nothing.
+    stub.ambiguous_targets.side_effect = lambda: WikiStorage.ambiguous_targets(stub)
+    client.app.dependency_overrides[get_storage] = lambda: stub
+
+    body = client.get("/ambiguous-targets").json()
+
+    assert body == {
+        "pages": 2,
+        "targets": [
+            {
+                "target": "Dup.md",
+                "candidates": ["alpha/Dup.md", "zeta/Dup.md"],
+                "resolves_to": "alpha/Dup.md",
+            }
+        ],
+    }
+
+
 # --- external-changes -----------------------------------------------------
 def test_the_two_filesystem_only_reports_501_on_a_backend_without_one(client):
     """Both endpoints answer a question about files on disk, so a backend that

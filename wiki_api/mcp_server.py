@@ -137,6 +137,9 @@ Attachments:
 - `orphan_assets` lists attachments no page appears to reference. It is
   ADVISORY -- see that tool's own description before you repeat its output,
   and never recommend deleting from it.
+- `ambiguous_targets` lists bare names that no longer identify one page. If a
+  name you are about to link is on it, write enough path to disambiguate --
+  the link would otherwise resolve to whichever page sorts first.
 - `external_changes` lists pages deleted or renamed outside this wiki, which
   `reconcile` cannot see. Check it when `check_links` reports broken links you
   cannot explain: a page renamed in Obsidian leaves every link to it dead
@@ -509,6 +512,44 @@ async def orphan_assets() -> dict[str, Any]:
         }
 
     return await _run(_orphans)
+
+
+@mcp.tool()
+async def ambiguous_targets() -> dict[str, Any]:
+    """Lists wikilink spellings that name more than one page.
+
+    NOT broken links -- the opposite, and the distinction matters for what you
+    do about it. Every spelling here resolves, every time, to the same page.
+    What decides WHICH page is that the path sorting first wins, so
+    alphabetical accident settles what the link means.
+
+    Read this before writing a link whose target is a bare name and you are
+    not sure the name is unique. If the target appears here, spell the link
+    with enough path to be unambiguous -- `[[folder/Name]]` -- because the
+    full-path form beats a bare-name match outright.
+
+    Empty is the expected answer for a healthy vault, and it is worth checking
+    rather than assuming: this wiki had zero of these as of 2026-08-25, which
+    is exactly why nothing else would tell you the day that changed.
+
+    Attachments are not included. Their side of the same lookup refuses to
+    choose instead of picking one, so an ambiguous attachment shows up as a
+    broken embed in `check_links` rather than as a silently wrong file.
+    """
+
+    def _ambiguous() -> dict[str, Any]:
+        try:
+            report = _storage().ambiguous_targets()
+        except WikiStorageError as exc:
+            raise _as_tool_error(exc) from exc
+        return {
+            "targets": [
+                {"target": t.target, "candidates": t.candidates, "resolves_to": t.resolves_to} for t in report.targets
+            ],
+            "pages": report.pages,
+        }
+
+    return await _run(_ambiguous)
 
 
 @mcp.tool()

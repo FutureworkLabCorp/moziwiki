@@ -10,6 +10,7 @@ interface sync means callers don't need to think about that; they just
 avoid declaring their route as `async def`.
 """
 
+import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -421,6 +422,64 @@ class ExternalChangeReport:
     complete: bool
 
 
+@dataclass(frozen=True)
+class AmbiguousTarget:
+    """A wikilink spelling that names more than one page.
+
+    The condition under which `markup.resolve_target_path()` stops resolving
+    and starts CHOOSING. Links here are not broken -- they resolve, every
+    time, to `resolves_to` -- and that is the problem: the winner is whichever
+    path sorts first, so alphabetical accident decides what a link means. It
+    is GPC-185's open tie-break (docs/SPEC.md §8), and this type exists so the
+    decision can be made about real files rather than hypothetical ones.
+
+    `target` is the spelling as RESOLUTION sees it, carrying `.md`, because
+    that is what `normalize_wikilink_target()` turns `[[Foo]]` into. Writing
+    either form reaches the same entry.
+
+    Reported only when no candidate matches `target` exactly. A full path is
+    also a key in this index, and an exact match beats a suffix match -- so
+    `[[notes/Foo]]` names `notes/Foo.md` outright even while `a/notes/Foo.md`
+    also ends that way. That spelling is unambiguous by construction and does
+    not belong on a list of things to decide.
+    """
+
+    target: str
+    candidates: list[str]
+    resolves_to: str
+
+
+@dataclass(eq=False)
+class AmbiguousTargetReport:
+    """Every link spelling in the vault that the tie-break decides.
+
+    An empty list is the meaningful, expected answer: measured on this wiki
+    on 2026-08-25, 111 pages produced 111 unique basenames and zero ambiguous
+    keys, so `min()` has never actually run. That is exactly why this report
+    is worth having BEFORE the first collision -- a convention settled while
+    nothing is at stake is a decision, and settled afterwards it is a
+    migration (the reasoning §4.10 used to fix the attachment conventions
+    while the vault still held zero attachments).
+
+    No `complete`/`unscanned`, unlike its neighbours, and the absence is
+    deliberate rather than an oversight: this reads the path listing only and
+    never opens a page, so there is no partial-read state to be honest about.
+    `list_page_paths()` either answers in full or raises.
+
+    ATTACHMENTS ARE NOT INCLUDED, and that is a decision. Their side of the
+    same index refuses to choose (§4.10 D4) rather than picking one, so an
+    ambiguous attachment fails visibly at the point of use -- `check_links`
+    reports it and, since 2026-08-25, the page shows a notice for recordings.
+    Listing both here would make this report's one claim -- "something is
+    being decided for you silently" -- false for half its entries.
+
+    `eq=False` for the same reason `LinkGraph` documents.
+    """
+
+    targets: list[AmbiguousTarget]
+    pages: int
+
+
 class WikiStorage(ABC):
     """Storage backend contract used by the `/pages` router."""
 
@@ -821,6 +880,39 @@ class WikiStorage(ABC):
         invent one to satisfy a page-storage interface.
         """
         return []
+
+    def ambiguous_targets(self) -> AmbiguousTargetReport:
+        """Link spellings that name more than one page, so the tie-break decides them.
+
+        Concrete here rather than abstract or local-only: it needs nothing but
+        `list_page_paths()`, which every backend already has to answer, and the
+        question it asks -- "is any name in this vault no longer unique" -- is
+        about the corpus, not about a filesystem. Contrast `orphaned_assets()`
+        and `external_changes()`, which genuinely need files on a disk and so
+        live on `LocalFileStorage` with their consumers returning 501.
+
+        Reads only the listing. Costs one `build_target_index()` over it, the
+        same index every page render already builds (§4.1's accepted O(pages)
+        per request), and opens no page.
+
+        Why this exists at all: `resolve_target_path()` settles a tie with
+        `min()`, which is deterministic and arbitrary -- the path that sorts
+        first wins, so alphabetical accident decides what a link means. That is
+        GPC-185's open tie-break, deferred until a hierarchy convention exists
+        (docs/SPEC.md §8). Deferring it is only safe while nothing collides,
+        and nothing here was telling anyone when that stopped being true.
+        """
+        paths = self.list_page_paths()
+        index = markup.build_target_index(paths)
+        targets = [
+            AmbiguousTarget(target=key, candidates=sorted(candidates), resolves_to=min(candidates))
+            for key, candidates in index.items()
+            if len(candidates) > 1
+            # An exact full-path match wins outright, so this spelling names
+            # one page by construction and the tie-break never sees it.
+            and not any(unicodedata.normalize("NFC", candidate) == key for candidate in candidates)
+        ]
+        return AmbiguousTargetReport(targets=sorted(targets, key=lambda t: t.target), pages=len(paths))
 
     def alias_index(self) -> Callable[[], dict[str, list[str]]]:
         """A deferred, memoized `alias -> paths` index over the whole wiki.
