@@ -640,6 +640,9 @@ def test_the_writing_conventions_reach_the_client_over_the_wire(wiki: Path):
     # removed, arriving from the other direction.
     assert "unresolved_assets" in instructions, "the separate broken-attachment list must be findable"
     assert "orphan_assets" in instructions, "so must the tool, along with its advisory framing"
+    assert "spelled differently" in instructions, (
+        "an agent told only to 'qualify it' would loop on an ambiguity qualifying cannot fix"
+    )
     assert "ambiguous_targets" in instructions, (
         "an agent writing bare-name links needs to know which names no longer identify one page"
     )

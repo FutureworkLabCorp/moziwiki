@@ -3107,6 +3107,19 @@ def test_two_spellings_of_one_attachment_name_are_refused_not_picked_between():
     assert markup.resolve_asset_path("café.png", index) is None
 
 
+def test_qualifying_the_path_does_not_rescue_a_two_spellings_collision():
+    """The remedy the MCP instructions used to give for an ambiguous
+    attachment -- "qualify it" -- works for two folders and does nothing here,
+    because both files answer to the qualified name too. An agent following
+    that advice would loop. The instructions now say so, and this pins why."""
+    nfc = "design/logó.png"
+    nfd = unicodedata.normalize("NFD", nfc)
+    index = markup.build_target_index([nfc, nfd])
+
+    assert markup.resolve_asset_path("logó.png", index) is None, "bare name: ambiguous"
+    assert markup.resolve_asset_path("design/logó.png", index) is None, "qualified: still ambiguous"
+
+
 def test_a_single_exact_attachment_match_still_wins_over_a_suffix_match():
     """The rung itself still works: one exact match beats a deeper path that
     merely ends the same way."""

@@ -78,9 +78,13 @@ docker compose up -d --build                   # containerised; see compose.yaml
   already defines a method for** (e.g. `paragraph`) — `BaseRenderer._get_method`
   always prefers the native class method. That's why `blockref.py` subclasses
   `HTMLRenderer` instead of using the usual plugin-registration pattern.
-- A GFM table cell containing a wikilink with a display pipe needs the pipe
-  escaped (`[[page#Heading\|display]]`) or the table parser splits the cell
-  there first.
+- **An unescaped `|` inside a GFM table cell kills the whole table**, not
+  just that cell — the block renders as a paragraph of literal pipes, so the
+  symptom you see is "my table disappeared", not "my cell got split"
+  (measured; an earlier version of this note said the latter). A wikilink's
+  display pipe is the usual way to hit it: write
+  `[[page#Heading\|display]]`. It is not wikilink-specific — any content
+  pipe does it.
 - XSS: any value embedded in an inline `<script>` block must go through
   `templates.json_for_script()`, not `json.dumps()` alone — a raw `</script>`
   substring in user content (e.g. a page path) closes the script tag early

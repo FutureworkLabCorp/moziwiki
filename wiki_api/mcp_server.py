@@ -87,7 +87,8 @@ Markup conventions (this wiki, not generic Markdown):
   sorts first alphabetically, silently -- not an error, and not something
   `check_links` catches either, since the link DOES resolve. A link that
   works today can point at the wrong one of two same-named pages tomorrow if
-  a third one is added ahead of it in sort order.
+  a third one is added ahead of it in sort order. `ambiguous_targets` is the
+  one thing that sees this; check it when a name feels common.
 - `[[Page.md#Heading]]`, `[[#Heading]]` (same page), `[[#^block-id]]`.
 - `![[Page.md]]` embeds and actually pulls the content in (transclusion),
   so it is not a cheap cross-reference -- use a plain `[[link]]` unless
@@ -111,8 +112,11 @@ Markup conventions (this wiki, not generic Markdown):
 - ```` ```mermaid ```` for diagrams, `$...$`/`$$...$$` for math.
 - `^block-id` at the end of a PARAGRAPH to make it linkable. It does not
   work on a list item -- it renders as literal visible text there.
-- In a GFM table cell, escape a wikilink's display pipe
-  (`[[Page.md#H\\|shown]]`), or the table parser splits the cell first.
+- In a GFM table cell, escape ANY pipe you mean as content -- a wikilink's
+  display pipe included (`[[Page.md#H\\|shown]]`). Unescaped, the table is not
+  recognised at all: the whole block renders as a paragraph of literal `|`
+  characters. So the symptom is a missing table, not a split cell -- do not
+  go looking at the header row.
 
 Attachments:
 
@@ -120,9 +124,16 @@ Attachments:
   drops them in, Obsidian saves them). Your job is to reference them
   correctly, not to create them.
 - `check_links` reports them on a SEPARATE list, `unresolved_assets`. A name
-  there means no ONE file answers to it: usually missing, sometimes ambiguous
-  because two folders hold that filename, in which case qualify it
-  (`![[design/logo.png]]`) rather than renaming anything.
+  there means no ONE file answers to it, and there are three reasons, with
+  different remedies:
+  - It is missing. Reference something that exists, or leave it alone.
+  - Two FOLDERS hold that filename. Qualify it (`![[design/logo.png]]`)
+    rather than renaming anything.
+  - Two files have the SAME name spelled differently -- one composed, one
+    decomposed Unicode, which a filesystem can hold as two files.
+    Qualifying does not help here, because both of them answer to the
+    qualified name too. Nothing you can write fixes it: say so, and leave
+    the renaming to a person.
 - NEVER "fix" a name that looks like a filename by creating a page for it --
   not from `unresolved_assets`, and not from `unresolved`, where a
   `photo.heic.md` or `report.pdf.md` appears when the extension is outside the

@@ -644,6 +644,27 @@ def test_two_spellings_of_one_recording_name_say_ambiguous_on_the_page():
     assert "<video" not in html
 
 
+def test_an_unescaped_pipe_in_a_table_cell_loses_the_whole_table():
+    """Pins the SYMPTOM, because two documents described the wrong one.
+
+    Both AGENTS.md and the MCP instructions said the parser "splits the cell
+    there first", which would send an author looking at that cell. Measured,
+    the table is not recognised at all and the block becomes a paragraph of
+    literal pipes -- so what you actually see is a missing table. And it is
+    not wikilink-specific: any content pipe does it."""
+    escaped = render("| a | b |\n|---|---|\n| [[P.md#H\\|shown]] | y |\n", known_paths=["P.md"])
+    assert "<table" in escaped
+    assert ">shown</a></td>" in escaped
+
+    for unescaped in (
+        "| a | b |\n|---|---|\n| [[P.md#H|shown]] | y |\n",
+        "| a | b |\n|---|---|\n| x|y | z |\n",
+    ):
+        html = render(unescaped, known_paths=["P.md"])
+        assert "<table" not in html, unescaped
+        assert "<p>| a | b |" in html.replace("\n", " "), "the whole block is literal text"
+
+
 def test_a_format_this_app_cannot_show_is_not_embedded():
     """`.zip` has no element to render into, so it stays what it was: a note
     embed of a page that does not exist. Widening the renderer past what it
