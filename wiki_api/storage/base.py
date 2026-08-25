@@ -449,10 +449,14 @@ class AmbiguousTarget:
 
     - `"filename"` -- `target` is the spelling as resolution sees it, carrying
       `.md`, since that is what `normalize_wikilink_target()` turns `[[Foo]]`
-      into. Writing either form reaches the same entry. Reported only when no
-      candidate matches it exactly: a full path is also a key in that index
-      and an exact match beats a suffix match, so `[[notes/Foo]]` names
-      `notes/Foo.md` outright even while `a/notes/Foo.md` also ends that way.
+      into. Writing either form reaches the same entry. A full path is also a
+      key in that index and an exact match beats a suffix match, so
+      `[[notes/Foo]]` names `notes/Foo.md` outright even while
+      `a/notes/Foo.md` also ends that way -- and that spelling is left off
+      this list. But it only settles things while there is ONE exact match:
+      an NFC and an NFD spelling of one name are two files that both match
+      the same key, resolution returns whichever comes first in index order,
+      and that IS a tie being broken.
     - `"alias"` -- `target` is a frontmatter `aliases:` entry, declared by
       more than one page. No `.md`, because an alias is a NAME rather than a
       filename (`build_alias_index`). Reached only for a target filename
@@ -932,14 +936,32 @@ class WikiStorage(ABC):
         """
         paths = self.list_page_paths()
         index = markup.build_target_index(paths)
-        targets = [
-            AmbiguousTarget(target=key, kind="filename", candidates=sorted(candidates), resolves_to=min(candidates))
-            for key, candidates in index.items()
-            if len(candidates) > 1
-            # An exact full-path match wins outright, so this spelling names
-            # one page by construction and the tie-break never sees it.
-            and not any(unicodedata.normalize("NFC", candidate) == key for candidate in candidates)
-        ]
+        targets = []
+        for key, candidates in index.items():
+            if len(candidates) <= 1:
+                continue
+            # An exact full-path match wins outright -- but only settles
+            # anything while there is ONE of them. Two paths can both match a
+            # key exactly and still be different files: NFC and NFD spellings
+            # of one name coexist on a composition-preserving filesystem, which
+            # is this app's deployment target, and `orphaned_assets()` already
+            # keeps a LIST per normalized form for exactly that reason.
+            # `resolve_target_path()` then returns the FIRST exact match in
+            # index order -- deterministic, arbitrary, and not even `min()`.
+            exact = [c for c in candidates if unicodedata.normalize("NFC", c) == key]
+            if len(exact) == 1:
+                continue
+            tied = exact or candidates
+            targets.append(
+                AmbiguousTarget(
+                    target=key,
+                    kind="filename",
+                    candidates=sorted(tied),
+                    # Mirrors resolution rather than restating it: an exact
+                    # match wins by position, everything else by `min()`.
+                    resolves_to=exact[0] if exact else min(candidates),
+                )
+            )
         # The OTHER `min()` in `resolve_target_path()`. Two pages may declare
         # the same alias -- `build_alias_index` says so in as many words --
         # and the same arbitrary winner is picked. Costs a wiki-wide

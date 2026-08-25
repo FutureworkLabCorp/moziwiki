@@ -19,7 +19,7 @@ import pytest
 from simple_rcs.simple_rcs import SimpleRCS
 
 from wiki_api import markup, render
-from wiki_api.storage.base import PageContent, PageInfo
+from wiki_api.storage.base import PageContent, PageInfo, WikiStorage
 from wiki_api.storage.exceptions import (
     DestinationExistsError,
     InvalidPagePathError,
@@ -5623,6 +5623,21 @@ def test_attachments_do_not_leak_into_the_page_listing_or_reconcile(
 # -- ambiguous_targets(): GPC-185's tie-break, made visible -----------------
 
 
+def _ambiguous_targets_over(paths: list[str]):
+    """`WikiStorage.ambiguous_targets()` driven by a path listing alone.
+
+    The method is concrete on the ABC and needs nothing else, so the cases
+    that matter here -- Unicode spellings a real filesystem will not let this
+    machine create -- are exercised by handing it the listing directly rather
+    than by writing files APFS would normalize on the way in."""
+
+    class _Listing:
+        list_page_paths = staticmethod(lambda: paths)
+        alias_index = staticmethod(lambda: dict)
+
+    return WikiStorage.ambiguous_targets(_Listing())
+
+
 def test_ambiguous_targets_is_empty_while_every_name_is_unique(storage: LocalFileStorage) -> None:
     """The expected answer, and the reason to have this before the first
     collision rather than after."""
@@ -5650,6 +5665,51 @@ def test_ambiguous_targets_names_a_collision_and_who_currently_wins(storage: Loc
     assert entry.kind == "filename"
     assert entry.candidates == ["archive/Overview.md", "linkbrain/Overview.md"]
     assert entry.resolves_to == "archive/Overview.md", "`a` sorts before `l`, and that is the whole basis"
+
+
+def test_two_spellings_of_one_name_are_a_tie_even_though_both_match_exactly(storage: LocalFileStorage) -> None:
+    """The exact-match exclusion settles things only while there is ONE exact
+    match. NFC and NFD spellings of the same name are two files that both
+    match the same key on a composition-preserving filesystem -- ext4, this
+    app's deployment target, which is why `orphaned_assets()` already keeps a
+    LIST per normalized form. `resolve_target_path()` returns whichever comes
+    first in index order: deterministic, arbitrary, not even `min()`, and a
+    tie all the same. The first version of this report dropped it."""
+    nfc = "café.md"
+    nfd = unicodedata.normalize("NFD", nfc)
+    assert nfc != nfd
+    paths = [nfc, nfd]
+
+    report = _ambiguous_targets_over(paths)
+
+    (entry,) = report.targets
+    assert entry.kind == "filename"
+    assert sorted(entry.candidates) == sorted(paths)
+    assert entry.resolves_to == markup.resolve_target_path(entry.target, markup.build_target_index(paths))
+
+
+def test_a_single_exact_full_path_match_is_still_not_a_tie(storage: LocalFileStorage) -> None:
+    """The case the exclusion exists for, kept working: one exact match names
+    one page outright, so `[[notes/Foo]]` is settled even while
+    `a/notes/Foo.md` shares its suffix."""
+    reported = {t.target for t in _ambiguous_targets_over(["notes/Foo.md", "a/notes/Foo.md"]).targets}
+
+    assert "notes/Foo.md" not in reported
+    assert "Foo.md" in reported
+
+
+def test_a_move_that_died_between_its_two_renames_reads_as_a_rename(storage: LocalFileStorage) -> None:
+    """SPEC section 4.7 describes this state precisely: `move_page()` renames
+    the live `.md` FIRST so that a crash in between leaves the page readable
+    under its new name with history stranded at the old one. Nothing until now
+    could say that had happened -- and it is the single most useful thing this
+    report can be right about, since the fix is to finish the move."""
+    storage.write_page("Old.md", "unique body\n", author="alice")
+    (storage.root / "Old.md").rename(storage.root / "New.md")
+
+    (change,) = storage.external_changes().changes
+
+    assert (change.path, change.verdict, change.moved_to) == ("Old.md", "renamed", "New.md")
 
 
 def test_ambiguous_targets_reports_the_alias_tie_break_too(storage: LocalFileStorage) -> None:
