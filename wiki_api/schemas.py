@@ -3,6 +3,7 @@
 from pydantic import BaseModel, Field, field_validator
 
 from wiki_api.config import _is_unsafe_control_or_bidi_codepoint
+from wiki_api.storage.base import AmbiguousTargetKind, ExternalChangeVerdict
 
 
 def _has_dangerous_control_character(value: str) -> bool:
@@ -323,7 +324,7 @@ class AmbiguousTargetRead(BaseModel):
             "not a filename."
         )
     )
-    kind: str = Field(
+    kind: AmbiguousTargetKind = Field(
         description=(
             "Which of the two tie-breaks decides this one. `filename` is the same-basename "
             "case; `alias` is two pages declaring the same `aliases:` entry, reached only for "
@@ -365,7 +366,7 @@ class ExternalChangeRead(BaseModel):
     version: str = Field(description="The last version recorded before the file went away.")
     author: str = Field(description="Who wrote that last version.")
     date: str = Field(description="When that last version was written.")
-    verdict: str = Field(
+    verdict: ExternalChangeVerdict = Field(
         description=(
             "A GUESS, never an observation: `deleted` (no live page holds this content), "
             "`renamed` (exactly one live page does and it looks new), or `unclear` (more than "

@@ -14,6 +14,7 @@ import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal
 
 from wiki_api import markup
 from wiki_api.storage.exceptions import (
@@ -336,6 +337,16 @@ class OrphanReport:
     complete: bool
 
 
+#: What `external_changes()` concluded about one orphaned history. A closed
+#: set, spelled as one -- `snapshot_status.State` is the same shape for the
+#: same reason: the value crosses the JSON boundary and reaches an agent, so
+#: the contract should be checkable rather than described in prose.
+ExternalChangeVerdict = Literal["deleted", "renamed", "unclear"]
+
+#: Which of `resolve_target_path()`'s two `min()` calls decides a target.
+AmbiguousTargetKind = Literal["filename", "alias"]
+
+
 @dataclass(frozen=True)
 class ExternalChange:
     """One page whose history survives but whose live file does not.
@@ -370,7 +381,7 @@ class ExternalChange:
     version: str
     author: str
     date: str
-    verdict: str
+    verdict: ExternalChangeVerdict
     moved_to: str | None
     reason: str
 
@@ -454,7 +465,7 @@ class AmbiguousTarget:
     """
 
     target: str
-    kind: str
+    kind: AmbiguousTargetKind
     candidates: list[str]
     resolves_to: str
 

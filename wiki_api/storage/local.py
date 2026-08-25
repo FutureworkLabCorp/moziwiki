@@ -92,6 +92,7 @@ from wiki_api.storage.base import (
     Diff,
     ExternalChange,
     ExternalChangeReport,
+    ExternalChangeVerdict,
     GraphEdge,
     HistoryEntry,
     LinkGraph,
@@ -3064,7 +3065,7 @@ class LocalFileStorage(WikiStorage):
 
     def _external_change_verdict(
         self, rel_path: str, head: HistoryEntry, by_digest: dict[str, list[str]]
-    ) -> tuple[str, str | None, str]:
+    ) -> tuple[ExternalChangeVerdict, str | None, str]:
         """One orphan's verdict. Split out so each refusal is a named branch."""
         try:
             past = self.get_version(rel_path, head.version)

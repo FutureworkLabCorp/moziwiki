@@ -3167,6 +3167,21 @@ def test_check_links_endpoint_never_writes_anything(client):
 
 
 # --- ambiguous-targets ----------------------------------------------------
+def test_the_two_closed_domains_are_published_as_enums_not_bare_strings(client):
+    """`verdict` and `kind` have three and two possible values, and both cross
+    the JSON boundary to reach an agent. `snapshot_status.State` is the shape
+    this repo already uses for that -- a `Literal`, so the contract is
+    checkable rather than described in prose an OpenAPI client cannot read.
+    Both shipped as bare `str` first."""
+    schemas = client.app.openapi()["components"]["schemas"]
+
+    def enum_of(model: str, field: str) -> list[str]:
+        prop = schemas[model]["properties"][field]
+        ref = prop.get("$ref") or prop.get("allOf", [{}])[0].get("$ref")
+        return (schemas[ref.rsplit("/", 1)[-1]] if ref else prop)["enum"]
+
+    assert enum_of("ExternalChangeRead", "verdict") == ["deleted", "renamed", "unclear"]
+    assert enum_of("AmbiguousTargetRead", "kind") == ["filename", "alias"]
 
 
 def test_ambiguous_targets_endpoint_reports_the_collision_and_the_winner(client):
