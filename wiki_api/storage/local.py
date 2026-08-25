@@ -2856,7 +2856,10 @@ class LocalFileStorage(WikiStorage):
 
         Returns page paths, not history paths -- `foo/bar.md`, not
         `foo/bar.md.srcs` -- so the answer can be compared with
-        `list_page_paths()` directly. That comparison is the whole point.
+        `list_page_paths()` directly. That comparison is the whole point, and
+        it is also why an entry that does not name a page shape at all is
+        dropped rather than returned: it could never appear on the other side,
+        so it would be a permanent, meaningless difference.
         """
         self._check_root_is_usable()
         self._check_history_dir_is_usable()
@@ -2885,6 +2888,17 @@ class LocalFileStorage(WikiStorage):
         for fs_path in found:
             rel = fs_path.relative_to(history_root).as_posix()[: -len(_HISTORY_SUFFIX)]
             if not rel:
+                continue
+            if not _is_page_filename(rel):
+                # `junk.srcs` names no page: `_history_fs_path()` only ever
+                # writes `<page>.md.srcs`, so anything else in this tree was
+                # put there by something other than this storage. Dropping it
+                # matters more than it looks -- returned, it becomes a path
+                # `external_changes()` cannot read, which lands in `unscanned`
+                # and turns `complete` false FOREVER on a wiki with nothing
+                # wrong. A flag that is always on is a flag people learn to
+                # ignore, which is section 9.6's own argument about banners.
+                logger.warning("list_history_paths: %r is in the history tree but names no page", rel)
                 continue
             try:
                 rel.encode("utf-8")

@@ -463,9 +463,9 @@ class AmbiguousTarget:
 class AmbiguousTargetReport:
     """Every link spelling in the vault that the tie-break decides.
 
-    An empty list is the meaningful, expected answer: measured on this wiki
-    on 2026-08-25, 111 pages produced 111 unique basenames and zero ambiguous
-    keys, so `min()` has never actually run. That is exactly why this report
+    An empty list is the meaningful, expected answer: measured on this wiki on
+    2026-08-25, 111 pages produced 111 unique basenames, no ambiguous index
+    key, and no alias declared twice -- so NEITHER `min()` has actually run. That is exactly why this report
     is worth having BEFORE the first collision -- a convention settled while
     nothing is at stake is a decision, and settled afterwards it is a
     migration (the reasoning §4.10 used to fix the attachment conventions

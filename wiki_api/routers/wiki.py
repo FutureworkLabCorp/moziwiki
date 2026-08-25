@@ -202,8 +202,11 @@ def ambiguous_targets(storage: Annotated[WikiStorage, Depends(get_storage)]) -> 
     the first collision rather than after: a convention settled while nothing
     is at stake is a decision; settled afterwards it is a migration.
 
-    No 501 branch, unlike `orphan-assets`/`external-changes`: this needs only
-    the page listing, which every backend answers.
+    No 501 branch, unlike `orphan-assets`/`external-changes`: everything this
+    needs -- the page listing and `alias_index()` -- is on the storage
+    contract, so any backend can answer. It is not free, though: the alias
+    half reads every page's frontmatter, which is why the RENDER path defers
+    that behind a thunk and an on-demand report simply pays it.
     """
     report = storage.ambiguous_targets()
     return AmbiguousTargetsRead(

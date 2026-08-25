@@ -6136,6 +6136,30 @@ def test_list_history_paths_maps_an_os_error_on_the_history_root_to_misconfigure
         storage.list_history_paths()
 
 
+def test_a_stray_srcs_file_does_not_make_the_report_permanently_incomplete(
+    storage: LocalFileStorage, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`junk.srcs` names no page -- `_history_fs_path()` only ever writes
+    `<page>.md.srcs` -- so it can never appear on the page side either.
+
+    Returned anyway, it became a path `external_changes()` could not read,
+    which landed in `unscanned` and turned `complete` false FOREVER on a wiki
+    with nothing wrong. A flag that is always on is a flag people learn to
+    ignore, which is section 9.6's own argument about banners, reached through
+    a stray file instead of a stopped backup."""
+    storage.write_page("ok.md", "x\n", author="alice")
+    (storage.root / ".srcs" / "junk.srcs").write_text("not a page history", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        assert storage.list_history_paths() == ["ok.md"]
+    assert "names no page" in caplog.text, "dropped, but not silently"
+
+    report = storage.external_changes()
+
+    assert report.unscanned == []
+    assert report.complete is True
+
+
 def test_list_history_paths_answers_in_page_paths_not_history_paths(storage: LocalFileStorage) -> None:
     """So the two lists can be compared directly -- which is the entire point
     of having this one."""
