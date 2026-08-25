@@ -2942,7 +2942,7 @@ class LocalFileStorage(WikiStorage):
             paths.append(rel)
         return sorted(paths)
 
-    def external_changes(self) -> ExternalChangeReport:  # noqa: C901 -- one verdict per branch, each named
+    def external_changes(self) -> ExternalChangeReport:
         """History whose live page is gone. See `WikiStorage.external_changes`.
 
         Three passes, and the order is forced:

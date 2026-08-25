@@ -312,7 +312,11 @@ def test_external_changes_tool_maps_a_storage_error_to_a_tool_error(wiki: Path, 
 
     monkeypatch.setattr(LocalFileStorage, "external_changes", boom)
 
-    with pytest.raises(Exception, match="wiki_data"):
+    # Matched on the mapped message rather than on the path that used to be
+    # in it: `StorageAccessError` deliberately keeps its path off the wire now
+    # (the 500 body is unauthenticated), so a test keyed to the path would be
+    # asserting the disclosure.
+    with pytest.raises(Exception, match="see server logs"):
         run(external_changes())
 
 

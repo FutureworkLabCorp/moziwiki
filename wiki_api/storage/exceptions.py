@@ -97,7 +97,16 @@ class StorageAccessError(WikiStorageError):
 
     def __init__(self, path: str) -> None:
         self.path = path
-        super().__init__(f"Cannot access {path!r} -- see server logs")
+        # The path is kept on the instance for logging and NOT put in the
+        # message, because the message is what a 500 response body says and
+        # this HTTP surface has no authentication. Callers raise this with
+        # whatever they were touching, which for a directory walk is an
+        # ABSOLUTE server path -- `GET /pages` on a vault with one unreadable
+        # subdirectory used to answer any caller with the deployment's
+        # filesystem layout. `StorageMisconfiguredError` beside it already
+        # withholds its detail the same way; this one said "see server logs"
+        # while shipping the detail anyway (found auditing this).
+        super().__init__("Cannot access a path under the wiki root -- see server logs")
 
 
 class StorageCorruptionError(WikiStorageError):

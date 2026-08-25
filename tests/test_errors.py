@@ -295,3 +295,40 @@ def test_request_validation_error_strips_pydantics_own_value_error_boilerplate_p
     resp2 = client.post("/item", json={"name": 123})
     assert resp2.status_code == 422
     assert "Value error" not in resp2.json()["detail"]
+
+
+def test_a_storage_access_failure_does_not_put_the_servers_path_in_the_response(tmp_path) -> None:
+    """This HTTP surface has no authentication, so a 500 body reaches anyone
+    who can reach the port. `StorageAccessError` is raised with whatever the
+    storage layer was touching, which for a directory walk is an ABSOLUTE
+    server path -- so one unreadable subdirectory answered `GET /pages` with
+    the deployment's filesystem layout, while the message beside it said "see
+    server logs".
+
+    `StorageMisconfiguredError` already withheld its detail exactly this way,
+    which is what made the difference visible."""
+    import os
+
+    from wiki_api.config import Settings, get_settings
+    from wiki_api.dependencies import _local_storage
+    from wiki_api.main import app
+
+    root = tmp_path / "wiki"
+    (root / "locked").mkdir(parents=True)
+    (root / "page.md").write_text("x\n", encoding="utf-8")
+
+    _local_storage.cache_clear()
+    app.dependency_overrides[get_settings] = lambda: Settings(root=root, history_dirname=".srcs")
+    (root / "locked").chmod(0o000)
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            for url in ("/pages", "/graph", "/external-changes", "/ambiguous-targets"):
+                response = client.get(url)
+                assert response.status_code == 500, url
+                assert str(root) not in response.text, url
+                assert os.sep + "locked" not in response.text, url
+                assert "see server logs" in response.json()["detail"], url
+    finally:
+        (root / "locked").chmod(0o755)
+        app.dependency_overrides.clear()
+        _local_storage.cache_clear()
