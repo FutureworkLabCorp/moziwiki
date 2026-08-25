@@ -178,3 +178,29 @@ def test_tests_directory_has_no_untracked_files() -> None:
     )
     untracked = [line for line in result.stdout.splitlines() if line.startswith("??")]
     assert not untracked, f"untracked files under tests/ (git add them): {untracked}"
+
+
+def test_no_endpoint_accepts_an_upload(client) -> None:
+    """SPEC section 4.10 D11, which had nothing enforcing it.
+
+    "v1 has no upload" is a decision, and its stated point is not tidiness:
+    this HTTP surface has no authentication at all, so an upload route on it
+    is an unauthenticated byte sink. The decision also says where an upload
+    WOULD go first if it were added -- an MCP tool, which inherits
+    `main.mount_mcp`'s token gate for free.
+
+    Pinned the way this repo pins other structural absences (see
+    `test_tool_surface_exposes_no_unconditional_write`): a decision nothing
+    asserts is a decision the next person re-litigates by accident."""
+    schema = client.app.openapi()
+
+    multipart = [
+        (path, method)
+        for path, methods in schema["paths"].items()
+        for method, operation in methods.items()
+        if any("multipart" in media for media in (operation.get("requestBody") or {}).get("content", {}))
+    ]
+    assert multipart == [], "an upload route would arrive as a multipart request body"
+
+    asset_routes = {path: sorted(methods) for path, methods in schema["paths"].items() if path.startswith("/assets")}
+    assert asset_routes == {"/assets/{path}": ["get"]}, "the attachment surface stays read-only"

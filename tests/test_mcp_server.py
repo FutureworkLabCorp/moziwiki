@@ -115,6 +115,17 @@ def test_tool_surface_exposes_no_unconditional_write():
     # it ever grows one, this assertion should be the thing that stops it.
     assert tools["reconcile"].input_schema.get("properties", {}) == {}
 
+    # `external_changes` and `ambiguous_targets` miss the `"page" in name`
+    # filter too, and are read-only today -- classified here for the same
+    # reason `reconcile` is, and with a sharper motive. SPEC section 9.7's
+    # next step for the first one is APPLYING its verdicts, which is a write
+    # (`delete_page` for a tombstone, `move_page` for a rename) that would
+    # need somewhere to say which change to apply. Taking no arguments is
+    # what read-only looks like from the outside; if either grows one, this
+    # is the assertion that should stop it long enough to be classified.
+    for read_only in ("external_changes", "ambiguous_targets", "orphan_assets"):
+        assert tools[read_only].input_schema.get("properties", {}) == {}, read_only
+
 
 def test_every_tool_is_documented():
     """Tool descriptions are how the writing conventions actually reach an
