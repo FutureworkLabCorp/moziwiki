@@ -732,3 +732,47 @@ def test_the_example_file_only_names_real_settings() -> None:
     known = {f"WIKI_{name}".upper() for name in Settings.model_fields} | {"WIKI_ENV_FILE"}
 
     assert {n for n in named if n.startswith("WIKI_")} <= known
+
+
+@pytest.mark.parametrize("hours", [-1, -24, -999])
+def test_a_negative_staleness_threshold_is_rejected_not_silently_off(hours: int, tmp_path: Path) -> None:
+    """`0` means off, and a negative meant off too -- silently. The reader
+    compares an age against the threshold, and nothing is ever older than a
+    negative one, so the banner simply never fires again.
+
+    That banner is the only mechanism that tells a human the vault backup has
+    stopped (SPEC 9.6), and 9.6 exists because the identical shape had already
+    happened once: a non-numeric `VERIFY_EVERY_DAYS` wedged the weekly restore
+    proof permanently while every run kept reporting success."""
+    root = tmp_path / "wiki"
+    root.mkdir()
+
+    with pytest.raises(ValidationError, match="0 or greater"):
+        Settings(root=root, snapshot_stale_after_hours=hours)
+
+
+def test_zero_staleness_threshold_is_still_accepted_as_off(tmp_path: Path) -> None:
+    root = tmp_path / "wiki"
+    root.mkdir()
+
+    assert Settings(root=root, snapshot_stale_after_hours=0).snapshot_stale_after_hours == 0
+
+
+@pytest.mark.parametrize("token", ["   ", "\t", "\n", " \t "])
+def test_a_whitespace_only_mcp_token_is_rejected(token: str, tmp_path: Path) -> None:
+    """Empty is the documented "do not mount" state. Whitespace-only is
+    truthy, so it MOUNTS the write surface with a space as the secret --
+    which nobody chooses, and which fails in the worst direction: the endpoint
+    appears and the operator believes their intended token is guarding it."""
+    root = tmp_path / "wiki"
+    root.mkdir()
+
+    with pytest.raises(ValidationError, match="whitespace only"):
+        Settings(root=root, mcp_token=token)
+
+
+def test_an_unset_mcp_token_still_means_the_surface_is_not_mounted(tmp_path: Path) -> None:
+    root = tmp_path / "wiki"
+    root.mkdir()
+
+    assert Settings(root=root, mcp_token="").mcp_token == ""

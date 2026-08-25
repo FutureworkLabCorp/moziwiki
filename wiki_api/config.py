@@ -264,7 +264,49 @@ class Settings(BaseSettings):
     laptop asleep overnight must not produce a warning that teaches people to
     ignore the banner. A vault with no status file at all is reported as "not
     configured" and never warns -- most installs never set the tool up.
+
+    A negative value is REJECTED rather than accepted, and that is the point
+    of the validator below. `0` means off, so a negative silently meant off
+    too -- the reader compares an age against the threshold and nothing is
+    ever older than a negative one. Someone typing `-1` means "always warn"
+    or has fat-fingered a number; what they got was a banner that never fires
+    again, on the one mechanism that exists to say a backup has stopped. SPEC
+    9.6 records the identical shape in `VERIFY_EVERY_DAYS`, where a
+    non-numeric value wedged the weekly restore proof permanently while every
+    run kept reporting success.
     """
+
+    @field_validator("mcp_token")
+    @classmethod
+    def _reject_blank_mcp_token(cls, value: str) -> str:
+        # EMPTY is the documented "do not mount" state. Whitespace-only is
+        # something else: it is truthy, so it mounts the write surface, and
+        # the secret protecting it is a space. Nobody chooses that -- it comes
+        # from a quoting slip or an expansion that produced only whitespace --
+        # and the failure is silent in the worst direction: the endpoint
+        # appears, and the operator believes their intended token is guarding
+        # it. Rejected at startup rather than normalized to empty, because
+        # quietly deciding what someone's secret was meant to be is how the
+        # next surprise gets built.
+        if value and not value.strip():
+            msg = (
+                "WIKI_MCP_TOKEN is set to whitespace only. Leave it unset to keep the MCP "
+                "surface unmounted, or set a real token (see the README: openssl rand -hex 32)."
+            )
+            raise ValueError(msg)
+        return value
+
+    @field_validator("snapshot_stale_after_hours")
+    @classmethod
+    def _reject_negative_staleness(cls, value: int) -> int:
+        if value < 0:
+            msg = (
+                f"WIKI_SNAPSHOT_STALE_AFTER_HOURS must be 0 or greater, got {value}. "
+                "0 turns the backup-staleness report off; a negative value would turn it "
+                "off too, silently, which is the one failure this report exists to prevent."
+            )
+            raise ValueError(msg)
+        return value
 
     require_write_preconditions: bool = True
     """Reject an unconditional PUT/DELETE that would destroy an existing page.
