@@ -3179,8 +3179,27 @@ def test_ambiguous_targets_endpoint_reports_the_collision_and_the_winner(client)
     assert body["targets"] == [
         {
             "target": "Overview.md",
+            "kind": "filename",
             "candidates": ["archive/Overview.md", "linkbrain/Overview.md"],
             "resolves_to": "archive/Overview.md",
+        }
+    ]
+
+
+def test_ambiguous_targets_endpoint_reports_a_duplicated_alias(client):
+    """The other tie-break, over HTTP. Two pages claiming one alias is a typo
+    an author fixes -- but only if something says it happened."""
+    client.put("/pages/zeta/A.md", json={"content": '---\naliases: ["Shared"]\n---\nx\n', "author": "alice"})
+    client.put("/pages/alpha/B.md", json={"content": '---\naliases: ["Shared"]\n---\ny\n', "author": "alice"})
+
+    body = client.get("/ambiguous-targets").json()
+
+    assert body["targets"] == [
+        {
+            "target": "Shared",
+            "kind": "alias",
+            "candidates": ["alpha/B.md", "zeta/A.md"],
+            "resolves_to": "alpha/B.md",
         }
     ]
 
@@ -3195,6 +3214,7 @@ def test_ambiguous_targets_endpoint_needs_no_filesystem_backend(client):
 
     stub = MagicMock(spec=WikiStorage)
     stub.list_page_paths.return_value = ["zeta/Dup.md", "alpha/Dup.md"]
+    stub.alias_index.return_value = dict
     # The CONCRETE method off the ABC, driven by nothing but that listing --
     # a `return_value` computed before the listing was set would have passed
     # on MagicMock's empty default `__iter__` while proving nothing.
@@ -3208,6 +3228,7 @@ def test_ambiguous_targets_endpoint_needs_no_filesystem_backend(client):
         "targets": [
             {
                 "target": "Dup.md",
+                "kind": "filename",
                 "candidates": ["alpha/Dup.md", "zeta/Dup.md"],
                 "resolves_to": "alpha/Dup.md",
             }

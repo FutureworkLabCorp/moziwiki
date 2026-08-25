@@ -5647,8 +5647,40 @@ def test_ambiguous_targets_names_a_collision_and_who_currently_wins(storage: Loc
     assert len(report.targets) == 1
     entry = report.targets[0]
     assert entry.target == "Overview.md"
+    assert entry.kind == "filename"
     assert entry.candidates == ["archive/Overview.md", "linkbrain/Overview.md"]
     assert entry.resolves_to == "archive/Overview.md", "`a` sorts before `l`, and that is the whole basis"
+
+
+def test_ambiguous_targets_reports_the_alias_tie_break_too(storage: LocalFileStorage) -> None:
+    """`resolve_target_path()` has TWO `min()` calls, and the first version of
+    this report saw only one -- which made its single claim, "here is what the
+    tie-break decides", false for half the places it decides. `[[Shared]]`
+    resolves by alias, arbitrarily, and nothing else in the app says so."""
+    storage.write_page("zeta/A.md", '---\naliases: ["Shared"]\n---\nx\n', author="alice")
+    storage.write_page("alpha/B.md", '---\naliases: ["Shared"]\n---\ny\n', author="alice")
+
+    (entry,) = storage.ambiguous_targets().targets
+
+    assert entry.kind == "alias"
+    assert entry.target == "Shared", "the alias as declared -- no `.md`, since an alias is a name"
+    assert entry.candidates == ["alpha/B.md", "zeta/A.md"]
+    assert entry.resolves_to == "alpha/B.md"
+
+
+def test_the_alias_verdict_agrees_with_what_resolution_actually_does(storage: LocalFileStorage) -> None:
+    """Same property the filename half is held to: `resolves_to` must be what
+    a link ACTUALLY reaches, asked of `resolve_target_path` rather than
+    restated."""
+    storage.write_page("zeta/A.md", '---\naliases: ["Shared"]\n---\nx\n', author="alice")
+    storage.write_page("alpha/B.md", '---\naliases: ["Shared"]\n---\ny\n', author="alice")
+
+    (entry,) = storage.ambiguous_targets().targets
+    resolved = markup.resolve_target_path(
+        entry.target, markup.build_target_index(storage.list_page_paths()), storage.alias_index()
+    )
+
+    assert entry.resolves_to == resolved
 
 
 def test_ambiguous_targets_agrees_with_what_resolution_actually_does(storage: LocalFileStorage) -> None:
@@ -5664,6 +5696,7 @@ def test_ambiguous_targets_agrees_with_what_resolution_actually_does(storage: Lo
     index = markup.build_target_index(storage.list_page_paths())
 
     for entry in report.targets:
+        assert entry.kind == "filename"
         assert entry.resolves_to == markup.resolve_target_path(entry.target, index)
 
 

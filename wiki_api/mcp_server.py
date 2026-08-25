@@ -524,9 +524,12 @@ async def ambiguous_targets() -> dict[str, Any]:
     alphabetical accident settles what the link means.
 
     Read this before writing a link whose target is a bare name and you are
-    not sure the name is unique. If the target appears here, spell the link
-    with enough path to be unambiguous -- `[[folder/Name]]` -- because the
-    full-path form beats a bare-name match outright.
+    not sure the name is unique. If the target appears with `kind: filename`,
+    spell the link with enough path to be unambiguous -- `[[folder/Name]]` --
+    because the full-path form beats a bare-name match outright. If it appears
+    with `kind: alias`, two pages declare that alias and no spelling of the
+    alias can separate them: link by filename instead, and tell someone that
+    the duplicate declaration is there.
 
     Empty is the expected answer for a healthy vault, and it is worth checking
     rather than assuming: this wiki had zero of these as of 2026-08-25, which
@@ -544,7 +547,13 @@ async def ambiguous_targets() -> dict[str, Any]:
             raise _as_tool_error(exc) from exc
         return {
             "targets": [
-                {"target": t.target, "candidates": t.candidates, "resolves_to": t.resolves_to} for t in report.targets
+                {
+                    "target": t.target,
+                    "kind": t.kind,
+                    "candidates": t.candidates,
+                    "resolves_to": t.resolves_to,
+                }
+                for t in report.targets
             ],
             "pages": report.pages,
         }

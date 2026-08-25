@@ -237,6 +237,7 @@ def test_ambiguous_targets_tool_tells_an_agent_which_bare_names_are_unsafe(wiki:
     assert result["targets"] == [
         {
             "target": "Overview.md",
+            "kind": "filename",
             "candidates": ["archive/Overview.md", "linkbrain/Overview.md"],
             "resolves_to": "archive/Overview.md",
         }

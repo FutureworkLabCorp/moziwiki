@@ -317,8 +317,17 @@ class AmbiguousTargetRead(BaseModel):
 
     target: str = Field(
         description=(
-            "The spelling as resolution sees it, carrying `.md` -- that is what `[[Foo]]` "
-            "becomes. Writing either form reaches this same entry."
+            "For `filename`, the spelling as resolution sees it, carrying `.md` -- that is "
+            "what `[[Foo]]` becomes, and writing either form reaches this entry. For `alias`, "
+            "the frontmatter `aliases:` entry as declared, with no `.md`: an alias is a name, "
+            "not a filename."
+        )
+    )
+    kind: str = Field(
+        description=(
+            "Which of the two tie-breaks decides this one. `filename` is the same-basename "
+            "case; `alias` is two pages declaring the same `aliases:` entry, reached only for "
+            "a target filename resolution already failed on."
         )
     )
     candidates: list[str] = Field(description="Every page this spelling could name, sorted.")
@@ -337,8 +346,11 @@ class AmbiguousTargetsRead(BaseModel):
         description=(
             "Link spellings the tie-break decides. These links are NOT broken -- they resolve, "
             "every time, to the same page -- and that is the problem: alphabetical accident "
-            "decides which one. GPC-185's open tie-break (docs/SPEC.md §8). Empty is the "
-            "expected answer; it stops being empty the moment two pages share a name. "
+            "decides which one. GPC-185's open tie-break (docs/SPEC.md §8), reported for BOTH "
+            "places it lives -- same basename and same declared alias. Empty is the expected "
+            "answer; it stops being empty the moment two pages share a name. A collision "
+            "involving a page whose content cannot be read is invisible on the alias half, "
+            "which `alias_index()` skips by design. "
             "Attachments are excluded on purpose: their side refuses to choose rather than "
             "picking (§4.10 D4), so they fail visibly at the point of use instead."
         )

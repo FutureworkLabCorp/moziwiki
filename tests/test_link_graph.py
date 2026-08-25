@@ -175,3 +175,32 @@ def test_link_graph_unresolved_target_nfc_normalizes_different_compositions_to_o
     graph = storage.get_link_graph()
 
     assert graph.unresolved == ["café.md"]
+
+
+def test_a_link_inside_a_list_item_code_block_is_not_a_graph_node(storage: LocalFileStorage) -> None:
+    """The layer the phantom-link bug was described AT, rather than the layer
+    it was fixed at.
+
+    `markup` tests pin that the extractor stops seeing the link; the harm was
+    always further out -- a page documenting this wiki's own syntax put a red
+    "missing page" node on the wiki-wide graph for a page nobody had ever
+    linked to. Fixing masking without asserting here would leave the claim
+    that this reaches the graph untested."""
+    storage.write_page("Doc.md", "- example:\n\n        [[Ghost]]\n\nreal [[Real]]\n", author="alice")
+    storage.write_page("Real.md", "x\n", author="alice")
+
+    graph = storage.get_link_graph()
+
+    assert graph.unresolved == [], "no phantom node for a link that only renders as code"
+    assert [(edge.source, edge.target) for edge in graph.edges] == [("Doc.md", "Real.md")]
+
+
+def test_backlinks_ignore_a_link_that_only_renders_as_code_in_a_list(storage: LocalFileStorage) -> None:
+    """The same claim on the other consumer. A page quoting `[[Real]]` inside
+    an indented example is not linking to it, and `Real.md`'s backlink list
+    said otherwise."""
+    storage.write_page("Quoting.md", "- example:\n\n        [[Real]]\n", author="alice")
+    storage.write_page("Linking.md", "real [[Real]]\n", author="alice")
+    storage.write_page("Real.md", "x\n", author="alice")
+
+    assert storage.get_backlinks("Real.md") == ["Linking.md"]

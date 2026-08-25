@@ -433,18 +433,28 @@ class AmbiguousTarget:
     is GPC-185's open tie-break (docs/SPEC.md §8), and this type exists so the
     decision can be made about real files rather than hypothetical ones.
 
-    `target` is the spelling as RESOLUTION sees it, carrying `.md`, because
-    that is what `normalize_wikilink_target()` turns `[[Foo]]` into. Writing
-    either form reaches the same entry.
+    `kind` says WHICH tie-break, because there are two and they are reached
+    differently:
 
-    Reported only when no candidate matches `target` exactly. A full path is
-    also a key in this index, and an exact match beats a suffix match -- so
-    `[[notes/Foo]]` names `notes/Foo.md` outright even while `a/notes/Foo.md`
-    also ends that way. That spelling is unambiguous by construction and does
-    not belong on a list of things to decide.
+    - `"filename"` -- `target` is the spelling as resolution sees it, carrying
+      `.md`, since that is what `normalize_wikilink_target()` turns `[[Foo]]`
+      into. Writing either form reaches the same entry. Reported only when no
+      candidate matches it exactly: a full path is also a key in that index
+      and an exact match beats a suffix match, so `[[notes/Foo]]` names
+      `notes/Foo.md` outright even while `a/notes/Foo.md` also ends that way.
+    - `"alias"` -- `target` is a frontmatter `aliases:` entry, declared by
+      more than one page. No `.md`, because an alias is a NAME rather than a
+      filename (`build_alias_index`). Reached only for a target filename
+      resolution already failed on, which makes it rarer, not milder: the
+      same `min()` decides it and nothing else in the app would say so.
+
+    Missing the alias half is how this report was first written, and it made
+    its one claim -- "here is what the tie-break decides" -- false for one of
+    the two places the tie-break lives.
     """
 
     target: str
+    kind: str
     candidates: list[str]
     resolves_to: str
 
@@ -461,10 +471,14 @@ class AmbiguousTargetReport:
     migration (the reasoning §4.10 used to fix the attachment conventions
     while the vault still held zero attachments).
 
-    No `complete`/`unscanned`, unlike its neighbours, and the absence is
-    deliberate rather than an oversight: this reads the path listing only and
-    never opens a page, so there is no partial-read state to be honest about.
-    `list_page_paths()` either answers in full or raises.
+    No `complete`/`unscanned`, unlike its neighbours, and the two halves reach
+    that differently. The filename half reads the path listing only, which
+    either answers in full or raises. The alias half goes through
+    `alias_index()`, which SKIPS a page it cannot read rather than failing the
+    whole index -- a deliberate choice there, and one this report inherits: a
+    collision involving an unreadable page is invisible here. Stated rather
+    than papered over with a flag this cannot compute, since `alias_index()`
+    does not report which pages it skipped.
 
     ATTACHMENTS ARE NOT INCLUDED, and that is a decision. Their side of the
     same index refuses to choose (§4.10 D4) rather than picking one, so an
@@ -891,9 +905,12 @@ class WikiStorage(ABC):
         and `external_changes()`, which genuinely need files on a disk and so
         live on `LocalFileStorage` with their consumers returning 501.
 
-        Reads only the listing. Costs one `build_target_index()` over it, the
-        same index every page render already builds (§4.1's accepted O(pages)
-        per request), and opens no page.
+        Two tie-breaks, not one. The filename half costs a
+        `build_target_index()` over the listing -- the same index every page
+        render already builds (§4.1's accepted O(pages) per request). The alias
+        half costs a wiki-wide frontmatter read, which is why the RENDER path
+        defers it behind a thunk (SPEC section 8) and why an on-demand report
+        can simply pay it.
 
         Why this exists at all: `resolve_target_path()` settles a tie with
         `min()`, which is deterministic and arbitrary -- the path that sorts
@@ -905,14 +922,25 @@ class WikiStorage(ABC):
         paths = self.list_page_paths()
         index = markup.build_target_index(paths)
         targets = [
-            AmbiguousTarget(target=key, candidates=sorted(candidates), resolves_to=min(candidates))
+            AmbiguousTarget(target=key, kind="filename", candidates=sorted(candidates), resolves_to=min(candidates))
             for key, candidates in index.items()
             if len(candidates) > 1
             # An exact full-path match wins outright, so this spelling names
             # one page by construction and the tie-break never sees it.
             and not any(unicodedata.normalize("NFC", candidate) == key for candidate in candidates)
         ]
-        return AmbiguousTargetReport(targets=sorted(targets, key=lambda t: t.target), pages=len(paths))
+        # The OTHER `min()` in `resolve_target_path()`. Two pages may declare
+        # the same alias -- `build_alias_index` says so in as many words --
+        # and the same arbitrary winner is picked. Costs a wiki-wide
+        # frontmatter read, which this surface can afford (`orphaned_assets()`
+        # and `get_link_graph()` already do) even though the render path
+        # deliberately cannot, which is why that one defers it (SPEC section 8).
+        targets += [
+            AmbiguousTarget(target=alias, kind="alias", candidates=sorted(candidates), resolves_to=min(candidates))
+            for alias, candidates in self.alias_index()().items()
+            if len(candidates) > 1
+        ]
+        return AmbiguousTargetReport(targets=sorted(targets, key=lambda t: (t.kind, t.target)), pages=len(paths))
 
     def alias_index(self) -> Callable[[], dict[str, list[str]]]:
         """A deferred, memoized `alias -> paths` index over the whole wiki.
