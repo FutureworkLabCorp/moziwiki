@@ -30,6 +30,7 @@
 #   SNAPSHOT_AUTHOR_NAME    default: vault-snapshot
 #   SNAPSHOT_AUTHOR_EMAIL   default: vault-snapshot@localhost
 #   VERIFY_EVERY_DAYS       default: 7   (`0` disables the restore proof)
+#   SIZE_WARN_MB            default: 500 (`0` disables the size warning)
 
 set -uo pipefail
 
@@ -78,6 +79,19 @@ case $VERIFY_EVERY_DAYS in
     '' | *[!0-9]*)
         log "WARNING: VERIFY_EVERY_DAYS='$VERIFY_EVERY_DAYS' is not a whole number -- falling back to 7"
         VERIFY_EVERY_DAYS=7
+        ;;
+esac
+
+# Hundreds of MB is where SPEC section 9.5 says the git-vs-restic tradeoff
+# starts to tip, so 500 is the middle of "hundreds". `0` turns the warning off.
+# Validated here for the same reason VERIFY_EVERY_DAYS is: a value that is not
+# a number must not quietly become "never warn". That is the failure shape this
+# script keeps finding in itself.
+SIZE_WARN_MB=${SIZE_WARN_MB:-500}
+case $SIZE_WARN_MB in
+    '' | *[!0-9]*)
+        log "WARNING: SIZE_WARN_MB='$SIZE_WARN_MB' is not a whole number -- falling back to 500"
+        SIZE_WARN_MB=500
         ;;
 esac
 
@@ -324,7 +338,80 @@ else
     log "WARNING: push to $remote failed -- the snapshot is committed locally, next tick retries"
 fi
 
-# --- step 5: prove the backup actually restores, weekly ----------------------
+# --- step 5: size, so the git-vs-restic tradeoff has a trigger ---------------
+# SPEC section 9.5 chose git over restic and wrote down exactly what would tip
+# the scale back -- "if G1 (attachments) grows the vault to hundreds of MB" --
+# and then gave the tooling no way to notice that happening. A threshold nobody
+# measures is not a decision criterion, it is a sentence in a document. This is
+# SPEC section 4.10 D12, which also ruled out git-LFS as the answer: LFS breaks
+# the property git was chosen FOR (a restore leaves plain files, no tool
+# needed), so the response to growth is to reconsider the tool, not to bolt a
+# second one onto this one.
+#
+# TWO numbers, because they answer different questions:
+#
+#   vault  -- what has to be replicated at all.
+#   repo   -- what THIS strategy costs to replicate it. `.srcs` is rewritten
+#             whole on every page commit, so git's delta is not minimal and the
+#             repo can outgrow the vault it mirrors (SPEC section 9.5 left that
+#             as "not measured at this scale, revisit after G1" -- this is the
+#             measurement it asked for).
+#
+# Only the second number separates "the vault got big" from "git is a bad fit
+# for this vault", and those have different answers.
+#
+# Never fatal, and never silent. A measurement that failed says so rather than
+# reading as "under the threshold" -- a guard that fails into looking healthy is
+# the exact shape section 9.6 exists to rule out.
+#
+# One case this cannot make loud: `du` on a tree it can only PARTLY read
+# returns a small number, not an error, so it under-reports instead of failing
+# (measured). That needs a vault the timer's user cannot fully read, which is
+# the ownership mismatch the README's migration checklist covers -- and there
+# git refuses first, several steps above this one, so this is the second
+# symptom rather than the first.
+kb_of() {
+    # `-sk` (not `-h`) so the number is comparable and safe to do arithmetic on;
+    # BSD and GNU du agree on it. A non-numeric result counts as no result.
+    _kb=$(du -sk "$1" 2>/dev/null | head -n1 | cut -f1)
+    case ${_kb:-} in '' | *[!0-9]*) return 1 ;; esac
+    printf '%s' "$_kb"
+}
+# Shell arithmetic, not `awk`. This script had no `awk` dependency before the
+# size step and picking one up for a formatting nicety is the wrong trade in a
+# tool whose whole point is running unattended on a machine nobody is watching
+# -- the same reasoning that makes `python_bin` a search with fallbacks rather
+# than an assumption.
+#
+# `+ 512` before dividing is a round-half-up, not decoration. Plain integer
+# division TRUNCATES, which reports a vault as smaller than it is -- the same
+# direction as a guard that fails into looking healthy, and this number exists
+# to be compared against a threshold. The threshold test itself uses raw KB and
+# is exact either way; this keeps the number a person reads from disagreeing
+# with it.
+mib() {
+    _tenths=$(( ($1 * 10 + 512) / 1024 ))
+    printf '%d.%d' "$(( _tenths / 10 ))" "$(( _tenths % 10 ))"
+}
+
+vault_kb=$(kb_of "$VAULT_ROOT") || vault_kb=""
+repo_kb=""
+repo_dir=$(git_v rev-parse --absolute-git-dir 2>/dev/null || echo "")
+[ -n "$repo_dir" ] && { repo_kb=$(kb_of "$repo_dir") || repo_kb=""; }
+
+if [ -z "$vault_kb" ]; then
+    log "WARNING: could not measure the vault size -- the growth threshold is unwatched this tick"
+elif [ -n "$repo_kb" ]; then
+    log "size: vault $(mib "$vault_kb") MiB, snapshot repo $(mib "$repo_kb") MiB"
+else
+    log "size: vault $(mib "$vault_kb") MiB, snapshot repo not measurable"
+fi
+
+if [ -n "$vault_kb" ] && [ "$SIZE_WARN_MB" -gt 0 ] && [ "$vault_kb" -gt $((SIZE_WARN_MB * 1024)) ]; then
+    log "WARNING: vault is $(mib "$vault_kb") MiB, over the ${SIZE_WARN_MB} MiB mark -- revisit the git-vs-restic choice (docs/SPEC.md section 9.5)"
+fi
+
+# --- step 6: prove the backup actually restores, weekly ----------------------
 # A commit landing is not evidence that the backup works. What has to hold is
 # that a CHECKOUT reproduces the committed bytes -- exactly what `* -text`
 # protects, and exactly the property whose absence stays invisible until the

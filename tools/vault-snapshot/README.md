@@ -44,6 +44,8 @@ git을 양방향 동기화로 쓰면 언젠가 한 페이지의 두 편집이 �
 **복구하는 순간** 문제를 드러내므로(아래 참고), `snapshot.sh`가 매 실행마다 `* -text` 유무를 확인해
 빠져 있으면 경고한다.
 
+**이 스크립트에도 테스트가 있다** — `tests/test_vault_snapshot.py`가 임시 Vault를 만들어 진짜 스크립트를 서브프로세스로 돌린다(`uv run pytest tests/test_vault_snapshot.py`). 로직이 `git`·`du`·파일시스템 위의 제어 흐름이라 그것들을 스텁으로 바꾸면 스텁을 테스트하게 된다. 오래 이 파일만 테스트가 없었는데, **조용히 실패하는 것이 설계상 성질인 컴포넌트**에 그게 있을 자리가 아니었다.
+
 해제는 `./install-launchd.sh --uninstall` — 타이머만 지우고 저장소와 스냅샷은 그대로 둔다.
 
 ### 왜 `.git`을 Vault 밖에 두나
@@ -53,7 +55,56 @@ git을 양방향 동기화로 쓰면 언젠가 한 페이지의 두 편집이 �
 - **`rm -rf wiki_data`에서 살아남는다.** 가장 흔한 사고인데, `.git`이 안에 있으면 백업이
   백업 대상과 함께 죽는다 — `.srcs`가 지금 겪는 문제를 그대로 반복하는 셈이다
 - 옵시디언·동기화 도구가 저장소 내부를 만질 일이 없다
-- 대가: Vault 디렉토리를 다른 곳으로 **복사**하면 이 링크가 끊긴다(이동은 괜찮다)
+- 대가: 절대경로 링크라서 **복사**하면 끊긴다. 이동은 Vault만 움직일 때 괜찮다는 뜻이고,
+  **저장소 본체나 프로젝트 체크아웃이 움직이면 이동도 끊는다** — 바로 아래
+
+### 옮긴 뒤에 끊기는 것 (2026-08-25 실제 사고)
+
+프로젝트 체크아웃을 다른 디렉토리로 옮기면 **절대경로 두 개가 끊긴다. 둘 다 조용히
+끊기고, 서로를 고쳐주지 않는다.**
+
+- **`wiki_data/.git`의 `gitdir:`** — 저장소 본체를 절대경로로 가리킨다. 본체는 프로젝트
+  체크아웃의 *형제*라 보통 같이 따라가지만, 포인터는 옛 경로 그대로 남는다
+- **launchd plist의 `ProgramArguments`** — `snapshot.sh`의 절대경로. 15분마다 exit 127로
+  실패하고 로그에는 `No such file or directory` 한 줄만 쌓인다
+
+**둘째가 첫째를 가린다.** `snapshot.sh`에는 "Vault가 자기 저장소의 최상위인가" 검사가 있어서
+포인터만 끊겼다면 `die`로 시끄럽게 죽고 상태 파일에 `last_error`가 남는다 — 그런데 그 검사는
+**실행되지 않은 스크립트 안에** 있다. 이 도구의 가드는 전부 스크립트가 돈다는 전제 위에 있고,
+plist가 끊기면 그 전제부터 사라진다.
+
+복구는 두 단계다. **순서가 있다.**
+
+```bash
+# 1. 포인터를 저장소 본체의 새 위치로 (손으로 고쳐야 한다 — 아래 참고)
+printf 'gitdir: /new/path/simplercs-wiki-vault.git\n' > wiki_data/.git
+git -C wiki_data rev-parse --show-toplevel      # Vault 자신이 나와야 한다.
+                                                # 프로젝트 저장소가 나오면 아직 틀렸다
+
+# 2. 타이머 재등록 — 스크립트가 자기 위치에서 경로를 다시 뽑으므로 plist는 안 건드려도 된다
+./tools/vault-snapshot/install-launchd.sh
+./tools/vault-snapshot/snapshot.sh              # 손으로 한 번 돌려 증명한다
+launchctl list | grep vault-snapshot            # 두 번째 칸이 0이어야 한다 (127이면 아직 옛 경로)
+```
+
+**1을 `init-vault-repo.sh`로 대신할 수 없다 (실측).** `snapshot.sh`가 죽을 때 남기는
+`run ./init-vault-repo.sh`는 "Vault가 아직 초기화되지 않았다"는 다른 원인을 향한 안내이고,
+이 경우에는 통하지 않는다 — `git init --separate-git-dir`은 **기존 `.git` 파일을 먼저 읽기
+때문에**, 가리키는 gitdir이 없으면 새 경로에 저장소 본체가 멀쩡히 있어도
+`fatal: not a git repository`로 거부하고 깨진 포인터를 그대로 둔다.
+
+**`.git` 파일까지 없어졌다면 오히려 더 위험하다 (실측).** 깨진 포인터가 *남아 있으면* 위처럼
+`fatal`로 거부되어 아무것도 안 만든다 — 시끄럽고, 그래서 안전하다. 그런데 `.git` 파일
+**자체가 없으면** `init-vault-repo.sh`는 **성공한다**: 기본 `GIT_DIR`
+(`<프로젝트 상위>/simplercs-wiki-vault.git`)에 **빈 저장소**를 만들고, 그동안의 스냅샷은
+진짜 본체가 있는 옛 경로에 고아로 남는다. 다음 틱부터 커밋은 정상으로 보이고 배너는 `ok`인데
+히스토리는 1개부터 다시 시작한다. 저장소 본체를 **먼저 찾아** 그 경로를
+`init-vault-repo.sh`의 두 번째 인자로 넘기거나 포인터를 손으로 써주는 것이 순서다.
+
+**이 고장은 프로젝트 저장소에서 보이지 않는다.** 고쳐야 하는 파일 둘이 전부 git 밖이다 —
+plist는 `~/Library`, `.git` 포인터는 gitignore된 `wiki_data` 안. 백업이 죽어 있는 내내
+`git status`는 깨끗하다. 말해주는 건 위키 배너와 `.vault-snapshot-status.json`뿐이고,
+그 파일의 `vault` 필드에 **옛 경로**가 박혀 있는 것이 무슨 일이 있었는지의 증거다.
 
 ## 원격 (선택)
 
@@ -150,6 +201,7 @@ WIKI_ROOT=/tmp/restore uv run uvicorn wiki_api.main:app         # 띄워서 확�
 - **죽은 실행이 남긴 `index.lock`은 스스로 치운다.** 60분 넘은 것만 — 그보다 최근이면 사람이
   Vault에서 git을 쓰고 있을 수 있으므로 건드리지 않고 다음 틱으로 미룬다. 이게 없으면 재부팅
   한 번에 백업이 **조용히 영원히** 멈춘다
+- **매 실행이 크기를 로그에 남긴다** — Vault와 스냅샷 저장소를 따로. `SIZE_WARN_MB`(기본 500, `0`이면 끔)를 Vault가 넘으면 경고한다. 장애 알림이 아니라 **git 대신 restic을 다시 볼 시점**을 알기 위한 계기다(SPEC §9.5·§4.10 D12). 둘을 따로 재는 이유는 답이 다르기 때문이다 — 저장소가 Vault를 앞지르기 시작하면 그건 Vault가 커진 게 아니라 `.srcs`를 커밋마다 통째로 다시 쓰는 비용이 물기 시작한 것이다. 기준선(2026-08-25): Vault 3.6 MiB / 저장소 2.1 MiB
 - **로그는 자동 회전되지 않는다.** `~/Library/Logs/simplercs-wiki-vault-snapshot.log`에 15분마다
   3줄 정도(연 3~4MB). 신경 쓰이면 주기적으로 비우면 된다 — 스냅샷 자체는 git에 남는다
 - **뭐가 언제 스냅샷됐는지**는 `git -C wiki_data log`가 전부 말해준다. reconcile이 그 틱에 캡처한
@@ -179,6 +231,10 @@ git config --global --add safe.directory /path/to/wiki_data   # 타이머 사용
 2. 서버에서 `init-vault-repo.sh` → `snapshot.sh` 한 번 → systemd timer 등록
 3. 소유권 정리 (아래)
 4. **옛 머신의 타이머를 끈다** (`install-launchd.sh --uninstall`)
+
+**같은 머신에서 디렉토리만 옮긴 것은 이관이 아니다.** 새 저장소를 만들 일이 없으므로
+`init-vault-repo.sh`를 쓰면 안 되고(위 "옮긴 뒤에 끊기는 것" 참고), 끊긴 절대경로
+둘 — `.git` 포인터와 launchd plist — 을 고치는 게 전부다.
 
 이관 자체도 `git clone`이면 된다 — rsync와 달리 무결성 검증과 "무엇을 옮겼는지의 기록"이 함께 온다.
 이관이 끝나면 **옛 머신의 타이머를 반드시 끈다.** 정본이 두 곳이 되는 순간 이 도구의 전제가 깨진다.
