@@ -628,6 +628,22 @@ def test_the_unresolved_recording_notice_escapes_its_label():
     assert "&amp;lt;" not in html
 
 
+def test_two_spellings_of_one_recording_name_say_ambiguous_on_the_page():
+    """End to end for the D4 bypass: two files whose names differ only by
+    Unicode normalization used to resolve to whichever came first, so a page
+    embedded one of them with nothing saying a choice was made. Refused now,
+    and -- because recordings say so since this same change set -- the reader
+    sees which kind of broken it is."""
+    import unicodedata
+
+    nfc = "vidéo.mp4"
+    nfd = unicodedata.normalize("NFD", nfc)
+    html = render("![[vidéo.mp4]]", asset_paths=[nfc, nfd])
+
+    assert '<span class="wiki-embed-missing">Ambiguous attachment name: vidéo.mp4</span>' in html
+    assert "<video" not in html
+
+
 def test_a_format_this_app_cannot_show_is_not_embedded():
     """`.zip` has no element to render into, so it stays what it was: a note
     embed of a page that does not exist. Widening the renderer past what it

@@ -3089,6 +3089,32 @@ def test_a_link_the_renderer_shows_is_never_dropped_by_list_masking(content: str
     assert [link.target for link in markup.extract_wikilinks(content)] == ["Target"], content
 
 
+def test_two_spellings_of_one_attachment_name_are_refused_not_picked_between():
+    """D4 says an ambiguous attachment must be refused, because a wrongly
+    picked image is silently the wrong image -- no red link, nothing for
+    `check_links` to say. The exact-full-path rung of the ladder was skipping
+    that: an NFC and an NFD spelling of one name are two different files on a
+    composition-preserving filesystem (ext4, the deployment target), both
+    match the key exactly, and the first one was returned.
+
+    Reached through a SPELLING rather than through two folders, which is why
+    the two-folder tests above never caught it."""
+    nfc = "café.png"
+    nfd = unicodedata.normalize("NFD", nfc)
+    assert nfc != nfd
+    index = markup.build_target_index([nfc, nfd])
+
+    assert markup.resolve_asset_path("café.png", index) is None
+
+
+def test_a_single_exact_attachment_match_still_wins_over_a_suffix_match():
+    """The rung itself still works: one exact match beats a deeper path that
+    merely ends the same way."""
+    index = markup.build_target_index(["a/x.png", "b/a/x.png"])
+
+    assert markup.resolve_asset_path("a/x.png", index) == "a/x.png"
+
+
 # --- attachments are not pages --------------------------------------------
 
 

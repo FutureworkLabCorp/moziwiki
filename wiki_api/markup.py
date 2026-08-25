@@ -2997,9 +2997,10 @@ def resolve_asset_path(target: str, asset_index: dict[str, list[str]]) -> str | 
       full path can be another's suffix, so `![[notes/logo.png]]` must name
       the file it spells out rather than merely ending some deeper one;
     - a single suffix match resolves, which is the ordinary case;
-    - MORE THAN ONE suffix match resolves to nothing. Pages fall back to
-      `min()` here (GPC-185's open tie-break); attachments deliberately do
-      not (SPEC section 4.10 D4). A wrongly-picked page is something a
+    - MORE THAN ONE match resolves to nothing, whether they tie on the suffix
+      or on the full path itself. Pages fall back to `min()` here (GPC-185's
+      open tie-break, which `WikiStorage.ambiguous_targets()` reports);
+      attachments deliberately do not (SPEC section 4.10 D4). A wrongly-picked page is something a
       reader can notice -- they are reading text that says the wrong thing.
       A wrongly-picked image is a picture that is simply, silently wrong,
       with no red link and nothing for `check_links` to say. Refusing is the
@@ -3016,10 +3017,20 @@ def resolve_asset_path(target: str, asset_index: dict[str, list[str]]) -> str | 
     key, candidates = asset_candidates(target, asset_index)
     if not candidates:
         return None
-    for candidate in candidates:
-        if unicodedata.normalize("NFC", candidate) == key:
-            return candidate
-    if len(candidates) == 1:
+    # An exact full-path match wins outright -- while there is ONE of them.
+    # Two paths can both match a key exactly and still be different files: an
+    # NFC and an NFD spelling of one name coexist on a composition-preserving
+    # filesystem, which is this app's deployment target, and `orphaned_assets`
+    # keeps a list per normalized form for that reason. Returning the first of
+    # them was this ladder skipping its own last rung -- the SILENT PICK D4
+    # exists to forbid, reached through a spelling rather than through two
+    # folders. A page embedding `![[cafe.png]]` got an `<img>` for whichever
+    # of the two files happened to come first, with nothing anywhere saying a
+    # choice had been made.
+    exact = [candidate for candidate in candidates if unicodedata.normalize("NFC", candidate) == key]
+    if len(exact) == 1:
+        return exact[0]
+    if not exact and len(candidates) == 1:
         return candidates[0]
     return None
 
