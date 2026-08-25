@@ -169,7 +169,8 @@ wiki_api/
     exceptions.py                      # 스토리지 계층 예외 타입 (웹 프레임워크 비의존 — errors.py가 매핑)
   routers/
     pages.py                            # JSON API (/pages)
-    wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /search, /check-links, /orphan-assets, /reconcile)
+    wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /search, /check-links,
+                                         #  /orphan-assets, /ambiguous-targets, /external-changes, /reconcile)
     views.py                              # 서버렌더 HTML 뷰 (/wiki/*)
     assets.py                              # /assets/* — WIKI_ROOT 아래 첨부 서빙(이미지·PDF·비디오·오디오)
   static/vendor/

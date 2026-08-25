@@ -234,3 +234,25 @@ def test_every_markup_call_is_a_declared_trust_boundary() -> None:
                 offenders.append(f"{where}:{number} builds Markup with no S704 justification")
 
     assert offenders == [], offenders
+
+
+def test_every_http_route_is_named_in_the_readme(client) -> None:
+    """The MCP tool list has had this guard since `orphan_assets` shipped
+    without being added to it. The HTTP routes had none, and they are
+    documented in TWO places -- README.md and AGENTS.md both carry the
+    router line -- which is the arrangement this repo keeps paying for.
+
+    It cost something this session: `/ambiguous-targets` and
+    `/external-changes` were added to AGENTS.md and missed in README, so the
+    surface a person reads about did not mention two endpoints that exist."""
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+
+    missing = sorted(
+        path
+        for path in client.app.openapi()["paths"]
+        # `/pages/{path}/history` documents as `/pages`; the prefix is what a
+        # reader looks for, not the templated tail.
+        if (prefix := path.split("{")[0].rstrip("/")) and prefix not in readme
+    )
+
+    assert missing == [], missing
