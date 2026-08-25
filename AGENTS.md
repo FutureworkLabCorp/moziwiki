@@ -32,7 +32,7 @@ docker compose up -d --build                   # containerised; see compose.yaml
 | `wiki_api/storage/base.py` | `WikiStorage` abstract interface. |
 | `wiki_api/storage/local.py` | The only implementation, and the **only place this codebase imports SimpleRCS** (`from simple_rcs.simple_rcs import SimpleRCS`). |
 | `wiki_api/routers/pages.py` | JSON CRUD API (`/pages`). |
-| `wiki_api/routers/wiki.py` | Wiki-wide JSON (`/recent-changes`, `/graph`, `/search`, `/check-links`, `/orphan-assets`, `/reconcile`). |
+| `wiki_api/routers/wiki.py` | Wiki-wide JSON (`/recent-changes`, `/graph`, `/search`, `/check-links`, `/orphan-assets`, `/external-changes`, `/reconcile`). |
 | `wiki_api/routers/views.py` | Server-rendered HTML (`/wiki/*`). Route registration order matters — see its module docstring (suffix routes before the greedy bare route). |
 | `wiki_api/mcp_server.py` | MCP surface for AI agents, mounted at `/mcp` **only** when `WIKI_MCP_TOKEN` is set. A **thin adapter** — every tool delegates to a `WikiStorage` method. Its writing conventions (`INSTRUCTIONS`) are the deployed copy of this wiki's markup rules; keep them in sync with `docs/SPEC.md` §5.3.2. The mount itself lives in `main.mount_mcp` so the end-to-end tests drive the real wiring, not a copy of it. |
 | `docs/SPEC.md` | Design rationale — why no persisted index for backlinks/recent-changes/graph, tier breakdown for Obsidian markdown features, non-functional requirements. |

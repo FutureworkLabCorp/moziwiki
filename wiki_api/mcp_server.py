@@ -137,6 +137,11 @@ Attachments:
 - `orphan_assets` lists attachments no page appears to reference. It is
   ADVISORY -- see that tool's own description before you repeat its output,
   and never recommend deleting from it.
+- `external_changes` lists pages deleted or renamed outside this wiki, which
+  `reconcile` cannot see. Check it when `check_links` reports broken links you
+  cannot explain: a page renamed in Obsidian leaves every link to it dead
+  while the page itself is fine under a new name. Also ADVISORY, and its
+  verdicts are guesses -- report them, do not act on them unasked.
 
 Writing:
 
@@ -504,6 +509,72 @@ async def orphan_assets() -> dict[str, Any]:
         }
 
     return await _run(_orphans)
+
+
+@mcp.tool()
+async def external_changes() -> dict[str, Any]:
+    """Lists pages deleted or renamed OUTSIDE this wiki -- history with no file left.
+
+    `reconcile` walks the pages that exist, so it cannot see this by
+    construction: a page removed or renamed in Obsidian leaves a history
+    nothing points at, and no other tool here will mention it.
+
+    Renaming outside is worse than deleting outside, which is why the two
+    verdicts are separate. A rename leaves the old history orphaned AND
+    starts a fresh chain at the new path AND leaves every backlink naming
+    the dead one -- so `check_links` will report a perfectly intact wiki as
+    broken, and this is the tool that explains why.
+
+    THIS IS ADVISORY. `verdict` is a guess made from content, never something
+    observed:
+
+    - `deleted` -- no live page holds this content.
+    - `renamed` -- exactly one live page does, and it looks newly arrived.
+      `moved_to` names it.
+    - `unclear` -- more than one candidate, or one that could not be claimed
+      responsibly. `reason` says which.
+
+    Read `reason` before repeating any of this. Do NOT fix anything on your
+    own initiative: report the entries to a person. If asked to act, a
+    `deleted` wants `delete_page` so a real tombstone is recorded, and a
+    `renamed` wants `move_page` so the history follows its page -- and
+    `move_page` on the wrong pair is not undoable by re-running this.
+
+    `complete: false` means some live page could not be read, so it could not
+    be matched -- which biases toward `deleted`: a history that really was a
+    rename of that page is reported here as a deletion. `unscanned` names them.
+
+    Pages deleted or moved THROUGH the wiki never appear here. Those leave a
+    tombstone that says what happened, and are not external changes.
+    """
+
+    def _external() -> dict[str, Any]:
+        storage = _storage()
+        if not isinstance(storage, LocalFileStorage):
+            raise RuntimeError("External-change detection needs a filesystem history mirror")
+        try:
+            report = storage.external_changes()
+        except WikiStorageError as exc:
+            raise _as_tool_error(exc) from exc
+        return {
+            "changes": [
+                {
+                    "path": change.path,
+                    "version": change.version,
+                    "author": change.author,
+                    "date": change.date,
+                    "verdict": change.verdict,
+                    "moved_to": change.moved_to,
+                    "reason": change.reason,
+                }
+                for change in report.changes
+            ],
+            "scanned": report.scanned,
+            "unscanned": report.unscanned,
+            "complete": report.complete,
+        }
+
+    return await _run(_external)
 
 
 @mcp.tool()

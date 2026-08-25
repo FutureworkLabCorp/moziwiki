@@ -6,6 +6,7 @@ prove `_normalize_rel_path` itself rejects a raw ".." segment is to call
 the storage layer directly, bypassing the HTTP client entirely.
 """
 
+import logging
 import os
 import shutil
 import stat
@@ -18,7 +19,7 @@ import pytest
 from simple_rcs.simple_rcs import SimpleRCS
 
 from wiki_api import markup, render
-from wiki_api.storage.base import PageInfo
+from wiki_api.storage.base import PageContent, PageInfo
 from wiki_api.storage.exceptions import (
     DestinationExistsError,
     InvalidPagePathError,
@@ -5617,6 +5618,422 @@ def test_attachments_do_not_leak_into_the_page_listing_or_reconcile(
     assert report.skipped == []
     assert report.failed == []
     assert storage.list_asset_paths() == ["attachments/diagram.png"], "and it is still there afterwards"
+
+
+# -- external_changes(): the gap reconcile cannot see (SPEC §9.3 G3) --------
+
+
+def test_external_changes_is_silent_on_a_wiki_nobody_touched_from_outside(storage: LocalFileStorage) -> None:
+    storage.write_page("notes.md", "content\n", author="alice")
+
+    report = storage.external_changes()
+
+    assert report.changes == []
+    assert report.scanned == 0
+    assert report.complete is True
+
+
+def test_a_page_deleted_through_the_wiki_is_not_an_external_change(storage: LocalFileStorage) -> None:
+    """The `[deleted]` tombstone IS the wiki saying what happened. Reporting it
+    would turn every ordinary deletion into a mystery to investigate."""
+    storage.write_page("notes.md", "content\n", author="alice")
+    storage.delete_page("notes.md", author="alice")
+
+    report = storage.external_changes()
+
+    assert report.changes == []
+    assert report.scanned == 1, "it was still a candidate -- history with no live page -- before being explained"
+
+
+def test_a_page_moved_through_the_wiki_is_not_an_external_change(storage: LocalFileStorage) -> None:
+    storage.write_page("old.md", "content\n", author="alice")
+    storage.move_page("old.md", "new.md", author="alice")
+
+    report = storage.external_changes()
+
+    assert report.changes == []
+
+
+def test_a_file_deleted_outside_the_wiki_is_reported_as_deleted(storage: LocalFileStorage) -> None:
+    storage.write_page("gone.md", "unique content\n", author="alice")
+    (storage.root / "gone.md").unlink()
+
+    report = storage.external_changes()
+
+    assert [(c.path, c.verdict, c.moved_to) for c in report.changes] == [("gone.md", "deleted", None)]
+    assert report.complete is True
+
+
+def test_a_file_renamed_outside_the_wiki_is_reported_with_where_it_went(storage: LocalFileStorage) -> None:
+    """The case SPEC §9.3 G3 calls strictly worse than a delete: the old
+    history is orphaned AND a competing chain starts at the new path AND every
+    backlink still names the dead one."""
+    storage.write_page("old.md", "unique content\n", author="alice")
+    (storage.root / "old.md").rename(storage.root / "new.md")
+
+    report = storage.external_changes()
+
+    assert [(c.path, c.verdict, c.moved_to) for c in report.changes] == [("old.md", "renamed", "new.md")]
+
+
+def test_a_rename_is_still_recognised_after_reconcile_has_captured_the_new_file(
+    storage: LocalFileStorage,
+) -> None:
+    """The window this design had to survive. `reconcile()` runs every few
+    minutes behind the snapshot timer and writes a v1.0 `(external edit)` at
+    the new path, so "the destination has no history" is true for minutes at
+    most. Matching on "no history OR only capture's own commit" is what keeps
+    the answer available afterwards."""
+    storage.write_page("old.md", "unique content\n", author="alice")
+    (storage.root / "old.md").rename(storage.root / "new.md")
+    storage.reconcile()
+
+    report = storage.external_changes()
+
+    assert [(c.path, c.verdict, c.moved_to) for c in report.changes] == [("old.md", "renamed", "new.md")]
+
+
+def test_a_page_with_a_life_of_its_own_is_not_claimed_as_a_rename_target(storage: LocalFileStorage) -> None:
+    """Content equality with a page that has its own history is a coincidence,
+    not evidence. Claiming it would tell someone to move a history onto a page
+    that already has one."""
+    storage.write_page("old.md", "shared content\n", author="alice")
+    storage.write_page("other.md", "something else\n", author="alice")
+    storage.write_page("other.md", "shared content\n", author="alice", if_match="1.0")
+    (storage.root / "old.md").unlink()
+
+    report = storage.external_changes()
+
+    assert [c.verdict for c in report.changes] == ["unclear"]
+    assert "history of its own" in report.changes[0].reason
+
+
+def test_two_pages_holding_the_same_content_make_a_rename_unclear(storage: LocalFileStorage) -> None:
+    """D4's reasoning, applied to histories: refuse to choose rather than pick
+    one and be silently wrong."""
+    storage.write_page("old.md", "shared\n", author="alice")
+    (storage.root / "old.md").unlink()
+    (storage.root / "a.md").write_text("shared\n", encoding="utf-8")
+    (storage.root / "b.md").write_text("shared\n", encoding="utf-8")
+
+    report = storage.external_changes()
+
+    assert [c.verdict for c in report.changes] == ["unclear"]
+    assert "more than one live page" in report.changes[0].reason
+    assert "a.md" in report.changes[0].reason and "b.md" in report.changes[0].reason
+
+
+def test_an_empty_page_never_matches_because_every_empty_page_is_identical(storage: LocalFileStorage) -> None:
+    """Obsidian makes an empty daily note every time someone opens one, so
+    content equality carries no information here at all."""
+    storage.write_page("empty.md", "\n", author="alice")
+    (storage.root / "empty.md").unlink()
+    (storage.root / "another-empty.md").write_text("\n", encoding="utf-8")
+
+    report = storage.external_changes()
+
+    assert [c.verdict for c in report.changes] == ["unclear"]
+    assert "empty" in report.changes[0].reason
+
+
+def test_the_expensive_scan_does_not_run_when_nothing_is_orphaned(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pass 3 is an O(pages) content read and the steady state is that pass 2
+    empties the candidate set, so the common tick must not pay for it."""
+    storage.write_page("notes.md", "content\n", author="alice")
+    storage.write_page("more.md", "other\n", author="alice")
+    reads = []
+    original = LocalFileStorage._read_page_content_within_aggregate_budget
+
+    def _counting(self, path, total):  # noqa: ANN001, ANN202
+        reads.append(path)
+        return original(self, path, total)
+
+    monkeypatch.setattr(LocalFileStorage, "_read_page_content_within_aggregate_budget", _counting)
+
+    storage.external_changes()
+
+    assert reads == [], "no orphan candidates survived, so no page content should have been read"
+
+
+def test_an_unreadable_history_is_reported_incomplete_not_passed_over(storage: LocalFileStorage) -> None:
+    """The finding this test exists for: a corrupted `.srcs` produced NO entry
+    and `complete: true` -- silence reading as "nothing happened", which is the
+    one answer this report must never give wrongly.
+
+    Measured, and the measurement is the point: `get_history()` returns `[]`
+    for a corrupted history rather than raising, so an `except` around it never
+    fires. The empty result is the corruption signal here."""
+    storage.write_page("gone.md", "unique body\n", author="alice")
+    storage.write_page("kept.md", "other body\n", author="alice")
+    (storage.root / "gone.md").unlink()
+    (storage.root / ".srcs" / "gone.md.srcs").write_text("not an rcs file", encoding="utf-8")
+
+    report = storage.external_changes()
+
+    assert report.changes == [], "nothing can be said about a history that cannot be read"
+    assert report.unscanned == ["gone.md"], "but it must be named rather than passed over"
+    assert report.complete is False
+
+
+def test_a_live_page_that_cannot_be_read_makes_the_report_incomplete(storage: LocalFileStorage) -> None:
+    """Biases toward `deleted`: an unread page cannot be matched, so a history
+    that really was a rename of it is reported as a deletion."""
+    storage.write_page("old.md", "unique body\n", author="alice")
+    (storage.root / "old.md").rename(storage.root / "new.md")
+    (storage.root / "new.md").write_bytes(b"\xff\xfe not utf-8")
+
+    report = storage.external_changes()
+
+    assert [c.verdict for c in report.changes] == ["deleted"]
+    assert report.unscanned == ["new.md"]
+    assert report.complete is False, "and the verdict above is only as good as this"
+
+
+def test_list_history_paths_is_empty_before_anything_has_been_written(tmp_path: Path) -> None:
+    """No `.srcs` tree yet is an ordinary state, not a misconfiguration."""
+    assert LocalFileStorage(tmp_path / "brand-new-vault").list_history_paths() == []
+
+
+def test_list_history_paths_skips_a_symlink_leaving_the_history_tree(
+    storage: LocalFileStorage, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The page walker refuses to list a symlink resolving outside the root and
+    this one has to match, or the two lists disagree about what exists and
+    `external_changes()` reads that disagreement as a page having vanished."""
+    storage.write_page("real.md", "x\n", author="alice")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "elsewhere.md.srcs").write_text("z", encoding="utf-8")
+    (storage.root / ".srcs" / "leaked.md.srcs").symlink_to(outside / "elsewhere.md.srcs")
+
+    with caplog.at_level(logging.WARNING):
+        assert storage.list_history_paths() == ["real.md"]
+    assert "resolves outside the history tree" in caplog.text
+
+
+def test_list_history_paths_does_not_descend_into_a_symlinked_directory(
+    storage: LocalFileStorage, tmp_path: Path
+) -> None:
+    """Pins the `Path.walk()` behaviour the guard above is calibrated against.
+    Measured while auditing: an entry cannot be reached THROUGH a symlinked
+    directory because the walk does not follow one, so the leaf is the only
+    symlink that can appear. If this test ever fails, the resolve check above
+    is the thing standing between that change and a leak -- which is why it is
+    written unconditionally rather than gated on `is_symlink()`."""
+    storage.write_page("real.md", "x\n", author="alice")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "leaked.md.srcs").write_text("z", encoding="utf-8")
+    (storage.root / ".srcs" / "sub").symlink_to(outside, target_is_directory=True)
+
+    assert storage.list_history_paths() == ["real.md"]
+
+
+def test_list_history_paths_excludes_dot_segments_and_non_files(storage: LocalFileStorage) -> None:
+    """Identical exclusions to the page listing, deliberately: "in one list but
+    not the other" only means something while both agree on what a page path
+    is."""
+    storage.write_page("real.md", "x\n", author="alice")
+    (storage.root / ".srcs" / ".hidden").mkdir()
+    (storage.root / ".srcs" / ".hidden" / "sneaky.md.srcs").write_text("z", encoding="utf-8")
+    (storage.root / ".srcs" / "a-directory.md.srcs").mkdir()
+    (storage.root / ".srcs" / "dangling.md.srcs").symlink_to(storage.root / ".srcs" / "nothing-here")
+
+    assert storage.list_history_paths() == ["real.md"]
+
+
+def test_list_history_paths_skips_a_non_utf8_filename(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Same finding as `list_page_paths()`'s own round-37 one, same injection
+    approach: APFS refuses to create the real trigger, so the surrogate-laden
+    name is fed through the walk the method actually uses. Left unguarded it
+    reaches `ExternalChangeRead.path` and crashes JSON serialization."""
+    storage.write_page("real.md", "x\n", author="alice")
+    history_root = storage.root / ".srcs"
+    real_walk = Path.walk
+
+    def fake_walk(self: Path, *args: object, **kwargs: object):
+        for dir_path, dirnames, filenames in real_walk(self, *args, **kwargs):
+            if dir_path == history_root:
+                filenames = [*filenames, "bad-\udcff.md.srcs"]
+            yield dir_path, dirnames, filenames
+
+    monkeypatch.setattr(Path, "walk", fake_walk)
+
+    with caplog.at_level(logging.WARNING):
+        assert storage.list_history_paths() == ["real.md"]
+    assert "not valid UTF-8" in caplog.text
+
+
+def test_an_orphan_whose_last_version_cannot_be_read_is_unclear_not_deleted(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Content is the only evidence this report has, so failing to read it is
+    not evidence of anything -- least of all of a deletion."""
+    storage.write_page("gone.md", "unique body\n", author="alice")
+    (storage.root / "gone.md").unlink()
+
+    def boom(self: LocalFileStorage, path: str, version: str) -> PageContent:
+        raise StorageAccessError(path)
+
+    monkeypatch.setattr(LocalFileStorage, "get_version", boom)
+
+    report = storage.external_changes()
+
+    assert [c.verdict for c in report.changes] == ["unclear"]
+    assert "could not be read" in report.changes[0].reason
+
+
+def test_list_history_paths_per_entry_permission_error_raises_rather_than_shrinking(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The page and asset listings both raise here, and this one has to as
+    well -- for a sharper reason than symmetry. A silently dropped history
+    entry makes `external_changes()` answer "that page was never orphaned",
+    so a page genuinely gone from the vault goes unreported while the report
+    still calls itself complete."""
+    storage.write_page("real.md", "x\n", author="alice")
+    real_is_file = Path.is_file
+
+    def flaky_is_file(self: Path) -> bool:
+        if self.name == "real.md.srcs":
+            raise PermissionError("simulated TOCTOU permission error")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", flaky_is_file)
+
+    with pytest.raises(StorageAccessError):
+        storage.list_history_paths()
+
+
+def test_list_history_paths_ignores_a_file_that_is_only_the_suffix(storage: LocalFileStorage) -> None:
+    """A file literally named `.srcs` inside the history tree names no page."""
+    storage.write_page("real.md", "x\n", author="alice")
+    (storage.root / ".srcs" / ".srcs").write_text("z", encoding="utf-8")
+
+    assert storage.list_history_paths() == ["real.md"]
+
+
+def test_a_history_that_errors_on_read_is_reported_incomplete(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The `except` arm beside the measured empty-result one. Both mean the
+    same thing to this report -- a history it cannot read, next to a page that
+    is gone -- so both have to leave a mark rather than a silence."""
+    storage.write_page("gone.md", "unique body\n", author="alice")
+    (storage.root / "gone.md").unlink()
+
+    def boom(self: LocalFileStorage, path: str, limit: int | None = None) -> list:
+        raise StorageAccessError(path)
+
+    monkeypatch.setattr(LocalFileStorage, "get_history", boom)
+
+    report = storage.external_changes()
+
+    assert report.changes == []
+    assert report.unscanned == ["gone.md"]
+    assert report.complete is False
+
+
+def test_external_changes_treats_a_page_that_vanished_mid_scan_as_unscanned(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same race `orphaned_assets()` documents, with the same conservative
+    answer -- and it bites harder here: an unread page cannot be matched, so
+    the orphan that really WAS renamed to it gets reported as a deletion."""
+    storage.write_page("old.md", "unique body\n", author="alice")
+    storage.write_page("bystander.md", "other\n", author="alice")
+    (storage.root / "old.md").rename(storage.root / "new.md")
+
+    real = storage.list_page_paths
+
+    def snapshot_then_remove() -> list[str]:
+        paths = real()
+        os.rename(storage.root / "new.md", storage.root / "moved-again.md")
+        return paths
+
+    monkeypatch.setattr(storage, "list_page_paths", snapshot_then_remove)
+
+    report = storage.external_changes()
+
+    assert "new.md" in report.unscanned
+    assert report.complete is False
+    assert [c.verdict for c in report.changes] == ["deleted"], "and this verdict is only as good as `complete`"
+
+
+def test_list_history_paths_raises_when_a_history_subdirectory_cannot_be_listed(
+    storage: LocalFileStorage,
+) -> None:
+    """`Path.walk()` swallows a directory it cannot scan and yields nothing for
+    it, which would shrink this answer with no signal at all -- the same
+    finding `_list_vault_paths()` carries its `on_error` for. Here a shrunk
+    answer means a page whose history is under that directory looks like it
+    was never orphaned."""
+    storage.write_page("locked/inside.md", "x\n", author="alice")
+    locked = storage.root / ".srcs" / "locked"
+    locked.chmod(0o000)
+    try:
+        with pytest.raises(StorageAccessError):
+            storage.list_history_paths()
+    finally:
+        locked.chmod(0o755)
+
+
+def test_a_candidate_whose_history_cannot_be_read_does_not_get_a_claim_made_about_it(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`unclear` either way -- but the sentence is what a person acts on, and
+    "it has a history of its own" asserts exactly the thing that could not be
+    checked."""
+    storage.write_page("old.md", "unique body\n", author="alice")
+    (storage.root / "old.md").rename(storage.root / "new.md")
+
+    real = LocalFileStorage.get_history
+
+    def selective(self: LocalFileStorage, path: str, limit: int | None = None) -> list:
+        if path == "new.md":
+            raise StorageAccessError(path)
+        return real(self, path, limit)
+
+    monkeypatch.setattr(LocalFileStorage, "get_history", selective)
+
+    report = storage.external_changes()
+
+    assert [c.verdict for c in report.changes] == ["unclear"]
+    assert report.changes[0].reason == "new.md holds this content but its own history could not be read"
+
+
+def test_list_history_paths_maps_an_os_error_on_the_history_root_to_misconfigured(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defensive rather than reachable: `_check_root_is_usable()` and
+    `_check_history_dir_is_usable()` both run first and raise the same error
+    for the ordinary permission case (measured). What is left is a TOCTOU, and
+    what this pins is that it surfaces as `StorageMisconfiguredError` rather
+    than a bare `OSError` escaping into a raw 500."""
+    storage.write_page("real.md", "x\n", author="alice")
+    real_is_dir = Path.is_dir
+
+    def flaky_is_dir(self: Path) -> bool:
+        if self.name == ".srcs":
+            raise OSError("simulated TOCTOU")
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", flaky_is_dir)
+
+    with pytest.raises(StorageMisconfiguredError):
+        storage.list_history_paths()
+
+
+def test_list_history_paths_answers_in_page_paths_not_history_paths(storage: LocalFileStorage) -> None:
+    """So the two lists can be compared directly -- which is the entire point
+    of having this one."""
+    storage.write_page("notes/deep.md", "content\n", author="alice")
+
+    assert storage.list_history_paths() == ["notes/deep.md"]
 
 
 # -- unresolved_assets(): the false negative §4.8 opened (SPEC §4.10 step 3) --

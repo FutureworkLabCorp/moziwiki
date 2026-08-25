@@ -10,6 +10,8 @@ from wiki_api.schemas import (
     CheckLinksRead,
     CheckLinksRequest,
     ErrorDetail,
+    ExternalChangeRead,
+    ExternalChangesRead,
     GraphEdgeRead,
     GraphRead,
     OrphanAssetsRead,
@@ -177,6 +179,42 @@ def reconcile(storage: Annotated[WikiStorage, Depends(get_storage)]) -> Reconcil
         skipped=report.skipped,
         failed=[ReconcileFailureRead(**asdict(failure)) for failure in report.failed],
         in_sync=report.scanned - len(report.captured) - len(report.skipped) - len(report.failed),
+    )
+
+
+@router.get("/external-changes")
+def external_changes(storage: Annotated[WikiStorage, Depends(get_storage)]) -> ExternalChangesRead:
+    """Pages deleted or renamed outside the wiki -- history that outlived its file.
+
+    The gap `reconcile` cannot see. That sweep walks live pages, so a page
+    removed or renamed in Obsidian is not merely uncaptured, it is unreachable
+    by construction: the history it left behind has nothing pointing at it and
+    no surface in this app could show it (docs/SPEC.md §9.3 G3).
+
+    A rename is strictly worse than a delete, which is why they are told apart
+    here. Deleting outside leaves one orphaned history. Renaming outside leaves
+    that AND a competing chain starting over at v1.0 at the new path AND every
+    backlink still naming the dead one -- so `check-links` reports a corpus
+    that is perfectly intact as broken.
+
+    READ ONLY. Nothing here is applied, and that is a decision rather than an
+    unfinished edge: this same detection runs unattended behind
+    `tools/vault-snapshot`, and a wrong verdict acted on there would be
+    committed and snapshotted before anyone looked. The fix differs by verdict
+    and both are one call: `DELETE /pages/{path}` records a real tombstone,
+    `POST /pages/{path}/move` makes the history follow its page.
+
+    501 on a backend with no history mirror on a filesystem, matching
+    `GET /orphan-assets`: an empty answer would read as "nothing happened".
+    """
+    if not isinstance(storage, LocalFileStorage):
+        raise HTTPException(status_code=501, detail="External-change detection needs a filesystem history mirror")
+    report = storage.external_changes()
+    return ExternalChangesRead(
+        changes=[ExternalChangeRead(**asdict(change)) for change in report.changes],
+        scanned=report.scanned,
+        unscanned=report.unscanned,
+        complete=report.complete,
     )
 
 

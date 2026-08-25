@@ -69,6 +69,7 @@ Known, deliberately-not-fixed-here limitations (proportionate to POC scope):
 
 import contextlib
 import functools
+import hashlib
 import logging
 import os
 import posixpath
@@ -89,6 +90,8 @@ from wiki_api import markup, render
 from wiki_api.config import _has_control_character
 from wiki_api.storage.base import (
     Diff,
+    ExternalChange,
+    ExternalChangeReport,
     GraphEdge,
     HistoryEntry,
     LinkGraph,
@@ -206,6 +209,21 @@ _MAX_AGGREGATE_SCAN_BYTES = 500_000_000
 # corruption on every subsequent read.
 _CAPTURE_AUTHOR = "(external edit)"
 _CAPTURE_LOG = "[external edit]"
+
+# The one spelling of the history file suffix. `_history_fs_path()` builds a
+# path with it and `list_history_paths()` strips it back off; two literals
+# would be two chances for those to stop being inverses of each other.
+_HISTORY_SUFFIX = ".srcs"
+
+
+def _content_digest(content: str) -> str:
+    """A page's content reduced to a fixed-size key for equality comparison.
+
+    Only ever compared against another digest from this same function, so
+    the algorithm is an implementation detail -- what matters is that equal
+    content gives equal keys and that the key does not grow with the page.
+    """
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 class _EmbedBudgetSpent(Exception):  # noqa: N818 -- internal signal, never surfaces
@@ -1218,7 +1236,7 @@ class LocalFileStorage(WikiStorage):
         return self.root / rel_path
 
     def _history_fs_path(self, rel_path: str) -> Path:
-        return self.root / self.history_dirname / f"{rel_path}.srcs"
+        return self.root / self.history_dirname / f"{rel_path}{_HISTORY_SUFFIX}"
 
     def _lock_for(self, rel_path: str) -> threading.Lock:
         # Keyed on the NFC-normalized path, not the raw `rel_path` string
@@ -2816,6 +2834,279 @@ class LocalFileStorage(WikiStorage):
             referenced.update(by_nfc)
         else:
             referenced.update(self._assets_reachable_from(url, ctx.identity))
+
+    def list_history_paths(self) -> list[str]:  # noqa: C901 -- one branch per guard, same shape as _list_vault_paths
+        """Every page path the `.srcs` mirror holds history for.
+
+        The mirror image of `list_page_paths()`, and NOT shared with it the way
+        `list_asset_paths()` is: that pair walks one tree and differs only in a
+        filename predicate, while this walks a DIFFERENT tree under different
+        rules. `.srcs` lives behind a dot segment that the page walk exists to
+        exclude, so pointing that walk here would mean disabling the guard that
+        keeps history out of the page list -- the exact confusion both lists
+        are built to prevent.
+
+        The guards that DO carry over are carried, because the reasons they
+        exist do not change with the tree: an unlistable subdirectory must
+        raise rather than silently shrink the answer (`on_error`), a filename
+        that is not valid UTF-8 must be dropped with a log line rather than
+        crash JSON serialization later, a directory named `foo.md.srcs` is not
+        a history file, and a symlink pointing out of the mirror is not part of
+        it. See `_list_vault_paths()` for the full account of each.
+
+        Returns page paths, not history paths -- `foo/bar.md`, not
+        `foo/bar.md.srcs` -- so the answer can be compared with
+        `list_page_paths()` directly. That comparison is the whole point.
+        """
+        self._check_root_is_usable()
+        self._check_history_dir_is_usable()
+        history_root = self.root / self.history_dirname
+        try:
+            if not history_root.is_dir():
+                return []
+            history_resolved = history_root.resolve()
+        except OSError as exc:
+            logger.error("list_history_paths: OS error checking %s: %s", history_root, exc)
+            raise StorageMisconfiguredError from exc
+
+        def _reraise_scandir_error(exc: OSError) -> None:
+            raise exc
+
+        found: list[Path] = []
+        try:
+            for dir_path, _dirnames, filenames in history_root.walk(on_error=_reraise_scandir_error):
+                found.extend(dir_path / name for name in filenames if name.endswith(_HISTORY_SUFFIX))
+        except OSError as exc:
+            failing = getattr(exc, "filename", None) or str(history_root)
+            logger.error("list_history_paths: permission/OS error scanning %r: %s", failing, exc)
+            raise StorageAccessError(str(failing)) from exc
+
+        paths: list[str] = []
+        for fs_path in found:
+            rel = fs_path.relative_to(history_root).as_posix()[: -len(_HISTORY_SUFFIX)]
+            if not rel:
+                continue
+            try:
+                rel.encode("utf-8")
+            except UnicodeEncodeError:
+                logger.warning("list_history_paths: skipping a history file whose name is not valid UTF-8")
+                continue
+            # Dot segments are excluded on the page side at every level, so a
+            # history entry under one could never be compared against a page
+            # that is allowed to exist. Keeping the rule identical is what lets
+            # "in one list but not the other" mean something.
+            if any(segment.startswith(".") for segment in rel.split("/")):
+                continue
+            try:
+                if not fs_path.is_file():
+                    continue
+                # Resolved UNCONDITIONALLY rather than only when the leaf is
+                # itself a symlink, matching `_list_vault_paths()`. Measured,
+                # because the obvious justification for this is wrong: an entry
+                # cannot be reached THROUGH a symlinked directory, since
+                # `Path.walk()` does not descend into one, so today the leaf is
+                # the only symlink that can appear here and the gated form would
+                # have caught the same cases. What the unconditional form buys
+                # is that the guard does not depend on that default staying
+                # false -- adding `follow_symlinks=True` to the walk above would
+                # otherwise silently reopen the escape it exists to close. One
+                # `stat` per history entry is the price.
+                if not fs_path.resolve().is_relative_to(history_resolved):
+                    logger.warning("list_history_paths: skipping %r -- it resolves outside the history tree", rel)
+                    continue
+            except OSError as exc:
+                # RAISED, not skipped -- `_list_vault_paths()` does the same on
+                # its own per-entry `is_file()`. Skipping would drop a history
+                # entry from the answer, and `external_changes()` reads a
+                # missing entry as "that page was never orphaned": a page really
+                # gone from the vault would go unreported while the report still
+                # called itself complete. That is the shape section 9.6 exists
+                # to rule out, reached through a permission bit.
+                logger.error("list_history_paths: permission/OS error on %r: %s", rel, exc)
+                raise StorageAccessError(rel) from exc
+            paths.append(rel)
+        return sorted(paths)
+
+    def external_changes(self) -> ExternalChangeReport:  # noqa: C901 -- one verdict per branch, each named
+        """History whose live page is gone. See `WikiStorage.external_changes`.
+
+        Three passes, and the order is forced:
+
+        1. history minus live pages, which is the candidate set;
+        2. drop the ones the wiki itself explains -- a `[deleted]` or
+           `[moved to ...]` tombstone at HEAD is this storage saying what
+           happened, not a mystery;
+        3. only if anything survives, read the live pages and try to match.
+
+        Pass 3 is guarded by pass 2 on purpose. It is an O(pages) content scan,
+        and the steady state of a healthy wiki is that pass 2 empties the set --
+        so the expensive half does not run at all on the overwhelmingly common
+        tick. Same shape as `alias_index()`'s deferred build (SPEC section 8).
+
+        Matching is byte-equality of the orphan's HEAD content against a live
+        page's current content, which is deliberately strict: a rename plus an
+        edit does not match, and is reported as a delete plus (silently) a new
+        page. That is the safe direction -- claiming a rename that did not
+        happen would tell someone to move a history onto a page that has its
+        own.
+
+        Two further refusals, both because a wrong `"renamed"` is worse than an
+        honest `"unclear"`:
+
+        - **empty content never matches.** Empty pages are ordinary (Obsidian
+          makes one every time someone opens a daily note) and they are all
+          byte-identical, so content equality carries no information there.
+        - **the candidate has to look new.** A live page whose history is
+          longer than the single `(external edit)` commit that capture writes
+          is a page with a life of its own; content equal to some orphan is a
+          coincidence, not evidence that the orphan is its past.
+        """
+        history_paths = self.list_history_paths()
+        live_paths = self.list_page_paths()
+        live_by_nfc = {unicodedata.normalize("NFC", p): p for p in live_paths}
+
+        candidates: list[str] = [p for p in history_paths if unicodedata.normalize("NFC", p) not in live_by_nfc]
+
+        orphans: list[tuple[str, HistoryEntry]] = []
+        unscanned: list[str] = []
+        scanned = 0
+        for rel_path in candidates:
+            scanned += 1
+            try:
+                head = self.get_history(rel_path, limit=1)
+            except WikiStorageError as exc:
+                # Into the report, not only into the log. A history this call
+                # cannot read produces no entry, and an empty answer reads as
+                # "nothing happened" -- which is the one thing this report must
+                # never say wrongly. The page it belonged to may well be gone.
+                logger.warning("external_changes: could not read history for %r: %s", rel_path, exc)
+                unscanned.append(rel_path)
+                continue
+            if not head:
+                # A history file that yields no commits. MEASURED: this is what
+                # a corrupted `.srcs` looks like from here -- `get_history()`
+                # returns `[]` rather than raising, so the `except` above never
+                # fires for it. An empty-but-valid history (a write that died
+                # between creating the file and committing) is indistinguishable
+                # from that, and both mean the same thing to this report: there
+                # is a history here whose contents cannot be read, next to a
+                # page that is gone. Saying nothing would let real corruption
+                # read as "nothing happened", which is the one answer this
+                # report must never give wrongly.
+                logger.warning("external_changes: history for %r yields no commits", rel_path)
+                unscanned.append(rel_path)
+                continue
+            message = head[0].message or ""
+            # The wiki's own machine-recognizable markers (see `_CAPTURE_LOG`'s
+            # comment on the convention). A page that left through the front
+            # door is not an external change.
+            if message == "[deleted]" or message.startswith("[moved to "):
+                continue
+            orphans.append((rel_path, head[0]))
+
+        if not orphans:
+            return ExternalChangeReport(changes=[], scanned=scanned, unscanned=unscanned, complete=not unscanned)
+
+        # Keyed on a DIGEST, not on the content itself. The comparison is byte
+        # equality either way, but a dict of every page's full text is resident
+        # for the whole call, and `_MAX_AGGREGATE_SCAN_BYTES` puts that at up to
+        # 500MB on a big vault -- for an answer that is a handful of paths.
+        # `orphaned_assets()` keeps only references for the same reason.
+        by_digest: dict[str, list[str]] = {}
+        total_bytes_read = 0
+        for rel_path in live_paths:
+            with self._lock_for(rel_path):
+                if not self._safe_exists(self._page_fs_path(rel_path), rel_path):
+                    unscanned.append(rel_path)
+                    continue
+                content, total_bytes_read, _dropped = self._read_page_content_within_aggregate_budget(
+                    rel_path, total_bytes_read
+                )
+            if content is None:
+                unscanned.append(rel_path)
+                continue
+            by_digest.setdefault(_content_digest(content), []).append(rel_path)
+
+        changes: list[ExternalChange] = []
+        for rel_path, head in orphans:
+            verdict, moved_to, reason = self._external_change_verdict(rel_path, head, by_digest)
+            changes.append(
+                ExternalChange(
+                    path=rel_path,
+                    version=head.version,
+                    author=head.author,
+                    date=head.date,
+                    verdict=verdict,
+                    moved_to=moved_to,
+                    reason=reason,
+                )
+            )
+        return ExternalChangeReport(
+            changes=changes,
+            scanned=scanned,
+            unscanned=unscanned,
+            complete=not unscanned,
+        )
+
+    def _external_change_verdict(
+        self, rel_path: str, head: HistoryEntry, by_digest: dict[str, list[str]]
+    ) -> tuple[str, str | None, str]:
+        """One orphan's verdict. Split out so each refusal is a named branch."""
+        try:
+            past = self.get_version(rel_path, head.version)
+        except WikiStorageError as exc:
+            return "unclear", None, f"its last version could not be read ({exc})"
+
+        if not past.content.strip():
+            return (
+                "unclear",
+                None,
+                "its last version was empty, and empty pages are all identical -- content cannot identify a rename",
+            )
+
+        matches = by_digest.get(_content_digest(past.content), [])
+        if not matches:
+            return "deleted", None, "no live page holds this content"
+        if len(matches) > 1:
+            return "unclear", None, "more than one live page holds this content: " + ", ".join(sorted(matches))
+
+        target = matches[0]
+        looks_new = self._looks_freshly_captured(target)
+        if looks_new is None:
+            return "unclear", None, f"{target} holds this content but its own history could not be read"
+        if not looks_new:
+            return (
+                "unclear",
+                None,
+                f"{target} holds this content but has a history of its own, so this is a coincidence rather than "
+                "evidence of a rename",
+            )
+        return "renamed", target, f"{target} holds byte-identical content and has only a capture commit"
+
+    def _looks_freshly_captured(self, rel_path: str) -> bool | None:
+        """Whether `rel_path` looks newly arrived -- `None` when that cannot be told.
+
+        The evidence a rename leaves at the DESTINATION: either reconcile has
+        not run since the file appeared (no history at all), or it has run once
+        and written the single `(external edit)` version it writes for a file
+        history has never seen. Anything longer is a page that was already
+        living there.
+
+        Three-valued rather than boolean, and the third value is the point. A
+        history this cannot read is not evidence that the page has one -- but
+        collapsing that into `False` made the caller say "it has a history of
+        its own", asserting the very thing that could not be checked. The
+        verdict is `unclear` either way; only the sentence explaining it
+        differs, and that sentence is what a person acts on.
+        """
+        try:
+            history = self.get_history(rel_path, limit=2)
+        except WikiStorageError as exc:
+            logger.warning("external_changes: could not read history for candidate %r: %s", rel_path, exc)
+            return None
+        if not history:
+            return True
+        return len(history) == 1 and history[0].author == _CAPTURE_AUTHOR
 
     def orphaned_assets(self) -> OrphanReport:
         """Attachments no page embeds. See `OrphanReport` for why its shape is defensive.

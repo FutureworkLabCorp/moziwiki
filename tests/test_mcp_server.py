@@ -32,6 +32,7 @@ from wiki_api.mcp_server import (
     BearerTokenMiddleware,
     check_links,
     create_page,
+    external_changes,
     get_backlinks,
     get_recent_changes,
     mcp,
@@ -218,6 +219,61 @@ def test_orphan_assets_tool_reports_unused_attachments(wiki: Path):
 
     assert result["orphans"] == ["attachments/lonely.png"]
     assert result["complete"] is True
+
+
+# --- external_changes -----------------------------------------------------
+
+
+def test_external_changes_tool_tells_a_rename_from_a_delete(wiki: Path):
+    """The agent-facing half of the G3 surface. Without it an agent could not
+    see the one thing that makes `check_links` lie -- a page renamed in
+    Obsidian leaves every link to it dead while the page itself is fine."""
+    run(create_page(path="Gone.md", content="first unique body\n", author="mingi"))
+    run(create_page(path="Old.md", content="second unique body\n", author="mingi"))
+    (wiki / "Gone.md").unlink()
+    (wiki / "Old.md").rename(wiki / "New.md")
+
+    result = run(external_changes())
+
+    verdicts = {c["path"]: (c["verdict"], c["moved_to"]) for c in result["changes"]}
+    assert verdicts == {"Gone.md": ("deleted", None), "Old.md": ("renamed", "New.md")}
+    assert result["complete"] is True
+    assert all(c["reason"] for c in result["changes"])
+
+
+def test_external_changes_tool_is_silent_when_nothing_happened_outside(wiki: Path):
+    run(create_page(path="Doc.md", content="body\n", author="mingi"))
+
+    assert run(external_changes()) == {"changes": [], "scanned": 0, "unscanned": [], "complete": True}
+
+
+def test_external_changes_tool_refuses_a_backend_without_a_history_mirror(wiki: Path, monkeypatch):
+    """An agent reads the message text, never a status code -- so the refusal
+    has to say what is wrong rather than return an empty, reassuring report."""
+    from unittest.mock import MagicMock
+
+    from wiki_api import mcp_server
+    from wiki_api.storage.base import WikiStorage
+
+    monkeypatch.setattr(mcp_server, "_storage", lambda: MagicMock(spec=WikiStorage))
+
+    with pytest.raises(RuntimeError, match="history mirror"):
+        run(external_changes())
+
+
+def test_external_changes_tool_maps_a_storage_error_to_a_tool_error(wiki: Path, monkeypatch):
+    """Storage failures reach an agent as the tool's own error, not as an
+    unhandled exception -- the same mapping every other tool here makes."""
+    from wiki_api.storage.exceptions import StorageAccessError
+    from wiki_api.storage.local import LocalFileStorage
+
+    def boom(self):
+        raise StorageAccessError("wiki_data")
+
+    monkeypatch.setattr(LocalFileStorage, "external_changes", boom)
+
+    with pytest.raises(Exception, match="wiki_data"):
+        run(external_changes())
 
 
 # --- check_links ----------------------------------------------------------
@@ -555,6 +611,9 @@ def test_the_writing_conventions_reach_the_client_over_the_wire(wiki: Path):
     # removed, arriving from the other direction.
     assert "unresolved_assets" in instructions, "the separate broken-attachment list must be findable"
     assert "orphan_assets" in instructions, "so must the tool, along with its advisory framing"
+    assert "external_changes" in instructions, (
+        "and so must the one surface that explains a check_links result an agent cannot otherwise account for"
+    )
 
     # The resolution rule was WRONG here for months -- it claimed matching was
     # by filename exactly, after path-suffix resolution had already shipped.

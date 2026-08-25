@@ -3166,6 +3166,75 @@ def test_check_links_endpoint_never_writes_anything(client):
     assert client.get("/pages/Draft.md").status_code == 404
 
 
+# --- external-changes -----------------------------------------------------
+def test_the_two_filesystem_only_reports_501_on_a_backend_without_one(client):
+    """Both endpoints answer a question about files on disk, so a backend that
+    keeps pages elsewhere cannot answer it -- and must not answer `[]`, which
+    would read as "nothing to report" rather than "cannot report".
+
+    Covers `orphan-assets` alongside `external-changes`: the sibling shipped
+    with this branch untested, and "the other one has no test either" is not a
+    reason for a second one to go without."""
+    from unittest.mock import MagicMock
+
+    from wiki_api.dependencies import get_storage
+    from wiki_api.storage.base import WikiStorage
+
+    client.app.dependency_overrides[get_storage] = lambda: MagicMock(spec=WikiStorage)
+
+    for path in ("/external-changes", "/orphan-assets"):
+        response = client.get(path)
+        assert response.status_code == 501, path
+        assert response.json()["detail"], "and it says why"
+
+
+def test_external_changes_endpoint_is_empty_on_a_wiki_edited_only_through_it(client):
+    client.put("/pages/Doc.md", json={"content": "content\n", "author": "alice"})
+
+    body = client.get("/external-changes").json()
+
+    assert body == {"changes": [], "scanned": 0, "unscanned": [], "complete": True}
+
+
+def test_external_changes_endpoint_tells_a_rename_from_a_delete(client, tmp_path):
+    """Both are invisible to `reconcile`, which walks live pages -- and they
+    need different fixes, so the endpoint that surfaces them has to say which
+    is which. Asserted through HTTP because that is where a person meets it."""
+    client.put("/pages/Gone.md", json={"content": "first unique body\n", "author": "alice"})
+    client.put("/pages/Old.md", json={"content": "second unique body\n", "author": "alice"})
+    (tmp_path / "wiki" / "Gone.md").unlink()
+    (tmp_path / "wiki" / "Old.md").rename(tmp_path / "wiki" / "New.md")
+
+    body = client.get("/external-changes").json()
+
+    verdicts = {c["path"]: (c["verdict"], c["moved_to"]) for c in body["changes"]}
+    assert verdicts == {"Gone.md": ("deleted", None), "Old.md": ("renamed", "New.md")}
+    assert body["complete"] is True
+    assert all(c["reason"] for c in body["changes"]), "every verdict carries the sentence behind it"
+
+
+def test_external_changes_endpoint_writes_nothing(client, tmp_path):
+    """READ ONLY is the decision, not an unfinished edge: this runs unattended
+    behind the snapshot timer, where a wrong verdict applied would be committed
+    and snapshotted before anyone looked."""
+    client.put("/pages/Old.md", json={"content": "unique body\n", "author": "alice"})
+    (tmp_path / "wiki" / "Old.md").rename(tmp_path / "wiki" / "New.md")
+
+    assert client.get("/external-changes").json()["changes"][0]["verdict"] == "renamed"
+
+    assert client.get("/pages/Old.md").status_code == 404, "no tombstone was recorded"
+    assert (tmp_path / "wiki" / ".srcs" / "Old.md.srcs").exists(), "and the orphaned history is still there"
+    assert not (tmp_path / "wiki" / ".srcs" / "New.md.srcs").exists(), "and nothing was moved onto the new path"
+
+
+def test_a_page_deleted_through_the_api_is_not_an_external_change(client):
+    client.put("/pages/Doc.md", json={"content": "content\n", "author": "alice"})
+    version = client.get("/pages/Doc.md").json()["version"]
+    client.request("DELETE", "/pages/Doc.md", json={"author": "alice"}, headers={"If-Match": version})
+
+    assert client.get("/external-changes").json()["changes"] == []
+
+
 # --- orphan-assets --------------------------------------------------------
 
 

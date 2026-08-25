@@ -335,6 +335,92 @@ class OrphanReport:
     complete: bool
 
 
+@dataclass(frozen=True)
+class ExternalChange:
+    """One page whose history survives but whose live file does not.
+
+    This is history with nothing pointing at it -- `<root>/.srcs/foo.md.srcs`
+    with no `<root>/foo.md`. Reaching that state through the wiki is normal
+    and is NOT reported here: `delete_page()` leaves a `[deleted]` tombstone
+    and `move_page()` leaves `[moved to <dest>]`, both of which say what
+    happened. What this class names is the case where nobody said anything --
+    the file went away in Obsidian, in Finder, or in a sync client, and the
+    only remaining evidence is a history that no longer has a page.
+
+    `verdict` is a GUESS, and the field is named to keep that in view:
+
+    - `"deleted"` -- nothing live has this content, so the page most likely
+      just went away.
+    - `"renamed"` -- exactly one live page holds byte-identical content and
+      looks new, so this history most likely belongs at `moved_to`. Renaming
+      outside the wiki is strictly worse than deleting (SPEC section 9.3 G3):
+      the old history is orphaned AND a competing chain starts at the new
+      path AND every backlink still names the dead one.
+    - `"unclear"` -- more than one candidate, or a candidate this cannot
+      responsibly claim. `reason` says which.
+
+    A verdict is never acted on here. `reason` carries the sentence a person
+    needs to decide, because the fix differs completely between the two:
+    a delete wants `delete_page()` to record a real tombstone, a rename wants
+    `move_page()` so the history follows its page.
+    """
+
+    path: str
+    version: str
+    author: str
+    date: str
+    verdict: str
+    moved_to: str | None
+    reason: str
+
+
+@dataclass(eq=False)
+class ExternalChangeReport:
+    """What `external_changes()` found: history whose page is gone.
+
+    ADVISORY, in the same sense `OrphanReport` is and for a sharper reason --
+    this one is read as "here is what someone did behind the wiki's back", and
+    every verdict on it is inferred from content rather than observed.
+
+    `scanned` counts history entries examined. `complete` is carried rather
+    than derived, for the reason `OrphanReport` gives at length: `ReconcileReport`
+    left `in_sync` to be recomputed by callers and two of them duly did.
+
+    `unscanned` names what this call could not examine, and both kinds matter
+    in the dangerous direction:
+
+    - a LIVE PAGE whose content could not be read cannot be matched, so a
+      history that really was a rename OF that page is reported as a delete;
+    - a HISTORY that could not be read produces no entry at all, so a page
+      that really did vanish is not reported at all. That one is the worse
+      shape -- silence reading as "nothing happened" -- and it is exactly
+      why a bad history lands here instead of only in the log.
+
+    A verdict, and the absence of one, are both only as good as `complete`.
+
+    `external_changes()` itself is NOT on `WikiStorage`, matching its closest
+    sibling `orphaned_assets()` and for the same reason: a backend that keeps
+    pages somewhere other than a filesystem has no history mirror to have
+    orphans in, and both consumers 501 rather than call it. An ABC default
+    returning an empty report would be unreachable code whose only effect
+    would be to make "nothing happened" a possible answer to a question that
+    was never asked. Contrast `unresolved_assets()`, whose `[]` default IS
+    reached, because that one is called through the interface.
+
+    Deliberately NOT part of `ReconcileReport`. That type's `in_sync` is
+    computed by subtraction in `routers/wiki.py` and `mcp_server.py` both, and
+    a test pins its response dict by exact equality -- SPEC section 4.10 step 5
+    recorded that trap after hitting it, and adding to `scanned` there would
+    make two consumers silently wrong. The sweep that CAPTURES and the report
+    that INSPECTS are also different operations: this one writes nothing.
+    """
+
+    changes: list[ExternalChange]
+    scanned: int
+    unscanned: list[str]
+    complete: bool
+
+
 class WikiStorage(ABC):
     """Storage backend contract used by the `/pages` router."""
 

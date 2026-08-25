@@ -312,6 +312,54 @@ class CheckLinksRead(BaseModel):
     )
 
 
+class ExternalChangeRead(BaseModel):
+    """One page whose history outlived its file."""
+
+    path: str = Field(description="The page path whose history has no live file.")
+    version: str = Field(description="The last version recorded before the file went away.")
+    author: str = Field(description="Who wrote that last version.")
+    date: str = Field(description="When that last version was written.")
+    verdict: str = Field(
+        description=(
+            "A GUESS, never an observation: `deleted` (no live page holds this content), "
+            "`renamed` (exactly one live page does and it looks new), or `unclear` (more than "
+            "one candidate, or one this cannot responsibly claim). Read `reason` before acting."
+        )
+    )
+    moved_to: str | None = Field(
+        default=None,
+        description="Set only for `renamed`: the live page this history most likely belongs to.",
+    )
+    reason: str = Field(description="Why this verdict, in words -- the sentence a person needs to decide.")
+
+
+class ExternalChangesRead(BaseModel):
+    """Response of `GET /external-changes`."""
+
+    changes: list[ExternalChangeRead] = Field(
+        description=(
+            "ADVISORY. History with no live page, minus the cases the wiki itself explains "
+            "(`[deleted]` and `[moved to ...]` tombstones are deliberate, not external). Each "
+            "entry carries a guessed `verdict` and the `reason` for it. Nothing here has been "
+            "acted on: a delete wants `DELETE /pages/{path}` to record a real tombstone, a "
+            "rename wants `POST /pages/{path}/move` so the history follows its page."
+        )
+    )
+    scanned: int = Field(description="History entries examined -- those with no matching live page.")
+    unscanned: list[str] = Field(
+        description=(
+            "What could not be examined, in either direction. A live page whose content could "
+            "not be read cannot be matched, which biases toward `deleted`: a history that "
+            "really was a rename OF it is reported as a deletion. A history that could not be "
+            "read produces no entry at all -- the worse shape, since silence reads as nothing "
+            "having happened."
+        )
+    )
+    complete: bool = Field(
+        description="False when `unscanned` is non-empty. A `deleted` verdict is only as good as this."
+    )
+
+
 class OrphanAssetsRead(BaseModel):
     """Response of `GET /orphan-assets`."""
 
