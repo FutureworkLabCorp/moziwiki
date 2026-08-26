@@ -20,16 +20,17 @@ codebase controls — see that test.)
 A second, structurally different gap of the same shape: a `^block-id`
 marker (or a heading) written *inside a footnote definition*
 (`[^1]: text ^block-id`) is never processed by this hook, or by
-`add_toc_hook` (render.py) either — the marker/heading is left completely
-literal in the rendered footnote item, un-id'd. Root cause isn't
-token-walk coverage (`_walk_paragraphs` never even gets the chance to
+render.py's heading-id hook (`_make_heading_id_hook`) either — the
+marker/heading is left completely literal in the rendered footnote item,
+un-id'd. Root cause isn't token-walk coverage
+(`_walk_paragraphs` never even gets the chance to
 walk footnote content): mistune's own `footnotes` plugin
 (`mistune/plugins/footnotes.py`) builds footnote-item tokens and renders
 them via `md.render_state()` on a *brand-new* `BlockState`, from an
 `after_render_hook` (`md_footnotes_hook`) — which runs strictly after
 every `before_render_hook` (where both this plugin's `hook` above and
-`add_toc_hook` are registered) has already finished, on the *original*
-`state.tokens`, which never contained the footnote tokens to begin with
+render.py's heading-id hook are registered) has already finished, on the
+*original* `state.tokens`, which never contained the footnote tokens to begin with
 (those only get token-ized later, inside `md_footnotes_hook` itself, from
 `state.env["ref_footnotes"]`). There's no supported extension point
 between "footnote items get token-ized" and "footnote items get rendered"
@@ -55,8 +56,12 @@ inline parsing/rendering converts each token's raw `text` into `children`.
 `used_ids` (a `set[str]`, threaded in from render.py — see `unique_id` in
 markup.py) is shared with the heading-id generator: headings and block
 references mint `id` attributes into the same HTML document, and render.py
-registers this plugin *after* `add_toc_hook`, so headings claim a
-contested id first on a collision (a `[[Page#Heading]]` wikilink should
+registers this plugin *after* its heading-id hook
+(`_make_heading_id_hook`, this project's recursive replacement for
+`mistune.toc.add_toc_hook`, which is registered nowhere — round 47
+corrected three sentences here that named `add_toc_hook` as what
+render.py registers), so headings claim a contested id first on a
+collision (a `[[Page#Heading]]` wikilink should
 reliably land on the actual heading, not on a paragraph whose block-id
 happens to match its slug) — see render.py's `build_markdown` for exactly
 where that ordering is pinned.
@@ -95,10 +100,13 @@ from wiki_api.markup import COMBINING_MARK_CHAR_CLASS_RANGES, extend_past_combin
 # all -- not just truncate, the WHOLE match failed, leaving the literal
 # `^café` text in the rendered paragraph with no `id` assigned (found
 # auditing this in round 21). `_strip_block_id()` below now finds every
-# `\^word` occurrence and extends each candidate's end past any trailing
-# combining marks itself, keeping whichever one (if any) then reaches the
-# true end of the (rstripped) text -- preserving the original "only a
-# marker whose run reaches the very end counts" semantics.
+# `\^word` occurrence and keeps whichever one (if any) ends at the true
+# end of the (rstripped) text -- preserving the original "only a marker
+# whose run reaches the very end counts" semantics. It also runs each
+# candidate's end through `extend_past_combining_marks()`, but since the
+# round-26 change below that call can never advance (see that function's
+# own docstring, corrected in round 47): the mark ranges are in the
+# character class, so the class consumes them itself.
 #
 # `COMBINING_MARK_CHAR_CLASS_RANGES` (every Unicode Mn/Mc/Me codepoint) is
 # baked directly into this character class as of round 26, not just a
@@ -114,7 +122,18 @@ from wiki_api.markup import COMBINING_MARK_CHAR_CLASS_RANGES, extend_past_combin
 # recognized (found auditing this in round 26; see markup.py's own
 # `_build_combining_mark_char_class_ranges()` docstring for the identical
 # #tag-truncation half of this same bug).
-_BLOCK_ID_RE = re.compile(r"(?:^|\s)\^([^\W_][\w" + COMBINING_MARK_CHAR_CLASS_RANGES + r"-]*)")
+#
+# Public (no leading underscore) as of round 47, for the same reason
+# markup.py's `WIKILINK_TEXT_*`/`mask_fenced_blocks` are: render.py's
+# `_extract_block()` -- the half of `![[Note#^block-id]]` that has to find
+# the very marker this module assigned an id to -- carried its own
+# `[\w-]*` copy of this pattern and had never been given the mark ranges,
+# so every id containing a combining mark got an id here, navigated fine
+# from `[[Page#^id]]`, and reported "No such block" when transcluded.
+# Shared as source text (rather than as the compiled object) because that
+# side needs to anchor a `[ \t]*$` onto the same class.
+BLOCK_ID_MARKER = r"(?:^|\s)\^([^\W_][\w" + COMBINING_MARK_CHAR_CLASS_RANGES + r"-]*)"
+_BLOCK_ID_RE = re.compile(BLOCK_ID_MARKER)
 
 
 def _strip_block_id(text: str) -> tuple[str, str | None]:

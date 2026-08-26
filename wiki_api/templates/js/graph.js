@@ -24,17 +24,23 @@
       // over the whole tag name, which would turn a literal "/" into
       // "%2F"), mirroring the page-path branch below and render.py's own
       // render_tag() (quote(tag), whose default safe="/" leaves slashes
-      // alone) -- found auditing this: a plain encodeURIComponent() here
-      // produced a %2F the /tags/{tag:path} route (see views.py's tag_view)
-      // doesn't decode back into a path separator, so a hierarchical tag
-      // node's link (e.g. "#project/sub") 404'd from the graph, even after
-      // the same bug was fixed on the server-rendered side.
+      // alone). The point is that a hierarchical tag node's link comes out
+      // byte-identical to the server-rendered one for the same tag, and
+      // stays readable -- NOT that a %2F would break: corrected in round
+      // 47 (measured), an earlier version of this comment claimed the
+      // /tags/{tag:path} route "doesn't decode" a %2F back into a
+      // separator and that such a link 404'd. uvicorn unquotes the request
+      // target before Starlette routes it, so /tags/project%2Fsub and
+      // /tags/project/sub are the same request; and tag_view() has no 404
+      // path for a tag at all (the tag is only a set-membership test
+      // against extract_tags()), so the worst it could ever have produced
+      // is an empty "No pages tagged." listing.
       return "/tags/" + node.data("tagName").split("/").map(encodeURIComponent).join("/");
     }
     // Unresolved-link targets are raw, unnormalized wikilink text (see
     // storage/local.py's get_link_graph) -- may or may not already end in
     // ".md" (e.g. a literal `[[Missing.md]]`). Mirrors render.py's
-    // _unresolved_page_href() normalization (check first, don't
+    // unresolved_page_href() normalization (check first, don't
     // unconditionally append) -- found auditing this: this second,
     // independent href-construction site had reintroduced the exact
     // double-".md" bug that helper was written to fix.
@@ -314,8 +320,9 @@
 
   function syncFallbackListVisibility() {
     // Keeps the keyboard-/screen-reader-accessible `<details
-    // class="graph-fallback-list">` list (routers/views.py's own
-    // _graph_fallback_list_html()) in sync with whatever the canvas
+    // class="graph-fallback-list">` list (_macros.html's own
+    // `graph_fallback` macro, over the rows routers/views.py's
+    // _graph_fallback_rows() builds) in sync with whatever the canvas
     // itself currently shows -- found auditing this in round 25. That
     // list used to be rendered ONCE, server-side, reflecting only the
     // depth clamped at page-LOAD time; nothing re-rendered it when the
@@ -327,7 +334,7 @@
     // what the (invisible-to-them) canvas was now scoped to.
     //
     // Each fallback-list `<li>` carries a `data-node` attribute holding
-    // the EXACT SAME id `_GRAPH_SCRIPT`'s own cytoscape elements use
+    // the EXACT SAME id this file's own cytoscape elements use
     // (`"page:"`/`"unresolved:"`/`"tag:"`-prefixed, see the node-building
     // code above) -- so this reuses cytoscape's own `.style("display")`
     // (just set by refreshVisibility() above, for every reason it can
@@ -364,8 +371,8 @@
     // (`el.data("label")`), NOT `li.textContent` -- found auditing this
     // in round 32. For a PAGE node, `label` has its ".md" suffix stripped
     // (see the `pageEls` construction above: `label: id.replace(/\.md$/,
-    // "")`), but this `<li>`'s own link text (`_page_link()`,
-    // routers/views.py) is the FULL path INCLUDING ".md" -- so the two
+    // "")`), but this `<li>`'s own link text (_macros.html's `page_link`
+    // macro) is the FULL path INCLUDING ".md" -- so the two
     // sides used to compare a query against different underlying text
     // for the very same node. Concrete repro this fix closes: with only
     // `hello.md` present, typing "hello.md" (the name shown everywhere
@@ -391,8 +398,8 @@
 
     // Hides a whole "Pages"/"Not created yet"/"Tags" section (its <h3>
     // AND its now-empty <ul>) once every <li> inside it is hidden --
-    // found auditing this in round 33. `_graph_fallback_list_html()`
-    // (routers/views.py) only decides once, at server-render time,
+    // found auditing this in round 33. The `graph_fallback` macro
+    // (_macros.html) only decides once, at server-render time,
     // whether each section's <h3> appears at all -- based on whether
     // that category is non-empty for the WHOLE graph -- but the loop
     // just above only ever toggles individual <li>s. Without this, a

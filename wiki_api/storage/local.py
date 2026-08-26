@@ -261,14 +261,14 @@ class _ScanContext:
     process (docs/SPEC.md), and `orphaned_assets()`'s own page loop that
     builds this context is already, and always was, sequential.
 
-    `listed_sorted` is likewise ONE list, built once and handed to `render
-    .render_page_html()` for every page in the scan by reference, not a fresh
-    `sorted()` copy per page as the call site used to build (round 46). No
-    current renderer mutates the `asset_paths` it is given -- verified down
-    through `build_markdown()`'s recursive embedded-note renders too -- so
-    this is safe today; it would stop being safe the moment any future
-    render path started sorting/appending to that list in place, since every
-    remaining page in the scan aliases the identical object.
+    There is no `asset_paths` field, and there was one (`listed_sorted`,
+    round 46) until round 47 found it could never be read: `build_markdown()`
+    builds an asset index from `asset_paths` only when `prebuilt_indexes` is
+    falsy, and this scan always supplies both indexes as a (truthy) 2-tuple,
+    which the recursive embedded-note renders then pass down again. Every
+    attachment this scan resolves comes from `asset_index` below. Both the
+    per-scan sort it saved and the aliasing hazard its docstring reasoned
+    about were therefore about a value the render path could not observe.
     """
 
     known_paths: list[str]
@@ -279,7 +279,6 @@ class _ScanContext:
     identity: dict[tuple[int, int], set[str]]
     listed: set[str]
     listed_by_nfc: dict[str, list[str]]
-    listed_sorted: list[str]
 
 
 #: Total content transclusion may pull in across ONE orphan scan. Embedded
@@ -477,9 +476,12 @@ def _if_none_match_satisfied(if_none_match: str, current_version: str | None) ->
     """Implements RFC 7232 §3.2's If-None-Match grammar -- the same
     `"*" / 1#entity-tag` shape `_if_match_satisfied` above implements for
     If-Match, just with the pass/fail sense of "matches" inverted (this is
-    a precondition for a write, not the GET-returns-304 use §3.2 also
-    covers -- this app has no conditional-GET support, only conditional
-    writes).
+    a precondition for a WRITE, not the GET-returns-304 use §3.2 also
+    covers -- that one lives in `routers/assets.py`, which has answered 304
+    to If-None-Match/If-Modified-Since on `GET /assets/{path}` since round
+    44 and deliberately implements its own weak comparison rather than
+    importing these module-private helpers; see `_if_none_match_matches`
+    there. Nothing under `/pages` is conditional on GET).
 
     Returns True if the write may proceed (the precondition is satisfied
     -- the resource's current state does NOT match anything the header
@@ -1818,8 +1820,8 @@ class LocalFileStorage(WikiStorage):
         transient I/O error on a synced/network-mounted directory, EIO --
         the exact class of failure this module's own docstrings repeatedly
         treat as real, e.g. write_page's own `except OSError` on
-        `rcs.commit()`). Every caller of this method invokes it from an
-        unguarded `finally:` -- an exception raised THERE propagates past
+        `rcs.commit()`). Every caller of this method USED TO invoke it from
+        an unguarded `finally:` -- an exception raised THERE propagates past
         every sibling `except` clause of that same try/except/finally
         statement (finally runs after exception handling has already been
         decided), bypassing this class's entire StorageAccessError-mapping
@@ -1828,9 +1830,15 @@ class LocalFileStorage(WikiStorage):
         StorageAccessError (instead of letting a bare OSError escape)
         means callers' EXISTING `except StorageAccessError` handlers --
         including the ones several layers up in routers/*.py -- correctly
-        catch it. Callers should generally go through `_close_in_finally()`
-        below instead of calling this directly from their own unguarded
-        `finally:` -- see that function's own docstring for why (round 25).
+        catch it. That is still why this raises rather than swallowing, but
+        the unguarded call sites themselves are gone: round 25 converted
+        them, and all three callers today (`_close_in_finally()`,
+        `_remove_stray_zero_commit_history_file()`, `_head_meta()`) wrap
+        this in their own `except StorageAccessError` (found auditing this
+        in round 47 -- the sentence still claimed the old shape in the
+        present tense). New callers should go through `_close_in_finally()`
+        below rather than writing a fresh unguarded `finally:` -- see that
+        function's own docstring for why (round 25).
         """
         if rcs.owns_handle and not rcs.stream.closed:
             try:
@@ -2695,11 +2703,14 @@ class LocalFileStorage(WikiStorage):
         transclusion was switched on, because embedded notes are read here
         rather than by the scan loop. Measured before this: a 605-byte vault
         took 2.3 seconds on an unauthenticated GET, and a per-page cap still
-        left the total scaling with page count. Once the budget is spent this
-        returns `None` and the renderer shows an in-place notice, exactly as it
-        does for a note it cannot read. Exhaustion RAISES rather than returning
-        `None` -- see `_EmbedBudgetSpent` for why that distinction is the
-        difference between an honest answer and a silently wrong one.
+        left the total scaling with page count. Exhaustion RAISES rather than
+        returning `None` the way an unreadable note does -- that one leaves an
+        in-place notice in a page the scan still counts as complete, which is
+        the wrong answer for a budget overrun. See `_EmbedBudgetSpent` for why
+        that distinction is the difference between an honest answer and a
+        silently wrong one (this docstring claimed the `None`-and-notice
+        behaviour for exhaustion too, in the sentence right before the one
+        contradicting it -- found auditing that in round 47).
 
         Checked against the file's SIZE before ever reading it (round 46), via
         the same `_stat_size_or_none()` helper
@@ -2858,7 +2869,6 @@ class LocalFileStorage(WikiStorage):
                 ctx.known_paths,
                 embed=render.embed_context(ctx.embed_source, _MAX_ORPHAN_EMBED_EXPANSIONS),
                 alias_index=ctx.alias_index,
-                asset_paths=ctx.listed_sorted,
                 prebuilt_indexes=(ctx.page_index, ctx.asset_index),
             )
         except render.EmbedExpansionsExhausted:
@@ -3358,10 +3368,6 @@ class LocalFileStorage(WikiStorage):
             identity=asset_by_identity,
             listed=listed_assets,
             listed_by_nfc=listed_by_nfc,
-            # Sorted ONCE here, not per page (round 46): `listed_assets` is
-            # the same set for the whole scan, and `_render_for_scan` used to
-            # re-sort it fresh on every one of the scan's P page renders.
-            listed_sorted=sorted(listed_assets),
         )
         referenced: set[str] = set()
         unscanned: list[str] = []
@@ -3559,7 +3565,26 @@ class LocalFileStorage(WikiStorage):
 
         found_paths: list[Path] = []
         try:
-            for dir_path, _dirnames, filenames in self.root.walk(on_error=_reraise_scandir_error):
+            for dir_path, dirnames, filenames in self.root.walk(on_error=_reraise_scandir_error):
+                if dir_path == self.root and self.history_dirname in dirnames:
+                    # Pruned in place, so the walk never descends into the
+                    # reserved history tree -- found auditing this in round
+                    # 47. Every entry under it was already discarded further
+                    # down (`if self.history_dirname in segments: continue`),
+                    # so the descent only ever cost work -- but it also meant
+                    # `on_error` re-raised any scandir failure INSIDE `.srcs`
+                    # and failed the whole listing. A `.srcs` that is
+                    # writable and traversable but not readable (0300 -- a
+                    # mode `_check_dir_is_usable()` accepts, so `/health` is
+                    # 200 and every single-page read/write keeps working)
+                    # took out GET /pages, the sidebar on every HTML page,
+                    # /recent-changes, /graph, backlinks and /check-links
+                    # with a 500 naming a path the listing never wanted. It
+                    # also falsified `list_asset_paths()`'s own documented
+                    # promise that a broken history tree cannot stop the
+                    # attachment listing. `list_history_paths()` walks that
+                    # tree deliberately and still reports its failures.
+                    dirnames.remove(self.history_dirname)
                 found_paths.extend(dir_path / filename for filename in filenames if matches(filename))
         except OSError as exc:
             failing_path = getattr(exc, "filename", None) or str(self.root)
@@ -3687,11 +3712,24 @@ class LocalFileStorage(WikiStorage):
                 logger.error("%s: permission/OS error checking %r: %s", caller, rel_path, exc)
                 raise StorageAccessError(rel_path) from exc
             if not is_real_file:
-                # `rglob("*.md")` matches directories too, not just files --
-                # a directory literally named e.g. "foo.md" is a normal,
-                # reachable side effect of writing a *nested* page at
-                # "foo.md/bar.md" first (page_path.parent.mkdir(parents=True)
-                # creates it). Before this filter, that phantom directory
+                # What `is_file()` rejects here today: a DANGLING `*.md`
+                # symlink, a symlink whose target is a directory, and a
+                # non-regular file (FIFO, device) with a page/asset name --
+                # `Path.walk()` puts all three in `filenames`, and every one
+                # of them would be listed as a real page while every
+                # single-page operation on it failed.
+                #
+                # A real DIRECTORY named "foo.md" -- the trigger this comment
+                # named until round 47, and a normal side effect of writing a
+                # *nested* page at "foo.md/bar.md" first
+                # (page_path.parent.mkdir(parents=True) creates it) -- is why
+                # the filter was added in round 13, back when this method
+                # used `rglob("*.md")`, which matches directories too. Round
+                # 40's switch to `self.root.walk()` collects candidates from
+                # `filenames` only -- `dirnames` is touched solely to prune
+                # the history tree -- so that case can no longer reach here
+                # at all; it is history, not the live trigger. Before this
+                # filter, such a phantom directory
                 # got listed as if it were a real page everywhere
                 # (GET /pages, the sidebar, tag/backlink/graph views), and
                 # every single-page operation on it (read_page/write_page's
@@ -4388,6 +4426,21 @@ class LocalFileStorage(WikiStorage):
                     meta = rcs.log(limit=1)[0]
                     new_version = meta["ver"]
                     stored_content = head_content
+                    # `or ""` here, `or author`/`or message` on the commit
+                    # branch below -- the two branches genuinely need
+                    # different fallbacks, and sharing one was wrong (found
+                    # auditing this in round 47). On THIS branch `meta` is the
+                    # EXISTING head, which this call did not write: an empty
+                    # stored log -- the default for every write made without a
+                    # message, so the common case rather than an edge -- fell
+                    # through the shared `or` to the CALLER's message, and the
+                    # 200 body then described a commit that was never made.
+                    # `read_page()` on the same page one line later reports
+                    # `""`, so a PUT and the GET after it contradicted each
+                    # other. Same reasoning for `author`: the caller of a
+                    # no-op write is not the author of the version it reports.
+                    stored_author = meta.get("author") or ""
+                    stored_message = meta.get("log") or ""
                 else:
                     new_version = rcs.commit(_without_cr(content), author=author, log=message)
                     # SimpleRCS may normalize content (e.g. appends a trailing
@@ -4397,6 +4450,13 @@ class LocalFileStorage(WikiStorage):
                     # version `new_version` is.
                     stored_content = rcs.checkout()
                     meta = rcs.log(limit=1)[0]
+                    # `or`, not the dict's own default arg -- see read_page's
+                    # comment on why (a present-but-None value must fall
+                    # through too, not just an absent key). Falling back to
+                    # what this call just committed is correct HERE and only
+                    # here: `meta` is that very commit.
+                    stored_author = meta.get("author") or author
+                    stored_message = meta.get("log") or message
             except SimpleRCSCorruptionError as exc:
                 logger.error("write_page: SimpleRCS reported corrupted history for %r: %s", rel_path, exc)
                 raise StorageCorruptionError(rel_path, str(exc)) from exc
@@ -4552,12 +4612,16 @@ class LocalFileStorage(WikiStorage):
             path=rel_path,
             content=stored_content,
             version=new_version,
+            # Both computed inside the branch that knows what `meta` IS --
+            # this call's own commit, or the untouched head a no-op left in
+            # place. See those two branches' own comments.
+            author=stored_author,
             # `or`, not the dict's own default arg -- see read_page's
             # comment on why (a present-but-None value must fall through
-            # too, not just an absent key).
-            author=meta.get("author") or author,
+            # too, not just an absent key). No caller-supplied fallback to
+            # get wrong: a date is only ever what history recorded.
             date=meta.get("date") or "",
-            message=meta.get("log") or message,
+            message=stored_message,
             # `page_exists_live` -- the SAME atomic, under-the-lock
             # existence check this method already computed (and needed)
             # for its own precondition/version logic, near the top of this
@@ -5202,10 +5266,20 @@ class LocalFileStorage(WikiStorage):
                     self._close_in_finally(rcs, rel_path)
 
         # `limit` applied HERE -- a plain slice of the already-fully-
-        # validated, newest-first `entries` list, equivalent to what
-        # `rcs.log(limit=limit)` itself would have returned (see the
-        # comment above `rcs.log()` for why the corruption checks
-        # couldn't run on this already-truncated view instead).
+        # validated, newest-first `entries` list (see the comment above
+        # `rcs.log()` for why the corruption checks couldn't run on this
+        # already-truncated view instead). Equivalent to what
+        # `rcs.log(limit=limit)` itself would have returned FOR limit >= 1,
+        # and deliberately not equivalent below that (found auditing this in
+        # round 47, which is also why this no longer claims to be):
+        # SimpleRCS truncates with `if limit and len(history) >= limit:
+        # break`, so `rcs.log(0)` returns the WHOLE log (0 is falsy) where
+        # this returns nothing, and `rcs.log(-1)` returns one entry where
+        # this drops the OLDEST. `routers/pages.py` rejects both with a 422
+        # (`Query(ge=1)`), so neither reaches this over HTTP -- but the
+        # `WikiStorage.get_history()` interface itself narrows `limit`
+        # nowhere, so an in-process caller can still pass them and must not
+        # be told they mean what SimpleRCS would have made of them.
         if limit is not None:
             entries = entries[:limit]
         return [
@@ -5677,16 +5751,24 @@ class LocalFileStorage(WikiStorage):
         already-built one to without reimplementing that method's own error
         handling here. Asymmetric on purpose, not an oversight left behind.
 
-        An `OSError` here is left to the caller's own subsequent
-        `read_page()`/`read_text()` call to raise the right error for;
-        classifying it is not this helper's job.
+        An `OSError` here becomes `None`, and what that means is the
+        CALLER's to decide -- classifying it is not this helper's job. The
+        two callers decide differently, which this used to describe as if
+        they did not (round 47): `_embed_source_for_scan()` falls through to
+        `self.read_page(path)`, which raises the properly-typed error for
+        whatever the real problem was.
+        `_read_page_content_within_aggregate_budget()` returns on
+        `None` BEFORE its own `read_text()`, so nothing raises there --
+        a page it cannot even `stat()` is folded into that method's ordinary
+        unreadable outcome (`(None, total, False)`), exactly where its own
+        `except (OSError, UnicodeDecodeError)` would have put it anyway.
         """
         try:
             return fs_path.stat().st_size
         except OSError:
             return None
 
-    def _own_content_for_alias_index(self, rel_path: str) -> list[tuple[str, str]]:
+    def _own_content_for_alias_index(self, rel_path: str, total_bytes_read: int) -> list[tuple[str, str]]:
         """`get_backlinks`'s target page as one `(path, content)` pair, or `[]`.
 
         Empty for a page that doesn't exist (asking for the backlinks of a
@@ -5694,7 +5776,36 @@ class LocalFileStorage(WikiStorage):
         `get_backlinks`) or whose content can't be read: a page with no
         readable frontmatter declares no aliases, which is not an error and
         must not fail the surrounding call.
+
+        Also empty when the call's remaining aggregate budget cannot pay for
+        it. `total_bytes_read` is what `get_backlinks`'s scan loop has already
+        spent, and this read is the one page that loop deliberately skips, so
+        until round 47 it was the only page in the call charged to nobody:
+        one request's peak was `_MAX_AGGREGATE_SCAN_BYTES` PLUS the whole
+        target file, whose on-disk size is unbounded (a page synced straight
+        into the vault bypasses `schemas.py`'s per-write cap -- this module's
+        docstring treats that as first-class). Measured before the fix: a
+        400KB target was read whole with the budget monkeypatched to 1000
+        bytes. Gating it here also makes the two views agree -- with the
+        budget spent, `get_link_graph()` already drops that page's `aliases:`
+        and reports the link unresolved, while this method resolved it.
         """
+        page_path = self._page_fs_path(rel_path)
+        file_size = self._stat_size_or_none(page_path)
+        if file_size is None:
+            # Cannot even `stat()` it -- a page that isn't there (the
+            # documented not-yet-created case) or one whose own file is
+            # unreadable. Either way it declares no aliases, which is the
+            # same `[]` the `except` below returns.
+            return []
+        if total_bytes_read + file_size > _MAX_AGGREGATE_SCAN_BYTES:
+            logger.error(
+                "get_backlinks(%r): aggregate content-scan budget (%d bytes) exceeded before reading the "
+                "target's own frontmatter -- any alias it declares will not resolve for this call",
+                rel_path,
+                _MAX_AGGREGATE_SCAN_BYTES,
+            )
+            return []
         try:
             return [(rel_path, self.read_page(rel_path).content)]
         except WikiStorageError:
@@ -5836,11 +5947,17 @@ class LocalFileStorage(WikiStorage):
         # wrongly report no backlinks at all
         # (test_backlinks_not_yet_created_page_does_not_steal_an_ambiguous_
         # real_match caught this immediately). Not revalidated against a
-        # fresh existence check the way `confirmed_paths` is: `rel_path`
-        # is never read as content in this method (there's no "read"
-        # moment to revalidate against), so "was in the initial
-        # list_page_paths() snapshot" is the same freshness guarantee the
-        # original code always had for it.
+        # fresh existence check the way `confirmed_paths` is: the only read
+        # of `rel_path` in this method is the lazy alias read below
+        # (`also=`), which is skipped entirely whenever every link resolves
+        # by filename -- so it is not a revalidation point anything here can
+        # depend on. "Was in the initial list_page_paths() snapshot" is the
+        # same freshness guarantee the original code always had for it, and
+        # a page deleted since that snapshot can still win an ambiguous
+        # `min()` here. (This comment used to say `rel_path` was never read
+        # as content at all, which the `also=` thunk 45 lines below has
+        # contradicted since aliases were added -- found auditing it in
+        # round 47.)
         #
         # NFC-normalized membership check (`rel_path_nfc` against an
         # NFC-normalized copy of `all_paths`), not plain `rel_path not in
@@ -5884,8 +6001,13 @@ class LocalFileStorage(WikiStorage):
         # scanned as a backlink TARGET, not as a link source), but that is
         # the very page whose `aliases:` an alias-form link elsewhere would
         # be resolving to. Read lazily, inside the cached build, so a call
-        # where every link resolves by filename never touches it.
-        alias_index = _alias_index_thunk(page_content, also=lambda: self._own_content_for_alias_index(rel_path))
+        # where every link resolves by filename never touches it. Charged
+        # against the SAME aggregate budget the loop above spent
+        # `total_bytes_read` of -- the loop skips this page, so nothing else
+        # in this call ever weighs it (round 47).
+        alias_index = _alias_index_thunk(
+            page_content, also=lambda: self._own_content_for_alias_index(rel_path, total_bytes_read)
+        )
 
         backlinks = []
         for other in confirmed_paths:

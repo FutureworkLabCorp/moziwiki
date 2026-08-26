@@ -54,8 +54,14 @@ def _dotenv_keys(env_file: object) -> list[str]:
 #: app's own `wiki_api/routers/views.py`/`templates/` render) is the
 #: reversed-looking one. An unauthenticated client (no auth exists in this
 #: POC, GPC-188) can inflict this on every anonymous visitor to that page,
-#: permanently (there's no path-rename operation, and `.srcs` history is
-#: never deleted even by `delete_page()`). LRM/RLM (U+200E/U+200F,
+#: permanently: `.srcs` history is never deleted even by `delete_page()`,
+#: and the page cannot be renamed out of trouble either. This used to say
+#: "there's no path-rename operation", which rotted when `move_page()`
+#: shipped -- found auditing this in round 47. There IS one (storage,
+#: `POST /pages/{path}/move`, and the MCP `move_page` tool); it just
+#: cannot help here, because `_normalize_rel_path()` applies this same
+#: policy to a move's SOURCE path, so the rename is refused at the gate
+#: that should have refused the create. LRM/RLM (U+200E/U+200F,
 #: deliberately NOT included here) are plain directional MARKS, not
 #: override/embedding/isolate controls -- they don't reorder surrounding
 #: text the way these 9 do, and are ordinary, legitimate punctuation in
@@ -231,7 +237,7 @@ class Settings(BaseSettings):
     nothing was capturing edits made in Obsidian or synced in from
     elsewhere, and nobody was serving the API that would have noticed.
 
-    Default OFF, unlike `require_write_preconditions` above, because this
+    Default OFF, unlike `require_write_preconditions` below, because this
     one WRITES to a wiki nobody asked it to touch yet. A first sweep over a
     long-neglected vault can add a version to many pages at once, and that
     should be a decision someone makes with the `POST /reconcile` endpoint
@@ -246,12 +252,21 @@ class Settings(BaseSettings):
 
     snapshot_stale_after_hours: int = 24
     """How long the vault may go without a successful snapshot before the wiki
-    says so, in hours. `0` turns the report off.
+    says so, in hours. `0` switches the AGE comparison off, and nothing else
+    -- this used to say "turns the report off", which it never did; found
+    auditing this in round 47. An active failure, a status file that has
+    never recorded a success, and a failed restore check are each reported
+    on their own branch (`snapshot_status.py`), all three alarming, whatever
+    this value is. There is deliberately no value that silences the report:
+    once the status file exists the tool IS installed, and from then on
+    silence is treated as a problem rather than as consent (see
+    `SnapshotStatus.alarming`).
 
     The wiki does not take the backup -- `tools/vault-snapshot/` does, on a
-    timer, outside this process (see SPEC 9.5). All this setting governs is
-    whether the wiki READS the status file that tool leaves in `root` and
-    reports on it, in `GET /health` and as a banner on the pages.
+    timer, outside this process (see SPEC 9.5). The status file that tool
+    leaves in `root` is read on every `GET /health` and every page render
+    regardless of this setting; all this setting decides is the threshold
+    at which "last backed up N hours ago" becomes a warning.
 
     That reporting exists because a backup job is watched by nobody: it
     succeeds quietly and fails quietly, so the wiki -- the thing already
@@ -266,11 +281,12 @@ class Settings(BaseSettings):
     configured" and never warns -- most installs never set the tool up.
 
     A negative value is REJECTED rather than accepted, and that is the point
-    of the validator below. `0` means off, so a negative silently meant off
-    too -- the reader compares an age against the threshold and nothing is
-    ever older than a negative one. Someone typing `-1` means "always warn"
-    or has fat-fingered a number; what they got was a banner that never fires
-    again, on the one mechanism that exists to say a backup has stopped. SPEC
+    of the validator below. `0` switches the age check off, so a negative
+    silently switched it off too -- the reader compares an age against the
+    threshold and nothing is ever older than a negative one. Someone typing
+    `-1` means "always warn" or has fat-fingered a number; what they got was
+    a banner that never fires again, on the one mechanism that exists to say
+    a backup has stopped. SPEC
     9.6 records the identical shape in `VERIFY_EVERY_DAYS`, where a
     non-numeric value wedged the weekly restore proof permanently while every
     run kept reporting success.
@@ -302,8 +318,8 @@ class Settings(BaseSettings):
         if value < 0:
             msg = (
                 f"WIKI_SNAPSHOT_STALE_AFTER_HOURS must be 0 or greater, got {value}. "
-                "0 turns the backup-staleness report off; a negative value would turn it "
-                "off too, silently, which is the one failure this report exists to prevent."
+                "0 switches the age check off; a negative value would switch it off too, "
+                "silently, which is the one failure this report exists to prevent."
             )
             raise ValueError(msg)
         return value
@@ -674,19 +690,31 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _no_unrecognized_wiki_env_vars(self) -> "Settings":
-        # Found auditing this in round 26: `model_config` has no
-        # `extra="forbid"` (or any `extra=` at all), and pydantic-settings'
-        # default policy for an environment-sourced variable it doesn't
-        # recognize is to silently ignore it -- NOT the same thing as
+        # Found auditing this in round 26: pydantic-settings' default
+        # policy for an environment-sourced variable it doesn't recognize
+        # is to silently ignore it -- NOT the same thing as
         # `extra="forbid"` on a plain BaseModel, which rejects unrecognized
         # keys in an already-*parsed* input dict. Verified directly: even
         # explicitly setting `extra="forbid"` here does NOT make
         # pydantic-settings' `EnvSettingsSource` raise on an unmatched
-        # process env var -- that setting only affects a *dotenv-file*
-        # source (`DotEnvSettingsSource`), which this app doesn't even
-        # configure; a real `os.environ` entry with no matching field is
-        # simply never surfaced to any validator via the normal
-        # field-by-field path, `extra=` notwithstanding.
+        # process env var; a real `os.environ` entry with no matching field
+        # is simply never surfaced to any validator via the normal
+        # field-by-field path, `extra=` notwithstanding. That is the whole
+        # reason this validator exists, and why no `extra=` value could
+        # replace it.
+        #
+        # The round-26 wording went further and said `model_config` had no
+        # `extra=` at all and that this app configured no dotenv source, so
+        # `extra=` had nothing to act on -- found auditing this in round
+        # 47, both stopped being true when `env_file` and `extra="ignore"`
+        # landed together (see `model_config` above, and the comment there
+        # for why `extra="ignore"` is REQUIRED rather than a preference).
+        # `extra=` does reach a `DotEnvSettingsSource`, this app always has
+        # one, and this validator reads that same `env_file` below -- which
+        # is how a typo in `.env` gets flagged exactly like one in the
+        # environment. Only the sentence above survives: no `extra=`
+        # setting turns an unmatched PROCESS env var into something a
+        # validator ever sees.
         #
         # Every OTHER validator in this class exists specifically to turn a
         # silent, realistic misconfiguration into a loud startup failure
@@ -711,13 +739,12 @@ class Settings(BaseSettings):
         # different ways:
         #
         # 1. It read raw `os.environ` unconditionally, never what the
-        #    CALLER actually passed to `__init__`. A caller supplying every
-        #    field explicitly (`Settings(root=..., history_dirname=...)` --
-        #    e.g. this repo's own tests/conftest.py `client` fixture) never
-        #    consults the environment for anything, yet still crashed if
-        #    some UNRELATED `WIKI_`-prefixed variable merely happened to
-        #    exist in the process environment -- a false failure with
-        #    nothing to do with what was actually being constructed.
+        #    CALLER actually passed to `__init__`. A caller supplying
+        #    every field explicitly never consults the environment for
+        #    anything, yet still crashed if some UNRELATED `WIKI_`-
+        #    prefixed variable merely happened to exist in the process
+        #    environment -- a false failure with nothing to do with what
+        #    was actually being constructed.
         # 2. Even for the real env-sourced path (bare `Settings()` via
         #    `get_settings()`), it could not distinguish "a typo of one of
         #    THIS app's own fields" from "a completely unrelated variable
@@ -764,14 +791,28 @@ class Settings(BaseSettings):
         # every field was passed explicitly" branch, the entire point of
         # the `_explicit_init_fields` ContextVar plumbing in `__init__`
         # above, was dead code that could never actually fire. Every
-        # `Settings(root=..., history_dirname=...)` call -- including this
-        # repo's own tests/conftest.py `client` fixture, the exact
-        # explicit-kwargs pattern this branch exists to protect -- kept
-        # falling through to the real `os.environ` scan below regardless,
-        # and could still raise a spurious `ValidationError` from an
-        # ambient `WIKI_*` env var that was never consulted for that
-        # construction at all -- precisely the false-positive this branch
-        # was supposedly already fixed to prevent.
+        # explicit-kwargs call kept falling through to the real
+        # `os.environ` scan below regardless, and could still raise a
+        # spurious `ValidationError` from an ambient `WIKI_*` env var that
+        # was never consulted for that construction at all -- precisely the
+        # false-positive this branch was supposedly already fixed to
+        # prevent.
+        #
+        # "Every field" means EVERY field, and the round-29 wording named
+        # this repo's own tests/conftest.py `client` fixture as the caller
+        # being protected, which it is not -- found auditing this in round
+        # 47. `known` covers all seven declared fields, so a fixture
+        # passing two of them falls through to the scan and still logs the
+        # warning; the only construction in the repo that clears this gate
+        # is `test_explicit_kwargs_skip_actually_fires_even_for_a_near_typo_env_var`,
+        # which passes all seven on purpose. Deliberately not widened to
+        # "some fields were passed": the gate asks whether this
+        # construction read anything from the environment, and a partly-
+        # explicit one demonstrably did -- every field it did NOT pass came
+        # from there, so a near-typo `WIKI_*` variable is exactly as
+        # plausibly meant for one of those as it is on the bare-`Settings()`
+        # path. Since round 30 the residual cost is a logged WARNING, not a
+        # failed construction.
         #
         # Downgraded from a raised `ValueError` (which pydantic turns into
         # a hard `ValidationError`, crashing the whole process via

@@ -90,8 +90,11 @@ EXPOSE 8000
 USER wiki
 
 # stdlib urllib, not curl/wget: neither is in `-slim`, and adding a package
-# to the runtime image to check one URL is a poor trade. `/health` is a
-# plain 200 with no storage access, so this reports "the process is
+# to the runtime image to check one URL is a poor trade. `/health` is
+# always a 200 -- it does touch WIKI_ROOT, reading
+# `.vault-snapshot-status.json` once per probe (corrected in round 47,
+# where this said "no storage access"), but that read never raises and
+# never changes the status code, so this still reports "the process is
 # serving", not "the wiki is healthy" -- a WIKI_ROOT that goes unwritable
 # mid-run is deliberately NOT covered here, because the app already
 # fail-fasts on it at startup (see main.py's `check_usable()`).

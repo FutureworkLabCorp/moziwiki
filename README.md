@@ -7,7 +7,9 @@
 ## 핵심 원칙
 
 1. **버전관리는 SimpleRCS만 쓴다.** 별도 DB/로그 포맷을 새로 들여오지 않는다.
-2. **최대한 가볍게.** 빌드 스텝 없음, JS 프레임워크 없음, 별도 DB/캐시 서버 없음. 서버 렌더 HTML + 바닐라 JS(에디터 저장 버튼)뿐 — 예외는 자체 서빙(`wiki_api/static/vendor/`)하는 JS 라이브러리 둘뿐이다: 그래프 뷰의 Cytoscape.js(근거는 스펙 문서 §4.4 "결정 변경")와 다이어그램 렌더링의 mermaid(§5.3.3). 둘 다 CDN이 아니라 self-host라 "외부 서비스 없음" 원칙은 유지된다.
+2. **최대한 가볍게.** 빌드 스텝 없음, JS 프레임워크 없음, 별도 DB/캐시 서버 없음. 서버 렌더 HTML + 바닐라 JS(에디터 저장 버튼)뿐 — 예외는 JS 라이브러리 셋이다: 그래프 뷰의 Cytoscape.js(근거는 스펙 문서 §4.4 "결정 변경")와 다이어그램 렌더링의 mermaid(§5.3.3)는 CDN이 아니라 자체 서빙하고(`wiki_api/static/vendor/`), 수식 렌더링의 KaTeX(§5.3.2 Tier 3)는 CDN에서 받아온다.
+
+   그래서 "외부 서비스 없음"은 정확히는 **서버 프로세스**의 성질이다 — 서버는 외부에 아무 요청도 하지 않는다. KaTeX 하나가 의도적 예외로, 수식이 있는 페이지를 열 때 **뷰어의 브라우저**가 버전 고정 + SRI 해시가 박힌 태그로 cdn.jsdelivr.net에서 스크립트를 받는다(`wiki_api/templates/katex_head.html`). 수식이 없는 페이지는 요청 자체가 안 나가지만, 이그레스가 막힌 망에 배포하면 수식만 스타일 없이 보인다 — 스펙 문서 §6이 기록한 그 예외다.
 
    HTML은 Jinja2 템플릿(`wiki_api/templates/`)으로 렌더한다. 원래는 f-string이었는데, 문제는 장황함이 아니라 **기본값**이었다 — f-string 보간은 그 자리에서 `html.escape()`를 부르는 걸 잊는 순간 조용히 XSS가 되고, 이 프로젝트는 실제로 그 버그를 한 번 낸 적이 있다(`templating.json_for_script` docstring 참고). Jinja2는 기본이 이스케이프고, 진짜 raw HTML이 필요한 자리(서버가 렌더한 마크다운, 자체 서빙 그래프 스크립트)는 명시적으로 표시해야 한다 — 리뷰가 봐야 할 곳이 정확히 그 자리다. 빌드 스텝도, JS 프레임워크도, 런타임 서비스도 늘지 않는다. 자세한 근거는 스펙 문서 §5.3.1 "결정 변경" 참고.
 
@@ -84,7 +86,7 @@ WIKI_ROOT=./wiki_data WIKI_MCP_TOKEN=$(openssl rand -hex 32) \
 1. **작성 규약이 서버와 함께 배포된다.** 에이전트가 일반 마크다운이 아니라 *이 위키의* 방언(파일명 정확 매칭 위키링크, `> [!type]` 콜아웃, ` ```mermaid `)으로 쓰게 만드는 건 API가 아니라 프롬프트다. REST는 구조적으로 이걸 못 밀어넣는다 — OpenAPI `description`은 클라이언트가 스키마를 받아야 읽히고, CLAUDE.md는 한 클라이언트에만 통하고 사람마다 복붙해야 한다. **이게 이 모듈이 존재하는 진짜 이유다.**
 2. **이 표면에는 조용히 덮어쓸 수 있는 툴이 없다.** `create_page`는 `If-None-Match: *`(이미 있으면 실패), `update_page`는 `read_page`가 준 `version`을 `base_version`으로 요구한다(`If-Match`). 낡은 읽기에 기반한 쓰기는 적용되지 않고 **거부**된다.
 
-   2번의 범위는 정확히 말해두는 게 낫다: 이건 **이 표면의** 성질이지 위키의 성질이 아니다. `PUT /pages/{path}`는 여전히 `If-Match` 없는 쓰기를 받으므로, MCP 대신 curl을 쓰는 에이전트는 그냥 우회한다. 전역으로 만들려면 HTTP 계층에서 강제해야 하고, 그건 별도 API 결정이다.
+   2번의 범위는 정확히 말해두는 게 낫다. 예전엔 이게 **이 표면만의** 성질이었다 — `PUT /pages/{path}`가 `If-Match` 없는 쓰기를 그냥 받아서, MCP 대신 curl을 쓰는 에이전트는 우회할 수 있었다. 지금은 위키 전역이다: 이미 있는 페이지를 파괴할 쓰기·삭제는 428로 거부된다([덮어쓰기 보호 (428)](#덮어쓰기-보호-428), `WIKI_REQUIRE_WRITE_PRECONDITIONS` 기본 켜짐). 이 표면이 그 위에 더하는 건 **여기선 그 보장을 피할 수 없다**는 것이다 — 헤더를 빠뜨릴 툴 자체가 없으니 모델이 428을 받아서 어떻게 할지 궁리할 일이 없다.
 
 툴: `search_wiki` / `read_page` / `list_pages` / `get_backlinks` / `get_recent_changes` / `check_links` / `orphan_assets` / `ambiguous_targets` / `external_changes` / `reconcile` / `create_page` / `update_page` / `move_page`.
 
@@ -127,7 +129,7 @@ docker compose up -d --build
 
 - **워커는 하나다.** `LocalFileStorage`의 페이지별 락 테이블이 프로세스마다 따로 있어서(`dependencies.py`), `--workers N`이나 `replicas`를 쓰면 같은 `WIKI_ROOT`에 대한 동시 쓰기가 락 없이 경합한다. 늘리려면 워커가 아니라 **위키를 따로** 띄워야 한다.
 - **`./wiki_data`를 bind mount로 쓴다**(`/data`). 컨테이너가 이미 있는 위키를 그대로 서빙하고, 컨테이너에서 쓴 내용이 호스트 파일에 그대로 남는다. named volume이 아니라 이걸 기본으로 둔 이유는 이 프로젝트가 **앱 밖에서의 편집을 명시적으로 지원**하기 때문이다(옵시디언, 에디터, Dropbox/JuiceFS — `storage/local.py` 참고). named volume이면 컨테이너 안의 사본과 `./wiki_data`가 첫 편집 이후로 갈라지고, 갈라졌다는 걸 아무것도 알려주지 않는다.
-  - `./wiki_data`가 **먼저 있어야 한다.** 없으면 기동 시점에 fail-fast한다(빈 위키를 조용히 서빙하지 않는다).
+  - **`./wiki_data` 경로는 직접 확인할 것.** 없는 `WIKI_ROOT`는 fail-fast 대상이 아니다 — 아직 없는 디렉토리는 정상적인 첫 실행 상태고(첫 쓰기가 `mkdir(parents=True)`로 만든다), bind mount면 도커가 호스트에 그 디렉토리를 대신 만들어 준다. 마운트 경로를 오타 내면 컨테이너는 healthy한 채로 **빈 위키**를 서빙하고, 첫 쓰기가 엉뚱한 자리에 새 트리를 심는다. 기동 시점에 죽는 건 *쓸 수 없는* 루트다: 이미 있는데 디렉토리가 아니거나, 끊어진 심링크거나, 이 프로세스가 쓰기·traverse할 수 없는 경우(`storage/local.py`의 `check_usable()`).
   - 소유권: 이미지는 UID 10001로 돌고 bind mount는 호스트 소유권을 유지한다. Docker Desktop(macOS/Windows)은 파일 공유 계층이 이걸 매핑해줘서 그냥 된다(이 위키 107편으로 확인). Linux는 UID가 실제라 `chown -R 10001:10001 wiki_data` 하거나 `docker compose run --user "$(id -u):$(id -g)" wiki`로 띄운다.
   - 데이터를 도커 안에 두고 싶으면(사본이 생기고 위 divergence를 감수하는 선택) `compose.yaml`의 해당 줄에 시드 명령까지 적어뒀다.
 - **호스트에서 `uvicorn`을 같이 띄우지 말 것.** bind mount면 같은 파일에 대한 두 번째 프로세스고, 락은 프로세스 안에서만 유효하다.
@@ -154,7 +156,7 @@ wiki_api/
   converters.py                # 커스텀 Starlette path 컨버터(버전 문자열 등)
   routing.py                    # HeadAsGetMiddleware — 모든 GET 라우트에 HTTP HEAD 지원 (ASGI 계층)
   schemas.py                    # Pydantic 요청/응답 모델
-  markup.py                      # 프론트매터/위키링크/태그 추출 — 순수 함수, mistune 비의존
+  markup.py                      # 프론트매터/위키링크/태그 추출 — 순수 함수(렌더 파이프라인 없음; mistune 패턴 상수는 가져다 쓴다)
   render.py                       # mistune 파이프라인 조립 (위키링크/태그/콜아웃/블록참조/수식 플러그인)
   callout.py, blockref.py          # 옵시디언 콜아웃 / 블록 참조 — mistune 커스텀 그래머 플러그인
   templating.py                     # Jinja2 환경 + 필터/전역 (autoescape=on, StrictUndefined)
@@ -162,7 +164,7 @@ wiki_api/
     search.html                       # 검색 화면 (/search-page) — JSON은 /search
     wiki.css                          # 전체 스타일시트 (base.html이 <style>로 인라인)
     js/edit_save.js, js/graph.js,      # 인라인 <script> 본문 — 보간 없는 순수 JS
-      js/mermaid_init.js
+      js/mermaid_init.js, js/sidebar.js
   storage/
     base.py                          # WikiStorage 추상 인터페이스
     local.py                          # SimpleRCS 기반 로컬 파일시스템 구현

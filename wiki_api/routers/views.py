@@ -1,22 +1,31 @@
 """Server-rendered HTML views — the 4 screens from docs/SPEC.md §5.3:
 page list, page view, page edit, and history/diff. Plus a few small extras
 that fall out of the same on-the-fly philosophy: a tag index, a
-recent-changes page, and a link-graph view.
+recent-changes page, a search screen, and a link-graph view.
 
 Jinja2 templates (wiki_api/templates/, see wiki_api/templating.py for why a
-template engine is worth the one dependency here) and no JS framework. This
-uses inline JavaScript in two places, both kept as real `.js` files under
-templates/js/ and inlined by the templates that need them: the edit page's
-Save button, which just `fetch()`s the existing `PUT /pages/{path}` JSON API
-rather than duplicating write_page's logic behind a second, form-POST code
-path (see `edit_page_view`); and the graph page, which drives a vendored
-Cytoscape.js (`wiki_api/static/vendor/`, see that directory's README) rather
-than the hand-rolled SVG force layout this used to be — the interactive
-feature set (zoom/pan, local/N-hop graph, tag nodes, search-filter, orphan
-toggle, force sliders) isn't worth hand-rolling, but the "no persisted index,
-compute on the fly" philosophy (docs/SPEC.md §4) still applies to the *data*
-(storage.get_link_graph) — only the rendering gained a dependency, not the
-data model.
+template engine is worth the one dependency here) and no JS framework. The
+inline JavaScript this app ships IS the set of `.js` files under
+templates/js/ -- each a real file, read at import by templating.py and
+inlined verbatim by whichever template needs it. Stated as that property
+rather than as a count: this sentence used to say "two places" while there
+were four, because the number rots every time a script is added and the
+property does not (AGENTS.md makes the same move for templating.py's
+`Markup` calls). Two of them carry reasoning worth knowing from here: the
+edit page's Save button, which just `fetch()`s the existing
+`PUT /pages/{path}` JSON API rather than duplicating write_page's logic
+behind a second, form-POST code path (see `edit_page_view`); and the graph
+page, which drives a vendored Cytoscape.js (`wiki_api/static/vendor/`, see
+that directory's README) rather than the hand-rolled SVG force layout this
+used to be — the interactive feature set (zoom/pan, local/N-hop graph, tag
+nodes, search-filter, orphan toggle, force sliders) isn't worth
+hand-rolling, but the "no persisted index, compute on the fly" philosophy
+(docs/SPEC.md §4) still applies to the *data* (storage.get_link_graph) —
+only the rendering gained a dependency, not the data model. The other two
+are quieter but not smaller: sidebar.js ships on EVERY screen here that
+renders a sidebar (base.html), and mermaid_init.js on any page view whose
+content needs it — so "which inline scripts does a given response carry" is
+answered by the templates, not by this list.
 
 Everything in this module now returns DATA to a template rather than
 assembling HTML strings: the helpers below build page trees, TOC entries,
@@ -168,18 +177,18 @@ def _sidebar_model(storage: WikiStorage, current_path: str | None = None) -> dic
     every screen -- `current_path` highlights the page being viewed, if any
     (screens with no single "current" page, e.g. the tag index, just pass
     None). Rendered by _macros.html's `sidebar_nav`/`sidebar_tree`."""
-    # NFC-normalized here, once, rather than at every `path == current`
+    # Resolved here, once, rather than at every `path == current`
     # comparison inside the sidebar_tree macro -- `current_path` is the
     # raw route parameter straight from the incoming request URL
     # (threaded through unchanged from view_page(path)/edit_page_view(path)/
     # history_view(path)/etc.), while `paths` (and therefore each `path`
-    # compared against it) is always the canonical, as-stored
-    # composition from list_page_paths(). A normalization-folding
-    # filesystem (this project's own macOS/APFS dev target, and network/
-    # cloud-sync mounts) can serve the identical file successfully under
-    # two different-but-canonically-equivalent Unicode compositions, so
+    # compared against it) is the as-stored composition from
+    # list_page_paths(). A normalization-folding filesystem (this
+    # project's own macOS/APFS dev target, and network/cloud-sync mounts)
+    # can serve the identical file successfully under two
+    # different-but-canonically-equivalent Unicode compositions, so
     # read_page() (called by view_page()) can succeed with a normal 200
-    # via the filesystem's own folding lookup while this raw `==` still
+    # via the filesystem's own folding lookup while a raw `==` still
     # fails to recognize the SAME page in the sidebar -- a working page
     # view whose own nav entry silently fails to show it's the active one
     # (found auditing this in round 21; same underlying gap as
@@ -225,6 +234,25 @@ def _sidebar_model(storage: WikiStorage, current_path: str | None = None) -> dic
         return {"state": "error"}
     if not paths:
         return {"state": "empty"}
+    if current_path is not None and current_path not in paths:
+        # Both sides folded, not just the incoming one -- found auditing
+        # this in round 47. Round 21 above normalized `current_path` on
+        # the assumption that as-stored is already NFC; it need not be.
+        # `_normalize_rel_path` does no Unicode normalization and
+        # list_page_paths() hands back `fs_path.relative_to(root)`
+        # verbatim, so a page whose filename is NFD-composed on disk is
+        # listed (and linked) as NFD -- and normalizing only the query
+        # side moved the mismatch to the other direction instead of
+        # closing it, losing the `active` highlight AND round 44's
+        # `aria-current="page"` on every screen for that page. Exact `==`
+        # first (the `not in paths` guard above), the folded scan only as
+        # a fallback, and the as-stored spelling is what gets returned --
+        # the macro compares it against `paths`, and its `href` has to
+        # keep the composition the filesystem actually uses.
+        current_path = next(
+            (path for path in paths if unicodedata.normalize("NFC", path) == current_path),
+            current_path,
+        )
     return {"state": "tree", "count": len(paths), "tree": _sidebar_page_tree(paths), "current": current_path}
 
 
@@ -342,8 +370,19 @@ class _ContainerAwareH1Finder(HTMLParser):
         if tag in ("blockquote", "li", "ul", "ol"):
             return True
         if tag in ("div", "details"):
-            class_attr = next((value for name, value in attrs if name == "class"), "") or ""
-            return "callout" in class_attr.split()
+            # `wiki-embed` alongside `callout` -- found auditing this in
+            # round 47: render.py's block-transclusion renderer wraps a
+            # whole-line `![[Note]]` in `<div class="wiki-embed">`, so a
+            # transcluded page's own `# Title` used to be counted as the
+            # HOST page's top-level h1 and suppressed the fallback. That
+            # is a worse shape of the same bug than the blockquote/list
+            # cases above: the surviving h1 isn't merely unrelated nested
+            # content, it is *another page's title*, so a page whose body
+            # is (say) some prose plus `![[Note]]` ended up with its only
+            # h1 naming a different page, and a screen-reader user
+            # navigating by heading was told they were on "Note".
+            classes = (next((value for name, value in attrs if name == "class"), "") or "").split()
+            return "callout" in classes or "wiki-embed" in classes
         return False
 
 
@@ -1241,27 +1280,44 @@ def graph_view(
         # added in round 19 -- get_link_graph() -> list_page_paths() can
         # raise it (round 18) on a single page's permission blip mid-scan.
         return error_response(500, str(exc))
-    # NFC-normalized before the membership test -- `graph.nodes`/
-    # `graph.unresolved` are always the canonical, as-stored composition
-    # (from list_page_paths()/get_link_graph()'s own NFC-normalization of
-    # unresolved targets), but `focus` is a raw client-supplied query
-    # value that could be a different (but visually identical) Unicode
-    # composition -- e.g. NFD-decomposed vs. the NFC-composed name
-    # actually stored/returned on a normalization-folding filesystem (this
-    # project's own macOS/APFS dev target, and network/cloud-sync mounts).
-    # Every OTHER comparison of this exact shape elsewhere in this
-    # codebase already NFC-normalizes first (tag_view()'s incoming `tag`
-    # param a few dozen lines above, get_backlinks()/get_link_graph()'s
-    # own internal matching) -- this was the one remaining raw,
-    # un-normalized comparison of that class (found auditing this in
-    # round 21). Without it, a mismatched composition silently discarded
-    # the local-graph scoping and fell back to the full wiki graph, with
-    # `focus=` still visibly present in the URL and no error shown --
-    # directly reachable through this app's own UI, since view_page()'s
-    # "Local graph" link (`/graph-page?focus={path}`) reuses the
-    # raw, un-normalized `path` straight from the CURRENT request's URL.
+    # Composition-folded before the membership test -- `focus` is a raw
+    # client-supplied query value that could be a different (but visually
+    # identical) Unicode composition from the node id it names -- e.g.
+    # NFD-decomposed vs. the NFC-composed name actually stored/returned on
+    # a normalization-folding filesystem (this project's own macOS/APFS
+    # dev target, and network/cloud-sync mounts). Every OTHER comparison
+    # of this exact shape elsewhere in this codebase already NFC-
+    # normalizes first (tag_view()'s incoming `tag` param a few dozen
+    # lines above, get_backlinks()/get_link_graph()'s own internal
+    # matching) -- this was the one remaining raw, un-normalized
+    # comparison of that class (found auditing this in round 21). Without
+    # it, a mismatched composition silently discarded the local-graph
+    # scoping and fell back to the full wiki graph, with `focus=` still
+    # visibly present in the URL and no error shown -- directly reachable
+    # through this app's own UI, since view_page()'s "Local graph" link
+    # (`/graph-page?focus={path}`) reuses the `path` straight from the
+    # CURRENT request's URL.
+    #
+    # BOTH sides folded, not just the incoming one -- found auditing this
+    # in round 47. Round 21 normalized only `focus`, on the assumption
+    # that `graph.nodes` is always NFC; it isn't. `graph.nodes` is
+    # list_page_paths()'s output, which hands back
+    # `fs_path.relative_to(root)` verbatim with no Unicode normalization
+    # anywhere (docs/SPEC.md's own rule: a resolved path is used exactly
+    # as the filesystem gave it), so an NFD-composed filename is listed --
+    # and linked from view_page() -- as NFD, and normalizing one side
+    # merely moved the mismatch to the other direction. Exact match
+    # first, the folded scan only as a fallback, and the as-stored
+    # spelling is what `focus` keeps: `graph.edges`/`_local_graph_node_set`
+    # and the fallback list's `data-node` ids are all in that same
+    # composition, so an NFC-ified `focus` would match no edge either.
     if focus is not None:
         focus = unicodedata.normalize("NFC", focus)
+        if focus and focus not in graph.nodes and focus not in graph.unresolved:
+            focus = next(
+                (node for node in (*graph.nodes, *graph.unresolved) if unicodedata.normalize("NFC", node) == focus),
+                focus,
+            )
     focus = focus if focus and (focus in graph.nodes or focus in graph.unresolved) else None
     try:
         parsed_depth = int(depth) if depth is not None else 2

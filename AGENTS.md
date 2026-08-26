@@ -24,10 +24,10 @@ docker compose up -d --build                   # containerised; see compose.yaml
 
 | Path | Role |
 |---|---|
-| `wiki_api/markup.py` | Pure functions: frontmatter/wikilink/tag/alias extraction, path resolution. No mistune dependency — keep it that way. |
+| `wiki_api/markup.py` | Pure functions: frontmatter/wikilink/tag/alias extraction, path resolution. Builds no mistune pipeline and renders nothing — keep it that way. It does import mistune's own pattern constants (`BLOCK_TAGS`/`PRE_TAGS`, `INLINE_MATH_PATTERN`) at module scope rather than hand-copying them, precisely so the extractors cannot drift from the renderer; this line used to say "no mistune dependency", which stopped being true when those imports landed. |
 | `wiki_api/render.py` | Builds the mistune `Markdown` pipeline: plugin registration order matters (see its own comments — heading IDs must claim contested slugs before block references). |
 | `wiki_api/callout.py`, `wiki_api/blockref.py` | Custom mistune grammar plugins (Obsidian callouts, block references). Both required real `md.block.register()`-level work, not regex post-processing on rendered HTML — see their module docstrings for why. |
-| `wiki_api/templating.py` | Jinja2 environment: autoescape on, `StrictUndefined`, the `urlpath`/`format_date` filters, and `json_for_script`. **Every `Markup(...)` call in the codebase lives here**, and each carries a `# noqa: S704` explaining itself — `Markup` is the one way a string reaches a template unescaped, so each one is XSS argued away rather than prevented. Enforced by `test_every_markup_call_is_a_declared_trust_boundary`, not by counting: this line used to say "the only four" and there were six, because the number rots every time a static asset is added while the property does not. |
+| `wiki_api/templating.py` | Jinja2 environment: autoescape on, `StrictUndefined`, the `urlpath`/`format_date` filters, and `json_for_script`. **Every `Markup(...)` call in the codebase lives here**, and each carries a `# noqa: S704` explaining itself — `Markup` is the one way a string reaches a template unescaped, so each one is XSS argued away rather than prevented. Enforced by `test_every_markup_call_is_a_declared_trust_boundary`, not by counting: this line used to say "the only four" and there were six, because the number rots every time a static asset is added while the property does not. The templates carry the other half of the same boundary — Jinja's `\|safe` is `Markup` under another name, and `view_page.html` uses it twice (`content_html`, each TOC `item.text`), each argued in the comment directly above it. That guard walks `wiki_api/**/*.py` for `Markup(`, so it cannot see a third `{{ x\|safe }}`: a new one has to be argued in review, not by the suite. (The `\|` escapes are this table's own gotcha below — an unescaped pipe in a cell kills the whole table.) |
 | `wiki_api/templates/` | Jinja2 templates: `base.html` (shell), `_macros.html` (shared fragments), one per screen, plus `wiki.css` and `js/*.js` inlined verbatim. Views pass **data**, never HTML — if you find yourself building a tag in Python, it belongs in a template or a macro. |
 | `wiki_api/storage/base.py` | `WikiStorage` abstract interface. |
 | `wiki_api/storage/local.py` | The only implementation, and the **only place this codebase imports SimpleRCS** (`from simple_rcs.simple_rcs import SimpleRCS`). |
@@ -74,7 +74,10 @@ docker compose up -d --build                   # containerised; see compose.yaml
   callout's title line; put it in the body.
 - **Block references only attach to paragraphs**, not tight-list items (no
   `<p>` wrapper exists to hang an `id` on — see `blockref.py`'s docstring).
-  A `^block-id` at the end of a bullet point renders as literal visible text.
+  A `^block-id` at the end of a *tight*-list bullet renders as literal
+  visible text; in a loose list (blank lines between the items) that item's
+  content is a paragraph, so the marker is consumed and the id assigned
+  like anywhere else.
 - **`renderer.register()` silently no-ops for token types `HTMLRenderer`
   already defines a method for** (e.g. `paragraph`) — `BaseRenderer._get_method`
   always prefers the native class method. That's why `blockref.py` subclasses
@@ -139,9 +142,15 @@ docker compose up -d --build                   # containerised; see compose.yaml
   literal text — `markup._mask_code()` is what keeps `extract_wikilinks()`
   and `extract_tags()` from counting it as a real link/tag anyway. Before
   it, a page documenting this wiki's own syntax injected phantom "missing
-  pages" into the link graph. Indented 4-space code blocks are deliberately
-  NOT masked: telling one from list continuation needs block context this
-  module doesn't have, and guessing wrong drops a real link, which is worse.
+  pages" into the link graph. Indented 4-space code blocks are masked too,
+  by `_mask_indented_code_blocks()`. This note used to say they deliberately
+  were not, because telling one from list continuation needs block context
+  this module doesn't have and guessing wrong drops a real link, which is
+  worse — that constraint still holds and is how the function is written
+  rather than a reason to skip it: it masks strictly less than CommonMark
+  (never inside an open list, never without a preceding blank line), so
+  where it is wrong it leaves a visible phantom instead of deleting a real
+  link.
 - **`slugify_heading()` is shared by heading ids and `[[Page#Heading]]`
   targets on purpose** — change one behaviour and you change both, which is
   the point. It reduces a wikilink to its visible text first; without that,

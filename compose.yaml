@@ -68,9 +68,22 @@ services:
       # edit, and nothing announces the divergence.
       #
       # `./wiki_data` is gitignored -- the data is not image content and not
-      # repository content. It has to exist before `up`; the app fail-fasts
-      # at startup on an unusable WIKI_ROOT (main.py) rather than quietly
-      # serving an empty wiki.
+      # repository content.
+      #
+      # NOTHING CATCHES A MISSING ONE, so check the page count after the
+      # first `up` on a machine that should already have a vault. Found
+      # auditing this in round 47, where this said the directory had to
+      # exist before `up` because the app fail-fasts on an unusable
+      # WIKI_ROOT: it does not, for exactly that case. The daemon creates a
+      # missing bind source as an empty directory, and a root that doesn't
+      # exist yet is the supported first-run state on the app side
+      # (`_check_dir_is_usable`'s own docstring says so) -- so a fresh clone,
+      # or a typo in the path on the left, comes up healthy and serves a
+      # wiki with zero pages, which is the "quietly serving an empty wiki"
+      # this sentence used to promise could not happen. `check_usable()`
+      # does fail-fast, but only on a root that EXISTS and is the wrong kind
+      # of thing: a regular file, a dangling symlink, a directory this
+      # process cannot write or traverse.
       #
       # OWNERSHIP: the image runs as UID 10001 and a bind mount keeps the
       # host's ownership, which the container cannot change. On Docker

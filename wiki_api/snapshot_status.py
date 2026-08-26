@@ -137,6 +137,24 @@ def read_snapshot_status(
             "Vault snapshot status could not be read.",
             _clip(exc.strerror or ""),
         )
+    except UnicodeDecodeError:
+        # `UnicodeDecodeError` is a ValueError, not an OSError -- found
+        # auditing this in round 47. Neither arm above caught it, and the
+        # `except ValueError` below guards only `json.loads`, which never
+        # runs when the read itself raised, so a status file carrying one
+        # byte that is not valid UTF-8 (a half-written file, one written by
+        # a differently-configured tool) escaped this function entirely.
+        # `templating.snapshot_banner()` has its own bare `except
+        # Exception` and so survived, but `main.health()` calls this
+        # directly and answered 500 -- breaking the docstring above,
+        # `health()`'s own "the snapshot report NEVER changes the status
+        # code", and SPEC §9.6, and pulling a working wiki out of a load
+        # balancer over a backup file. The two tests that already covered
+        # "a corrupt status file" both wrote their bodies with
+        # `write_text(..., encoding="utf-8")`, which cannot produce a byte
+        # this read would reject.
+        logger.warning("could not decode %s as UTF-8", path)
+        return SnapshotStatus("unreadable", "Vault snapshot status is not valid UTF-8.")
 
     try:
         data = json.loads(raw)

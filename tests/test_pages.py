@@ -463,8 +463,16 @@ def test_history_of_a_live_page_with_no_srcs_history_yet_is_200_empty_not_404(cl
 
 
 def test_get_specific_version(client):
+    # `If-Match: "*"` on the second write -- found auditing this in round
+    # 47. Without it that PUT is refused 428 (require_write_preconditions
+    # defaults on), so version 1.0 was the ONLY version and the live page
+    # was still `v1`: the assertion below held whether or not this route
+    # honoured the version in the path at all. The sibling test just below
+    # was updated when the default flipped; this one was missed.
     client.put("/pages/hello.md", json={"content": "v1\n"})
-    client.put("/pages/hello.md", json={"content": "v2\n"})
+    assert client.put("/pages/hello.md", json={"content": "v2\n"}, headers={"If-Match": "*"}).status_code == 200
+    assert client.get("/pages/hello.md").json()["content"] == "v2\n"  # the live page really has moved on
+
     resp = client.get("/pages/hello.md/versions/1.0")
     assert resp.status_code == 200
     assert resp.json()["content"] == "v1\n"
@@ -1218,6 +1226,36 @@ def test_openapi_documents_the_etag_response_header(client):
     version_200 = schema["paths"]["/pages/{path}/versions/{version}"]["get"]["responses"]["200"]
     assert "ETag" in (version_200.get("headers") or {})
     assert "ETag" in (put_responses["201"].get("headers") or {})
+
+
+def test_the_version_routes_etag_is_not_documented_as_the_live_pages_etag(client):
+    """Regression test for a confirmed round-47 audit finding: round 43 gave
+    GET /pages/{path}/versions/{version} its ETag by reusing the live routes'
+    `_ETAG_RESPONSE_HEADER`, whose description -- published verbatim under
+    this route in `app.openapi()` -- reads "This page's CURRENT version ...
+    pass it back as `If-Match` on a subsequent PUT/DELETE for
+    optimistic-concurrency control". The value this route emits is the
+    REQUESTED historical version, so a client doing what the spec told it got
+    a 412 for every version older than HEAD, which is the only case anyone
+    fetches an old version in."""
+    client.put("/pages/doc.md", json={"content": "v1\n"})
+    client.put("/pages/doc.md", json={"content": "v2\n"}, headers={"If-Match": "*"})
+    historical_etag = client.get("/pages/doc.md/versions/1.0").headers["etag"]
+
+    # What the old description told a client to do, and what it gets.
+    revert = client.put("/pages/doc.md", json={"content": "v1\n"}, headers={"If-Match": historical_etag})
+    assert revert.status_code == 412, revert.text
+
+    responses = client.app.openapi()["paths"]
+    live = responses["/pages/{path}"]["get"]["responses"]["200"]["headers"]["ETag"]["description"]
+    historical = responses["/pages/{path}/versions/{version}"]["get"]["responses"]["200"]["headers"]["ETag"][
+        "description"
+    ]
+    assert historical != live, "the historical ETag must not be documented with the live routes' sentence"
+    # It has to say which version it is, and that a conditional write needs
+    # the other one -- the 412 above is the whole reason this text differs.
+    assert "REQUESTED" in historical, historical
+    assert "412" in historical, historical
 
 
 def test_openapi_documents_if_match_and_if_none_match_request_headers(client):

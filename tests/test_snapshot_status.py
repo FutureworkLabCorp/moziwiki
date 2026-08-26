@@ -125,6 +125,22 @@ def test_a_corrupt_status_file_is_reported_not_raised(tmp_path: Path, body: str)
     assert status.alarming
 
 
+def test_a_status_file_that_is_not_valid_utf8_is_reported_not_raised(tmp_path: Path) -> None:
+    """Regression test for a confirmed round-47 audit finding: every "corrupt
+    file" case above writes its body with `write_text(..., encoding="utf-8")`,
+    so none of them could ever produce the one failure the reader did not
+    handle. `read_text(encoding="utf-8")` raises `UnicodeDecodeError`, which is
+    a ValueError -- caught by neither the `except FileNotFoundError` nor the
+    `except OSError` around the read, and the `except ValueError` further down
+    guards only `json.loads`. A half-written status file took the reader out
+    with it."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / STATUS_FILENAME).write_bytes(b'{"last_success": "2026-08-18T12:00:00Z\xff"}')
+    status = _read(tmp_path)
+    assert status.state == "unreadable"
+    assert status.alarming
+
+
 def test_garbage_field_types_do_not_raise(tmp_path: Path) -> None:
     """The file is written by a shell tool; nothing enforces its types."""
     _write(
@@ -179,6 +195,23 @@ def test_a_corrupt_status_file_still_renders_the_page(client, tmp_path: Path) ->
     resp = client.get("/wiki")
     assert resp.status_code == 200
     assert 'class="vault-warning"' in resp.text
+
+
+def test_health_survives_a_status_file_that_is_not_valid_utf8(client, tmp_path: Path) -> None:
+    """The other half of the same round-47 finding, and the one that hurt:
+    `main.health()` calls the reader with no guard of its own (the HTML banner
+    has `templating.snapshot_banner()`'s bare `except Exception`, which is why
+    the page kept rendering while `/health` did not). A liveness probe answering
+    500 pulls a working wiki out of the load balancer over a backup file --
+    exactly what SPEC §9.6 and this endpoint's own docstring rule out."""
+    root = tmp_path / "wiki"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / STATUS_FILENAME).write_bytes(b"\xff\xfe not utf-8 at all")
+
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ok"
+    assert resp.json()["snapshot"] == "unreadable"
 
 
 def test_a_huge_error_string_is_clipped(tmp_path: Path) -> None:

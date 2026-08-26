@@ -80,51 +80,87 @@ def run(coro) -> dict:
 # --- the structural guarantee: no unconditional write on this surface ----
 
 
+#: Every tool this surface exposes, classified by how it satisfies the
+#: no-unconditional-write rule (AGENTS.md, "No unconditional write on the MCP
+#: surface"). Exhaustive on purpose -- found auditing this in round 47, the
+#: guard below used to pick its candidates out by name (`"page" in name`) plus
+#: four hand-written exceptions, so a write tool named anything else
+#: (`apply_rename`, `import_vault`) landed in neither set and nothing in the
+#: suite reacted to it. AGENTS.md states the guarantee unconditionally -- "a
+#: test that fails if a new write tool appears without being classified" --
+#: and only an inventory delivers that: an unlisted tool of ANY name fails the
+#: equality assertion below before any per-class check runs. The classes
+#: themselves are the argument for why each tool cannot silently discard an
+#: edit; adding a name here is meant to require making that argument.
+TOOL_CLASSES = {
+    # Writes, and must be told the version it is editing against (If-Match).
+    "update_page": "write-if-match",
+    # Writes, create-only (If-None-Match: *): it must not accept a version at
+    # all, which would imply an update path.
+    "create_page": "write-create-only",
+    # Writes, and takes `base_version` OPTIONALLY rather than requiring it --
+    # classified rather than left to read as an oversight. It cannot discard
+    # anyone's work, which is the failure this rule exists to prevent: it
+    # refuses rather than overwrites when the destination is taken, and an
+    # unrecorded edit at the source is captured before the move rather than
+    # lost. The optional precondition is for a different question -- whether
+    # the rename still makes sense given what the page currently says -- not
+    # for lost updates.
+    "move_page": "write-optional-if-match",
+    # Writes, and is exempt from the precondition rule rather than violating
+    # it: the only thing it ever commits is content that is ALREADY the live
+    # file, so there is no version a caller could be stale about and nothing
+    # it can overwrite. Taking no arguments at all is what that exemption
+    # looks like from the outside -- if it ever grows one, the assertion
+    # below is the thing that stops it.
+    "reconcile": "write-nothing-to-clobber",
+    # Read-only, and pinned as argument-free with a sharper motive than the
+    # rest: SPEC section 9.7's next step for `external_changes` is APPLYING
+    # its verdicts, which is a write (a tombstone for a delete, `move_page`
+    # for a rename) that would need somewhere to say which change to apply.
+    # Taking no arguments is what read-only looks like from the outside; if
+    # one of these grows an argument, this is the assertion that should stop
+    # it long enough to be reclassified.
+    "external_changes": "read-only-argument-free",
+    "ambiguous_targets": "read-only-argument-free",
+    "orphan_assets": "read-only-argument-free",
+    # Read-only, and legitimately parameterised.
+    "search_wiki": "read-only",
+    "read_page": "read-only",
+    "list_pages": "read-only",
+    "get_backlinks": "read-only",
+    "get_recent_changes": "read-only",
+    "check_links": "read-only",
+}
+
+
 def test_tool_surface_exposes_no_unconditional_write():
     """The point of the create/update split. If a tool ever appears here
     that writes without either `base_version` (If-Match) or create-only
     semantics, an agent working from a stale read can silently overwrite a
     concurrent edit -- the failure this whole surface is shaped to prevent.
-    A new write tool should make this test fail until it's classified."""
+    A new tool of any name makes this test fail until it's classified."""
     tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
-    write_tools = {name for name in tools if "page" in name and name not in {"read_page", "list_pages"}}
-    assert write_tools == {"create_page", "update_page", "move_page"}
-    # update_page must demand the version it's editing against...
-    assert "base_version" in tools["update_page"].input_schema["required"]
-    # ...and create_page must NOT accept one (it would imply an update path).
-    assert "base_version" not in tools["create_page"].input_schema["properties"]
+    assert set(tools) == set(TOOL_CLASSES), (
+        "the tool surface changed: classify every tool in TOOL_CLASSES (say how it cannot "
+        "discard a concurrent edit) before shipping it"
+    )
 
-    # `move_page` writes, and takes `base_version` OPTIONALLY rather than
-    # requiring it -- classified here rather than left to read as an
-    # oversight. It cannot discard anyone's work, which is the failure
-    # this rule exists to prevent: it refuses rather than overwrites when
-    # the destination is taken, and an unrecorded edit at the source is
-    # captured before the move rather than lost. The optional precondition
-    # is for a different question -- whether the rename still makes sense
-    # given what the page currently says -- not for lost updates.
-    assert "base_version" in tools["move_page"].input_schema["properties"]
-    assert "base_version" not in tools["move_page"].input_schema.get("required", [])
-
-    # `reconcile` writes too, and the `"page" in name` filter above does not
-    # catch it -- classified here explicitly rather than left to slip
-    # through that gap silently. It is exempt from the precondition rule
-    # rather than violating it: the only thing it ever commits is content
-    # that is ALREADY the live file, so there is no version a caller could
-    # be stale about and nothing it can overwrite. It takes no arguments at
-    # all, which is what that exemption looks like from the outside -- if
-    # it ever grows one, this assertion should be the thing that stops it.
-    assert tools["reconcile"].input_schema.get("properties", {}) == {}
-
-    # `external_changes` and `ambiguous_targets` miss the `"page" in name`
-    # filter too, and are read-only today -- classified here for the same
-    # reason `reconcile` is, and with a sharper motive. SPEC section 9.7's
-    # next step for the first one is APPLYING its verdicts, which is a write
-    # (`delete_page` for a tombstone, `move_page` for a rename) that would
-    # need somewhere to say which change to apply. Taking no arguments is
-    # what read-only looks like from the outside; if either grows one, this
-    # is the assertion that should stop it long enough to be classified.
-    for read_only in ("external_changes", "ambiguous_targets", "orphan_assets"):
-        assert tools[read_only].input_schema.get("properties", {}) == {}, read_only
+    for name, kind in TOOL_CLASSES.items():
+        schema = tools[name].input_schema
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+        if kind == "write-if-match":
+            assert "base_version" in required, name
+        elif kind == "write-create-only":
+            assert "base_version" not in properties, name
+        elif kind == "write-optional-if-match":
+            assert "base_version" in properties, name
+            assert "base_version" not in required, name
+        elif kind in ("write-nothing-to-clobber", "read-only-argument-free"):
+            assert properties == {}, name
+        else:
+            assert kind == "read-only", f"{name}: unknown class {kind!r}"
 
 
 def test_every_tool_is_documented():

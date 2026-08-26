@@ -589,10 +589,14 @@ class ConflictErrorDetail(ErrorDetail):
     `wiki_api/errors.py`'s `PageConflictError` handler adds two fields no
     other error response in this API has, on top of the usual `detail`
     string (see that handler's own docstring on why 412, not 409). Used
-    only to correct the OpenAPI schema for `PUT`/`DELETE /pages/{path}` --
-    see those routes' own `responses=` in routers/pages.py -- the two
-    routes actually built around RFC 7232 conditional-request semantics,
-    and therefore the only ones that can ever return this shape."""
+    to correct the OpenAPI schema for the three routes that take an RFC
+    7232 precondition and can therefore fail one -- `PUT` and `DELETE
+    /pages/{path}` (If-Match/If-None-Match against the page itself) and
+    `POST /pages/{path}/move` (If-Match against the SOURCE page); see
+    their own `responses=` in routers/pages.py. This docstring named only
+    the first two, and called them "the only ones that can ever return
+    this shape", until the move route was found auditing this in round
+    47: it had been declaring and returning this body since it shipped."""
 
     expected_version: str | None
     current_version: str | None

@@ -38,9 +38,28 @@
     fontFamily: 'Pretendard, Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
   });
 
-  // suppressErrors: one malformed diagram must not abort the loop and leave
-  // every later diagram on the page unrendered. mermaid leaves a failed
-  // block's original source in place, which is the same graceful degrade as
-  // the no-JS path above.
+  // suppressErrors: run() resolves instead of rejecting when a diagram
+  // fails, so a bad fence can't produce an unhandled rejection in the
+  // console of every reader who opens the page.
+  //
+  // That is ALL it buys, corrected in round 47 against the vendored bundle
+  // -- this comment used to claim two stronger guarantees, and neither
+  // holds. (1) "one malformed diagram must not abort the loop": mermaid's
+  // own runThrowsErrors() wraps only the per-node RENDER in try/catch; the
+  // `detectInit()` call just before it is outside, so a fence carrying an
+  // `%%{init: ...}%%` directive on an unrecognized diagram type throws
+  // UnknownDiagramError straight out of the loop and every LATER
+  // `pre.mermaid` is left untouched -- and suppressErrors is exactly what
+  // makes that silent. (2) "mermaid leaves a failed block's original source
+  // in place": mermaid clears the target element (`r.innerHTML = ""`) at
+  // the top of render, before parsing, and on a parse error draws its
+  // "Syntax error in text" graphic there instead -- the source is gone. The
+  // no-JS path above really does keep the source; a FAILED render does not.
+  //
+  // Left as one call deliberately: the per-node fix (looping and calling
+  // run({ nodes: [n], suppressErrors: true }) once each) would make a
+  // detectInit throw cost only its own diagram, at the price of turning one
+  // pass over the page into N. Worth doing if this ever bites for real; the
+  // comment is what was wrong, not the call.
   mermaid.run({ nodes: nodes, suppressErrors: true });
 })();

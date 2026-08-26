@@ -70,10 +70,26 @@ def mount_mcp(app: FastAPI, token: str, allowed_hosts: str = "") -> None:
     # auto-enable DNS-rebinding protection scoped to localhost, which
     # answers 421 to every request on any deployment reached by hostname.
     hosts = [h.strip() for h in allowed_hosts.split(",") if h.strip()]
+    # `allowed_origins` DERIVED from the hosts, never the host list itself
+    # -- found auditing this in round 47. The same protection covers two
+    # different headers with two different grammars: a `Host` is
+    # `host[:port]`, an RFC 6454 `Origin` is `scheme://host[:port]`, and
+    # the SDK matches each by exact string (or a `:*` port-wildcard
+    # prefix, which the scheme prefix leaves intact -- `wiki:*` becomes
+    # `http://wiki:*` and still matches `http://wiki:8000`). Passing bare
+    # hosts as origins therefore armed a check that could only ever
+    # reject: with WIKI_MCP_ALLOWED_HOSTS set as documented, any MCP
+    # client that sends an `Origin` at all -- a browser-hosted one always
+    # does on a POST -- got 403, and no value of the setting could allow
+    # it. Dropping the
+    # argument is not the fix either: `_validate_origin` waves through a
+    # MISSING Origin and then matches a present one against the list, so
+    # an empty list rejects exactly the same requests.
+    origins = [f"{scheme}://{host}" for host in hosts for scheme in ("http", "https")]
     transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=bool(hosts),
         allowed_hosts=hosts,
-        allowed_origins=hosts,
+        allowed_origins=origins,
     )
     # `streamable_http_path="/"` because the mount point already supplies
     # the `/mcp` prefix -- leaving the default would put the endpoint at

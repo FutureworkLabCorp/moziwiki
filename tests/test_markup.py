@@ -968,6 +968,16 @@ def test_extract_wikilinks_list_items_still_re_chunk_on_every_marker_line():
     # Regression guard: the fix is scoped to blockquotes only -- list
     # items must still re-chunk on EVERY marker line (each one really is
     # a new block/list item in CommonMark), unlike blockquotes.
+    #
+    # CONSECUTIVE markers with nothing else between them, first -- found
+    # auditing this in round 47: the longer case below is the only thing
+    # this test used to assert, and its blank line and ATX heading already
+    # close the chunk on their own, so it passed with list re-chunking
+    # entirely disabled. Applying the blockquote rule ("don't re-chunk when
+    # the previous line was also a marker") to lists merges these two lines
+    # and fabricates WikiLink(target="Pa\n- ge") -- a phantom /graph edge
+    # the renderer never emits.
+    assert extract_wikilinks("- [[Pa\n- ge]] link\n") == []
     content = "See [[ this note for details\n\n## Unrelated heading\n\n- some list item\n- another one]] more text\n"
     assert extract_wikilinks(content) == []
 
@@ -3343,3 +3353,25 @@ def test_masking_code_spans_is_not_quadratic_in_the_number_of_spans():
     # still blanks the link inside it.
     assert extract_wikilinks("[[Page#a `b` c]]")[0].heading == "a `b` c"
     assert [link.target for link in extract_wikilinks("`[[Fake]]` and [[Real]]")] == ["Real"]
+
+
+def test_rendered_asset_urls_decode_a_percent_encoded_prefix_exactly_once():
+    """The already-decoded candidate had its remainder decoded a SECOND time,
+    one decode more than the ASGI server performs on `scope["path"]`.
+
+    An attachment whose filename contains a percent-escape-shaped substring
+    -- `report%20final.png`, what saving a file from a URL produces -- came
+    back as `report final.png`, a name nothing in the vault has. The two
+    spellings of one URL then disagreed, and `orphaned_assets()` named the
+    actively-displayed file as safe to delete. Attachments have no version
+    history (docs/SPEC.md §4.10 D10), so that direction is unrecoverable.
+    """
+    encoded_prefix = markup.extract_rendered_asset_urls('<img src="/assets%2Freport%2520final.png">', "p.md")
+    plain_prefix = markup.extract_rendered_asset_urls('<img src="/assets/report%2520final.png">', "p.md")
+    assert encoded_prefix == {"report%20final.png"}
+    assert encoded_prefix == plain_prefix, "the same file, spelled two ways, must resolve to one name"
+
+    # The encoded-separator case the second candidate exists for still works,
+    # and an ordinary escaped space still decodes (once).
+    assert markup.extract_rendered_asset_urls('<img src="/assets%2Fa%2Fx.png">', "p.md") == {"a/x.png"}
+    assert markup.extract_rendered_asset_urls('<img src="/assets/a%20b.png">', "p.md") == {"a b.png"}

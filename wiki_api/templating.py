@@ -191,10 +191,19 @@ env = Environment(
 )
 
 # `quote` with its default `safe="/"`: page paths and hierarchical tags are
-# both slash-separated, and the routes receiving them (`{path:path}`,
-# `{tag:path}`) expect real separators, not `%2F` -- see render.py's
-# render_tag() and templates/js/graph.js's own hrefFor() for the two other places
-# this same rule is applied.
+# both slash-separated, and the `/` is structure, not data -- escaping it
+# would only make every href in this app unreadable while resolving to the
+# exact same route. NOT because a `%2F` would fail to route (an earlier
+# version of this comment said the receiving `{path:path}`/`{tag:path}`
+# routes "expect real separators, not `%2F`" -- corrected in round 47,
+# measured): uvicorn percent-decodes the request target into `scope["path"]`
+# BEFORE Starlette matches anything (h11_impl/httptools_impl both call
+# `unquote`), so `/tags/project%2Fsub` and `/tags/project/sub` reach
+# tag_view() as the identical string and answer byte-identical responses.
+# What the shared `safe="/"` actually buys is that client- and
+# server-rendered hrefs for the same target come out byte-identical -- see
+# render.py's render_tag() and templates/js/graph.js's own hrefFor() for the
+# two other places this same rule is applied.
 env.filters["urlpath"] = lambda value: quote(str(value))
 env.filters["format_date"] = format_date
 # These are Markup because they ARE markup: static asset files that

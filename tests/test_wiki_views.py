@@ -2,6 +2,7 @@
 /pages/{path}/backlinks, PageRead.links, and the server-rendered /wiki, /tags,
 /assets views (docs/SPEC.md)."""
 
+import json
 import os
 import re
 import unicodedata
@@ -795,7 +796,11 @@ def test_tag_index_view_rejects_a_trailing_slash_on_an_otherwise_real_tag(client
     resp = client.get("/tags/realtag/")
     assert resp.status_code == 400
     assert resp.headers["content-type"].startswith("text/html")
-    assert "empty" in resp.text
+    # The full phrase, not the bare word "empty" -- wiki.css is inlined into
+    # every response and carries "this is empty page", "a silently empty
+    # gap" and `.empty-state`, so the short check passed for any 400 body at
+    # all (found auditing this in round 47).
+    assert "must not contain an empty" in resp.text
 
 
 def test_tag_index_view_rejects_an_embedded_double_slash(client):
@@ -805,7 +810,7 @@ def test_tag_index_view_rejects_an_embedded_double_slash(client):
     # empty result the same way.
     resp = client.get("/tags/real//tag")
     assert resp.status_code == 400
-    assert "empty" in resp.text
+    assert "must not contain an empty" in resp.text
 
 
 def test_tag_index_view_rejects_a_bare_double_slash(client):
@@ -816,7 +821,7 @@ def test_tag_index_view_rejects_a_bare_double_slash(client):
     # auditing this in round 37).
     resp = client.get("/tags//")
     assert resp.status_code == 400
-    assert "empty" in resp.text
+    assert "must not contain an empty" in resp.text
 
 
 def test_tag_index_view_skips_a_page_deleted_mid_scan(client, monkeypatch: pytest.MonkeyPatch):
@@ -1529,9 +1534,14 @@ def test_wiki_view_not_hijacked_by_edit_or_history_suffix_routes(client):
 
 
 def test_sidebar_lists_every_page_on_every_screen(client):
-    # Every _sidebar_html(...) call site in views.py, not just a sample --
+    # Every _sidebar_model(...) call site in views.py, not just a sample --
     # this used to cover 4 of the 8 routes that actually render a sidebar,
-    # which the name implied but didn't deliver.
+    # which the name implied but didn't deliver. /search-page joined the
+    # list in round 47: there are NINE such routes, and search_view was the
+    # missing one -- the only route that builds its sidebar inside its own
+    # try block rather than in the return statement, so the likeliest to
+    # drift, and dropping `sidebar=sidebar` from it left the whole suite
+    # green with the search screen rendering no left nav at all.
     client.put("/pages/hello.md", json={"content": "#demo hi\n"})
     client.put("/pages/world.md", json={"content": "hi\n"})
     for url in (
@@ -1542,6 +1552,8 @@ def test_sidebar_lists_every_page_on_every_screen(client):
         "/wiki/hello.md/versions/1.0",
         "/tags/demo",
         "/recent-changes-page",
+        "/search-page",
+        "/search-page?q=hello",
         "/graph-page",
     ):
         resp = client.get(url)
@@ -1627,6 +1639,8 @@ def test_sidebar_collapse_state_script_ships_on_every_screen_with_a_sidebar(clie
         "/wiki/notes/hello.md/versions/1.0",
         "/tags/demo",
         "/recent-changes-page",
+        "/search-page",
+        "/search-page?q=hello",
         "/graph-page",
     ):
         resp = client.get(url)
@@ -1796,6 +1810,13 @@ def test_shell_layout_has_no_sidebar_class_on_error_page_without_storage_context
         "/wiki/x.md",
         "/tags/foo",
         "/recent-changes-page",
+        # `?q=` is required for the search screen to reach storage at all:
+        # with a blank query search_view() skips search() by contract and
+        # its only other call, _sidebar_model(), degrades to an error-state
+        # sidebar internally rather than raising -- so the blank case is a
+        # styled 200, not a 500. Added in round 47; this list, like the two
+        # "on every screen" sidebar guards, had never covered /search-page.
+        "/search-page?q=x",
         "/graph-page",
     ],
 )
@@ -2117,7 +2138,11 @@ def test_tag_view_nfc_normalizes_the_incoming_url_tag_before_matching(client):
 
     resp = client.get(f"/tags/{quote(nfd)}")
     assert resp.status_code == 200
-    assert "hello.md" in resp.text
+    # _page_list_html, not a bare `in resp.text` -- the every-screen sidebar
+    # lists hello.md whether or not the tag matched, and an unmatched tag
+    # answers 200 with the empty state, so the bare check held even with the
+    # normalization deleted (found auditing this in round 47).
+    assert "hello.md" in _page_list_html(resp.text)
 
 
 def test_history_view_diff_page_not_found_race_renders_html_not_json(client, monkeypatch, tmp_path):
@@ -2196,6 +2221,55 @@ def test_sidebar_active_highlight_nfc_normalizes_current_path(client):
     resp = client.get(f"/wiki/{quote(nfd)}")
     assert resp.status_code == 200
     assert 'class="active"' in resp.text
+
+
+# -- regression tests for round-47 audit findings -------------------------
+# Round 21's two tests above fixed the NFD-URL/NFC-on-disk direction by
+# normalizing the incoming value. The other direction -- an NFD-composed
+# name ON DISK -- was left open: list_page_paths() returns
+# `fs_path.relative_to(root)` verbatim (no Unicode normalization anywhere in
+# storage/local.py), so folding only the query side moved the mismatch
+# instead of closing it. Both of these write the NFD spelling and then use
+# the app's OWN links for it.
+
+
+def test_sidebar_active_highlight_matches_a_page_stored_under_an_nfd_name(client):
+    nfc = unicodedata.normalize("NFC", "café.md")
+    nfd = unicodedata.normalize("NFD", "café.md")
+    assert nfc != nfd  # sanity
+
+    client.put(f"/pages/{quote(nfd)}", json={"content": "hi\n"})
+    # The filesystems this project targets (APFS, ext4) preserve the
+    # composition they are given; if that ever stops holding, this is the
+    # assertion that says so rather than the ones below failing obscurely.
+    assert f'href="/wiki/{quote(nfd)}"' in client.get("/wiki").text
+
+    resp = client.get(f"/wiki/{quote(nfd)}")
+    assert resp.status_code == 200
+    sidebar = resp.text.split('class="sidebar" aria-label="Pages">', 1)[1].split("</nav>", 1)[0]
+    assert f'<a class="active" aria-current="page" href="/wiki/{quote(nfd)}">' in sidebar
+
+
+def test_graph_view_focus_matches_a_page_stored_under_an_nfd_name(client):
+    nfc = unicodedata.normalize("NFC", "café.md")
+    nfd = unicodedata.normalize("NFD", "café.md")
+    assert nfc != nfd  # sanity
+
+    client.put(f"/pages/{quote(nfd)}", json={"content": "hi\n"})
+    client.put("/pages/other.md", json={"content": "hi\n"})
+
+    # Exactly the link view_page() renders for this page, built from the
+    # as-stored (NFD) path -- so this is reachable straight from the UI.
+    resp = client.get(f"/graph-page?focus={quote(nfd)}")
+    assert resp.status_code == 200
+    # The "Local graph around X" banner itself, not just the class name --
+    # `graph-focus-banner` also appears in the inlined stylesheet, so the
+    # bare class check would hold for the unscoped full graph too.
+    assert f"<strong>{nfd}</strong>" in resp.text
+    # ...and the same as-stored spelling reached the client script, rather
+    # than the page silently rendering the whole wiki with `focus=` still
+    # visible in the URL.
+    assert json.dumps(nfd) in resp.text
 
 
 # -- regression tests for round-22 audit findings -------------------------
@@ -2415,6 +2489,29 @@ def test_view_page_still_gets_a_fallback_heading_when_the_only_h1_is_nested_in_a
     assert "<h1>orderedlistheading.md</h1>" in resp.text[len(before_article) : article_start]
 
 
+def test_view_page_still_gets_a_fallback_heading_when_the_only_h1_came_from_a_transclusion(client):
+    # Regression test for a confirmed MEDIUM round-47 audit finding:
+    # _ContainerAwareH1Finder._is_container() classified blockquote/
+    # callout/list wrappers as containers but not `<div class="wiki-embed">`
+    # -- render.py's wrapper for a whole-line `![[Note]]` transclusion. A
+    # host page with no heading of its own that transcludes a page which
+    # HAS one therefore suppressed its own fallback, and the only <h1> in
+    # the document was the title of a DIFFERENT page: a screen-reader user
+    # navigating by heading was told they were on "Inner Title" while
+    # viewing host.md.
+    client.put("/pages/inner.md", json={"content": "# Inner Title\n\ninner body\n"})
+    client.put("/pages/host.md", json={"content": "Some intro prose.\n\n![[inner]]\n"})
+
+    resp = client.get("/wiki/host.md")
+    assert resp.status_code == 200
+    assert '<div class="wiki-embed">' in resp.text  # the transclusion really happened
+    article_start = resp.text.index('<article id="page-content">')
+    before_article = resp.text[: resp.text.index("<h1")]
+    assert "<h1>host.md</h1>" in resp.text[len(before_article) : article_start]
+    # And the transcluded page's own heading must still render normally.
+    assert "Inner Title" in _page_content(resp.text)
+
+
 # -- accessibility fixes (round-6 audit) --------------------------------------
 
 
@@ -2576,9 +2673,9 @@ def test_wikitag_and_wiki_embed_note_clear_wcag_aa_contrast_against_their_real_b
     from wiki_api.templating import _CSS
 
     assert "a.wikitag {" in _CSS
-    assert "var(--diff-hunk-text)" in _CSS.split("a.wikitag {", 1)[1].split("}}", 1)[0]
+    assert "var(--diff-hunk-text)" in _CSS.split("a.wikitag {", 1)[1].split("}", 1)[0]
     assert ".wiki-embed-note {" in _CSS
-    assert "var(--diff-hunk-text)" in _CSS.split(".wiki-embed-note {", 1)[1].split("}}", 1)[0]
+    assert "var(--diff-hunk-text)" in _CSS.split(".wiki-embed-note {", 1)[1].split("}", 1)[0]
 
     m_diff_hunk_text = re.search(r"--diff-hunk-text:\s*(#[0-9A-Fa-f]{6})", _CSS)
     m_bg_raised_light = re.search(r"--bg-raised:\s*(#[0-9A-Fa-f]{6})", _CSS)
@@ -2601,7 +2698,7 @@ def test_wikilink_new_clears_wcag_aa_contrast_against_its_real_backdrop():
     from wiki_api.templating import _CSS
 
     assert "a.wikilink-new {" in _CSS
-    assert "var(--diff-del-text)" in _CSS.split("a.wikilink-new {", 1)[1].split("}}", 1)[0]
+    assert "var(--diff-del-text)" in _CSS.split("a.wikilink-new {", 1)[1].split("}", 1)[0]
 
     m_diff_del_text = re.search(r"--diff-del-text:\s*(#[0-9A-Fa-f]{6})", _CSS)
     m_bg_raised_light = re.search(r"--bg-raised:\s*(#[0-9A-Fa-f]{6})", _CSS)
@@ -2626,7 +2723,7 @@ def test_callout_tip_success_icon_and_border_clear_wcag_non_text_contrast():
     from wiki_api.templating import _CSS
 
     assert ".callout-tip .callout-title::before" in _CSS
-    assert "var(--diff-add-text)" in _CSS.split(".callout-tip .callout-title::before", 1)[1].split("}}", 1)[0]
+    assert "var(--diff-add-text)" in _CSS.split(".callout-tip .callout-title::before", 1)[1].split("}", 1)[0]
 
     m_diff_add_text = re.search(r"--diff-add-text:\s*(#[0-9A-Fa-f]{6})", _CSS)
     m_bg_raised_light = re.search(r"--bg-raised:\s*(#[0-9A-Fa-f]{6})", _CSS)
@@ -2664,7 +2761,7 @@ def test_form_control_borders_clear_wcag_non_text_contrast_in_both_themes():
         ".graph-toolbar button",
     ):
         assert f"{selector} {{" in _CSS, f"selector {selector!r} not found in _CSS"
-        rule_body = _CSS.split(f"{selector} {{", 1)[1].split("}}", 1)[0]
+        rule_body = _CSS.split(f"{selector} {{", 1)[1].split("}", 1)[0]
         assert "var(--control-border)" in rule_body, f"{selector} does not use var(--control-border): {rule_body!r}"
 
     light_css, dark_css = _CSS.split("@media (prefers-color-scheme: dark)", 1)

@@ -15,8 +15,17 @@ other block type.
 Supported: `> [!type] Title`, `> [!type]+ Title` (default-open, foldable via
 a native `<details>` — no JS needed) and `> [!type]- Title` (default-closed
 foldable). Nested content (multiple paragraphs, lists, etc.) works the same
-as a normal blockquote's does. `type` is free text (lowercased for the CSS
-class); unknown types fall back to the generic "note" style.
+as a normal blockquote's does. An UNKNOWN `type` falls back to the generic
+"note" style (lowercased for the CSS class either way) — but only if it is
+a type at all: `CALLOUT_MARKER` requires a Unicode letter first, then word
+characters, combining marks or `-`, so `[!2fa]`, `[!_internal]`,
+`[!my note]` and `[!note.v2]` are not callouts with a fallback style, they
+are not callouts at all — the marker fails to match, `parse_callout` never
+runs, and the raw `[!type]` text is left visible inside a plain
+`<blockquote>`. Corrected in round 47; this line used to say `type` is
+"free text", as docs/SPEC.md §5.3.2 still does, and the comment on
+`CALLOUT_MARKER` below reads that wording as the contract two earlier
+rounds' fixes were measured against.
 
 Known simplification: the title line itself is HTML-escaped as plain text,
 not run through inline markdown — so `> [!note] **Bold**` shows literal

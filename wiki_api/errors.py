@@ -95,15 +95,21 @@ _VALUE_ERROR_PREFIX = "Value error, "
 # under, and both are handled specially (if at all) well below the ASGI
 # routing layer this probes.
 #
-# "HEAD" is included for future-proofing/completeness, but never actually
-# contributes a match today: `HeadAsGetMiddleware` (routing.py) rewrites a
-# genuine HEAD request to GET before it ever reaches the router this
-# probes, so no route in this app is ever registered with (or matched
-# against) a literal "HEAD" method at this layer -- confirmed directly
-# (`route.methods` for every one of this app's own GET routes is `{"GET"}`,
-# not `{"GET", "HEAD"}`), and consistent with this app's own PRE-EXISTING
-# `Allow` header convention: even before this round-41 fix, a 405 from a
-# GET-registered route already never listed "HEAD" explicitly either.
+# "HEAD" is included because it really does match, on part of the surface:
+# FastAPI registers `/openapi.json`, `/docs`, `/docs/oauth2-redirect` and
+# `/redoc` as plain `starlette.routing.Route`s, and `Route.__init__` does
+# `if "GET" in self.methods: self.methods.add("HEAD")` -- so `POST
+# /openapi.json` answers 405 with `Allow: GET, HEAD` (measured), both now
+# and before this round-41 fix, since Starlette's own `Route.handle()`
+# builds its `Allow` from that same set. This app's OWN routes are the
+# other half: FastAPI's `APIRoute` does not add HEAD, so `route.methods`
+# for each of them is `{"GET"}`, and `HeadAsGetMiddleware` (routing.py)
+# has already rewritten a genuine HEAD request to GET before the probe
+# runs -- which is why `Allow` on those routes never mentions the HEAD
+# they nevertheless serve. Found auditing this in round 47: this comment
+# used to call HEAD dead weight that "never actually contributes a match
+# today", generalizing from this app's own routes to a surface that also
+# contains four routes it does not register.
 _PROBE_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 
 #: A placeholder that is deliberately NOT a real HTTP method (RFC 7231/
@@ -432,10 +438,24 @@ def register_exception_handlers(app: FastAPI) -> None:
         # while a query field's read as the redundant "query.limit: ..." --
         # the same kind of information (the containing location) shown for
         # one location and silently kept for the others, for no principled
-        # reason. Dropping all five location kinds gives every field the
+        # reason. Dropping the leading location kind gives every field the
         # same clean "<field>: <message>" shape regardless of where it
         # came from.
-        field = ".".join(str(part) for part in first.get("loc", ()) if part not in _VALIDATION_LOC_KINDS) or "request"
+        #
+        # Only the FIRST element, never a membership filter over the whole
+        # tuple -- found auditing this in round 47. `loc`'s location kind
+        # is a position, not a reserved word: a field whose own NAME is one
+        # of the five was erased along with it, and the message fell back
+        # to the `or "request"` default. That is live today for
+        # `CheckLinksRequest.path` (schemas.py), where `loc = ("body",
+        # "path")` collapsed to nothing and `POST /check-links` answered
+        # "request: Input should be a valid string" -- naming no field at
+        # all, which is precisely what this code exists to avoid, and what
+        # routers/views.py's `saveWikiPage()` pastes into an alert().
+        loc = first.get("loc", ())
+        if loc and loc[0] in _VALIDATION_LOC_KINDS:
+            loc = loc[1:]
+        field = ".".join(str(part) for part in loc) or "request"
         # `.removeprefix(_VALUE_ERROR_PREFIX)`, not `first.get("msg", ...)`
         # used directly -- see that constant's own docstring (round 43)
         # for the full reasoning: pydantic-core auto-injects this literal
@@ -477,22 +497,28 @@ def register_exception_handlers(app: FastAPI) -> None:
         # `ResponseValidationError` handler above was already added to
         # close for a different, narrower trigger.
         #
-        # This ALSO closes a real, if currently masked, HEAD-request
-        # contract violation: `ServerErrorMiddleware` sits ABOVE
-        # `HeadAsGetMiddleware` (routing.py) in the middleware stack and
-        # uses its own original, un-wrapped `send` for that fallback
-        # response -- completely bypassing `HeadAsGetMiddleware`'s
-        # body-stripping, so a `HEAD` request that triggered an unhandled
-        # exception used to get a real, non-empty body back at the ASGI
-        # level (currently masked in practice by uvicorn's own,
-        # independent HEAD-body suppression at the transport layer -- see
-        # wiki_api/routing.py's own docstring -- but a genuine app-level
-        # contract violation regardless). Registering a handler here
-        # means `ExceptionMiddleware` (which sits BELOW
-        # `HeadAsGetMiddleware`) now catches the exception first, so the
-        # resulting response flows back up through
-        # `HeadAsGetMiddleware`'s wrapped `send` normally, same as every
-        # other mapped exception already does.
+        # What this does NOT do is fix the accompanying HEAD-request
+        # contract violation -- found auditing this in round 47, where
+        # this comment claimed it did. `Starlette.build_middleware_stack()`
+        # special-cases a handler registered for `Exception`/500: instead
+        # of going into `ExceptionMiddleware`'s per-type dict (which sits
+        # BELOW `HeadAsGetMiddleware`, so its responses flow back out
+        # through that middleware's body-stripping `send` wrapper), the
+        # handler is installed as `ServerErrorMiddleware`'s own `handler`
+        # -- and that middleware sits ABOVE `HeadAsGetMiddleware`, using
+        # its own original, un-wrapped `send`. So THIS response is the one
+        # response in the app that never passes through `strip_body`, and
+        # a `HEAD` request hitting an unhandled exception would still
+        # carry a real, non-empty body at the ASGI level (masked in
+        # practice by uvicorn's own independent HEAD-body suppression at
+        # the transport layer, but a genuine app-level violation
+        # regardless). What closes it is `HeadAsGetMiddleware`'s own
+        # `except Exception` fallback in wiki_api/routing.py, added in the
+        # same round 40 for exactly this reason -- see that class's
+        # docstring, which has described the stack correctly all along.
+        # What registering a handler here DOES buy is the response BODY:
+        # this app's usual `{"detail": ...}` JSON instead of
+        # `ServerErrorMiddleware`'s bare `text/plain` fallback.
         #
         # The exception's own message is logged (for an operator to
         # actually diagnose), never put in the client-facing `detail` --

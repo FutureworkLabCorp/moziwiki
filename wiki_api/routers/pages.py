@@ -88,6 +88,30 @@ _ETAG_RESPONSE_HEADER = {
     },
 }
 
+# `get_version`'s own declaration rather than a third reuse of the one
+# above -- found auditing this in round 47. That description says "this
+# page's CURRENT version ... pass it back as `If-Match` on a subsequent
+# PUT/DELETE", which is exactly right for the two live-page routes and
+# exactly wrong here: this route emits the entity-tag of the version that
+# was ASKED FOR, so following the published instruction 412s for every
+# version older than HEAD -- i.e. in the normal case, the only case a
+# client fetches an old version for. The reuse published that sentence
+# verbatim under `/pages/{path}/versions/{version}` in `app.openapi()`,
+# so a codegen consumer read it as this route's contract.
+_VERSION_ETAG_RESPONSE_HEADER = {
+    "ETag": {
+        "description": (
+            "The REQUESTED version as an RFC 7232 entity-tag (a quoted version string, e.g. "
+            '`"1.0"`) -- the version named in the path, NOT the page\'s current one. Compare it '
+            "against the live page's own ETag to see whether that version is still current; a "
+            "conditional PUT/DELETE (e.g. re-PUTting this content as a revert) needs the LIVE "
+            "page's ETag, so sending this one back as `If-Match` fails with 412 whenever this "
+            "version is no longer the current one."
+        ),
+        "schema": {"type": "string"},
+    },
+}
+
 
 def _join_repeated_header(values: list[str] | None) -> str | None:
     """Collapses every repeated `If-Match`/`If-None-Match` header LINE a
@@ -192,9 +216,9 @@ def _page_read(storage: WikiStorage, page: PageContent) -> PageRead:
 
     `links` is derived from raw content via `markup.extract_wikilinks` +
     `resolve_target_path` (see markup.py) rather than from the rendered
-    HTML — this is the JSON API, not the HTML view (wiki_api/routers/wiki.py
-    does the actual markdown rendering), so there's no HTML to derive it
-    from here.
+    HTML — this is the JSON API, not the HTML view (wiki_api/routers/views.py
+    is where `render.render_page_html()` is actually called), so there's no
+    HTML to derive it from here.
 
     Degrades `links` to `[]` on a `StorageAccessError`/`StorageMisconfiguredError`
     from `list_page_paths()`'s wiki-wide scan, rather than letting it fail
@@ -265,19 +289,27 @@ def list_pages(storage: Annotated[WikiStorage, Depends(get_storage)]) -> list[Pa
 def get_history(
     path: str,
     storage: Annotated[WikiStorage, Depends(get_storage)],
-    # ge=1: bare `int | None` let limit=0 silently mean "unlimited" and any
-    # negative value silently mean "just the 1 most recent entry" --
-    # SimpleRCS.log()'s own `if limit and len(history) >= limit: break`
-    # falls through to those exact surprises (0 is falsy, so the guard
-    # never fires; a negative int is truthy and `len >= negative` is true
-    # immediately). Neither is a value a caller could sensibly mean, so
-    # reject them with a normal 422 instead of passing them through.
+    # ge=1: bare `int | None` would hand 0 and negatives straight to
+    # LocalFileStorage.get_history's `entries = entries[:limit]` -- plain
+    # Python slice semantics over a newest-first list, so limit=0 silently
+    # means "empty history" (not "unlimited", which `[:0]` doesn't spell)
+    # and a negative limit silently means "all but the OLDEST |limit|
+    # entries" (`[:-1]` drops the oldest). Neither is a value a caller
+    # could sensibly mean, so reject them with a normal 422 instead of
+    # passing them through. This comment used to blame `SimpleRCS.log()`'s
+    # own `if limit and len(history) >= limit: break` and predicted the
+    # surprises that break produces ("unlimited" / "just the 1 most recent
+    # entry") -- found auditing this in round 47: round 34 stopped passing
+    # `limit` to `log()` at all, so the whole-chain corruption check could
+    # run over the full log, and the slice below is the only thing `limit`
+    # has touched since. `/recent-changes` (routers/wiki.py) describes the
+    # same guard in the same slice terms.
     limit: Annotated[int | None, Query(ge=1)] = None,
 ) -> list[HistoryEntryRead]:
     return [HistoryEntryRead(**asdict(entry)) for entry in storage.get_history(path, limit=limit)]
 
 
-@router.get("/{path:path}/versions/{version:version}", responses={200: {"headers": _ETAG_RESPONSE_HEADER}})
+@router.get("/{path:path}/versions/{version:version}", responses={200: {"headers": _VERSION_ETAG_RESPONSE_HEADER}})
 def get_version(
     path: str,
     version: str,
@@ -295,10 +327,18 @@ def get_version(
     # the live one, never set it at all, an inconsistency in a
     # response-shape/header contract this codebase otherwise treats as
     # first-class everywhere else. A client fetching a specific version
-    # (e.g. to compare against the live one, or to re-PUT it as a
-    # revert) had no ETag to build a conditional If-Match/If-None-Match
-    # request from without a SEPARATE read_page() call, unlike the
-    # identical workflow against the live page.
+    # now gets that version's entity-tag in the response headers, where
+    # its two live-page siblings already put one, rather than only inside
+    # the body.
+    #
+    # What this ETag is NOT is the precondition for a revert -- found
+    # auditing this in round 47, when round 43's comment here still
+    # claimed it saved the separate live read for that case too. The
+    # value is the requested HISTORICAL version, so a re-PUT carrying it
+    # as `If-Match` 412s unless that version happens to still be HEAD;
+    # reverting means reading the live page for its own ETag, exactly as
+    # before. See `_VERSION_ETAG_RESPONSE_HEADER` above, which exists so
+    # the published spec says that rather than the live routes' sentence.
     page = storage.get_version(path, version)
     response.headers["ETag"] = f'"{page.version}"'  # RFC 7232 entity-tag = quoted-string
     return _page_read(storage, page)
@@ -441,8 +481,11 @@ def read_page(
     # without this, only the (also real) 200-on-update path is declared,
     # since FastAPI can only infer a single status from a bare `-> PageRead`
     # return annotation. The body shape is identical either way (see
-    # `response.status_code = 200 if existed else 201` below); only the
-    # status code itself needed spelling out here (found auditing this).
+    # `response.status_code = 200 if not page.created else 201` below, and
+    # its own comment on why the flag comes from write_page() itself);
+    # only the status code itself needed spelling out here (found auditing
+    # this -- this line cited a `200 if existed else 201` that round 39
+    # deleted along with the pre-check it read, corrected in round 47).
     #
     # 412 also added here (found auditing this in round 23): this route is
     # one of only two in the whole API built specifically around RFC 7232
@@ -453,14 +496,23 @@ def read_page(
     # handler. Undocumented, a client/codegen consumer following the
     # generated spec would have no indication this route can return the
     # very precondition-failure response its own headers exist to produce.
-    # 400/404 are the other real, reachable outcomes here (an invalid path,
-    # or -- via PageEncodingError, not applicable to a fresh write, but
-    # this route also inherits the read side's own possible failures via
-    # `storage.page_exists()` above) but are left undocumented same as
-    # every other route in this file that can 400/404 -- 412 is the one
-    # that's genuinely unique to this route's own advertised feature
-    # (If-Match/If-None-Match), not a generic path-validation failure
-    # already implied by every route accepting a `{path:path}` parameter.
+    # 400/404 are the other real, reachable outcomes here -- both from the
+    # path itself: a well-formed request to a path this app rejects
+    # (`InvalidPagePathError`, e.g. no `.md` suffix) 400s, and one whose
+    # `..` segments Starlette normalizes away before routing 404s. This
+    # line used to add "or -- via PageEncodingError ... this route also
+    # inherits the read side's own possible failures via
+    # `storage.page_exists()` above"; found auditing this in round 47:
+    # round 39 deleted that pre-check (see the `page.created` comment in
+    # the handler for why), and the read `write_page()` does do instead --
+    # capturing an out-of-band edit before overwriting it -- deliberately
+    # SKIPS a non-UTF-8 live file rather than raising `PageEncodingError`
+    # (see `_capture_out_of_band_edit`'s docstring). Both are left
+    # undocumented same as every other route in this file that can
+    # 400/404 -- 412 is the one that's genuinely unique to this route's
+    # own advertised feature (If-Match/If-None-Match), not a generic
+    # path-validation failure already implied by every route accepting a
+    # `{path:path}` parameter.
     responses={
         200: {"headers": _ETAG_RESPONSE_HEADER},
         201: {"model": PageRead, "description": "Page created", "headers": _ETAG_RESPONSE_HEADER},

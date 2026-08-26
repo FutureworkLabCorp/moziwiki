@@ -183,3 +183,72 @@ def test_a_vault_that_is_not_its_own_repository_is_refused(tmp_path: Path) -> No
     assert result.returncode != 0
     assert "is not its own git repo" in result.stdout, result.stdout
     assert "init-vault-repo.sh" in result.stdout, "and it says what to run"
+
+
+def _git(*args: str, cwd: Path | None = None, **env: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 -- fixed argv, no shell
+        ["git", *args],  # noqa: S607 -- via $PATH on purpose, same as test_main.py
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+        cwd=cwd,
+        env={**os.environ, **env},
+    )
+
+
+def test_a_hand_made_vault_adopts_the_per_machine_branch_before_its_first_commit(tmp_path: Path) -> None:
+    """A vault made with a bare `git init` still has to land on
+    `snapshot/<hostname>`, or two machines pushing to one remote collide on
+    `main` -- which is the whole reason the branch is per-machine.
+
+    Adoption is only offered while the branch is UNBORN: with no commit there
+    is no tree to check out, so re-pointing HEAD leaves the live `.md` files
+    exactly as they are and the "never switches branches" rule is untouched.
+    Telling unborn from born takes `rev-parse --verify HEAD` -- on an unborn
+    branch `symbolic-ref --quiet --short HEAD` SUCCEEDS and prints `main`, so
+    the "HEAD is not a symbolic ref" test this used to hang off could never
+    fire here, and every snapshot went to `main` instead.
+    """
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "note.md").write_text("hello\n", encoding="utf-8")
+    _git("init", "-q", "-b", "main", str(root), GIT_CONFIG_GLOBAL=str(tmp_path / "gitconfig"))
+
+    result = _run("snapshot.sh", root, SNAPSHOT_BRANCH="snapshot/testhost")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert re.search(r"committed \S+ on snapshot/testhost", result.stdout), result.stdout
+    assert _git("symbolic-ref", "--short", "HEAD", cwd=root).stdout.strip() == "snapshot/testhost"
+
+
+def test_a_branch_that_already_has_commits_is_never_switched_away_from(tmp_path: Path) -> None:
+    """The other half of the same decision. Once a commit exists, pointing HEAD
+    elsewhere would leave the index and the live vault disagreeing with the
+    branch they are on, and the next `git add -A` would write that disagreement
+    into history -- so a mismatch is only ever REPORTED. Adopting the expected
+    name here is exactly the branch-switching the script's header rules out."""
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "note.md").write_text("hello\n", encoding="utf-8")
+    _git("init", "-q", "-b", "main", str(root), GIT_CONFIG_GLOBAL=str(tmp_path / "gitconfig"))
+    _git("-C", str(root), "add", "-A", GIT_CONFIG_GLOBAL=str(tmp_path / "gitconfig"))
+    _git(
+        "-C",
+        str(root),
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-qm",
+        "first",
+        GIT_CONFIG_GLOBAL=str(tmp_path / "gitconfig"),
+    )
+    (root / "note.md").write_text("hello again\n", encoding="utf-8")
+
+    result = _run("snapshot.sh", root, SNAPSHOT_BRANCH="snapshot/testhost")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "NOTE: on branch 'main', expected 'snapshot/testhost'" in result.stdout, result.stdout
+    assert _git("symbolic-ref", "--short", "HEAD", cwd=root).stdout.strip() == "main"

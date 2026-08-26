@@ -106,8 +106,15 @@ write_status() {
     # telling the exact lie it exists to prevent.
     [ -z "$SKIP_STATUS" ] || return 0
     # No python: skip rather than hand-roll JSON escaping for error strings that
-    # contain quotes and newlines. The wiki then reports "unknown", which is the
-    # honest answer -- we cannot prove the backup ran.
+    # contain quotes and newlines. What the wiki then shows -- corrected while
+    # auditing this in round 47, where this comment claimed a state that does
+    # not exist ("unknown", "we cannot prove the backup ran"): no file is ever
+    # written, so `read_snapshot_status()` returns `absent` / "No vault
+    # snapshot configured.", which is deliberately NOT alarming (SPEC 9.6), and
+    # no banner is rendered at all. So on a box with no python anywhere, an
+    # INSTALLED tool that has never proven a single run reads exactly like a
+    # tool nobody installed. The log below is the only place that run is
+    # visible; put a python3 on PATH (or in the repo's .venv) to get the file.
     [ -n "$python_bin" ] || return 0
     SNAP_FILE=$STATUS_FILE SNAP_VAULT=$VAULT_ROOT SNAP_BRANCH=${branch:-} \
     SNAP_ERROR=$STATUS_ERROR SNAP_COMMIT=${status_commit:-} SNAP_PUSHED=${status_pushed:-} \
@@ -268,17 +275,41 @@ fi
 # would rewrite the live `.md` files under a running wiki and under whoever has
 # the vault open in Obsidian -- a backup job has no business doing that. So the
 # branch is whatever HEAD already points at; the expected name is only reported.
+# The one exception is a branch with NO commit on it yet, where there is no tree
+# to check out and adopting the expected name moves not one file -- see below.
 host=$(hostname -s 2>/dev/null || hostname)
 host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g')
 [ -n "$host" ] || host=unknown   # `snapshot/` alone is not a valid ref name
 branch=${SNAPSHOT_BRANCH:-snapshot/$host}
 
+# Two different questions about HEAD, and only one of them is about symrefs.
+# `symbolic-ref` answers "does HEAD name a branch"; `rev-parse --verify` answers
+# "does that name have a commit yet". An unborn branch says YES to the first
+# (it prints `main` and exits 0) and NO to the second -- which is why the
+# adoption below hangs off `unborn` and not off an empty `current`. Found
+# auditing this in round 47: it used to sit inside the `[ -z "$current" ]`
+# branch, where the only state that can reach it is a HEAD that is not a symref
+# at all AND resolves to nothing, i.e. corrupt -- never the unborn branch it
+# names. A vault made by hand (`git init`, default branch `main`) instead of by
+# init-vault-repo.sh therefore kept committing to `main`, and two machines both
+# pushing `main` to one remote is exactly the collision the per-machine
+# `snapshot/<hostname>` scheme exists to prevent (README, "원격 (선택)":
+# "`main`은 두지 않는다").
 current=$(git_v symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")
+if git_v rev-parse --verify HEAD >/dev/null 2>&1; then unborn=""; else unborn=yes; fi
 if [ -z "$current" ]; then
-    if git_v rev-parse --verify HEAD >/dev/null 2>&1; then
-        die "vault repo HEAD is detached -- refusing to commit"
-    fi
-    # Unborn branch: pointing HEAD at a name touches no files, so it is safe.
+    [ -n "$unborn" ] || die "vault repo HEAD is detached -- refusing to commit"
+    # HEAD is not a symbolic ref and resolves to nothing: give it a name to
+    # commit to, since a commit needs one.
+    git_v symbolic-ref HEAD "refs/heads/$branch" || die "could not set branch $branch"
+    current=$branch
+elif [ -n "$unborn" ] && [ "$current" != "$branch" ]; then
+    # Unborn branch: pointing HEAD at another name touches no files -- there is
+    # no commit on this branch, so there is no tree to check out and the index
+    # and the live vault are left exactly as they are. That is what keeps this
+    # out of the "never switches branches" rule in the header: nothing under
+    # the running wiki or under whoever has the vault open is rewritten.
+    log "adopting branch '$branch' (nothing committed on '$current' yet)"
     git_v symbolic-ref HEAD "refs/heads/$branch" || die "could not set branch $branch"
     current=$branch
 fi

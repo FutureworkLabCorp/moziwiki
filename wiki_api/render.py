@@ -45,7 +45,7 @@ import mistune
 from mistune.plugins.math import math_in_list, math_in_quote
 from mistune.plugins.table import table_in_list, table_in_quote
 
-from wiki_api.blockref import BlockRefHTMLRenderer, blockref
+from wiki_api.blockref import BLOCK_ID_MARKER, BlockRefHTMLRenderer, blockref
 from wiki_api.callout import callout
 from wiki_api.markup import (
     AUDIO_EXTENSIONS as _MARKUP_AUDIO_EXTENSIONS,
@@ -296,8 +296,10 @@ _SLUG_WS_RE = re.compile(r"[\s_-]+")
 # The two STATIC, structural `id` attributes every rendered page's own HTML
 # document wraps `content_html` in -- `id="main-content"` (templates/
 # base.html, the `<main>` element wrapping literally every page this app
-# serves) and `id="page-content"` (routers/views.py's `view_page`, the
-# `<article>` wrapping this specific page's own rendered markdown). Found
+# serves) and `id="page-content"` (templates/view_page.html, the
+# `<article>` wrapping this specific page's own rendered markdown -- the
+# template `routers/views.py`'s `view_page` renders, not that function:
+# views pass data and never build a tag in Python, see AGENTS.md). Found
 # auditing this in round 41: `build_markdown()` below seeds `used_ids` (the
 # set every heading id -- and every block reference id, see
 # `_make_heading_id_fn`'s own docstring on why the two share one set --
@@ -537,13 +539,14 @@ def _parse_wikilink(inline, m, state) -> int:
         return m.end()
     if not target:
         # A whitespace-only target (e.g. `[[   ]]`) -- found auditing this
-        # in round 30. `wl_target`'s own character class deliberately
-        # uses `+` (one-or-more), not `*`, specifically so a genuinely
-        # EMPTY `[[]]` never matches at all (see this pattern's own
-        # comment on why heading/display, unlike target, safely use `*`)
-        # -- but `+` alone doesn't distinguish "at least one real
-        # character" from "at least one character that happens to be
-        # nothing but spaces", and the latter still satisfies it. Left
+        # in round 30. `wl_target` was `+` (one-or-more) back then, so a
+        # genuinely EMPTY `[[]]` could not match at all and only the
+        # whitespace-only shape reached here -- but `+` alone didn't
+        # distinguish "at least one real character" from "at least one
+        # character that happens to be nothing but spaces", and the latter
+        # still satisfied it. (The group is `*` today, for the same-note
+        # `[[#Heading]]` form -- see this pattern's own comment -- which is
+        # why the last paragraph below now also applies.) Left
         # unguarded, the stripped-to-empty target flowed straight through
         # into an invisible `<a></a>` (empty link text, since there's no
         # heading/display to fall back to either) pointing at the
@@ -1087,11 +1090,17 @@ def _make_embed_renderer(
         element = _asset_embed_element(target, escape(display or target), asset_index)
         if element is not None:
             return element
-        # Note transclusion is deliberately NOT recursively rendered here
-        # (see docs/SPEC.md §5.1's "Tier 2" note on embeds) -- doing
-        # that correctly needs cycle detection across the whole embed
-        # graph, which is real, non-trivial scope. This renders a clearly
-        # labeled link instead; follow it to read the embedded note.
+        # Note transclusion is deliberately NOT recursively rendered here.
+        # The reason is the NEXT paragraph's alone -- this renderer is
+        # registered on the inline parser, so inline-safe markup is all it
+        # can emit, while a transcluded note is block content. It renders a
+        # clearly labeled link instead; follow it to read the embedded note.
+        # docs/SPEC.md §5.3.2's Tier 2 note gave a second reason ("needs
+        # cycle detection across the whole embed graph"); that one is spent,
+        # and saying so here matters because it is the reason someone would
+        # cite to keep the inline form a link -- §5.3.5 superseded it, and
+        # `_EmbedContext.stack` below is the guard it asked for. Only the
+        # BLOCK rule transcludes; both inline forms stay labeled links.
         #
         # Inline-safe markup only (<span>, not <div>): this plugin is
         # registered on the *inline* parser, so it can render anywhere
@@ -1291,7 +1300,7 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
 # -- note transclusion (Obsidian `![[Note]]` embeds) --------------------------
 #
 # Supersedes this project's earlier "embeds render as a labeled link, never
-# recursively" decision (docs/SPEC.md §5.1's Tier 2 note): the reason given
+# recursively" decision (docs/SPEC.md §5.3.2's Tier 2 note): the reason given
 # there was that doing it correctly needs cycle detection across the embed
 # graph, which is exactly what `_EmbedContext.stack` below provides.
 
@@ -1398,19 +1407,59 @@ def _extract_section(body: str, heading: str) -> str | None:
     return "\n".join(out).strip("\n")
 
 
+#: The `^block-id` marker at the very end of a line. Built from
+#: `blockref.BLOCK_ID_MARKER`, not from a second hand-written copy -- found
+#: auditing this in round 47: the copy that used to live here was
+#: `[^\W_][\w-]*`, missing `COMBINING_MARK_CHAR_CLASS_RANGES`, so `\w` (which
+#: matches no Mn/Mc/Me codepoint) stopped the run at the first combining mark
+#: and `[ \t]*$` could then never be reached -- the WHOLE match failed. An id
+#: like `^café` typed on macOS (NFD) or `^שָׁלוֹם` therefore got its id from
+#: blockref.py and navigated fine from `[[Page#^id]]`, while `![[Page#^id]]`
+#: answered "No such block" for a block that plainly exists.
+_BLOCK_MARKER_RE = re.compile(BLOCK_ID_MARKER + r"[ \t]*$")
+
+#: An ATX heading line -- the one block that routinely abuts a paragraph with
+#: no blank line between them, and so the one `_extract_block`'s walk back to
+#: the start of the marker's block has to step over rather than swallow.
+_ATX_HEADING_LINE_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+
+
 def _extract_block(body: str, block_id: str) -> str | None:
     """The single block carrying a trailing `^block-id` marker -- what
     `![[Note#^block-id]]` transcludes.
+
+    The unit really is the BLOCK, not the marker's own physical line -- found
+    auditing this in round 47. blockref.py hangs the id on the whole `<p>`, so
+    a marker ending a hard-wrapped paragraph names every line of it, and
+    `[[Note#^id]]` highlights all of them; returning only the last line
+    transcluded a sentence fragment, with no notice, as if it were the whole
+    referenced block. The block is delimited by blank lines (docs/SPEC.md
+    §5.3.2's Tier 3 note pins the unit as a paragraph, "범위는 문단만"), and
+    only the `^id` marker itself is stripped.
+
+    Markers are looked for in a FENCE-MASKED copy and the text is emitted from
+    the real one, the same split `_extract_section` uses above: a `^blk` inside
+    a ```` ``` ```` block is never given an id by blockref either, and matching
+    one there would now splice the block's UNCLOSED opening fence into the host
+    document rather than merely returning the wrong line.
 
     Compared under NFC for the same reason `_heading_fragment` normalizes the
     id it puts in a fragment: a marker written in one Unicode composition and
     a link typed in another are the same id to a reader.
     """
     want = unicodedata.normalize("NFC", block_id)
-    for line in body.splitlines():
-        m = re.search(r"(?:^|\s)\^([^\W_][\w-]*)[ \t]*$", line)
-        if m and unicodedata.normalize("NFC", m.group(1)) == want:
-            return line[: m.start()].rstrip()
+    lines = body.splitlines()
+    scan_lines = mask_fenced_blocks(body).splitlines()
+    for i, scan_line in enumerate(scan_lines):
+        m = _BLOCK_MARKER_RE.search(scan_line)
+        if m is None or unicodedata.normalize("NFC", m.group(1)) != want:
+            continue
+        start = i
+        while start > 0 and scan_lines[start - 1].strip():
+            start -= 1
+        while start < i and _ATX_HEADING_LINE_RE.match(scan_lines[start]):
+            start += 1
+        return "\n".join([*lines[start:i], lines[i][: m.start()]]).rstrip()
     return None
 
 
@@ -1491,10 +1540,26 @@ def build_markdown(
         # A BLOCK rule, separate from the inline one above, because a
         # transcluded note is block content (headings, paragraphs, lists) and
         # the inline renderer is constrained to inline-safe markup -- see
-        # `render_embed`'s own comment. Registered `before="paragraph"` so a
-        # lone `![[Note]]` line is claimed here instead of becoming a
-        # paragraph that merely contains an inline embed.
-        md.block.register("wikiembed_block", _EMBED_BLOCK_RE.pattern, _parse_embed_block, before="paragraph")
+        # `render_embed`'s own comment.
+        #
+        # `before="table"`, not `before="paragraph"` -- found auditing this
+        # in round 47. There IS no block rule named "paragraph" in mistune
+        # (a paragraph is the unmatched-text fallback, not a rule), and
+        # `Parser.insert_rule` swallows the resulting `ValueError` and
+        # APPENDS instead, so this rule used to land LAST -- after the GFM
+        # table plugin's `nptable`, whose `^ {0,3}\S[^\n]*\|[^\n]*$` matches
+        # ANY line containing a `|`. Every whole-line embed carrying a
+        # display alias (`![[Note|Alias]]`, `![[Note#Sec|Alias]]`) was
+        # therefore claimed by `nptable`, which then failed to parse (no
+        # alignment row) and fell back to a paragraph containing an INLINE
+        # embed -- so it rendered as a labeled link while the same line
+        # without the alias transcluded, contradicting docs/SPEC.md §5.3.5
+        # ("줄 전체가 임베드일 때만 블록 트랜스클루전", with no alias
+        # exception). `table` is registered by `_GFM_PLUGINS`, which is
+        # applied before this plugin, so the name resolves and the insert
+        # really happens; and `_EMBED_BLOCK_RE` requires the WHOLE line to
+        # be the embed, so winning the tie can never steal a real table row.
+        md.block.register("wikiembed_block", _EMBED_BLOCK_RE.pattern, _parse_embed_block, before="table")
         if md.renderer and md.renderer.NAME == "html":
             md.renderer.register(
                 "wikiembed_block",
@@ -1530,7 +1595,7 @@ def build_markdown(
     # full finding: without this, a heading/block-ref slugifying to
     # exactly "main-content"/"page-content" silently collided with the
     # SURROUNDING document's own structural wrapper ids (templates/
-    # base.html/routers/views.py's `view_page`), which this function has
+    # base.html and templates/view_page.html), which this function has
     # no visibility into otherwise (it only ever sees `content_html`'s own
     # body, never the page shell it later gets embedded in).
     # Seeded fresh for a top-level render; handed down by a transcluding one

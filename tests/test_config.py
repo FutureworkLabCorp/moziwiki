@@ -203,14 +203,19 @@ def test_unrelated_wiki_prefixed_env_var_does_not_crash_explicit_kwarg_construct
 ) -> None:
     """Regression test for a confirmed major round-27 audit finding: the
     round-26 validator scanned the raw `os.environ` unconditionally,
-    regardless of what the caller actually passed to `__init__` -- so a
-    caller supplying every field explicitly (exactly what this repo's own
-    tests/conftest.py `client` fixture does on every request:
-    `Settings(root=tmp_path / "wiki", history_dirname=".srcs")`) still
-    crashed if some UNRELATED `WIKI_`-prefixed variable merely happened to
-    exist in the process environment -- a false failure with nothing to do
-    with what was actually being constructed, since env sourcing was never
-    consulted for anything in that call."""
+    regardless of what the caller actually passed to `__init__`, and
+    rejected the whole construction over an UNRELATED `WIKI_`-prefixed
+    variable that merely happened to exist in the process environment -- a
+    false failure with nothing to do with what was being constructed.
+
+    What keeps this green is NOT the explicit-kwargs skip branch -- found
+    auditing this in round 47, the round-27 docstring claimed it was. Two
+    of `Settings`' seven fields does not clear that gate (see
+    test_explicit_kwargs_skip_actually_fires_even_for_a_near_typo_env_var
+    for the call that does, and config.py's comment for why the gate is
+    all-or-nothing). This construction survives the scan itself: the
+    variable resembles no field name, and since round 30 even a variable
+    that did would only log a warning."""
     monkeypatch.setenv("WIKI_SOME_UNRELATED_TOOLS_OWN_TOKEN", "abc123")
     s = Settings(root=tmp_path / "wiki", history_dirname=".srcs")
     assert s.root == tmp_path / "wiki"

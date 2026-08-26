@@ -67,4 +67,8 @@ curl -s localhost:8000/graph | python -c "import json,sys; g=json.load(sys.stdin
 
 ## 알려진 격차
 
-프론트매터 `aliases:`가 이 위키의 링크 해석에 쓰이지 않는다. Obsidian에서는 별칭으로 열리고 여기서는 빨간 링크가 된다. 임포트한 링크는 전부 파일명 형태로 재작성돼 있어 **지금 깨진 것은 없고**, 새 글을 쓸 때만 문제가 된다. 근거와 미착수 사유는 `docs/SPEC.md` §8에 있다.
+지금 남은 것은 없다. 하나 있던 항목은 닫혔다:
+
+~~프론트매터 `aliases:`가 이 위키의 링크 해석에 쓰이지 않는다.~~ → **해결(2026-08-14, `docs/SPEC.md` §8).** `resolve_target_path()`가 파일명 → 경로 접미사 → `aliases:` 지연 폴백 순으로 해석하고, 페이지 렌더(`routers/views.py`)·`GET /pages/{path}`의 `links`·`check_links`가 모두 그 인덱스를 넘긴다. 실측: `[[System Overview]]`는 인덱스 없이는 `None`, 넘기면 `System-Overview.md`로 해석된다.
+
+그래서 `collect_aliases()`가 쓰는 `aliases:` 블록은 **Obsidian 전용 장식이 아니라 이 위키에서도 링크 해석에 쓰인다.** 재임포트하면서 지우면 원저자 표기(`[[System Overview]]`)로 쓴 링크가 빨간 링크로 돌아간다. (감사 47라운드에서 이 문단이 아직 '쓰이지 않는다 / 미착수'라고 적혀 있는 것을 잡았다.)

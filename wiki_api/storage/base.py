@@ -17,10 +17,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from wiki_api import markup
-from wiki_api.storage.exceptions import (
-    PAGE_LEVEL_READ_ERRORS,
-    WikiStorageError,
-)
+from wiki_api.storage.exceptions import PAGE_LEVEL_READ_ERRORS
 
 
 @dataclass(frozen=True)
@@ -502,7 +499,15 @@ class AmbiguousTargetReport:
     Listing both here would make this report's one claim -- "something is
     being decided for you silently" -- false for half its entries.
 
-    `eq=False` for the same reason `LinkGraph` documents.
+    `eq=False` for the same underlying reason `LinkGraph` gives -- list
+    fields, so generated value semantics buy this nothing -- but NOT the
+    trap that docstring describes: that one needs `frozen=True` to generate
+    the `__hash__` that looks usable and isn't, and this class (like
+    `ExternalChangeReport`, the module's other non-frozen report) is not
+    frozen, so the default `eq=True` would simply have set `__hash__ = None`
+    instead. Here `eq=False` keeps the inherited identity `__eq__`/`__hash__`
+    (found auditing this in round 47; the reason was cited, not the
+    decorator).
     """
 
     targets: list[AmbiguousTarget]
@@ -801,7 +806,8 @@ class WikiStorage(ABC):
         An unreadable page is reported (if its path matched) rather than
         failing the whole search: a wiki-wide scan will eventually meet
         one, and a searcher left with nothing is worse off than one served
-        the other 106 pages. Same reasoning as `alias_index()`'s own skip.
+        the other 106 pages. Same reasoning -- and, since round 47, the same
+        `PAGE_LEVEL_READ_ERRORS` tuple -- as `alias_index()`'s own skip.
         """
         needle = query.casefold()
         if not needle.strip():
@@ -817,7 +823,17 @@ class WikiStorage(ABC):
             title_hit = needle in path.casefold()
             try:
                 content = self.read_page(path).content
-            except WikiStorageError:
+            except PAGE_LEVEL_READ_ERRORS:
+                # `PAGE_LEVEL_READ_ERRORS`, not the `WikiStorageError` base
+                # this used to catch (found auditing this in round 47). That
+                # base also covers `StorageMisconfiguredError`, so a
+                # deployment that broke AFTER this scan took its
+                # `list_page_paths()` snapshot -- `<root>/.srcs` replaced by a
+                # file, the root unmounted -- was answered with a normal 200
+                # and `truncated: false`, i.e. "here is the whole wiki", on
+                # storage every single-page route correctly 500s for. That is
+                # exactly the distinction `PAGE_LEVEL_READ_ERRORS` was named
+                # to draw; see its own comment in `exceptions.py`.
                 if title_hit:
                     hits.append(SearchHit(path=path, lines=(), unreadable=True))
                 continue
@@ -866,7 +882,23 @@ class WikiStorage(ABC):
                 # correct. See `markup.is_asset_embed`.
                 continue
             if markup.resolve_target_path(link.target, index, alias_index) is None:
-                normalized = markup.normalize_wikilink_target(link.target)
+                # `unicodedata.normalize("NFC", ...)` FIRST, then
+                # `normalize_wikilink_target()` (which only ever appends or
+                # case-fixes a trailing ".md" -- it never touches Unicode
+                # composition). `resolve_target_path()` already NFC-normalizes
+                # internally when deciding whether something resolves, so only
+                # this *unresolved* branch was left comparing raw spellings:
+                # two links to the same not-yet-created page typed in
+                # different (but visually identical) compositions -- NFC vs
+                # NFD, the ordinary case for this wiki's own Korean content
+                # depending on which IME/editor produced them -- deduped to
+                # two entries for what a reader sees as one missing page,
+                # while `get_link_graph()` (round 20) and `unresolved_assets()`
+                # both already collapsed them to one. Both halves ship in the
+                # same POST /check-links response, so the two fields
+                # disagreed about the same content (found auditing this in
+                # round 47).
+                normalized = markup.normalize_wikilink_target(unicodedata.normalize("NFC", link.target))
                 if normalized not in seen:
                     seen.add(normalized)
                     unresolved.append(normalized)
@@ -1000,7 +1032,8 @@ class WikiStorage(ABC):
         filename first -- see `markup.AliasIndex`. Call it at most once per
         request and pass it down; it memoizes -- a raised deployment-level
         failure included, not just a successful build (round 46, see
-        `_outcome` below) -- so repeated calls within one request are free.
+        `_index`/`_error` in the `build()` closure below) -- so repeated
+        calls within one request are free.
 
         A page-level failure to read one page (`PAGE_LEVEL_READ_ERRORS`) is
         skipped rather than failing the whole index: it stays a perfectly
@@ -1008,8 +1041,8 @@ class WikiStorage(ABC):
         shouldn't turn every alias in the wiki into a red link. A
         DEPLOYMENT-level failure is different and deliberately NOT skipped
         -- matching `_embed_source_for_scan`'s identical distinction -- so
-        it propagates and fails the whole build; see `_outcome` for why
-        that failure is then remembered rather than retried. Unlike
+        it propagates and fails the whole build; see `_index`/`_error` for
+        why that failure is then remembered rather than retried. Unlike
         `get_link_graph()`, this has no aggregate byte budget -- at POC
         scale (~100 pages) it doesn't need one, and adding a second budget
         mechanism before anything has hit the first is exactly the

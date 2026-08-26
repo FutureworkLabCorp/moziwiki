@@ -180,6 +180,59 @@ def test_tests_directory_has_no_untracked_files() -> None:
     assert not untracked, f"untracked files under tests/ (git add them): {untracked}"
 
 
+def test_naming_allowed_hosts_does_not_reject_every_request_that_carries_an_origin(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Regression test for a confirmed round-47 audit finding: `mount_mcp`
+    passed the parsed `WIKI_MCP_ALLOWED_HOSTS` list as the SDK's
+    `allowed_origins` too. A `Host` is `host[:port]`; an RFC 6454 `Origin` is
+    `scheme://host[:port]`, matched by exact string -- so a bare host could
+    never match one, and setting the variable at all (the documented way to
+    turn this protection on) answered 403 to every request carrying an Origin,
+    with no configuration value that could allow it.
+
+    Both directions are asserted: an Origin naming a LISTED host must get
+    through, and an unlisted one must still be refused -- otherwise "fixed"
+    could mean the check was quietly turned off."""
+    import asyncio
+
+    import httpx2
+    from fastapi import FastAPI
+
+    from wiki_api.config import get_settings
+    from wiki_api.dependencies import _local_storage
+    from wiki_api.main import mcp_session_manager, mount_mcp
+
+    monkeypatch.setenv("WIKI_ROOT", str(tmp_path / "wiki"))
+    get_settings.cache_clear()
+    _local_storage.cache_clear()
+    token = "test-token"
+
+    async def probe(origin: str) -> int:
+        app = FastAPI()
+        mount_mcp(app, token, "wiki.example.internal")
+        async with mcp_session_manager():
+            http = httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app),
+                base_url="http://wiki.example.internal",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/json, text/event-stream",
+                    "Origin": origin,
+                },
+            )
+            return (await http.post("/mcp/", json={})).status_code
+
+    try:
+        assert asyncio.run(probe("https://wiki.example.internal")) != 403, "a listed host's own origin must pass"
+        assert asyncio.run(probe("http://wiki.example.internal")) != 403, "...over plain http too"
+        assert asyncio.run(probe("https://evil.example")) == 403, "an unlisted origin must still be refused"
+    finally:
+        get_settings.cache_clear()
+        _local_storage.cache_clear()
+
+
 def test_no_endpoint_accepts_an_upload(client) -> None:
     """SPEC section 4.10 D11, which had nothing enforcing it.
 
@@ -191,9 +244,66 @@ def test_no_endpoint_accepts_an_upload(client) -> None:
 
     Pinned the way this repo pins other structural absences (see
     `test_tool_surface_exposes_no_unconditional_write`): a decision nothing
-    asserts is a decision the next person re-litigates by accident."""
-    schema = client.app.openapi()
+    asserts is a decision the next person re-litigates by accident.
 
+    Walks the ROUTE TABLE, not `app.openapi()` -- found auditing this in
+    round 47, the same blindness `test_every_http_route_is_named_in_the_readme`
+    below had just had removed. `routers/views.py` is an
+    `APIRouter(include_in_schema=False)`, so nothing on the server-rendered
+    surface reaches the schema -- and that surface is where an upload FORM
+    and its POST handler would naturally land. Measured: adding
+    `@router.post("/wiki/{path:path}/attach")` taking `UploadFile = File(...)`
+    to views.py left the live, unauthenticated route serving 200 while the
+    schema-based version of this guard reported `multipart == []`."""
+    import inspect
+    from typing import Annotated, get_args, get_origin
+
+    from fastapi import params
+
+    def routes(items, prefix=""):
+        for route in items:
+            # `app.include_router()` wraps each router in an opaque
+            # `_IncludedRouter` that keeps the real one on `original_router`.
+            if (original := getattr(route, "original_router", None)) is not None:
+                yield from routes(original.routes, prefix)
+            elif (nested := getattr(route, "routes", None)) is not None:
+                yield from routes(nested, prefix + getattr(route, "path", ""))
+            else:
+                yield prefix + getattr(route, "path", ""), route
+
+    def upload_params(route) -> list[str]:
+        """The two shapes an upload can arrive in: a multipart marker
+        (`File()`/`Form()`, in the default or in an `Annotated`) or an
+        `UploadFile` annotation."""
+        endpoint = getattr(route, "endpoint", None)
+        try:
+            signature = inspect.signature(endpoint)
+        except TypeError:  # not a callable route (a Mount's ASGI app, say)
+            return []
+        found = []
+        for name, parameter in signature.parameters.items():
+            annotation = parameter.annotation
+            metadata = get_args(annotation)[1:] if get_origin(annotation) is Annotated else ()
+            if any(isinstance(marker, params.File | params.Form) for marker in (parameter.default, *metadata)):
+                found.append(name)
+            elif "UploadFile" in str(annotation):
+                found.append(name)
+        return found
+
+    table = list(routes(client.app.routes))
+    # The walk itself needs a guard: if it stopped descending into the
+    # routers, every assertion below would hold for the wrong reason.
+    assert {"/pages/{path:path}", "/wiki/{path:path}", "/assets/{path:path}"} <= {path for path, _ in table}
+
+    uploads = [(path, name) for path, route in table for name in upload_params(route)]
+    assert uploads == [], "an upload route takes a file/form parameter"
+
+    asset_routes = {path: sorted(route.methods) for path, route in table if path.startswith("/assets")}
+    assert asset_routes == {"/assets/{path:path}": ["GET"]}, "the attachment surface stays read-only"
+
+    # The schema half of the old guard, kept: a declarative multipart body
+    # (`Body(media_type=...)`) carries no file/form parameter to find above.
+    schema = client.app.openapi()
     multipart = [
         (path, method)
         for path, methods in schema["paths"].items()
@@ -202,21 +312,25 @@ def test_no_endpoint_accepts_an_upload(client) -> None:
     ]
     assert multipart == [], "an upload route would arrive as a multipart request body"
 
-    asset_routes = {path: sorted(methods) for path, methods in schema["paths"].items() if path.startswith("/assets")}
-    assert asset_routes == {"/assets/{path}": ["get"]}, "the attachment surface stays read-only"
-
 
 def test_every_markup_call_is_a_declared_trust_boundary() -> None:
-    """`Markup(...)` is the one way to put a string into a template WITHOUT
-    escaping it, so each call is a place XSS has to be argued away rather than
-    prevented. AGENTS.md records the invariant: they all live in
+    """`Markup(...)` is one of the two ways to put a string into a template
+    WITHOUT escaping it, so each call is a place XSS has to be argued away
+    rather than prevented. AGENTS.md records the invariant: they all live in
     `templating.py`, and each carries a `# noqa: S704` explaining itself.
 
     Enforced here rather than counted in prose. That note said "four" and
     there are six -- the count rots every time a static asset is added, while
     the property it was standing in for does not. What matters is that a fifth
     (or seventh) cannot appear somewhere else, or appear unexplained, without
-    something noticing."""
+    something noticing.
+
+    The OTHER way is Jinja's `|safe` filter, which this scan cannot see: it
+    walks `wiki_api/**/*.py` and a template is not Python. This docstring
+    claimed `Markup(...)` was "the one way" until round 47, while
+    `view_page.html` had been using `|safe` twice the whole time -- see
+    `test_every_safe_filter_in_a_template_is_argued_for` below, which holds
+    that half to the same standard."""
     import re
 
     root = Path(__file__).resolve().parent.parent / "wiki_api"
@@ -234,6 +348,47 @@ def test_every_markup_call_is_a_declared_trust_boundary() -> None:
                 offenders.append(f"{where}:{number} builds Markup with no S704 justification")
 
     assert offenders == [], offenders
+
+
+def test_every_safe_filter_in_a_template_is_argued_for() -> None:
+    """The template-side half of the trust boundary above, added in round 47.
+
+    `{{ value|safe }}` puts a plain `str` into the page unescaped exactly as
+    `Markup(...)` does, and unlike `Markup(...)` it needs no marker to exist --
+    so the discipline AGENTS.md describes ("each one is XSS argued away rather
+    than prevented") applied to the Python half only, while the two live uses
+    (`content_html` and `item.text`, both in `view_page.html`) happened to be
+    argued in template comments that nothing checked.
+
+    Requires the comment, not a count or an allowlist: a new `|safe` fails
+    this until someone writes down, in the template itself, why that value is
+    already safe."""
+    import re
+
+    templates = Path(__file__).resolve().parent.parent / "wiki_api" / "templates"
+    comment = re.compile(r"\{#(.*?)#\}", re.DOTALL)
+    safe_filter = re.compile(r"([\w.]*)\s*\|\s*safe\b")
+
+    offenders = []
+    checked = []
+    for template in sorted(path for path in templates.rglob("*") if path.is_file()):
+        text = template.read_text(encoding="utf-8")
+        # Comments are where the argument lives, so they are stripped from
+        # the code being scanned (a comment saying "hence `|safe`" is not
+        # itself a use) and searched separately.
+        argued = " ".join(comment.findall(text))
+        where = template.relative_to(templates).as_posix()
+        for expression in safe_filter.findall(comment.sub("", text)):
+            checked.append(f"{where}:{expression}")
+            if not expression:
+                offenders.append(f"{where} pipes an expression this guard cannot name into |safe")
+            elif expression not in argued:
+                offenders.append(f"{where} uses `{expression}|safe` with no {{# ... #}} comment naming it")
+
+    assert offenders == [], offenders
+    # The scan itself needs a guard: a broken regex or a moved template
+    # directory would make `offenders` empty for the wrong reason.
+    assert checked == ["view_page.html:content_html", "view_page.html:item.text"], checked
 
 
 def test_every_http_route_is_named_in_the_readme(client) -> None:

@@ -97,7 +97,12 @@ def test_heading_gets_slug_id():
 def test_duplicate_headings_get_unique_ids():
     html = render("## Same\n\n## Same\n")
     assert 'id="same"' in html
-    assert "same_1" in html  # mistune's add_toc_hook dedup suffix
+    # `markup.unique_id`'s dedup suffix (the `used_ids` set it dedupes
+    # against is shared with blockref) -- NOT mistune's `add_toc_hook`, which
+    # this pipeline never registers and which does no deduping of its own for
+    # a custom `heading_id` callback anyway. See render.py's
+    # `_make_heading_id_fn` docstring.
+    assert "same_1" in html
 
 
 # -- callouts (Tier 2.5) ------------------------------------------------------
@@ -521,7 +526,13 @@ def test_a_plain_link_to_an_image_name_is_still_a_page_link():
     attachment here would contradict what the reader is shown."""
     html = render("[[diagram.png]]", asset_paths=["attachments/diagram.png"])
     assert "/assets/" not in html
-    assert "diagram.png.md" in html or "diagram.png" in html
+    # The anchor itself, not `"diagram.png.md" in html or "diagram.png" in
+    # html` -- found auditing this in round 47: "diagram.png.md" CONTAINS
+    # "diagram.png", so that disjunction collapsed to the right-hand side,
+    # which the literal-text fallback `<p>[[diagram.png]]</p>` satisfies too.
+    # Only the negative half was ever guarded; the page link this test is
+    # named for could have been lost silently.
+    assert '<a class="wikilink wikilink-new" href="/wiki/diagram.png.md"' in html
 
 
 def test_pdf_embed_renders_an_object_with_a_link_fallback():
@@ -1022,12 +1033,19 @@ def test_wikilink_pattern_does_not_catastrophically_backtrack_on_unterminated_br
     # backtrack one character at a time hunting for a "]]" that never
     # appears -- O(n) wasted work per start position * O(n) start
     # positions = O(n^2) total. Measured before this fix: ~13.6s for a
-    # ~24KB paragraph of "[["*12000. Excluding "[" from every character
-    # class (a real wikilink target/heading/display was never expected to
-    # contain an unescaped "[" -- it would just start a nested "[[", not
-    # supported syntax anyway) makes a non-match at each start position
-    # fail immediately instead of only after an O(n) backtrack, restoring
-    # O(n) scanning. A generous 3s ceiling (not a tight bound) is enough
+    # ~24KB paragraph of "[["*12000. Excluding "[" from `wl_target`/
+    # `em_target` makes a non-match at each start position fail immediately
+    # instead of only after an O(n) backtrack, restoring O(n) scanning --
+    # and that is the group this test exercises. Round 13 applied the
+    # exclusion to the heading and display groups too; round 45 took it back
+    # off both (they use markup.py's TEMPERED classes now, which do admit a
+    # single "["/"]") because a heading carrying bracketed prose is real
+    # content in this wiki and neither the extractor nor the renderer matched
+    # it -- the reader was shown raw `[[...]]` source. Don't re-apply the
+    # blanket exclusion "for consistency"; see markup.WIKILINK_TEXT_HEADING's
+    # own comment for why tempering is ReDoS-safe (found auditing this
+    # comment in round 47, which still described the round-13 state).
+    # A generous 3s ceiling (not a tight bound) is enough
     # to catch a reintroduced O(n^2)/O(n^3) blowup without being a flaky
     # timing assertion on ordinary CI hardware.
     start = time.monotonic()
@@ -1240,8 +1258,8 @@ def test_heading_and_block_reference_ids_do_not_collide():
 def test_heading_wins_id_collision_regardless_of_document_order():
     # The heading claims the bare slug on a collision -- not "whichever
     # comes first in the source" (before_render_hooks run in *registration*
-    # order, not document order; render.py registers add_toc_hook before
-    # blockref specifically so a [[Page#Heading]] wikilink reliably lands
+    # order, not document order; render.py registers _make_heading_id_hook
+    # before blockref specifically so a [[Page#Heading]] wikilink reliably lands
     # on the actual heading, not a coincidentally-matching block-ref). Both
     # document orderings must produce the identical, heading-wins outcome.
     heading_first = render("## intro\n\nSome text. ^intro\n")
@@ -1840,3 +1858,91 @@ def test_a_transclusion_does_not_end_at_a_hash_line_inside_a_fenced_block():
     assert "after fence" in html, "the section was cut at the in-fence '#' line"
     assert "beta body" not in html, "the section must still stop at the real next heading"
     assert "host text after" in html, "an unclosed fence swallowed the rest of the host page"
+
+
+def test_a_whole_line_embed_still_transcludes_when_it_carries_a_display_alias():
+    """`md.block.register(..., before="paragraph")` named no real rule, so
+    `insert_rule` swallowed the ValueError and APPENDED `wikiembed_block`
+    after the GFM table rules.
+
+    `nptable` matches any line containing a `|`, which is every whole-line
+    embed with a display alias -- it claimed the line, failed to parse it as
+    a table, and fell back to a paragraph holding an INLINE embed. So
+    `![[Note]]` transcluded and `![[Note|Alias]]` silently degraded to a
+    labeled link, an asymmetry docs/SPEC.md §5.3.5 does not have.
+    """
+    from wiki_api.render import embed_context  # noqa: PLC0415
+
+    pages = {"Target.md": "# Target\n\n## Sec A\n\nSection A body.\n"}
+    ctx = embed_context(pages.get)
+
+    for source in ("![[Target|배경]]", "![[Target#Sec A|배경]]"):
+        html = render_page_html(source, list(pages), embed=ctx)
+        assert 'class="wiki-embed"' in html, f"{source} did not transclude: {html}"
+        assert "Section A body." in html, html
+        assert "wiki-embed-note" not in html, f"{source} degraded to a labeled link: {html}"
+
+    # The rule now sits ahead of `table`/`nptable`, so check it did not take
+    # the tables with it: only a line that is NOTHING but an embed matches.
+    assert "<table>" in render_page_html("| a | b |\n|---|---|\n| 1 | 2 |\n", [])
+
+
+def test_a_block_embed_finds_a_marker_containing_a_combining_mark():
+    """`_extract_block` carried its own `[\\w-]*` copy of blockref's block-id
+    pattern, without `COMBINING_MARK_CHAR_CLASS_RANGES`.
+
+    `\\w` matches no Mn/Mc/Me codepoint, so the run stopped at the mark, the
+    trailing `[ \\t]*$` was never reached and the WHOLE match failed. The two
+    halves of `^block-id` then disagreed: blockref.py assigned the id and
+    `[[Page#^id]]` navigated to it, while `![[Page#^id]]` reported "No such
+    block" for a block that plainly exists.
+    """
+    from wiki_api.render import embed_context  # noqa: PLC0415
+
+    # NFD -- how macOS types it, base "e" plus a separate combining acute.
+    marker = unicodedata.normalize("NFD", "café")
+    pages = {"Target.md": f"# Target\n\nSome important note. ^{marker}\n"}
+
+    # blockref.py NFC-normalizes the id it mints; the marker in the source
+    # stays NFD, which is exactly the pair `_extract_block` has to reconcile.
+    nfc = unicodedata.normalize("NFC", marker)
+    assert f'id="{nfc}"' in render_page_html(pages["Target.md"], []), "sanity: blockref assigned the id"
+
+    html = render_page_html(f"![[Target#^{marker}]]", list(pages), embed=embed_context(pages.get))
+    assert "No such block" not in html, html
+    assert "Some important note." in html, html
+
+
+def test_a_block_embed_transcludes_the_whole_paragraph_not_just_its_last_line():
+    """`_extract_block` sliced a single physical LINE, but the `^block-id` it
+    matched names the paragraph blockref.py hung the id on.
+
+    A hard-wrapped paragraph was transcluded with everything before its last
+    line silently dropped -- an embedded quote starting mid-thought, with no
+    notice that anything was missing, while `[[Note#^blk]]` highlights all of
+    it.
+    """
+    from wiki_api.render import embed_context  # noqa: PLC0415
+
+    pages = {"Target.md": "# Target\n\nFirst line of the paragraph\nsecond line of the same one. ^blk\n"}
+    html = render_page_html("![[Target#^blk]]", list(pages), embed=embed_context(pages.get))
+
+    assert 'class="wiki-embed"' in html  # sanity: it really did transclude
+    assert "First line of the paragraph" in html, html
+    assert "second line of the same one." in html, html
+    assert "^blk" not in html, "the marker itself is still stripped"
+
+
+def test_a_block_embed_does_not_reach_a_marker_inside_a_fenced_block():
+    # The block unit is now the whole blank-line-delimited block, so a
+    # `^blk` inside a fence would splice the block's UNCLOSED opening fence
+    # into the host -- the same failure
+    # test_a_transclusion_does_not_end_at_a_hash_line_inside_a_fenced_block
+    # closed for sections. blockref.py assigns no id there either.
+    from wiki_api.render import embed_context  # noqa: PLC0415
+
+    pages = {"Target.md": "# Target\n\n```python\nx = 1  # ^blk\n```\n"}
+    html = render_page_html("![[Target#^blk]]\n\nhost text after\n", list(pages), embed=embed_context(pages.get))
+
+    assert "No such block" in html, html
+    assert "host text after" in html, html

@@ -110,8 +110,10 @@ Markup conventions (this wiki, not generic Markdown):
   body.
 - `#tag` inline, or `tags:` in YAML frontmatter. Both feed the same index.
 - ```` ```mermaid ```` for diagrams, `$...$`/`$$...$$` for math.
-- `^block-id` at the end of a PARAGRAPH to make it linkable. It does not
-  work on a list item -- it renders as literal visible text there.
+- `^block-id` at the end of a PARAGRAPH to make it linkable. A bullet's
+  paragraph counts, but only in a LOOSE list (a blank line between items).
+  In a TIGHT list (no blank line) the item has no paragraph to hang the id
+  on, so there the marker renders as literal visible text.
 - In a GFM table cell, escape ANY pipe you mean as content -- a wikilink's
   display pipe included (`[[Page.md#H\\|shown]]`). Unescaped, the table is not
   recognised at all: the whole block renders as a paragraph of literal `|`
@@ -597,9 +599,11 @@ async def external_changes() -> dict[str, Any]:
 
     Read `reason` before repeating any of this. Do NOT fix anything on your
     own initiative: report the entries to a person. If asked to act, a
-    `deleted` wants `delete_page` so a real tombstone is recorded, and a
     `renamed` wants `move_page` so the history follows its page -- and
-    `move_page` on the wrong pair is not undoable by re-running this.
+    `move_page` on the wrong pair is not undoable by re-running this. A
+    `deleted` wants a real tombstone recorded, which no tool here can do:
+    there is no delete on this surface, so that one needs a person running
+    `DELETE /pages/{path}` over HTTP.
 
     `complete: false` means some live page could not be read, so it could not
     be matched -- which biases toward `deleted`: a history that really was a

@@ -872,7 +872,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "jinja2", specifier = ">=3.1" },
     { name = "mcp", specifier = ">=2.0.0" },
-    { name = "mistune", specifier = ">=3.0" },
+    { name = "mistune", specifier = ">=3.3" },
     { name = "pydantic-settings", specifier = ">=2.6" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "simple-rcs", git = "https://github.com/FutureworkLabCorp/SimpleRCS.git?rev=9a1990f1886de656ea74f4bb2a1c245b1a483b77" },

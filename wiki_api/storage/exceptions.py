@@ -169,9 +169,21 @@ class PreconditionRequiredError(WikiStorageError):
     def __init__(self, path: str, operation: str = "write") -> None:
         self.path = path
         self.operation = operation
+        # The If-None-Match half of the remedy is offered only where the
+        # caller can actually act on it. `routers/pages.py`'s DELETE declares
+        # no If-None-Match parameter at all -- its own comment explains why
+        # ("there's no 'create-only' concept for a delete") -- and storage
+        # gates the delete on `if_match is None`, so a client that did
+        # exactly what this message told it to got the identical 428 back
+        # forever (found auditing this in round 47). Keyed on the operation
+        # rather than dropped for everyone: for a PUT it is the correct and
+        # useful second option, and the route's own 428 description says so.
+        if operation == "delete":
+            remedy = "Send If-Match with the version you read."
+        else:
+            remedy = "Send If-Match with the version you read (or If-None-Match to create only)."
         super().__init__(
-            f"{path!r} already exists -- this {operation} would discard its current content. "
-            f"Send If-Match with the version you read (or If-None-Match to create only).",
+            f"{path!r} already exists -- this {operation} would discard its current content. {remedy}",
         )
 
 

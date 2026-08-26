@@ -2319,18 +2319,23 @@ def extend_past_combining_marks(text: str, end: int) -> int:
     """Extends a match's end index past any Unicode combining marks
     (category Mn/Mc/Me) immediately following it in `text`.
 
-    Kept around (rather than removed once `COMBINING_MARK_CHAR_CLASS_RANGES`
-    existed) for two reasons: (1) blockref.py's `_strip_block_id()` still
-    needs a post-match extend to decide which of several `\\^word` regex
-    matches in a paragraph reaches the true end of the (rstripped) text --
-    that's a "which match wins" decision, not a "did the character class
-    fail to match a mid-word mark" problem, so baking the full range into
-    `_BLOCK_ID_RE` (below) doesn't make this call site redundant; and (2)
-    render.py's `_parse_tag()` still calls this once after `_TAG_PATTERN`
-    matches, as a defensive no-op for any combining mark that somehow
-    trails immediately past the match end -- harmless now that the
-    character class itself already consumes mid-word marks (round 26; see
-    `_TAG_RE`'s own comment below).
+    Every remaining call site is a defensive no-op, and that is the honest
+    description -- found auditing this in round 47. Reason (1) here used to
+    claim blockref.py's `_strip_block_id()` "still needs a post-match extend
+    to decide which of several `\\^word` matches reaches the true end of the
+    (rstripped) text", which is not so: `_BLOCK_ID_RE` bakes in the same
+    `COMBINING_MARK_CHAR_CLASS_RANGES` this function's own predicate derives,
+    its trailing `*` is greedy with nothing after it to backtrack for, so the
+    character at `m.end()` is by construction never a mark and the extend can
+    never advance (checked over all 2450 Mn/Mc/Me codepoints). The "which
+    match wins" decision is settled by `m.end()` alone. The same is true of
+    render.py's `_parse_tag()` and of `extract_tags()` below, for the same
+    reason (round 26; see `_TAG_RE`'s own comment).
+
+    Kept, rather than deleted, because a mark that somehow trails past a
+    match end is exactly the failure these three sites were hardened against
+    twice (rounds 20 and 26) and the check costs one comparison -- but it is
+    belt-and-braces, not the reason any of them work.
     """
     while end < len(text) and unicodedata.category(text[end]) in _COMBINING_MARK_CATEGORIES:
         end += 1
@@ -3265,7 +3270,15 @@ def extract_rendered_asset_urls(html: str, page_path: str) -> set[str]:
       deletes files, and "copy image address" pastes exactly this shape;
     - percent-encoding is undone AFTER the prefix test as well as before it,
       since `/assets%2Fa%2Fx.png` is served but does not look like `/assets/`
-      until it is decoded.
+      until it is decoded. Exactly ONE decode reaches the filename either
+      way, matching the single decode the ASGI server performs on
+      `scope["path"]` before the route ever sees it -- found auditing this in
+      round 47: the pre-decoded candidate had its remainder decoded a second
+      time, so `/assets%2Freport%2520final.png` (which really does serve
+      `report%20final.png`, a shape a browser "save as" produces routinely)
+      resolved to `report final.png` and the displayed attachment was
+      reported as an orphan. A false negative here deletes a file that has no
+      version history (docs/SPEC.md §4.10 D10).
 
     Attribute values are HTML-unescaped first: the renderer escapes `&` into
     `&amp;`, and a path compared without undoing that matches nothing.
@@ -3280,9 +3293,12 @@ def extract_rendered_asset_urls(html: str, page_path: str) -> set[str]:
     found: set[str] = set()
     for raw in _HTML_URL_ATTR_RE.findall(html):
         path = urlsplit(urljoin(base, unescape(raw))).path
-        for candidate in (path, unquote(path)):
+        # `still_encoded` says whether this candidate has already spent its
+        # one decode getting here -- see the docstring's third bullet.
+        for candidate, still_encoded in ((path, True), (unquote(path), False)):
             if candidate.startswith(_ASSET_URL_PREFIX):
-                rest = unquote(candidate[len(_ASSET_URL_PREFIX) :]).lstrip("/")
+                rest = candidate[len(_ASSET_URL_PREFIX) :]
+                rest = (unquote(rest) if still_encoded else rest).lstrip("/")
                 if rest:
                     found.add(unicodedata.normalize("NFC", rest))
                 break

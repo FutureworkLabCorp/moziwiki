@@ -3,10 +3,25 @@
   `version_badge`/`_render_sidebar_tree` helpers in routers/views.py and
   templates.py that returned hand-escaped HTML strings.
 
-  Every macro here is written on a single line between `{% macro ... -%}`
-  and `{%- endmacro %}` so its expansion contains no whitespace the old
-  f-string version didn't -- these get interpolated mid-line (inside `<li>`s,
-  next to `·` separators), where a stray newline is a real rendering change.
+  What has to hold is that a macro's expansion adds no whitespace the old
+  f-string version didn't -- these get interpolated mid-line (inside
+  `<li>`s, next to `·` separators), where a stray newline is a real
+  rendering change. Two ways to satisfy it, both in use: write the macro on
+  a single line between `{% macro ... -%}` and `{%- endmacro %}` (most of
+  them), or write it multi-line and strip the breaks with `{%-`/`-%}`
+  markers (`sidebar_tree`). Pick one for anything added here.
+
+  `search_form` is the deliberate exception: five source lines, no stripping
+  markers, so it really does expand with four literal newlines. They are all
+  INSIDE the `<form>`, between its own block-level children -- nothing is
+  added at either seam, so the interpolation sites (base.html's site header,
+  and search.html mid-line between `<h1>Search</h1>` and the results) see
+  the same boundaries a one-line expansion would give them.
+
+  Corrected in round 47: this header used to say every macro here is written
+  on a single line, which was false for two of the eight and made
+  `search_form` read as precedent for writing a genuinely mid-line macro the
+  same way.
 #}
 {% macro version_badge(version, head=False) -%}
 {#- An empty `version` is storage/local.py's established "live file present,

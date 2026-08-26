@@ -248,6 +248,51 @@ def test_request_validation_error_strips_the_location_prefix_for_every_loc_kind(
             assert not detail.startswith(f"{loc_kind}."), detail
 
 
+def test_request_validation_error_keeps_a_field_whose_own_name_is_a_location_kind() -> None:
+    """Regression test for a confirmed round-47 audit finding: the round-37
+    fix above stripped location kinds with a membership filter over the WHOLE
+    `loc` tuple, but a location kind is a POSITION, not a reserved word. A
+    field whose own name happens to be one of the five was filtered out along
+    with the leading tag, leaving nothing, and the detail fell back to the
+    `or "request"` default -- naming no field at all, the exact outcome this
+    handler exists to prevent.
+
+    Not hypothetical: `CheckLinksRequest.path` (schemas.py) is such a field,
+    so `POST /check-links` with a non-string `path` answered "request: Input
+    should be a valid string" against this app's real routes."""
+
+    class Body(BaseModel):
+        path: str
+        body: str
+        nested: dict[str, str]
+
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    @app.post("/item")
+    def item_route(payload: Body, query: int = 1):
+        return {"ok": True}
+
+    client = TestClient(app)
+
+    base = {"path": "p", "body": "b", "nested": {}}
+    assert client.post("/item", json={**base, "path": 123}).json() == {"detail": "path: Input should be a valid string"}
+    assert client.post("/item", json={**base, "body": 123}).json() == {"detail": "body: Input should be a valid string"}
+    # The leading tag is still stripped, and a nested path still reports in full.
+    assert client.post("/item", params={"query": "x"}, json=base).json()["detail"].startswith("query:")
+    nested = client.post("/item", json={**base, "nested": {"path": 1}}).json()["detail"]
+    assert nested.startswith("nested.path:"), nested
+
+
+def test_the_real_check_links_route_names_its_path_field(client) -> None:
+    """The live half of the round-47 finding above -- `CheckLinksRequest.path`
+    is the field that was being erased, on an endpoint this app's own edit
+    screen calls."""
+    resp = client.post("/check-links", json={"content": "x", "path": 123})
+    assert resp.status_code == 422
+    assert resp.json()["detail"].startswith("path:"), resp.json()
+
+
 def test_request_validation_error_strips_pydantics_own_value_error_boilerplate_prefix() -> None:
     """Regression test for a confirmed LOW round-43 audit finding:
     pydantic-core auto-injects a literal "Value error, " prefix onto a

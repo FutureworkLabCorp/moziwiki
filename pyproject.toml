@@ -20,7 +20,16 @@ dependencies = [
     # framework, no runtime service -- the principle it's weighed against is
     # about weight, and this adds none of those.
     "jinja2>=3.1",
-    "mistune>=3.0",
+    # The floor tracks the two PRIVATE mistune functions this app
+    # monkeypatches, not just the 3.x major: `_get_rule_start_chars` in
+    # `mistune.inline_parser` (render.py, called by `build_markdown()` on
+    # every render) and `_get_list_break_rules` in `mistune.list_parser`
+    # (callout.py -- AGENTS.md's first gotcha). Both first exist in 3.3.0.
+    # Found auditing this in round 47: `>=3.0` declared support for twelve
+    # releases (3.0.0-3.2.1) where the FIRST page render raises
+    # AttributeError (measured against each wheel) -- the same lockfile-free
+    # `pip install .` hazard the starlette floor below exists for.
+    "mistune>=3.3",
     "pydantic-settings>=2.6",
     "pyyaml>=6.0",
     "uvicorn[standard]>=0.32",

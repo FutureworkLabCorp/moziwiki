@@ -36,11 +36,14 @@
    contain a real `class="math"` span this server itself rendered -- closes
    this off entirely: nothing outside the article (sidebar, doc-header,
    TOC, backlinks) is ever handed to KaTeX, matching this feature's own
-   stated intent. `document.getElementById(...)` guarded with `&&`, not
-   asserted unconditionally -- if a future call site ever reuses this
-   partial without the matching wrapper id, the safe failure mode is "math
-   doesn't render there" (silently does nothing), not "silently falls back
-   to re-scanning the whole document again".
+   stated intent. The `document.getElementById(...)` result is guarded by
+   an `if (el)` before `renderMathInElement`, not asserted unconditionally
+   -- if a future call site ever reuses this partial without the matching
+   wrapper id, the safe failure mode is "math doesn't render there"
+   (silently does nothing), not "silently falls back to re-scanning the
+   whole document again". (This sentence named a `&&` guard until round 47;
+   the onload handler below has always spelled it as an `if`, so grepping
+   for `&&` found nothing but the sentence itself.)
 
    The newline this comment leaves behind is load-bearing: a Jinja comment
    renders as nothing, but the line break after its closing delimiter is
