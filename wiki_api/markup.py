@@ -1360,10 +1360,20 @@ _LIST_FENCE_RE = re.compile(
 _FENCE_CLOSE_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*$")
 
 
-def _mask_fenced_blocks(text: str) -> str:
+def mask_fenced_blocks(text: str) -> str:
     """Blanks every fenced code block, same length, blockquote- and
     list-aware -- round 45, replacing two regexes that between them got
     three contexts wrong.
+
+    Public (no leading underscore) as of round 47, for the same reason
+    `WIKILINK_TEXT_*` and `COMBINING_MARK_CHAR_CLASS_RANGES` are:
+    `render._extract_section()` has to agree with this module about which
+    lines are inside a fence, and it did not -- it read a `#` line inside
+    a ```` ``` ```` block as a real heading and cut a transclusion short
+    there, emitting the UNCLOSED opening fence into the host page. Getting
+    fence rules right needs the blockquote/list awareness below, so a
+    second hand-rolled copy in render.py is exactly the drift this module
+    keeps being made public to prevent.
 
     A single `(?m)^ {0,3}...` pattern cannot see a fence that is nested
     inside anything, and this module needs all three nestings because a
@@ -1636,11 +1646,37 @@ def _mask_code_spans(segment: str) -> str:
     """
     out: list[str] = []
     pos = 0
+    # Both matches are CACHED and re-searched only once `pos` has moved
+    # past them -- found auditing this in round 47. This loop used to run
+    # `_WIKILINK_RE.search(segment, pos)` on every iteration, so a block
+    # with many code spans and no wikilink re-scanned the entire remaining
+    # segment once per span before failing every time: O(spans x length),
+    # 59s for one 80KB paragraph of ~20,000 code spans, on a code path
+    # (`extract_wikilinks()`/`extract_tags()`) that every `/graph` and
+    # every backlinks render walks for every page in the vault. That is
+    # exactly what `_SCAN_RE`'s own comment says it exists to prevent --
+    # "NOT independent `.search(text, pos)` calls per loop iteration ...
+    # each iteration's 'no match' search for the OTHER pattern had to
+    # re-scan the entire remaining text from scratch" -- reintroduced one
+    # layer down. Caching is sound because `pos` only ever advances, so
+    # the earliest match at or after a smaller position is still the
+    # earliest at or after a larger one as long as it has not been passed;
+    # and a search that found nothing from an earlier position can never
+    # find something from a later one, which is why a `None` is final and
+    # is never re-searched at all.
+    span: re.Match[str] | None = None
+    link: re.Match[str] | None = None
+    span_stale = True
+    link_stale = True
     while True:
-        span = _CODE_SPAN_RE.search(segment, pos)
+        if span_stale:
+            span = _CODE_SPAN_RE.search(segment, pos)
+            span_stale = False
         if span is None:
             break
-        link = _WIKILINK_RE.search(segment, pos)
+        if link_stale:
+            link = _WIKILINK_RE.search(segment, pos)
+            link_stale = False
         if link is not None and link.start() < span.start():
             # The wikilink is claimed first, so everything up to its end --
             # backticks included -- is link text, not code. Resume after it
@@ -1648,10 +1684,14 @@ def _mask_code_spans(segment: str) -> str:
             # contain can't be re-found on the next iteration.
             out.append(segment[pos : link.end()])
             pos = link.end()
+            span_stale = span.start() < pos
+            link_stale = True
             continue
         out.append(segment[pos : span.start()])
         out.append(_blank_span(span))
         pos = span.end()
+        span_stale = True
+        link_stale = link is not None and link.start() < pos
     out.append(segment[pos:])
     return "".join(out)
 
@@ -1723,7 +1763,7 @@ def _mask_code(text: str, chunks: list[tuple[int, int]] | None = None) -> str:
     # `_LIST_FENCE_RE`), so the line scanner cannot mistake such a block's
     # own closing fence for an opener.
     masked = _mask_indented_code_blocks(
-        _mask_fenced_blocks(_LIST_FENCE_RE.sub(_blank_span, text)),
+        mask_fenced_blocks(_LIST_FENCE_RE.sub(_blank_span, text)),
         source=text,
     )
     masked = _ESCAPE_RE.sub(_blank_span, masked)
@@ -1741,7 +1781,26 @@ def _mask_code(text: str, chunks: list[tuple[int, int]] | None = None) -> str:
     return "".join(out)
 
 
-def _mask_quoted_run(masked_lines: list[str], source_lines: list[str]) -> list[str]:
+#: How many blockquote levels `_mask_quoted_run()`/
+#: `_mask_indented_code_blocks()` will unwrap before they stop recursing --
+#: found auditing this in round 47. The two call each other once per `>`
+#: level with nothing bounding the descent, so a single line carrying ~497
+#: or more `>` characters exhausted CPython's frame limit and raised
+#: `RecursionError` straight out of `extract_wikilinks()`/`extract_tags()`.
+#: Those run over EVERY page on every backlinks/graph/tag request (the
+#: deliberate no-persisted-index design), so one 600-byte file anywhere in
+#: the vault -- and a vault is a real directory, so it can arrive by git
+#: pull or Obsidian, and `PUT` writes the file before the 500 -- turned
+#: `GET /graph` into a 500 for the whole wiki. The real renderer handles
+#: the same input iteratively and fine, so this was a markup.py-only
+#: crash. Stopping at the bound leaves the deeper content unmasked, which
+#: is the safe direction this whole rule is built around (a phantom link
+#: left in, never a real one dropped); 32 is far past any real document
+#: and still leaves the frame budget nearly untouched.
+_MAX_BLOCKQUOTE_MASK_DEPTH = 32
+
+
+def _mask_quoted_run(masked_lines: list[str], source_lines: list[str], depth: int = 0) -> list[str]:
     """One level of blockquote, unwrapped and handed back to
     `_mask_indented_code_blocks()`.
 
@@ -1764,11 +1823,15 @@ def _mask_quoted_run(masked_lines: list[str], source_lines: list[str]) -> list[s
     stripped_source = [_strip_one_blockquote_level(line) for line in source_lines]
     prefixes = [len(line) - len(rest) for line, rest in zip(source_lines, stripped_source, strict=True)]
     stripped_masked = [line[width:] for line, width in zip(masked_lines, prefixes, strict=True)]
-    body = _mask_indented_code_blocks("\n".join(stripped_masked), source="\n".join(stripped_source)).split("\n")
+    body = _mask_indented_code_blocks("\n".join(stripped_masked), source="\n".join(stripped_source), depth=depth).split(
+        "\n"
+    )
     return [line[:width] + rest for line, width, rest in zip(masked_lines, prefixes, body, strict=True)]
 
 
-def _mask_indented_code_blocks(masked: str, source: str) -> str:
+def _mask_indented_code_blocks(  # noqa: C901 -- round-47 blockquote depth bound added a branch
+    masked: str, source: str, depth: int = 0
+) -> str:
     """Blanks CommonMark §4.4 indented (4-space) code blocks in `masked`,
     deciding where they are from `source`. Same length, newlines kept.
 
@@ -1853,10 +1916,41 @@ def _mask_indented_code_blocks(masked: str, source: str) -> str:
             start = i
             while i < len(source_lines) and _strip_one_blockquote_level(source_lines[i]) is not None:
                 i += 1
-            out.extend(_mask_quoted_run(masked_lines[start:i], source_lines[start:i]))
-            prev_blank = True
-            list_indent = None
-            indent_unknown = False
+            if depth >= _MAX_BLOCKQUOTE_MASK_DEPTH:
+                out.extend(masked_lines[start:i])
+            else:
+                out.extend(_mask_quoted_run(masked_lines[start:i], source_lines[start:i], depth + 1))
+            # `prev_blank = False`, and the list state left ALONE -- found
+            # auditing this in round 47. All three assignments used to be
+            # reset here, and all three failed in the UNSAFE direction the
+            # docstring above swears this rule never takes:
+            #
+            # - `list_indent = None`: a blockquote nested inside a list item
+            #   does not end the list. Throwing the item's content indent
+            #   away dropped `code_indent` from 6 back to 4, so the next
+            #   4-space-indented line -- still ordinary list content in
+            #   CommonMark, and rendered as such -- was blanked as an
+            #   indented code block, DELETING a real, live wikilink from
+            #   `extract_wikilinks()` (and a `#tag`, and the same line from
+            #   `retarget_wikilinks()`, so a page move stopped rewriting
+            #   it). Keeping the indent masks less, never more. Whether a
+            #   document-level blockquote ought to close a list is moot for
+            #   the same reason: staying "in" the list only raises the bar.
+            # - `prev_blank = True`: the line after a blockquote is not
+            #   preceded by a blank line, it is a CommonMark lazy paragraph
+            #   continuation -- which this docstring explicitly says is
+            #   "left to the outer pass". Claiming a fresh block boundary
+            #   made the outer pass mask an indented lazy continuation as
+            #   code, callout bodies included.
+            # - `indent_unknown = False`: that latch SUSPENDS masking when
+            #   a tab makes a width uncomputable, so clearing it resumed
+            #   masking on exactly the widths the latch exists to protect.
+            #
+            # `test_a_link_the_renderer_shows_is_never_dropped_by_list_masking`
+            # asserts precisely the violated property, but builds its shapes
+            # from markers/gaps/indents alone -- none contains a blockquote,
+            # so it passed while the invariant it names did not hold.
+            prev_blank = False
             continue
         if not line.strip():
             out.append(masked_lines[i])
@@ -2383,7 +2477,26 @@ def split_frontmatter(content: str) -> tuple[dict, str]:
         return {}, content
     try:
         meta = yaml.safe_load(m.group("yaml"))
-    except yaml.YAMLError:
+    except (yaml.YAMLError, RecursionError):
+        # `RecursionError` alongside `yaml.YAMLError` -- found auditing
+        # this in round 47. PyYAML's composer is recursive descent, so a
+        # block of deeply nested flow collections (`a: [[[[...`, ~600
+        # brackets, under 700 bytes) exhausts CPython's frame limit and
+        # raises the BUILTIN `RecursionError`, which is not a
+        # `YAMLError` subclass and so escaped this handler entirely --
+        # against this docstring's own promise to return `({}, content)`
+        # for a block that "doesn't parse as a YAML mapping", which such
+        # a block manifestly does not. The blast radius is the whole
+        # wiki, not the one page: `extract_tags()`/`extract_aliases()`
+        # run this over EVERY page's content on every backlinks, graph
+        # and tag request (the deliberate no-persisted-index design), so
+        # a single such file -- and a vault is a real directory, so it
+        # can arrive by git pull or Obsidian without ever passing
+        # through this app -- turned `GET /graph` and every `/wiki/*`
+        # view into a 500 until someone found and deleted it. A frame
+        # limit is not a parse error in Python's type hierarchy, but it
+        # is one here: the input is malformed, and the documented
+        # answer to malformed is "not frontmatter".
         return {}, content
     if not isinstance(meta, dict):
         return {}, content

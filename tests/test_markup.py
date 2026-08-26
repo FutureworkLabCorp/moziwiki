@@ -3262,3 +3262,84 @@ def test_the_extension_lists_are_the_same_objects_all_three_modules_use():
     flat = [ext for kind in kinds for ext in kind]
     assert sorted(flat) == sorted(markup.EMBEDDABLE_EXTENSIONS)
     assert len(flat) == len(set(flat)), "an extension must belong to exactly one kind"
+
+
+# -- round 47: the masking pair's own limits ------------------------------
+
+
+def test_split_frontmatter_returns_no_frontmatter_for_a_recursion_bomb():
+    """PyYAML's composer is recursive descent, so deeply nested flow
+    collections raise the BUILTIN `RecursionError` -- not a `yaml.YAMLError`
+    subclass, so it escaped the handler entirely and propagated out of
+    `extract_tags()`/`extract_aliases()`.
+
+    Those run over EVERY page on every backlinks/graph/tag request, so one
+    such file -- and a vault is a real directory, so it can arrive by git
+    pull without passing through this app -- turned `GET /graph` and every
+    `/wiki/*` view into a 500 for the whole wiki. A frame limit is not a
+    parse error in Python's type hierarchy, but it is one here: the block
+    does not parse as a mapping, and the documented answer to that is
+    `({}, content)` unchanged.
+    """
+    content = "---\na: " + "[" * 600 + "\n---\nbody\n"
+    assert markup.split_frontmatter(content) == ({}, content)
+    # ...and the callers that actually feed on it stay up.
+    assert extract_tags(content) == set()
+    assert extract_wikilinks(content) == []
+
+
+def test_a_deeply_nested_blockquote_does_not_exhaust_the_stack():
+    """`_mask_quoted_run()` and `_mask_indented_code_blocks()` call each
+    other once per `>` level. Nothing bounded that, so ~497 markers on ONE
+    line raised RecursionError out of `extract_wikilinks()` -- from a
+    600-byte file, against a renderer that handles the same input
+    iteratively and fine. No test in this file or test_render.py nested
+    deeper than three levels.
+    """
+    content = ">" * 600 + " hi [[Target]]\n"
+    assert [link.target for link in extract_wikilinks(content)] == ["Target"]
+    assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target.md"]
+
+
+def test_a_blockquote_inside_a_list_does_not_delete_the_next_indented_line():
+    """The blockquote branch used to reset `list_indent`/`prev_blank` after
+    recursing, and both failed in the UNSAFE direction
+    `_mask_indented_code_blocks()`'s docstring swears it never takes: a
+    quote nested in a list item does not end the list, so throwing the
+    item's content indent away masked ordinary list content -- still
+    rendered, still live -- as an indented code block.
+
+    `test_a_link_the_renderer_shows_is_never_dropped_by_list_masking`
+    asserts exactly this property but builds its shapes from
+    markers/gaps/indents alone, so no shape contains a blockquote.
+    """
+    content = "- item one\n  > quoted\n\n    [[Real Page]] still item content\n"
+    assert _rendered_link_targets(content, ["Real Page.md"]) == ["/wiki/Real%20Page.md"]
+    assert [link.target for link in extract_wikilinks(content)] == ["Real Page"]
+    # The same masking feeds tags and (via retarget_wikilinks) page moves.
+    assert extract_tags("- item one\n  > quoted\n\n    text #realtag here\n") == {"realtag"}
+
+
+def test_masking_code_spans_is_not_quadratic_in_the_number_of_spans():
+    """`_mask_code_spans()` re-ran `_WIKILINK_RE.search(segment, pos)` on
+    every iteration, so a block with many code spans and no wikilink
+    re-scanned the whole remaining segment once per span before failing
+    every time: 59s for one 80KB paragraph, on the code path every `/graph`
+    and every backlinks render walks for every page.
+
+    This is the shape `_SCAN_RE`'s own comment says it exists to prevent,
+    reintroduced one layer down -- and round 45's code-span pass was the
+    only masking rule this file never gave a quadratic guard.
+    """
+    content = "`a` " * 20000
+    start = time.monotonic()
+    assert extract_tags(content) == set()
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like the O(n^2) blowup regressed"
+
+    # Caching the two matches must not change WHICH rule wins: mistune's
+    # inline scan is leftmost-match, so a wikilink that starts before a
+    # code span consumes it (round 45), and a code span that starts first
+    # still blanks the link inside it.
+    assert extract_wikilinks("[[Page#a `b` c]]")[0].heading == "a `b` c"
+    assert [link.target for link in extract_wikilinks("`[[Fake]]` and [[Real]]")] == ["Real"]
