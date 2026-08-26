@@ -7897,3 +7897,323 @@ def test_page_and_asset_listings_survive_a_history_tree_that_cannot_be_listed(
             storage.list_history_paths()
     finally:
         (root / ".srcs").chmod(0o700)  # restore for pytest's own tmp_path cleanup
+
+
+# -- round 47, second pass ---------------------------------------------------
+
+
+def test_write_page_conflict_error_normalizes_expected_version_through_a_trailing_comma(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed round-47 audit finding:
+    _normalized_expected_version() decided "one candidate vs. a list" with
+    a bare stripped.split(","), not the module's own
+    _split_precondition_parts() -- the function round 37 added because a
+    blank segment alongside real content is a FORMATTING artifact, not a
+    candidate. So for `If-Match: "9.9",` (a trailing comma, a leading one,
+    or an empty repeated header line) _if_match_satisfied() correctly saw
+    exactly one entity-tag and 412'd on it, while this display helper fell
+    into the "more than one candidate, echo the raw header" branch: the 412
+    body reported expected_version '"9.9",' -- quote characters and a stray
+    comma -- next to a plain current_version '1.0'. That is the exact
+    format mismatch this helper exists to prevent."""
+    storage.write_page("a.md", "v1\n", author="alice")  # version 1.0
+
+    with pytest.raises(PageConflictError) as exc_info:
+        storage.write_page("a.md", "v2\n", author="alice", if_match='"9.9",')
+    assert exc_info.value.expected_version == "9.9"
+    assert exc_info.value.current_version == "1.0"
+
+
+def test_write_page_conflict_error_normalizes_expected_version_through_a_leading_comma(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: a LEADING comma is the same
+    formatting artifact and must be normalized the same way."""
+    storage.write_page("a.md", "v1\n", author="alice")
+
+    with pytest.raises(PageConflictError) as exc_info:
+        storage.write_page("a.md", "v2\n", author="alice", if_match=',"9.9"')
+    assert exc_info.value.expected_version == "9.9"
+
+
+def test_conflict_error_still_echoes_a_genuine_multi_candidate_list_verbatim(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: filtering blank FORMATTING
+    segments must not start collapsing a real `1#entity-tag` list -- with
+    two genuine candidates there is still no single one to unquote, so the
+    raw header stays the honest answer."""
+    storage.write_page("a.md", "v1\n", author="alice")
+
+    with pytest.raises(PageConflictError) as exc_info:
+        storage.write_page("a.md", "v2\n", author="alice", if_match='"8.8","9.9"')
+    assert exc_info.value.expected_version == '"8.8","9.9"'
+
+
+def test_recreating_a_soft_deleted_page_with_empty_content_is_recorded(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed MEDIUM round-47 audit finding:
+    write_page()'s no-op guard compares the caller's content against HEAD,
+    and delete_page()'s tombstone commits EMPTY content -- so recreating a
+    soft-deleted page with content="" compared equal to HEAD and took the
+    no-op branch. Nothing was committed: get_history() still showed
+    "[deleted]" at HEAD for a page that now existed, get_recent_changes()
+    reported the freshly created page as "[deleted]" at the deleter's
+    timestamp, and the 201 body told the creator their new page was
+    version 1.1 by the person who deleted it."""
+    storage.write_page("foo.md", "real content\n", author="alice")
+    storage.delete_page("foo.md", author="bob")
+
+    created = storage.write_page("foo.md", "", author="carol", message="fresh start", if_none_match="*")
+
+    assert created.created is True
+    assert created.author == "carol"
+    assert created.message == "fresh start"
+    history = storage.get_history("foo.md")
+    assert [entry.message for entry in history] == ["fresh start", "[deleted]", ""]
+    assert created.version == history[0].version
+    assert storage.get_recent_changes()[0].message == "fresh start"
+
+
+def test_recreating_a_moved_away_page_with_empty_content_is_recorded(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: move_page()'s
+    "[moved to ...]" tombstone commits empty content too, so it needs the
+    identical treatment -- writing a new, blank page at a name something
+    was moved away from must not silently report the move's own signpost
+    back as the creation."""
+    storage.write_page("Old.md", "content\n", author="alice")
+    storage.move_page("Old.md", "New.md", author="alice")
+
+    created = storage.write_page("Old.md", "", author="carol", message="reusing the name")
+
+    assert created.message == "reusing the name"
+    assert created.author == "carol"
+    assert storage.get_history("Old.md")[0].message == "reusing the name"
+
+
+def test_rewriting_the_exact_content_of_a_page_whose_file_vanished_is_still_a_no_op(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: the gate is the TOMBSTONE
+    marker, not "no live file". A page whose .md was removed out of band
+    still has a HEAD that accurately describes its content, so rewriting
+    exactly that content really is a no-op and must stay one -- the file
+    is restored, no phantom version appears."""
+    first = storage.write_page("foo.md", "same\n", author="alice", message="first")
+    (storage.root / "foo.md").unlink()
+
+    again = storage.write_page("foo.md", "same\n", author="bob", message="second")
+
+    assert again.version == first.version
+    assert again.message == "first"
+    assert len(storage.get_history("foo.md")) == 1
+    assert storage.read_page("foo.md").content == "same\n"
+
+
+def test_move_page_removes_the_parent_directory_it_emptied(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed MEDIUM round-47 audit finding:
+    round 35 taught delete_page() to remove the now-empty parent directory
+    write_page()'s own mkdir(parents=True) created, because leaving it
+    behind makes _check_no_directory_collision()'s reverse check reject a
+    later flat page at that exact name FOREVER. move_page() empties that
+    same directory the same way -- the rename moves the only file out of
+    root/foo.md/ -- and never joined the fix."""
+    storage.write_page("foo.md/bar.md", "hello nested\n", author="alice")
+    assert (storage.root / "foo.md").is_dir()
+
+    storage.move_page("foo.md/bar.md", "bar.md", author="alice")
+    assert not (storage.root / "foo.md").exists(), "move_page() left an orphaned empty parent directory"
+
+    # The whole point: the name is usable as a flat page again.
+    assert storage.write_page("foo.md", "new flat content\n", author="alice").content == "new flat content\n"
+
+
+def test_move_page_does_not_remove_a_parent_directory_still_shared_by_a_sibling(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression guard for the fix above: moving one of several sibling
+    nested pages must NOT remove their shared parent -- the others still
+    live there."""
+    storage.write_page("notes/foo.md", "a\n", author="alice")
+    storage.write_page("notes/bar.md", "b\n", author="alice")
+
+    storage.move_page("notes/foo.md", "moved.md", author="alice")
+
+    assert (storage.root / "notes").is_dir()
+    assert storage.read_page("notes/bar.md").content == "b\n"
+    assert storage.read_page("moved.md").content == "a\n"
+
+
+def test_move_page_rejected_by_if_match_leaves_no_stray_zero_commit_history_file(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed round-47 audit finding: for a page
+    with a live .md but no .srcs yet (this module's first-class
+    "placed directly on disk" case), SimpleRCS's constructor physically
+    creates a header-only, zero-commit .srcs. delete_page()'s own 412
+    branch has undone that since round 35; move_page()'s structurally
+    identical one never did, so a REJECTED move left the file behind
+    permanently -- list_history_paths() reported the path from then on,
+    and once the live file was later removed out of band,
+    external_changes() read a history yielding no commits and answered
+    complete=False: a permanent corruption signal with no corruption."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "Old.md").write_text("placed here by hand\n")
+
+    with pytest.raises(PageConflictError):
+        storage.move_page("Old.md", "New.md", author="alice", if_match='"1.0"')
+
+    assert not (storage.root / ".srcs" / "Old.md.srcs").exists(), "rejected move left a stray history file"
+    assert storage.list_history_paths() == []
+
+    # The false corruption signal the stray file used to manufacture.
+    (storage.root / "Old.md").unlink()
+    report = storage.external_changes()
+    assert report.unscanned == []
+    assert report.complete is True
+
+
+def test_move_page_survives_a_close_failure_on_its_own_move_tombstone(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Regression test for a confirmed MEDIUM round-47 audit finding:
+    _commit_move_tombstone()'s docstring promises failures are logged and
+    swallowed because the move is already durable by then -- but its
+    `finally: _close_in_finally(...)` was unguarded, and _close() maps a
+    close-time flush failure (ENOSPC/EIO) to StorageAccessError, which
+    _close_in_finally re-raises whenever nothing else is propagating, i.e.
+    exactly the success path. That exception unwound out of move_page
+    itself: a fully completed move reported as a storage failure, with
+    _rewrite_backlinks() never running, so every [[link]] to the old name
+    stayed red while the caller believed nothing had happened."""
+    storage.write_page("Old.md", "content\n", author="alice")
+    storage.write_page("linker.md", "see [[Old]]\n", author="alice")
+
+    real_close = LocalFileStorage._close
+    failed_once = False
+
+    def close_then_fail(rcs, rel_path):
+        nonlocal failed_once
+        real_close(rcs, rel_path)
+        # The first close after the renames is the move tombstone's own.
+        if not failed_once and (storage.root / "New.md").exists():
+            failed_once = True
+            raise StorageAccessError(rel_path)
+
+    monkeypatch.setattr(LocalFileStorage, "_close", staticmethod(close_then_fail))
+
+    with caplog.at_level(logging.ERROR):
+        result = storage.move_page("Old.md", "New.md", author="alice", rewrite_links=True)
+
+    assert failed_once, "the close failure never fired -- the test is not exercising the fix"
+    assert result.rewritten == ["linker.md"]
+    assert "failed to close the move-tombstone history file" in caplog.text
+    monkeypatch.undo()
+    assert storage.read_page("linker.md").content == "see [[New]]\n"
+
+
+def test_directory_collision_os_error_is_logged_against_the_caller_that_hit_it(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Regression test for a confirmed round-47 audit finding:
+    _check_no_directory_collision() is shared by write_page(), move_page()
+    and _reconcile_one(), but its OSError handler hardcoded the label
+    "write_page:" -- so a permission/OS failure during a move or a
+    reconcile sweep was recorded as a write_page failure on a path nobody
+    PUT. The client-facing message deliberately omits str(exc), so the log
+    is the only diagnostic these paths have."""
+    storage.write_page("Old.md", "content\n", author="alice")
+
+    real_is_dir = Path.is_dir
+
+    def flaky_is_dir(self, *args, **kwargs):
+        if self.name == "New.md":
+            raise PermissionError(13, "simulated permission denied")
+        return real_is_dir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_dir", flaky_is_dir)
+    with caplog.at_level(logging.ERROR), pytest.raises(StorageAccessError):
+        storage.move_page("Old.md", "New.md", author="alice")
+
+    assert "move_page: permission/OS error checking for a directory collision" in caplog.text
+    assert "write_page:" not in caplog.text
+
+
+def test_diff_versions_hunk_header_after_an_exotic_line_break_still_gets_its_newline(
+    storage: LocalFileStorage,
+) -> None:
+    """Regression test for a confirmed MEDIUM round-47 audit finding:
+    _HUNK_HEADER_WITHOUT_NEWLINE_RE anchored with `^` + re.MULTILINE,
+    which matches only after "\\n" -- while SimpleRCS.diff() splits its
+    line list with str.splitlines(keepends=True), which ALSO breaks on
+    U+2028, U+0085, \\v, \\f and \\x1c-\\x1e. A hunk whose last line ends
+    with one of those is followed by a genuine difflib hunk header the
+    anchor could not see, so round 34's fix silently skipped it and that
+    hunk's first body line was swallowed into the gray hunk-header row
+    again. The comment above the pattern claimed this had "zero
+    false-negative cost".
+
+    Driven entirely through the out-of-band capture path -- a file dropped
+    in the vault, then reconcile() -- because that is how such a codepoint
+    actually reaches history: schemas._has_dangerous_control_character()
+    rejects it in a `content` field, but the capture reads the live file
+    verbatim and commits it."""
+    # The U+2028 sits exactly 3 lines (difflib's context window) after the
+    # first change, so hunk 1's last emitted line is the one ending in it.
+    original = "a\nb\nc\nd\u2028e\nf\ng\nh\ni\nj\nk\nl\n"
+    changed = original.replace("a\n", "A\n", 1).replace("l\n", "L\n", 1)
+    storage.root.mkdir(parents=True, exist_ok=True)
+    page_path = storage.root / "p.md"
+    page_path.write_text(original, encoding="utf-8", newline="")
+    storage.reconcile()
+    page_path.write_text(changed, encoding="utf-8", newline="")
+    storage.reconcile()
+
+    diff = storage.diff_versions("p.md", "1.0", "1.1").diff
+
+    hunk_headers = [line for line in diff.splitlines() if line.startswith("@@")]
+    assert len(hunk_headers) == 2
+    for header in hunk_headers:
+        # Its own complete line, with nothing of the body glued onto it.
+        assert header.endswith("@@"), f"hunk header swallowed its first body line: {header!r}"
+        assert header + "\n" in diff
+
+
+def test_head_meta_reports_corrupted_history_as_corruption_not_a_generic_value_error(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Regression test for a confirmed round-47 audit finding: _head_meta()
+    ordered `except ValueError` (round 23) ABOVE
+    `except SimpleRCSCorruptionError`, and SimpleRCSCorruptionError
+    subclasses ValueError -- so the corruption clause could never run. Its
+    warning was unreachable and every corrupted-history case was logged as
+    a generic "raised ValueError opening", leaving an operator grepping for
+    the corruption message with nothing. Every sibling method
+    (get_history/get_version/diff_versions) already had the order right."""
+    from simple_rcs.simple_rcs import SimpleRCSCorruptionError
+
+    storage.write_page("p.md", "content\n", author="alice")
+
+    def corrupted_log(*args, **kwargs):
+        raise SimpleRCSCorruptionError("simulated corrupted history")
+
+    monkeypatch.setattr(SimpleRCS, "log", corrupted_log)
+    with caplog.at_level(logging.WARNING):
+        page = storage.read_page("p.md")
+
+    # Still degrades rather than blocking the read -- unchanged.
+    assert page.content == "content\n"
+    assert "reported corrupted history" in caplog.text
+    assert "raised ValueError opening" not in caplog.text

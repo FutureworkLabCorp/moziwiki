@@ -217,6 +217,27 @@ _CAPTURE_LOG = "[external edit]"
 _HISTORY_SUFFIX = ".srcs"
 
 
+def _is_tombstone_log(log: str) -> bool:
+    """True if a commit's log field is one of this storage's own markers
+    for "there is no page here": `delete_page()`'s `[deleted]` or
+    `move_page()`'s `[moved to <dest>]`.
+
+    Both tombstones commit EMPTY content, which is what makes this worth a
+    named predicate rather than a content check -- found auditing this in
+    round 47. `write_page()`'s no-op guard asks "would this commit change
+    anything" by comparing the caller's content against HEAD, and a
+    recreate of a soft-deleted (or moved-away) page with blank content
+    compares equal to a tombstone and looked like a no-op. It is not: the
+    commit would change whether the page exists at all. Only the log field
+    can tell the two apart.
+
+    `external_changes()` draws the same distinction for its own reason (a
+    page that left through the front door is not an external change), and
+    shares this so the convention has one spelling rather than two.
+    """
+    return log == "[deleted]" or log.startswith("[moved to ")
+
+
 def _content_digest(content: str) -> str:
     """A page's content reduced to a fixed-size key for equality comparison.
 
@@ -579,7 +600,20 @@ def _normalized_expected_version(if_match: str) -> str:
     stripped = if_match.strip()
     if stripped == "*":
         return stripped
-    parts = stripped.split(",")
+    # `_split_precondition_parts()`, not a bare `stripped.split(",")` --
+    # found auditing this in round 47, and the same "the fix landed on the
+    # decision path and never on this sibling display path" shape as the
+    # round-27/35 weak-tag case above. A blank segment alongside real
+    # content (`If-Match: "9.9",`, a leading comma, or an empty repeated
+    # header line via `_join_repeated_header`) is a FORMATTING artifact,
+    # not a candidate -- see that function's own docstring. Splitting
+    # bare counted it as one, so `_if_match_satisfied()` correctly saw a
+    # single tag and 412'd on it while this helper fell into the
+    # "more than one candidate, return the raw list" branch below and
+    # reported `expected_version: '"9.9",'` -- quote characters and a
+    # stray comma -- next to a plain `current_version: '1.1'`. That is
+    # exactly the format mismatch this function exists to prevent.
+    parts = _split_precondition_parts(stripped)
     if len(parts) == 1:
         if _is_weak_etag(parts[0]):
             return parts[0].strip()
@@ -634,9 +668,34 @@ def _log_has_corrupted_entry(entries: list[dict]) -> bool:
 # corruption this whole fix exists to eliminate, just for legitimate
 # content instead of a genuine hunk header. A REAL hunk header from
 # `difflib` always starts a line (it's never embedded inside another
-# line), so anchoring to line-start has zero false-negative cost against
-# the case this fix actually needs to catch.
-_HUNK_HEADER_WITHOUT_NEWLINE_RE = re.compile(r"^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)(?!\n)", re.MULTILINE)
+# line), so anchoring to line-start costs nothing against the case this
+# fix actually needs to catch -- as long as "line" means what the diff's
+# own producer means by it.
+#
+# It didn't. `^` + `re.MULTILINE` matches only after `\n`, while
+# `SimpleRCS.diff()` builds its line list with `str.splitlines(
+# keepends=True)`, which ALSO breaks on `\v`, `\f`, `\x1c`-`\x1e`,
+# `\x85`, `\u2028` and `\u2029` (`\r` no longer reaches history --
+# `_without_cr` folds it -- but the others do, and nothing rejects them:
+# a page containing one is committed verbatim). When a hunk's last line
+# ends with one of those, the NEXT hunk's header is a genuine difflib
+# hunk header that `^` cannot see, so this fix silently skipped it and
+# round 34's defect came straight back for that hunk. The comment above
+# used to claim "zero false-negative cost"; found auditing that in round
+# 47, and fixed rather than merely re-worded -- the anchor is now
+# "start of string, or just after any character `splitlines()` treats as
+# a break", which is the same claim the old one was making, correctly.
+#
+# The round-35 false-positive protection is unchanged by the widening:
+# every line difflib emits inside a hunk carries a leading `+`/`-`/` `
+# marker, so the character following a break is that marker, never `@`.
+# Content can't smuggle a break INTO a line either -- `splitlines()`
+# would have split there -- so a `@@ ... @@` sitting immediately after
+# one is a real hunk header, not the "Refer to @@ -5,2 +5,2 @@ syntax"
+# shape above.
+_HUNK_HEADER_WITHOUT_NEWLINE_RE = re.compile(
+    r"(?:\A|(?<=[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]))(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)(?!\n)"
+)
 
 
 def _fix_missing_hunk_header_newline(diff_text: str) -> str:
@@ -1545,8 +1604,10 @@ class LocalFileStorage(WikiStorage):
 
     def _remove_empty_ancestor_directories(self, start: Path) -> None:
         """Best-effort cleanup, called after `delete_page()` unlinks a
-        nested page's live `.md` file: removes `start` (the unlinked
-        page's own parent directory) and any FURTHER-UP ancestor
+        nested page's live `.md` file and after `move_page()` renames one
+        away (round 47 -- the same directory is emptied the same way, and
+        only `delete_page()` was undoing it): removes `start` (the
+        departed page's own parent directory) and any FURTHER-UP ancestor
         directories that are also now empty, stopping at the first
         non-empty one or at `self.root` itself (never removed).
 
@@ -1575,11 +1636,11 @@ class LocalFileStorage(WikiStorage):
         (correctly stops there: other pages still need that directory,
         e.g. a sibling `foo.md/baz.md`), permission denied, or a
         concurrent write racing to recreate/repopulate it. This cleanup
-        is a nice-to-have, not a correctness-critical step:
-        `delete_page()`'s own success (tombstone commit + live-file
-        unlink) is already fully durable by the time this runs, so a
-        failure here must never turn an already-successful delete into a
-        reported failure.
+        is a nice-to-have, not a correctness-critical step: the caller's
+        own success (`delete_page()`'s tombstone commit + live-file unlink,
+        `move_page()`'s two renames + its own tombstone) is already fully
+        durable by the time this runs, so a failure here must never turn an
+        already-successful delete or move into a reported failure.
         """
         current = start
         while current != self.root:
@@ -1589,11 +1650,23 @@ class LocalFileStorage(WikiStorage):
                 return
             current = current.parent
 
-    def _check_no_directory_collision(self, rel_path: str, page_path: Path) -> None:
+    def _check_no_directory_collision(self, rel_path: str, page_path: Path, *, caller: str) -> None:
         """Refuses a write whose LIVE path collides, in either direction,
         with an unrelated page already using part of that same path as a
         directory prefix -- called as early as possible in `write_page()`,
-        before `SimpleRCS` is ever opened or anything is ever committed.
+        `move_page()` and `_reconcile_one()`, before `SimpleRCS` is ever
+        opened or anything is ever committed.
+
+        `caller` names which of those three is asking, and exists only for
+        the OSError log line below -- found auditing this in round 47: that
+        line hardcoded `"write_page:"`, so a permission/OS failure during a
+        `POST /reconcile` sweep or a `POST /pages/{path}/move` was recorded
+        as a `write_page` failure on a path nobody PUT. The client-facing
+        message deliberately omits `str(exc)` (it carries the real absolute
+        filesystem path), which makes the log the only diagnostic these
+        paths have, so the label is load-bearing rather than cosmetic.
+        Same parameter, for the same reason, as
+        `_capture_out_of_band_content()`'s own.
 
         Found auditing this in round 33: `foo.md` and `foo.md/bar.md` are
         two different `rel_path` identities with two independent,
@@ -1648,7 +1721,7 @@ class LocalFileStorage(WikiStorage):
                     f"path collides with another page nested underneath it (e.g. {rel_path}/some-other-page.md)",
                 )
         except OSError as exc:
-            logger.error("write_page: permission/OS error checking for a directory collision on %r: %s", rel_path, exc)
+            logger.error("%s: permission/OS error checking for a directory collision on %r: %s", caller, rel_path, exc)
             raise StorageAccessError(rel_path) from exc
 
     def _check_no_history_directory_collision(self, rel_path: str) -> None:
@@ -1699,13 +1772,32 @@ class LocalFileStorage(WikiStorage):
           `_history_fs_path(rel_path)` itself already exists as a
           directory.
 
-        Called from both `write_page()` and `delete_page()`, at the same
-        "before SimpleRCS is ever opened, before anything commits" point
-        `_check_no_directory_collision()` is -- `delete_page()` can hit
-        this exact collision too, the first time it ever seeds real
-        history for a page placed directly on disk (this module's own
-        documented Dropbox/JuiceFS-sync scenario) whose would-be history
-        location was, in the meantime, squatted by an unrelated write.
+        Called from FOUR places, at the same "before SimpleRCS is ever
+        opened, before anything commits" point `_check_no_directory_collision()`
+        is -- this list said "both `write_page()` and `delete_page()`"
+        until round 47, which is the scope a future change would have been
+        checked against and is not what the code does:
+
+        - `write_page()`, the original caller.
+        - `delete_page()`, which can hit this exact collision too, the
+          first time it ever seeds real history for a page placed directly
+          on disk (this module's own documented Dropbox/JuiceFS-sync
+          scenario) whose would-be history location was, in the meantime,
+          squatted by an unrelated write.
+        - `move_page()`, on the DESTINATION only -- the source's history
+          already exists where it is, and this check is about where one is
+          about to be created.
+        - `_reconcile_one()`, unattended, on EVERY page in the vault on
+          every sweep. That is the one worth knowing about before widening
+          anything here: an already-existing page placed directly on disk
+          with a `.srcs` path segment -- exactly the reads the "deliberately
+          checked only here" paragraph below goes out of its way to keep
+          working -- is reported in `ReconcileReport.failed` on every sweep
+          and can never be captured. That is the intended reading of the
+          structural rule (nothing legitimate should create such a page, and
+          reconcile's job is to seed history for one, i.e. to WRITE), not an
+          accident, but it is a write-shaped consequence of a rule whose
+          rationale is written entirely in terms of client-initiated writes.
 
         Two checks, not one -- an EXISTENCE-based pair (mirroring
         `_check_no_directory_collision()`'s own forward/reverse shape)
@@ -1733,8 +1825,8 @@ class LocalFileStorage(WikiStorage):
         segment to end in `.md`, never bare `.srcs` -- exactly the shape
         the attack needs (a live-tree DIRECTORY prefix, not a filename).
 
-        Deliberately checked only here (called from `write_page()`/
-        `delete_page()`), NOT inside `_normalize_rel_path()` itself (used
+        Deliberately checked only here (on the four write-shaped paths
+        listed above), NOT inside `_normalize_rel_path()` itself (used
         by every READ operation too): rejecting this segment SHAPE
         unconditionally is correct for NEW writes (nothing legitimate
         should ever create it), but retroactively 400ing every READ of an
@@ -2242,23 +2334,23 @@ class LocalFileStorage(WikiStorage):
         except OSError:
             logger.warning("_head_meta: permission/OS error opening %s; treating as unknown", history_path)
             return {}
-        except ValueError:
-            # SimpleRCS's own constructor does real v2-header parsing and
-            # raises a bare ValueError (not SimpleRCSCorruptionError, not
-            # OSError) for a malformed header it can't make sense of --
-            # e.g. a `hash_algo=` value hashlib doesn't recognize (found
-            # auditing this in round 23). A realistic way a .srcs file can
-            # reach this state: a hand-restored backup, a file migrated in
-            # from elsewhere, or a crash mid-write leaving a torn header
-            # line -- the same "expected, not contrived" scenarios this
-            # module's own comments already treat as real elsewhere.
-            # Degrades to "no metadata" for the same reason the
-            # SimpleRCSCorruptionError branch below does -- this method's
-            # entire philosophy is "supplement an otherwise-fine page read
-            # or whole-wiki listing, never block it".
-            logger.warning("_head_meta: SimpleRCS raised ValueError opening %s; treating as unknown", history_path)
-            return {}
         except SimpleRCSCorruptionError:
+            # ORDERED BEFORE the bare `except ValueError` below, and it has
+            # to be -- found auditing this in round 47.
+            # `SimpleRCSCorruptionError` SUBCLASSES `ValueError` (the
+            # dependency says so itself: "Subclasses ValueError so existing
+            # `except ValueError` callers keep working"), and Python matches
+            # `except` clauses in source order, so with round 23's broader
+            # clause first this one could never run at all -- its warning
+            # was unreachable, and every corrupted-history case here was
+            # logged as a generic "raised ValueError opening" instead. An
+            # operator grepping for the corruption message found nothing,
+            # and anyone giving this branch distinct behaviour later would
+            # have found it silently had none. Every sibling method already
+            # has the order right (`get_history()`, `get_version()`,
+            # `diff_versions()`); `_head_meta` was the one place the round-23
+            # clause was inserted above it instead of below.
+            #
             # Degrades to "no metadata" (same as history_path not existing,
             # handled above) rather than raising: unlike get_version()/
             # get_history()/diff_versions() -- whose entire purpose IS the
@@ -2274,6 +2366,23 @@ class LocalFileStorage(WikiStorage):
             # get_version's own comments on why `or`, not the dict's
             # built-in default-on-missing-key behavior).
             logger.warning("_head_meta: SimpleRCS reported corrupted history for %s; treating as unknown", history_path)
+            return {}
+        except ValueError:
+            # SimpleRCS's own constructor does real v2-header parsing and
+            # raises a bare ValueError (neither SimpleRCSCorruptionError --
+            # handled above, and now genuinely reachable -- nor OSError) for
+            # a malformed header it can't make sense of, e.g. a `hash_algo=`
+            # value hashlib doesn't recognize (found auditing this in round
+            # 23). A realistic way a .srcs file can reach this state: a
+            # hand-restored backup, a file migrated in from elsewhere, or a
+            # crash mid-write leaving a torn header line -- the same
+            # "expected, not contrived" scenarios this module's own comments
+            # already treat as real elsewhere. Degrades to "no metadata" for
+            # the same reason the SimpleRCSCorruptionError branch above
+            # does -- this method's entire philosophy is "supplement an
+            # otherwise-fine page read or whole-wiki listing, never block
+            # it".
+            logger.warning("_head_meta: SimpleRCS raised ValueError opening %s; treating as unknown", history_path)
             return {}
         finally:
             # `rcs` can still be `None` here -- the `except OSError` branch
@@ -3177,7 +3286,7 @@ class LocalFileStorage(WikiStorage):
             # The wiki's own machine-recognizable markers (see `_CAPTURE_LOG`'s
             # comment on the convention). A page that left through the front
             # door is not an external change.
-            if message == "[deleted]" or message.startswith("[moved to "):
+            if _is_tombstone_log(message):
                 continue
             orphans.append((rel_path, head[0]))
 
@@ -3967,7 +4076,7 @@ class LocalFileStorage(WikiStorage):
             # everything from that point on (log/precondition-check/
             # commit) can durably succeed even though this exact
             # collision makes the LIVE write downstream impossible.
-            self._check_no_directory_collision(rel_path, page_path)
+            self._check_no_directory_collision(rel_path, page_path, caller="write_page")
             # `_check_no_directory_collision()`'s own HISTORY-tree
             # counterpart -- found auditing this in round 40, see that
             # method's own docstring for the full reasoning (a DIFFERENT
@@ -4385,9 +4494,11 @@ class LocalFileStorage(WikiStorage):
                 # (captured as nothing, by design), and a page with no
                 # live file at all (a soft-deleted page being rewritten,
                 # where the capture branch never runs). Comparing against
-                # HEAD is the definition of "would this commit change
-                # anything"; comparing against the file would be a
-                # different question that happens to coincide.
+                # HEAD is very nearly the definition of "would this commit
+                # change anything" -- comparing against the file would be a
+                # different question that happens to coincide -- and it is
+                # exactly that in every case except one, the tombstone,
+                # which the log check below covers.
                 #
                 # This is also why this skips only the COMMIT and still
                 # falls through to the `_atomic_write()` below:
@@ -4405,7 +4516,32 @@ class LocalFileStorage(WikiStorage):
                 # stale If-Match must still be rejected as a conflict
                 # rather than quietly "succeeding" because there happened
                 # to be nothing to write.
-                head_content = rcs.checkout() if (existing or captured) else None
+                #
+                # HEAD's LOG is read alongside its content, because content
+                # equality alone gets one case wrong -- found auditing this
+                # in round 47. Both tombstones this storage writes
+                # (`delete_page()`'s `[deleted]`, `move_page()`'s `[moved
+                # to ...]`) commit EMPTY content, so recreating a
+                # soft-deleted or moved-away page with `content=""` (an
+                # ordinary input, not a contrived one -- the round-33
+                # comment further down uses that exact `PUT` as its own
+                # trigger) compared equal to HEAD and took this branch. It
+                # is the one shape where the commit WOULD change something
+                # comparing against HEAD cannot see: whether the page
+                # exists. Nothing was recorded, and the returned
+                # `PageContent` described the caller's brand-new page
+                # (`created=True`) as version 1.1 by whoever deleted it,
+                # with the message `[deleted]` -- which is also
+                # what `get_history()` still showed at HEAD, and what
+                # `get_recent_changes()` (the very feed this guard exists
+                # to keep readable) reported for a page that was now live.
+                #
+                # Gated on the tombstone marker, not on "no live file":
+                # a page whose `.md` was removed out of band still has a
+                # HEAD that accurately describes its content, so rewriting
+                # that exact content is a genuine no-op and must stay one.
+                head_entry = rcs.log(limit=1)[0] if (existing or captured) else None
+                head_content = rcs.checkout() if head_entry is not None else None
                 # `_for_simple_rcs(content)`, not `_with_simple_rcs_eol(
                 # content)` -- round 47 added the `\r`-folding half of
                 # "what SimpleRCS will actually store" (see
@@ -4415,15 +4551,19 @@ class LocalFileStorage(WikiStorage):
                 # CRLF input against it raw reports a difference that
                 # isn't one and commits a version whose diff against its
                 # parent is empty.
-                if head_content is not None and head_content == _for_simple_rcs(content):
-                    # `log(limit=1)`, not the `current_version` computed
+                if (
+                    head_entry is not None
+                    and head_content == _for_simple_rcs(content)
+                    and not _is_tombstone_log(head_entry.get("log") or "")
+                ):
+                    # HEAD as just read, not the `current_version` computed
                     # further up: on the capture branch that value predates
                     # the capture commit, so reusing it would report a
                     # version this page no longer has. Reading HEAD back
                     # covers both
                     # cases with one code path, and hands the return value
                     # below the same `meta` shape the commit branch builds.
-                    meta = rcs.log(limit=1)[0]
+                    meta = head_entry
                     new_version = meta["ver"]
                     stored_content = head_content
                     # `or ""` here, `or author`/`or message` on the commit
@@ -6130,7 +6270,7 @@ class LocalFileStorage(WikiStorage):
         with self._locked_for_write_all(source, dest):
             # The destination's own collision gates, same two `write_page()`
             # runs before opening SimpleRCS and for the same reason.
-            self._check_no_directory_collision(dest, dest_page)
+            self._check_no_directory_collision(dest, dest_page, caller="move_page")
             self._check_no_history_directory_collision(dest)
 
             if not self._safe_exists(source_page, source):
@@ -6179,6 +6319,27 @@ class LocalFileStorage(WikiStorage):
                 # caller's perfectly accurate If-Match.
                 current_version = existing[0]["ver"] if existing else ""
                 if if_match is not None and not _if_match_satisfied(if_match, current_version):
+                    # `_remove_stray_zero_commit_history_file()`, guarded on
+                    # `not history_exists` -- found auditing this in round
+                    # 47, and the exact fix `delete_page()`'s structurally
+                    # identical 412 branch already carries from round 35.
+                    # `SimpleRCS(str(source_hist))` above physically created
+                    # a header-only, zero-commit `.srcs` the moment it was
+                    # constructed, IF none existed (the "placed directly on
+                    # disk / Dropbox-JuiceFS sync" page this module treats
+                    # as first-class). Rejecting the move here left that
+                    # file behind permanently: `list_history_paths()` reports
+                    # the path from then on, so once the live `.md` is later
+                    # removed out of band, `external_changes()` reads a
+                    # history that yields no commits, logs it, and returns
+                    # `complete=False` -- the shape its own comment calls
+                    # "what a corrupted `.srcs` looks like from here". A
+                    # rejected move manufacturing a permanent false
+                    # corruption signal is worse than the debris. Only when
+                    # `not history_exists`: a real, pre-existing history file
+                    # must never be touched (see that method's own docstring).
+                    if not history_exists:
+                        self._remove_stray_zero_commit_history_file(rcs, source_hist, source)
                     raise PageConflictError(
                         source,
                         expected_version=_normalized_expected_version(if_match),
@@ -6249,6 +6410,24 @@ class LocalFileStorage(WikiStorage):
 
             tombstone_version = self._commit_move_tombstone(source, source_hist, dest, author=author)
 
+            # The same cleanup `delete_page()` ends with, and for the same
+            # reason -- found auditing this in round 47. `write_page()`'s
+            # `page_path.parent.mkdir(parents=True)` creates real
+            # directories for a nested page, and the rename above empties
+            # the source's own parent exactly the way `delete_page()`'s
+            # `unlink()` does: `move_page("foo.md/bar.md", "bar.md")` moves
+            # the only file out of `root/foo.md/`. Left behind, that empty
+            # directory makes `_check_no_directory_collision()`'s reverse
+            # check (`page_path.is_dir()`) reject a later flat page at that
+            # exact name FOREVER, with a message claiming a page is nested
+            # under `foo.md` when the wiki has none, and no API-level way to
+            # recover. Round 35 added the cleanup to `delete_page()`; this
+            # method (the OTHER operation that removes a live file from a
+            # directory) came later and never joined it. Best-effort and
+            # silent on any failure, including the ordinary "still holds a
+            # sibling page" case -- see the helper's own docstring.
+            self._remove_empty_ancestor_directories(source_page.parent)
+
         rewritten = self._rewrite_backlinks(backlinks, source, dest, author=author) if rewrite_links else []
         return MoveResult(
             path=dest,
@@ -6278,6 +6457,20 @@ class LocalFileStorage(WikiStorage):
         report that because a signpost could not be written would tell the
         caller their move failed when it did not. An empty
         `tombstone_version` in the result is how that shows up.
+
+        That includes the CLOSE, which is the one failure this docstring
+        used to promise and not deliver -- found auditing it in round 47.
+        `_close()` maps a close-time flush failure (ENOSPC/EIO on the
+        buffered write `stream.close()` flushes) to `StorageAccessError`,
+        and `_close_in_finally()` re-raises it whenever nothing else was
+        already propagating -- which is precisely the SUCCESS path here.
+        The exception then unwound out of `move_page()` itself, so a fully
+        completed, durable move was reported to the caller as a storage
+        failure AND `_rewrite_backlinks()` never ran, leaving every
+        `[[link]]` to the old name red while the caller believed nothing
+        had happened. Caught and logged here, the same way
+        `_remove_stray_zero_commit_history_file()` already guards its own
+        `_close()` for the same reason (round 24).
         """
         try:
             source_hist.parent.mkdir(parents=True, exist_ok=True)
@@ -6292,7 +6485,15 @@ class LocalFileStorage(WikiStorage):
             logger.error("move_page: could not record a move tombstone at %r: %s", source, exc)
             return ""
         finally:
-            self._close_in_finally(rcs, source)
+            try:
+                self._close_in_finally(rcs, source)
+            except StorageAccessError as close_exc:
+                logger.error(
+                    "move_page: failed to close the move-tombstone history file for %r -- the move "
+                    "itself is already durable, so this is reported here and not raised: %s",
+                    source,
+                    close_exc,
+                )
 
     def _rewrite_backlinks(self, backlinks: list[str], source: str, dest: str, *, author: str) -> list[str]:
         """Points every `[[link]]` that named `source` at `dest` instead.
@@ -6445,7 +6646,7 @@ class LocalFileStorage(WikiStorage):
             # write impossible while the history commit still succeeds. A
             # sweep has even less excuse to leave that behind than a
             # user-initiated write, since nobody is watching it.
-            self._check_no_directory_collision(rel_path, page_path)
+            self._check_no_directory_collision(rel_path, page_path, caller="reconcile")
             self._check_no_history_directory_collision(rel_path)
 
             if not self._safe_exists(page_path, rel_path):

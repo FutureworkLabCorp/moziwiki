@@ -714,10 +714,20 @@ def test_extract_tags_does_not_recurse_pathologically_on_many_nested_escaped_com
     # Python's recursion limit even for a deeply-nested adversarial input
     # (each level finds exactly one new escaped comment-open strictly
     # inside the previous one's own match span).
+    #
+    # This input no longer reaches that recursion at all, and the comment
+    # above claimed it did until round 47 corrected it: since round 45,
+    # `_mask_code()` blanks every escape PAIR before `_scan_range()` runs,
+    # so none of these "\%%" opens survives to be demoted or recursed
+    # into. The guard is kept because the same adversarial shape still has
+    # to stay linear through the masking pass it now goes through instead,
+    # and the OUTCOME is pinned below rather than only the time budget.
+    # `test_the_escaped_trigger_branches_in_the_scanner_still_run` (at the
+    # end of this file) is what exercises the recursion itself.
     n = 2000
     content = ("\\%%" * n) + "x" + ("%%" * n)
     start = time.monotonic()
-    extract_tags(content)  # must not raise RecursionError or hang
+    assert extract_tags(content) == set()  # must not raise RecursionError or hang
     elapsed = time.monotonic() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
@@ -3375,3 +3385,188 @@ def test_rendered_asset_urls_decode_a_percent_encoded_prefix_exactly_once():
     # and an ordinary escaped space still decodes (once).
     assert markup.extract_rendered_asset_urls('<img src="/assets%2Fa%2Fx.png">', "p.md") == {"a/x.png"}
     assert markup.extract_rendered_asset_urls('<img src="/assets/a%20b.png">', "p.md") == {"a b.png"}
+
+
+# -- regression tests for confirmed round-47 audit findings that the fix
+# rounds missed: six ways the extractors disagreed with the renderer about
+# block structure, escapes, footnote definitions and YAML-typed
+# frontmatter. Each one is asserted against `render_page_html()` as the
+# oracle, which is the invariant this whole module exists to keep.
+
+
+def test_a_tab_indented_block_marker_is_not_a_block_marker():
+    """`_BLOCKQUOTE_RE`/`_ATX_HEADING_RE`/`_LIST_START_RE` accepted a leading
+    TAB; mistune's real block rules accept only spaces.
+
+    A tab advances to the next four-column stop, so a tab-indented line is
+    never a block marker in CommonMark -- it is indented code, or a lazy
+    paragraph continuation. Believing otherwise failed in both directions:
+    a `[[Link]]` in a tab-indented code EXAMPLE leaked out as a phantom
+    edge (the blockquote path skipped the indented-code mask), and a
+    tab-indented middle line tore a chunk in half around ordinary
+    paragraph text, dropping a real, rendered multi-line wikilink.
+    """
+    phantom = "para\n\n\t> [[Target]]\n"
+    assert _rendered_link_targets(phantom, ["Target.md"]) == [], "the renderer shows this as <pre><code>"
+    assert extract_wikilinks(phantom) == []
+
+    # The mirror direction: each of these renders ONE real link spanning
+    # all three lines, so none of the three shapes may split the chunk.
+    for middle in ("\t# not a heading", "\t- not a list", "\t> not a quote"):
+        content = f"open [[Real\n{middle}\nPage]] link\n"
+        assert _rendered_link_targets(content, ["Real.md"]), middle
+        assert extract_wikilinks(content), middle
+
+
+def test_an_over_indented_line_does_not_close_a_fence():
+    """`_FENCE_CLOSE_RE` allowed unlimited leading whitespace; CommonMark
+    §4.5 (and `BlockParser.parse_fenced_code`) allow at most three spaces.
+
+    A four-space-indented backtick run is code CONTENT, so this fence never
+    closes and the rest of the document is code. Ending the mask there left
+    a `[[Link]]` in a nested-fence example scanned as live markdown -- the
+    phantom-missing-page failure on a page documenting this wiki's own
+    syntax that `_mask_code()` exists to prevent.
+    """
+    content = "```\ncode line\n    ```\n[[Real Page]] here\n"
+    assert _rendered_link_targets(content, ["Real Page.md"]) == []
+    assert extract_wikilinks(content) == []
+
+    # A closer indented three spaces is still a closer, so the link after
+    # it is real -- the fix must not swallow the rest of the document.
+    closed = "```\ncode line\n   ```\n[[Real Page]] here\n"
+    assert _rendered_link_targets(closed, ["Real Page.md"]) == ["/wiki/Real%20Page.md"]
+    assert [link.target for link in extract_wikilinks(closed)] == ["Real Page"]
+
+
+def test_crlf_content_keeps_its_block_boundaries():
+    """Every line pattern here is `$`-anchored over `[ \\t]`, so on CRLF
+    content a blank line arrives as `"\\r"` and matches none of them.
+
+    `_split_into_scan_chunks()` then returned one chunk spanning paragraphs
+    mistune keeps separate: a `%%...%%` comment appeared to close across a
+    blank line and HID a real, rendered link, and a `[[` in one paragraph
+    paired with a `]]` in the next and fabricated one. CRLF reaches these
+    extractors from any Windows client writing through the JSON API, which
+    `schemas.py` deliberately admits.
+    """
+    hidden = "%%note\r\n\r\nSee [[Real Page]] and %%\r\n"
+    assert _rendered_link_targets(hidden, ["Real Page.md"]) == ["/wiki/Real%20Page.md"]
+    assert [link.target for link in extract_wikilinks(hidden)] == ["Real Page"]
+    assert extract_wikilinks(hidden) == extract_wikilinks(hidden.replace("\r", ""))
+
+    phantom = "open bracket [[before\r\n\r\nafter]] and #tag\r\n"
+    assert _rendered_link_targets(phantom, []) == []
+    assert extract_wikilinks(phantom) == []
+    assert extract_tags(phantom) == {"tag"}
+
+
+def test_a_callout_marker_after_a_lazy_continuation_is_ordinary_paragraph_text():
+    """A non-blank, non-`>` line after a blockquote is a lazy continuation:
+    the quote stays OPEN, so the next `> [!type]` line is not a fresh
+    callout at all.
+
+    `_split_into_scan_chunks()` reset its blockquote depth on that line, so
+    the marker+title line looked one level deeper than nothing and was
+    excluded from every chunk as an inert callout title -- while mistune
+    renders it as paragraph text with the `[!type]` literal and its link
+    and tag LIVE.
+    """
+    content = "> quote\npara\n> [!note] [[Theta]] #theta\n"
+    assert _rendered_link_targets(content, ["Theta.md"]) == ["/wiki/Theta.md"]
+    assert [link.target for link in extract_wikilinks(content)] == ["Theta"]
+    assert extract_tags(content) == {"theta"}
+
+    # A callout that really IS fresh still has an inert title: the title is
+    # never inline-parsed (callout.py escapes it), so excluding it stays
+    # right in exactly the cases round 37/39/40 established.
+    for fresh in ("> [!note] #mu [[Theta]]\n", "para\n> [!note] #mu [[Theta]]\n", "> > [!note] #mu [[Theta]]\n"):
+        assert _rendered_link_targets(fresh, ["Theta.md"]) == [], fresh
+        assert extract_wikilinks(fresh) == [], fresh
+        assert extract_tags(fresh) == set(), fresh
+
+
+def test_a_tag_hidden_in_a_comment_inside_a_footnote_definition_stays_hidden():
+    """`extract_tags()` resolved comments against the footnote-MASKED copy
+    but re-scanned the copy that still has the definition's text.
+
+    Inside a definition every character is a space in the first view, so no
+    `%%...%%` (or math span) is ever recognized there -- and the sweep then
+    read a `#tag` straight out of a comment the renderer deletes, listing
+    the page under a tag no reader can find on it.
+    """
+    from wiki_api.render import render_page_html
+
+    for content in ("ref[^1]\n\n[^1]: note %% #hiddentag %% end\n", "ref[^1]\n\n[^1]: note $x #hiddentag$ here\n"):
+        assert 'class="wikitag"' not in render_page_html(content, []), content
+        assert extract_tags(content) == set(), content
+
+    # The other direction is what makes the footnote mask itself unusable
+    # here: a definition's own text IS rendered, live, in the footnotes
+    # section, so a plain tag in one must still be found.
+    plain = "Body text.[^1]\n\n[^1]: #realtag in the footnote body.\n"
+    assert 'class="wikitag"' in render_page_html(plain, [])
+    assert extract_tags(plain) == {"realtag"}
+
+
+def test_a_backslash_a_wikilink_claims_is_not_an_escape():
+    """Escapes were blanked by one unconditional sub over the whole
+    document, ignoring mistune's leftmost rule.
+
+    A wikilink triggering on `[` first consumes its span RAW, so the escape
+    rule never runs inside it. Blanking there destroyed the match outright
+    when the backslash sat before the closing `]]` -- a link the page
+    really renders, missing from `PageRead.links`/backlinks/the graph --
+    and silently RENAMED the extracted target otherwise, giving the graph a
+    different node from the one the href points at. The escaped display
+    pipe AGENTS.md recommends inside a table cell is the likeliest shape.
+    """
+    assert [link.target for link in extract_wikilinks("see [[Backup\\]] here\n")] == ["Backup\\"]
+    assert _rendered_link_targets("see [[Backup\\]] here\n", []) == ["/wiki/Backup%5C.md"]
+    assert [link.display for link in extract_wikilinks("[[Note|disp\\]]\n")] == ["disp\\"]
+    assert [link.target for link in extract_wikilinks("[[Page\\|display]]\n")] == ["Page\\"]
+    assert [link.heading for link in extract_wikilinks("[[Page#Heading\\|display]]\n")] == ["Heading\\"]
+    assert [link.target for link in extract_wikilinks("[[Page\\_name]]\n")] == ["Page\\_name"]
+
+    # An escape NO wikilink claims is still blanked, exactly as rounds
+    # 23/29/32 established -- the leftmost rule cuts both ways.
+    assert extract_wikilinks("\\[[Target]]\n") == []
+    assert [link.target for link in extract_wikilinks("\\\\[[Target]]\n")] == ["Target"]
+    assert extract_tags("\\#nottag\n") == set()
+
+
+def test_a_yaml_typed_frontmatter_tag_is_not_stringified_as_a_python_repr():
+    """PyYAML resolves YAML 1.1 scalars, so `tags: [no]` arrives as
+    `[False]` and `str()` produced the tag `"False"`.
+
+    That is the phantom the `None` guard beside it exists for -- a name
+    with no relationship to anything the author wrote. For `aliases:` it is
+    worse than a phantom: two declared names collapsed into one wrong one,
+    so neither real name resolved and a bogus one did.
+    """
+    content = "---\naliases: [no, Off]\ntags: [research, no]\n---\n\nbody\n"
+    assert extract_tags(content) == {"research"}
+    assert markup.extract_aliases(content) == []
+    assert extract_tags("---\ntags: [on, off, 0755]\n---\n\nbody\n") == set()
+
+    # Ordinary string values, both shapes, are untouched.
+    assert extract_tags("---\ntags: a, b\n---\n\nbody\n") == {"a", "b"}
+    assert markup.extract_aliases("---\naliases: [Sys Overview, Other]\n---\n\nbody\n") == ["Sys Overview", "Other"]
+
+
+def test_the_escaped_trigger_branches_in_the_scanner_still_run():
+    """`_scan_range()`'s escaped-`%%`/escaped-`$` branches were unreachable:
+    `_mask_code()` blanked every escape pair before the scan could see one.
+
+    They are live again because `_mask_escapes()` leaves an escape a
+    WIKILINK claims alone, which is how one reaches the scanner intact.
+    Both shapes below enter through a comment that opens outside a wikilink
+    and closes inside it, so the scan resumes mid-span on a preserved
+    backslash -- and both must agree with the renderer.
+    """
+    comment_case = "%%o [[q%%\\%%see [[Target]] end%%\n"
+    assert _rendered_link_targets(comment_case, ["Target.md"]) == ["/wiki/Target.md"]
+    assert [link.target for link in extract_wikilinks(comment_case)] == ["Target"]
+
+    math_case = "%%o [[q%%\\$ #livetag $\n"
+    assert extract_tags(math_case) == {"livetag"}

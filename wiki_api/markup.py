@@ -189,7 +189,23 @@ _SCAN_RE = re.compile(_WIKILINK_RE.pattern + "|" + _COMMENT_RE.pattern + "|" + _
 # whose own paragraph content can legitimately continue across several
 # MORE ordinary lines as the same block (no per-line re-chunking needed
 # for those beyond the initial boundary).
-_ATX_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}(?=[ \t]|$)")
+#
+# `^ {0,3}`, spaces only -- found auditing this in round 47, together with
+# `_LIST_START_RE`/`_BLOCKQUOTE_RE` below, which had the identical defect.
+# All three used to write `^[ \t]{0,3}`, while mistune's real block rules
+# (`BlockParser.SPECIFICATION["atx_heading"]`/`["list"]`/`["block_quote"]`)
+# all say `^ {0,3}` -- and CommonMark agrees, because a TAB advances to the
+# next four-column stop, so a tab-indented line is never a block marker at
+# all: it is indented code, or a lazy paragraph continuation. Believing
+# `\t>` was a blockquote sent `_mask_indented_code_blocks()` down its
+# blockquote-recursion branch instead of masking the line as the indented
+# code mistune renders, leaking a `[[Link]]`/`#tag` out of a tab-indented
+# code example as a phantom edge; believing `\t#`/`\t-` were block markers
+# tore a chunk in half around a line that is ordinary paragraph text,
+# DROPPING a real, rendered multi-line wikilink. `_LIST_MARKER_RE` (added
+# for the same purpose one layer down) already had this right and spells
+# out why in its own docstring.
+_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?=[ \t]|$)")
 
 # Mirrors mistune's own `BlockParser.SPECIFICATION["setex_heading"]`
 # pattern EXACTLY (`block_parser.py`, imported by string comparison, not
@@ -305,7 +321,7 @@ _THEMATIC_BREAK_RE = re.compile(r"^ {0,3}((?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[
 # a bullet marker, an ordered marker's ability to force-close the
 # scanner's current chunk depends on what number it starts at, not just
 # its shape.
-_LIST_START_RE = re.compile(r"^[ \t]{0,3}(?:(?P<bullet>[-*+])|(?P<num>\d{1,9})[.)])[ \t]")
+_LIST_START_RE = re.compile(r"^ {0,3}(?:(?P<bullet>[-*+])|(?P<num>\d{1,9})[.)])[ \t]")
 
 # Blockquotes get their OWN separate pattern, not folded into
 # `_LIST_START_RE` above -- found auditing this in round 34. Unlike a
@@ -328,7 +344,7 @@ _LIST_START_RE = re.compile(r"^[ \t]{0,3}(?:(?P<bullet>[-*+])|(?P<num>\d{1,9})[.
 # image (a genuinely HIDDEN tag inside a `%%...%%` comment spanning two
 # `>` lines) leaked out as a phantom tag, since the torn-apart comment
 # never actually "closed" within either half.
-_BLOCKQUOTE_RE = re.compile(r"^[ \t]{0,3}>")
+_BLOCKQUOTE_RE = re.compile(r"^ {0,3}>")
 
 #: A line containing only (optional) whitespace -- a blank line always
 #: ends whatever block precedes it, and never itself has any inline
@@ -758,6 +774,47 @@ def _blockquote_line_is_blank(line: str) -> bool:
     return rest is not None and rest.strip() == ""
 
 
+def _crlf_canonical(text: str) -> str:
+    """Returns `text` with CRLF/CR line endings normalized -- SAME LENGTH.
+
+    mistune normalizes before it parses anything (`Markdown.parse`:
+    `s.replace("\\r\\n", "\\n").replace("\\r", "\\n")`), so every block shape
+    this module has to agree with is decided on LF-only text in the real
+    renderer. This module's own line patterns are all `$`-anchored over a
+    `[ \\t]` class, so on CRLF content a blank line arrives as `"\\r"` and
+    matches none of them -- `_BLANK_LINE_RE` least of all. Found auditing
+    this in round 47: `_split_into_scan_chunks()` then never closed a chunk
+    at a blank line and returned ONE chunk spanning paragraphs mistune
+    keeps entirely separate, so a `%%...%%` comment appeared to close
+    across a blank line and HID a real, rendered link, while a `[[` in one
+    paragraph paired with a `]]` in the next and fabricated one.
+    `_THEMATIC_BREAK_RE`, `_SETEXT_UNDERLINE_RE`, `_FENCE_CLOSE_RE`, the
+    math-block and the table patterns all failed the same way.
+
+    CRLF is not hypothetical here: `_FRONTMATTER_RE` matches `\\r?\\n` for
+    the same reason, and `schemas.py` deliberately admits `\\r` so that
+    Windows editors can write through the API. Content read from disk is
+    LF-normalized by `Path.read_text()`'s universal newlines, so what this
+    protects is every surface that scans the CALLER's in-memory string:
+    `PageRead.links` on the POST/PUT response, and the MCP `check_links`
+    tool.
+
+    Length is preserved, the same contract `_blank_span()` and
+    `_mask_footnote_definitions()` keep, so every offset computed against
+    the original text stays valid: the `\\r` of a `\\r\\n` pair becomes a
+    SPACE -- trailing whitespace, which every pattern here already
+    tolerates and which strips out of a wikilink target exactly as the
+    `\\r` did (`_STRIP_CHARS` holds both) -- and a LONE `\\r` becomes the
+    `\\n` mistune makes of it.
+
+    The `"\\r" not in text` bail-out keeps the overwhelmingly common
+    LF-only case at one scan and no copy at all.
+    """
+    if "\r" not in text:
+        return text
+    return text.replace("\r\n", " \n").replace("\r", "\n")
+
+
 def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -- round-36 bare-'>'-line boundary check added a branch
     """Splits `text` into `(start, end)` offset ranges, each one a single
     approximated CommonMark "block" of inline content -- so
@@ -778,8 +835,15 @@ def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -
     actually completes within a single block gets mistaken for one that
     does, hiding real content underneath it.
 
-    Skips blank lines entirely (no inline content is possible in one) --
-    every other line becomes part of some chunk. A blank line, an ATX
+    Skips blank lines entirely (no inline content is possible in one),
+    and -- corrected in round 47, when the summary was found to still say
+    "every other line becomes part of some chunk" -- three later branches
+    exclude a NON-blank line the same way, each for a reason argued at its
+    own site below: a thematic break (round 42), a bare `>` blank-quote
+    line (round 36), and a callout's marker+title line (rounds 37/39).
+    Nothing else is dropped, so a `#tag` on a `***` line or a `[[Link]]`
+    in a `> [!note]` title is deliberately NOT scanned, exactly as if it
+    sat on a blank line. A blank line, an ATX
     heading (always exactly its own one-line chunk), a list-item marker
     line, or the FIRST line of a blockquote always starts a fresh chunk;
     ordinary lines -- including every REPEATED blockquote-marker line
@@ -1190,11 +1254,30 @@ def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -
             or is_list_start
             or (is_blockquote and (not prev_was_blockquote or _blockquote_line_opens_a_nested_block(line)))
         )
-        prev_was_blockquote = is_blockquote
+        # Both assignments are guarded by `is_blockquote or starts_new_block`
+        # -- found auditing this in round 47. A non-blank line that is
+        # neither a blockquote line nor a block start of its own is a
+        # CommonMark LAZY CONTINUATION: the blockquote above it is still
+        # OPEN, and mistune keeps appending to the same paragraph inside
+        # it. Resetting the two flags to "no quote open" there made the
+        # NEXT `> [!type] ...` line look like a fresh callout one level
+        # deeper than nothing, so the callout branch above excluded its
+        # whole marker+title line from every chunk -- while mistune, still
+        # inside the open quote, renders that line as ordinary paragraph
+        # text with the `[!type]` literal and its `[[link]]`/`#tag` LIVE.
+        # A real, clickable link and a real tag disappeared from
+        # `PageRead.links`, `get_backlinks()` and the graph. Leaving the
+        # flags alone also stops the same line force-starting a fresh
+        # chunk, which matches the one merged paragraph mistune produces.
+        # Blank lines and bare `>` lines still reset both (above): those
+        # genuinely close the quote, a lazy continuation does not.
+        #
         # `callout_depth` alone, not a conditional -- it's already exactly
         # 0 whenever `is_blockquote` is False (`is_blockquote` IS
         # `callout_depth > 0`, computed together just above).
-        prev_blockquote_depth = callout_depth
+        if is_blockquote or starts_new_block:
+            prev_was_blockquote = is_blockquote
+            prev_blockquote_depth = callout_depth
         if starts_new_block:
             if chunk_start < line_start:
                 chunks.append((chunk_start, line_start))
@@ -1356,8 +1439,21 @@ _LIST_FENCE_RE = re.compile(
 )
 
 #: A fenced code block's CLOSING line: the same character, at least as long
-#: as the opener, and nothing else on the line.
-_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*$")
+#: as the opener, and nothing else on the line, indented at most three
+#: SPACES -- the same anchor `_FENCE_OPEN_RE` above already uses.
+#:
+#: `^ {0,3}`, not `^[ \t]*` -- found auditing this in round 47. mistune
+#: builds its own closer as `^ {0,3}<char>{len,}[ \t]*(?:\n|$)`
+#: (`BlockParser.parse_fenced_code`), i.e. CommonMark §4.5: a backtick/
+#: tilde run indented four or more spaces, or by a tab, is code CONTENT,
+#: not a closer. Accepting one ended the mask early on a fence mistune
+#: keeps open to end of document -- so a nested-fence example (exactly the
+#: "page documenting this wiki's own syntax" case `_mask_code` exists for)
+#: had everything after the fake closer scanned as live markdown, and its
+#: `[[Link]]`/`#tag` became a phantom edge in the graph. It also
+#: falsified `mask_fenced_blocks()`'s own docstring sentence about an
+#: unclosed fence running to end of document, which is now true again.
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
 
 
 def mask_fenced_blocks(text: str) -> str:
@@ -1628,21 +1724,68 @@ def _mask_code_spans(segment: str) -> str:
     """Blanks the inline code spans in ONE block's text, skipping any that
     a wikilink already claims.
 
-    Models mistune's actual inline scan, which is LEFTMOST-match across all
-    registered rules: at each position the earliest-starting rule wins, and
-    `wikilink`/`wikiembed` start on `[`/`!` while a code span starts on a
-    backtick, so the two can never tie -- whichever comes first consumes
-    its whole span and the other never sees inside it.
-
-    Round 45 found `_mask_code` had only half of that: it blanked code
-    spans unconditionally, including ones sitting INSIDE a wikilink that
-    mistune resolves first. Verified directly against the renderer,
+    Round 45 found `_mask_code` had only half of mistune's leftmost rule
+    (see `_mask_outside_wikilinks()` below): it blanked code spans
+    unconditionally, including ones sitting INSIDE a wikilink that mistune
+    resolves first. Verified directly against the renderer,
     ``[[Page#a `b` c]]`` renders as a live link whose heading keeps its
     backticks literally -- but the masking blanked them, so
     `extract_wikilinks()` reported a link with a mangled heading, and (with
     the tempered-class fix above) could even report one the renderer never
     produced. Walking the two rules in leftmost order instead makes this
     agree with the renderer in both directions.
+    """
+    return _mask_outside_wikilinks(segment, _CODE_SPAN_RE)
+
+
+def _mask_escapes(segment: str) -> str:
+    r"""Blanks the CommonMark backslash-escape PAIRS in ONE block's text,
+    skipping any that a wikilink already claims.
+
+    An escaped delimiter is literal text to the renderer, so blanking the
+    pair is what keeps `\[[Target]]` from being counted as a link and
+    `` \` `` from opening a code span -- see `_ESCAPE_RE`'s own comment for
+    the full contract, which is unchanged.
+
+    What changed in round 47 is WHERE it applies. This used to be one
+    unconditional `_ESCAPE_RE.sub()` over the whole document, which is the
+    exact half-of-the-rule mistake round 45 had already fixed one layer
+    down for code spans: mistune's `escape` rule and its `wikilink` rule
+    compete leftmost, and a wikilink triggering on `[` first consumes its
+    whole span RAW -- the escape rule never runs inside it. Blanking an
+    escape there disagreed with the renderer in two directions: a
+    backslash immediately before the closing `]]` (`see [[Backup\]] here`)
+    destroyed the match entirely, so a link the page really renders was
+    missing from `PageRead.links`/`get_backlinks()`/the graph; and a
+    backslash anywhere else in the span silently RENAMED the extracted
+    target (`[[Page\|display]]` came back as `Page  display` while the
+    rendered href was `Page\.md`, i.e. two different graph nodes for one
+    link). The escaped display pipe AGENTS.md recommends inside a table
+    cell (`[[page#Heading\|display]]`) is the shape most likely to hit it.
+
+    Per BLOCK, not per document, for the same reason `_mask_code_spans()`
+    is: mistune's inline parser runs once per block, so the wikilink that
+    gets to claim an escape has to be one that could really contain it.
+    """
+    # A block with no backslash at all -- the overwhelming common case --
+    # cannot contain an escape pair, so it skips both searches and the
+    # rebuild entirely.
+    if "\\" not in segment:
+        return segment
+    return _mask_outside_wikilinks(segment, _ESCAPE_RE)
+
+
+def _mask_outside_wikilinks(segment: str, pattern: re.Pattern[str]) -> str:
+    """Blanks every `pattern` match in ONE block's text that a wikilink
+    does not already claim -- the shared body of `_mask_code_spans()` and
+    `_mask_escapes()` above, which differ only in the pattern they blank.
+
+    Models mistune's actual inline scan, which is LEFTMOST-match across all
+    registered rules: at each position the earliest-starting rule wins, and
+    `wikilink`/`wikiembed` start on `[`/`!` while a code span starts on a
+    backtick and an escape on a backslash, so neither can tie with a
+    wikilink -- whichever comes first consumes its whole span and the other
+    never sees inside it.
     """
     out: list[str] = []
     pos = 0
@@ -1670,7 +1813,7 @@ def _mask_code_spans(segment: str) -> str:
     link_stale = True
     while True:
         if span_stale:
-            span = _CODE_SPAN_RE.search(segment, pos)
+            span = pattern.search(segment, pos)
             span_stale = False
         if span is None:
             break
@@ -1756,9 +1899,11 @@ def _mask_code(text: str, chunks: list[tuple[int, int]] | None = None) -> str:
     already at least as fine as the blank line that ends a CommonMark
     type-6 HTML block, so the worst this can do is mask too LITTLE.
     """
-    # Escapes are blanked AFTER fences and BEFORE spans: a backslash inside
-    # a fenced block is literal code (already blanked either way), whereas
-    # an escaped backtick outside one must not open a span.
+    # Line endings first, before any pattern here reads a line shape --
+    # see `_crlf_canonical()` for the round-47 finding this closes. Free
+    # (one substring scan, no copy) on LF-only content, and length-
+    # preserving either way, so `chunks` stays valid against it.
+    text = _crlf_canonical(text)
     # List-opened fences first (they need a whole-block match, see
     # `_LIST_FENCE_RE`), so the line scanner cannot mistake such a block's
     # own closing fence for an opener.
@@ -1766,7 +1911,6 @@ def _mask_code(text: str, chunks: list[tuple[int, int]] | None = None) -> str:
         mask_fenced_blocks(_LIST_FENCE_RE.sub(_blank_span, text)),
         source=text,
     )
-    masked = _ESCAPE_RE.sub(_blank_span, masked)
     if chunks is None:
         chunks = _split_into_scan_chunks(text)
     out: list[str] = []
@@ -1775,7 +1919,21 @@ def _mask_code(text: str, chunks: list[tuple[int, int]] | None = None) -> str:
         segment = masked[start:end]
         out.append(masked[prev:start])
         _depth, first = _blockquote_nesting_depth_and_rest(segment.split("\n", 1)[0])
-        out.append(_blank_text(segment) if _HTML_BLOCK_OPEN_RE.match(first) else _mask_code_spans(segment))
+        # Escapes are blanked AFTER fences and BEFORE spans: a backslash
+        # inside a fenced block is literal code (already blanked either
+        # way), whereas an escaped backtick outside one must not open a
+        # span. Inside this per-chunk loop as of round 47, no longer as one
+        # `_ESCAPE_RE.sub()` over the whole document -- see
+        # `_mask_escapes()` for the finding, and for why a block boundary
+        # is the right scope. Only the chunks are escape-masked, which is
+        # the whole of what is ever scanned: `_scan_range()` and
+        # `extract_tags()`'s own `_TAG_RE` sweep are both bounded by these
+        # same `(start, end)` spans, and the only character either of them
+        # reads outside one is `_TAG_RE`'s lookbehind at `start - 1`, which
+        # every excluded line ends on a newline to leave.
+        out.append(
+            _blank_text(segment) if _HTML_BLOCK_OPEN_RE.match(first) else _mask_code_spans(_mask_escapes(segment)),
+        )
         prev = end
     out.append(masked[prev:])
     return "".join(out)
@@ -2054,6 +2212,75 @@ def _mask_footnote_definitions(text: str) -> str:
     return _REF_FOOTNOTE_RE.sub(_blank, text)
 
 
+def _footnote_definition_spans(text: str) -> list[tuple[int, int]]:
+    """The `(start, end)` offsets of every footnote DEFINITION in `text` --
+    the same `_REF_FOOTNOTE_RE` matches `_mask_footnote_definitions()`
+    above blanks, handed back as spans instead of a masked copy. Shares
+    that function's `"[^" not in text` bail-out, for the same reason.
+    """
+    if "[^" not in text:
+        return []
+    return [m.span() for m in _REF_FOOTNOTE_RE.finditer(text)]
+
+
+def _mask_hidden_content_in_footnote_definitions(body_scanned: str, body: str) -> str:
+    """Blanks, inside each footnote DEFINITION of `body_scanned`, whatever
+    a scan of that definition's own text says is not real content -- its
+    `%%comment%%` and math spans, and its wikilink spans. Same length.
+
+    Found auditing this in round 47. `extract_tags()` resolves comments and
+    math through `_scan_real_content()`, which works on a
+    footnote-MASKED copy: inside a definition every character is already a
+    space there, so no comment or math span is ever RECOGNIZED in one, and
+    the whole definition comes back as a single ordinary "text" run. The
+    tag sweep then re-scans the copy that still HAS the definition's text,
+    and reads a `#tag` straight out of a `%%...%%` comment the renderer
+    deletes -- `/tags/<tag>` listing a page on which the tag appears
+    nowhere. Blanking those spans here is what makes the two views agree
+    again on the one region where they differ.
+
+    Not fixed by simply handing `extract_tags()` the footnote-masked copy:
+    a footnote definition's own text IS rendered, live, in the
+    `<section class="footnotes">` at the bottom of the page, so a plain
+    `#tag` in one is real and must keep being found
+    (`test_extract_tags_a_hashtag_inside_a_footnote_definition_is_still_found`).
+    The definition is masked for the OTHER pass because mistune splices it
+    out of the surrounding paragraph (see `_REF_FOOTNOTE_RE`'s own
+    comment); it is a separate block, not absent content, and this scans
+    it as one.
+
+    Definition spans are taken from `body` -- the un-code-masked text
+    `_scan_real_content()` itself derives them from -- while the scanning
+    and the blanking happen on `body_scanned`, so both passes agree about
+    which regions are definitions.
+    """
+    spans = _footnote_definition_spans(body)
+    if not spans:
+        return body_scanned
+    out: list[str] = []
+    prev = 0
+    for start, end in spans:
+        out.append(body_scanned[prev:start])
+        cursor = start
+        for item in _scan_range(body_scanned, start, end):
+            # Only a "text" item is real, scannable content; everything
+            # else in the span is either a consumed comment/math span (no
+            # item at all, so it shows up as a GAP between items) or a
+            # wikilink match, whose interior is link syntax rather than
+            # tag-bearing prose -- exactly what the main pass excludes
+            # from `extract_tags()`'s sweep everywhere else.
+            if item[0] != "text":
+                continue
+            _kind, item_start, item_end = item
+            out.append(_blank_text(body_scanned[cursor:item_start]))
+            out.append(body_scanned[item_start:item_end])
+            cursor = item_end
+        out.append(_blank_text(body_scanned[cursor:end]))
+        prev = end
+    out.append(body_scanned[prev:])
+    return "".join(out)
+
+
 def _scan_real_content(text: str) -> list[tuple]:
     """Single left-to-right scan of `text` resolving `%%...%%` comments
     against `[[...]]`/`![[...]]` wikilink/embed matches (`_WIKILINK_RE`)
@@ -2113,6 +2340,19 @@ def _scan_real_content(text: str) -> list[tuple]:
       fix introduced and fixed within round 28 itself -- see `_SCAN_RE`'s
       own comment).
 
+    Both of those examples now reach this scan already resolved, and this
+    paragraph used to read as if they did not -- corrected in round 47.
+    `_mask_code()` blanks every escape PAIR before the scan runs (round
+    45's `_ESCAPE_RE`, and `[`, `%`, `$` and `!` are all in its class), so
+    for `\\[[Target]]`/`\\%%[[Target]]%%` the trigger is gone by the time
+    `_SCAN_RE` looks, and the branches below produce nothing because there
+    is nothing left to demote or recurse into. They give the identical
+    answers either way (pinned by the round-29 tests), and they are still
+    LIVE, not dead: `_mask_escapes()` deliberately leaves an escape a
+    WIKILINK claims alone (mistune's leftmost rule -- see there), so an
+    escaped `%%`/`$` trigger sitting inside a wikilink's own span reaches
+    the scan intact and is decided here.
+
     Returns a list of items, each either `("text", start, end)` -- a run
     of real (non-comment, non-wikilink, non-escaped-away) text, using
     ORIGINAL `text` offsets throughout (never a mutated/re-indexed copy,
@@ -2154,6 +2394,11 @@ def _scan_real_content(text: str) -> list[tuple]:
     own `has_closer_at_or_after` math-block lookahead).
     """
     items: list[tuple] = []
+    # Line endings first, so every block boundary below is decided on the
+    # same LF-only text mistune parses -- `_crlf_canonical()` is length-
+    # preserving, so the offsets in the items returned from here stay
+    # valid against the caller's own original string.
+    text = _crlf_canonical(text)
     # Computed ONCE and handed to `_mask_code` as well -- it needs the same
     # boundaries to confine each code-span search to a single block, and it
     # cannot derive them itself here because the copy it receives has
@@ -2716,9 +2961,12 @@ def extract_tags(content: str) -> set[str]:
     below is unaffected.
 
     Each real-content text run is scanned for `#tag`s via
-    `_TAG_RE.finditer(body, start, end)` -- `pos`/`endpos` bounds on the
-    ORIGINAL `body` string, not `_TAG_RE.finditer()` over an isolated
-    substring copy -- found auditing this in round 28: `_TAG_RE`'s own
+    `_TAG_RE.finditer(body_scanned, start, end)` -- `pos`/`endpos` bounds
+    on the whole masked copy of `body`, not `_TAG_RE.finditer()` over an
+    isolated substring copy (this used to say "the ORIGINAL `body`
+    string", which stopped being true when the code mask landed and was
+    corrected in round 47) -- found auditing this in round 28:
+    `_TAG_RE`'s own
     `(?<!\\S)` lookbehind (a tag must not be glued directly onto other
     content) needs to see the REAL character actually preceding a run's
     start in `body` (e.g. a `]` immediately before, from an adjacent
@@ -2738,11 +2986,19 @@ def extract_tags(content: str) -> set[str]:
     # straight out of that scan; tags re-scan, so they have to re-scan the
     # same view of the document.
     #
+    # The two views differ by exactly one thing, and the comment here used
+    # to claim they did not: `_scan_real_content()` resolves comments and
+    # math against a FOOTNOTE-masked copy as well, so it recognizes neither
+    # inside a footnote definition. `_mask_hidden_content_in_footnote_
+    # definitions()` scans each definition on its own and blanks what it
+    # hides, which is what closes that gap -- see there for the round-47
+    # finding.
+    #
     # `_blank_span` is length-preserving, so every offset below stays valid,
     # and this function's own lookbehind reasoning is untouched: only code
     # CONTENT becomes spaces, so a tag sitting right after a wikilink's `]`
     # still sees that real character.
-    body_scanned = _mask_code(body)
+    body_scanned = _mask_hidden_content_in_footnote_definitions(_mask_code(body), _crlf_canonical(body))
     inline_tags = set()
     for item in _scan_real_content(body):
         if item[0] != "text":
@@ -2775,7 +3031,26 @@ def _frontmatter_tags(frontmatter: dict) -> set[str]:
     values = raw if isinstance(raw, list) else [raw]
     tags: set[str] = set()
     for value in values:
-        if value is None or isinstance(value, (list, dict)):
+        if not isinstance(value, str):
+            # `not isinstance(value, str)` as of round 47, generalizing the
+            # `None`/list/dict guard this used to be -- the two cases below
+            # are still the reasons it exists, and a THIRD one joined them:
+            # PyYAML resolves YAML 1.1 scalars, so `tags: [research, no]`
+            # arrives as `[..., False]` and `tags: [0755]` as `[493]`, and
+            # `str()` then produced `"False"`/`"493"` -- the same phantom
+            # the `None` case describes, with the same "no relationship to
+            # anything the author wrote" problem, and no way to recover the
+            # text that was typed from a value PyYAML has already resolved.
+            # Emitting nothing is never worse than emitting a fabricated
+            # name: a frontmatter tag is not rendered anywhere on the page
+            # either way, and for `extract_aliases()` below it is strictly
+            # better, since `aliases: [no, Off]` used to COLLAPSE two
+            # declared names into the single wrong alias `False` -- so
+            # neither real name resolved, and one bogus one did. A purely
+            # numeric tag has no inline counterpart to lose, either:
+            # `_TAG_RE`'s own comment records that `#123` is deliberately
+            # not a tag.
+            #
             # `None`: a blank list item (`tags:\n  - a\n  -\n  - c`, valid
             # YAML that parses to `['a', None, 'c']` -- a plausible typo,
             # not a contrived input) used to sail through this guard
@@ -2809,7 +3084,7 @@ def _frontmatter_tags(frontmatter: dict) -> set[str]:
             # touches it, closes this off at zero cost for the legitimate
             # case (real tag values are always scalars).
             continue
-        for part in str(value).split(","):
+        for part in value.split(","):
             tag = part.strip().lstrip("#")
             if tag:
                 # NFC-normalized for the same reason extract_tags()'s own
@@ -2852,11 +3127,12 @@ def extract_aliases(content: str) -> list[str]:
     seen: set[str] = set()
     for value in values:
         # See `_frontmatter_tags`'s own extensive comment on this exact
-        # guard -- both failure modes (phantom "None" entries, and the
-        # YAML-anchor str() blowup) apply here unchanged.
-        if value is None or isinstance(value, (list, dict)):
+        # guard -- all three failure modes (phantom "None" entries, the
+        # YAML-anchor str() blowup, and a YAML-typed scalar stringified as
+        # a Python repr) apply here unchanged, the last one worst of all.
+        if not isinstance(value, str):
             continue
-        for part in str(value).split(","):
+        for part in value.split(","):
             alias = part.strip()
             if not alias:
                 continue
@@ -2973,11 +3249,16 @@ def build_target_index(known_paths: list[str]) -> dict[str, list[str]]:
     the fly" design SPEC commits to -- this is still recomputed fresh on
     every request, just once per request instead of once per link.
 
-    Keys are NFC-normalized full paths AND NFC-normalized basenames (a
-    wikilink target has no folder component, so it needs to match either
-    form -- see `resolve_target_path`'s own docstring on why NFC, not
-    plain `==`); values are the list of original, un-normalized paths
-    from `known_paths` that map to that key (usually one, but Obsidian's
+    Keys are the NFC-normalized forms of EVERY path suffix -- the full
+    path, the basename, and every intermediate suffix between them, so
+    `a/b/c/Meeting.md` contributes four keys (see the loop below for why,
+    and `resolve_target_path` on why NFC, not plain `==`). This used to
+    say "full paths AND basenames", with "a wikilink target has no folder
+    component" as the reason; a wikilink target may name folders, and the
+    loop directly below has indexed them since suffix resolution landed
+    (SPEC §4.9, 2026-08-18) -- corrected in round 47. Values are the list
+    of original, un-normalized paths from `known_paths` that map to that
+    key (usually one, but Obsidian's
     own "same filename in more than one folder" tie case, GPC-185, can
     produce more than one -- `resolve_target_path` still picks
     deterministically via `min()` at lookup time, same as before).
@@ -3004,7 +3285,13 @@ def resolve_target_path(
     path_index: dict[str, list[str]],
     alias_index: AliasIndex = None,
 ) -> str | None:
-    """Resolves a wikilink target (a bare page name, no folder) to a real page path.
+    """Resolves a wikilink target to a real page path.
+
+    The target may be a bare page name (`[[Meeting]]`), the full path, or
+    any suffix in between (`[[c/Meeting]]` for `a/b/c/Meeting.md`) -- this
+    summary used to say "a bare page name, no folder", which
+    `test_an_intermediate_suffix_resolves` has contradicted since suffix
+    resolution landed (SPEC §4.9); corrected in round 47.
 
     Obsidian resolves `[[Page Name]]` by filename, searching the whole
     vault. Ties (the same filename in more than one folder) resolve to
@@ -3381,13 +3668,16 @@ def shortest_link_target(path: str, path_index: dict[str, list[str]]) -> str:
     page. There is no red link to notice and nothing for `check-links` to
     report; the reader simply arrives somewhere else.
 
-    Only two candidates are tried, the basename and the full path, because
-    those are the only forms `build_target_index()` actually indexes. An
-    intermediate suffix (`[[c/Meeting]]` for `a/b/c/Meeting.md`) resolves
-    to nothing here, so offering it would emit a broken link. Obsidian does
-    support those, which makes this occasionally more verbose than Obsidian
-    would be -- never wrong, just longer, and closing the gap means
-    widening the index for every lookup in the app, not just this one.
+    EVERY path suffix is tried, shortest first -- the basename, then each
+    intermediate suffix (`[[c/Meeting]]` for `a/b/c/Meeting.md`), then the
+    full path -- because `build_target_index()` indexes every one of them
+    and `resolve_target_path()` resolves every one of them. This paragraph
+    used to say the opposite (two candidates only, an intermediate suffix
+    "resolves to nothing here", and widening the index as unpaid future
+    work); the index was widened on 2026-08-18, SPEC §4.9, and the claim
+    was corrected in round 47. `test_shortest_link_target_uses_an_
+    intermediate_suffix_when_that_is_enough` and
+    `test_an_intermediate_suffix_resolves` pin both halves.
 
     The `.md` suffix is dropped from the returned text, matching how these
     links are normally written; `retarget_wikilinks()` puts it back when
@@ -3498,11 +3788,22 @@ def retarget_wikilinks(
         if not target or resolve_target_path(target, path_index) != old_path:
             continue
         # Whitespace inside the brackets is the author's; only the name
-        # between it is this function's business.
-        lead = raw[: len(raw) - len(raw.lstrip(_STRIP_CHARS))]
-        trail = raw[len(raw.rstrip(_STRIP_CHARS)) :]
+        # between it is this function's business -- and it is sliced out of
+        # `stripped`, the byte-for-byte original, not out of `raw`. `raw`
+        # comes from the scanner's LINE-ENDING-CANONICAL view (see
+        # `_crlf_canonical()`, round 47), where the `\r` of a CRLF pair is a
+        # space; both characters are in `_STRIP_CHARS`, so the two agree on
+        # the LENGTHS below, but writing `raw`'s copy back would rewrite an
+        # author's `\r` as a space on a page this function only meant to
+        # retarget.
+        lead_len = len(raw) - len(raw.lstrip(_STRIP_CHARS))
+        trail_len = len(raw) - len(raw.rstrip(_STRIP_CHARS))
+        target_start = m.start("target") + offset
+        target_end = m.end("target") + offset
+        lead = stripped[target_start : target_start + lead_len]
+        trail = stripped[target_end - trail_len : target_end]
         replacement = new_name if target.lower().endswith(".md") else new_name_bare
-        edits.append((m.start("target") + offset, m.end("target") + offset, lead + replacement + trail))
+        edits.append((target_start, target_end, lead + replacement + trail))
 
     # Applied right to left so each span's offsets stay valid as earlier
     # ones are still unedited.
