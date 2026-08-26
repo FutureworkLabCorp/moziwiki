@@ -1791,3 +1791,52 @@ def test_a_transcluded_note_resolves_its_own_alias_links():
     embedded = render_page_html("![[Note]]\n", list(pages), embed=embed_context(pages.get), alias_index=alias_index)
     assert 'class="wiki-embed"' in embedded, "sanity: it really did transclude"
     assert "wikilink-new" not in embedded, "the same link must resolve inside the embed too"
+
+
+# -- round 47 ---------------------------------------------------------------
+
+
+def test_slug_wikilink_pattern_does_not_backtrack_on_a_heading():
+    """`_SLUG_WIKILINK_RE` is a FOURTH wikilink regex, added after round 13's
+    ReDoS fix and never given its `[` exclusion.
+
+    The two round-13 regression tests above put the pathological string in a
+    PARAGRAPH, which never reaches `slugify_heading()` -- so they passed
+    while the identical input in a HEADING took ~15s. It runs on every
+    heading's raw text and on every heading-looking line of a transcluded
+    body, and `GET /orphan-assets` renders every page in the vault, so one
+    such page made a wiki-wide report pay the cost on every request.
+    """
+    payload = "[[" * 12000 + "x"
+
+    start = time.monotonic()
+    render_page_html("# " + payload, [])
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like the heading-path ReDoS regressed"
+
+    # The round-45 shape this must NOT go back to breaking: a heading
+    # carrying bracketed prose is real content in this wiki, so the fix is
+    # the tempered classes, not round 13's blanket `[` exclusion.
+    html = render_page_html("# [[Project#2.1 `[확인됨]` 표기|§2.1]]\n", ["Project.md"])
+    assert 'id="21"' in html, html
+
+
+def test_a_transclusion_does_not_end_at_a_hash_line_inside_a_fenced_block():
+    """`_extract_section()` scanned the raw body, so a `# comment` line
+    inside a ```` ```python ```` block read as a heading.
+
+    It cut the section short there -- and because the cut landed between the
+    opening fence and its closer, the fragment carried an UNCLOSED fence
+    into the host document, where it swallows everything after the embed.
+    """
+    from wiki_api.render import embed_context
+
+    pages = {
+        "Note.md": "# Alpha\n\n```python\n# not a heading\nx = 1\n```\n\nafter fence\n\n# Beta\n\nbeta body\n",
+    }
+    html = render_page_html("![[Note#Alpha]]\n\nhost text after\n", list(pages), embed=embed_context(pages.get))
+
+    assert 'class="wiki-embed"' in html  # sanity: it really did transclude
+    assert "after fence" in html, "the section was cut at the in-fence '#' line"
+    assert "beta body" not in html, "the section must still stop at the real next heading"
+    assert "host text after" in html, "an unclosed fence swallowed the rest of the host page"

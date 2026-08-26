@@ -58,6 +58,7 @@ from wiki_api.markup import (
     asset_candidates,
     build_target_index,
     extend_past_combining_marks,
+    mask_fenced_blocks,
     normalize_wikilink_target,
     resolve_asset_path,
     resolve_target_path,
@@ -246,7 +247,36 @@ EMBEDDABLE_EXTENSIONS = _MARKUP_EMBEDDABLE_EXTENSIONS
 #: display pipe, `[[Page#Heading]]` shows "Page#Heading" and `[[#Heading]]`
 #: shows "Heading". Applied before `_SLUG_STRIP_RE` below, which would
 #: otherwise merely delete the brackets and leave BOTH halves in the slug.
-_SLUG_WIKILINK_RE = re.compile(r"!?\[\[(?P<target>[^\]|]*?)(?:\|(?P<display>[^\]]*?))?\]\]")
+#:
+#: Built from `markup.WIKILINK_TEXT_*`, not from hand-rolled classes --
+#: found auditing this in round 47. This pattern is a FOURTH wikilink
+#: regex, added after round 13 killed the unterminated-`[[` ReDoS by
+#: excluding `[` from the classes in `markup.py`, and it never received
+#: that exclusion: `[^\]|]*?` and `[^\]]*?` both admit `[`, so on a run of
+#: `[[` the target group can cross into the next `[[` at every one of n
+#: start positions. Measured: `.sub()` alone went 3000 -> 0.75s, 6000 ->
+#: 3.60s, 12000 -> 14.78s, clean quadratic, while `_SLUG_STRIP_RE` on the
+#: identical input took 0.0018s -- this one regex, not the slug pipeline.
+#: It runs on the raw text of EVERY heading (`_make_heading_id_fn`) and on
+#: every heading-looking line of a transcluded body (`_extract_section`),
+#: so a 24KB page whose body is `# ` + `[[`*12000 made `GET /wiki/<page>`
+#: take ~10s and `GET /orphan-assets` -- which renders every page in the
+#: vault -- pay it again on every request for as long as the file existed.
+#: The two existing ReDoS regression tests put the pathological string in
+#: a PARAGRAPH, which never reaches `slugify_heading()`, so they passed.
+#:
+#: The fix is NOT round 13's blanket `[` exclusion: round 45 deliberately
+#: replaced that on the heading/display groups with these tempered
+#: alternations, because a heading carrying bracketed prose is real
+#: content in this wiki. Their branches are mutually exclusive, so there
+#: is nothing to backtrack through, and `\[(?!\[)` still refuses to run
+#: past the next `[[`, which is what bounds each start position. Sharing
+#: the classes also stops this pattern drifting from `markup._WIKILINK_RE`
+#: about which links exist, which is the whole reason they are public.
+_SLUG_WIKILINK_RE = re.compile(
+    r"!?\[\[(?P<target>" + WIKILINK_TEXT_HEADING + r"*?)"
+    r"(?:\|(?P<display>" + WIKILINK_TEXT_DISPLAY + r"*?))?\]\]"
+)
 
 _SLUG_STRIP_RE = re.compile(r"[*_`~\[\]()#]")
 # `COMBINING_MARK_CHAR_CLASS_RANGES` baked directly into the ALLOWED
@@ -1340,20 +1370,31 @@ def _extract_section(body: str, heading: str) -> str | None:
     """
     want = slugify_heading(heading)
     lines = body.splitlines()
+    # Headings are looked for in a FENCE-MASKED copy and emitted from the
+    # real one -- found auditing this in round 47, the same masked/source
+    # split `markup._mask_indented_code_blocks` uses. Both loops below
+    # used to run on `body` directly, so a `# comment` line inside a
+    # ```` ```python ```` block counted as a heading: it ended the section
+    # early (silently dropping the rest) and, because the cut landed
+    # between the opening fence and its closer, the transcluded fragment
+    # carried an UNCLOSED fence into the host document, where it swallowed
+    # everything after the embed. `mask_fenced_blocks` is length- and
+    # line-preserving, so indices stay aligned with `lines`.
+    scan_lines = mask_fenced_blocks(body).splitlines()
     start = level = None
-    for i, line in enumerate(lines):
-        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+    for i, scan_line in enumerate(scan_lines):
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", scan_line)
         if m and slugify_heading(m.group(2)) == want:
             start, level = i, len(m.group(1))
             break
     if start is None:
         return None
     out = [lines[start]]
-    for line in lines[start + 1 :]:
-        m = re.match(r"^(#{1,6})\s+", line)
+    for i in range(start + 1, len(lines)):
+        m = re.match(r"^(#{1,6})\s+", scan_lines[i])
         if m and len(m.group(1)) <= level:
             break
-        out.append(line)
+        out.append(lines[i])
     return "\n".join(out).strip("\n")
 
 
