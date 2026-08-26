@@ -95,6 +95,7 @@ _CSS = (TEMPLATE_DIR / "wiki.css").read_text(encoding="utf-8")
 _EDIT_SAVE_JS = (TEMPLATE_DIR / "js" / "edit_save.js").read_text(encoding="utf-8")
 _GRAPH_JS = (TEMPLATE_DIR / "js" / "graph.js").read_text(encoding="utf-8")
 _MERMAID_JS = (TEMPLATE_DIR / "js" / "mermaid_init.js").read_text(encoding="utf-8")
+_OFFICE_PREVIEW_JS = (TEMPLATE_DIR / "js" / "office_preview.js").read_text(encoding="utf-8")
 _SIDEBAR_JS = (TEMPLATE_DIR / "js" / "sidebar.js").read_text(encoding="utf-8")
 
 
@@ -216,6 +217,7 @@ env.globals["CSS"] = Markup(_CSS)  # noqa: S704
 env.globals["EDIT_SAVE_JS"] = Markup(_EDIT_SAVE_JS)  # noqa: S704
 env.globals["GRAPH_JS"] = Markup(_GRAPH_JS)  # noqa: S704
 env.globals["MERMAID_JS"] = Markup(_MERMAID_JS)  # noqa: S704
+env.globals["OFFICE_PREVIEW_JS"] = Markup(_OFFICE_PREVIEW_JS)  # noqa: S704
 env.globals["SIDEBAR_JS"] = Markup(_SIDEBAR_JS)  # noqa: S704
 env.globals["json_for_script"] = json_for_script
 

@@ -72,6 +72,9 @@ from wiki_api.markup import (
     IMAGE_EXTENSIONS as _MARKUP_IMAGE_EXTENSIONS,
 )
 from wiki_api.markup import (
+    OFFICE_EXTENSIONS as _MARKUP_OFFICE_EXTENSIONS,
+)
+from wiki_api.markup import (
     PDF_EXTENSIONS as _MARKUP_PDF_EXTENSIONS,
 )
 from wiki_api.markup import (
@@ -240,6 +243,7 @@ IMAGE_EXTENSIONS = _MARKUP_IMAGE_EXTENSIONS
 PDF_EXTENSIONS = _MARKUP_PDF_EXTENSIONS
 VIDEO_EXTENSIONS = _MARKUP_VIDEO_EXTENSIONS
 AUDIO_EXTENSIONS = _MARKUP_AUDIO_EXTENSIONS
+OFFICE_EXTENSIONS = _MARKUP_OFFICE_EXTENSIONS
 EMBEDDABLE_EXTENSIONS = _MARKUP_EMBEDDABLE_EXTENSIONS
 
 #: A wikilink as it appears inside a HEADING, reduced to the text a reader
@@ -766,13 +770,34 @@ def _asset_src(target: str, resolved: str | None) -> str:
 
     An unresolved target keeps the old behaviour rather than becoming an
     error: making a broken attachment VISIBLE belongs to `check_links` and
-    the graph, not to a silent change in what the renderer emits. The one
-    exception is recordings, which show nothing at all -- see
-    `_asset_embed_element`.
+    the graph, not to a silent change in what the renderer emits. The
+    exceptions are the kinds that show nothing (recordings) or show something
+    indistinguishable from working (Office attachments) --
+    `_INVISIBLY_BROKEN_EXTENSIONS`, see `_asset_embed_element`.
     """
     if resolved is not None:
         return escape(f"/assets/{quote(resolved)}")
     return escape(f"/assets/{quote(unicodedata.normalize('NFC', target))}")
+
+
+#: The exact opening tag an `![[report.xlsx]]` embed renders, and the
+#: substring `routers/views.py` tests `content_html` against to decide whether
+#: a page needs the preview dialog and its script. Shared as a constant for
+#: the same reason `MERMAID_BLOCK_MARKER` is -- see its comment, including why
+#: a page cannot forge this string to force the script onto other readers
+#: (`escape=True`, so raw HTML typed into a page arrives as `&lt;a ...`).
+#:
+#: Emitted WITHOUT a trailing `>` so the marker is the whole discriminator: a
+#: gate testing for `<a class="wiki-embed-office"` must not also match a
+#: hypothetical `wiki-embed-office-something` class added later.
+OFFICE_ATTACHMENT_MARKER = '<a class="wiki-embed-office"'
+
+#: The embed kinds whose failure a READER cannot see. Video and audio render
+#: an empty player (see `_asset_embed_element`); an Office attachment renders
+#: an anchor that looks exactly like a working one until it is clicked, which
+#: is the same silence one step later. Images (`alt`) and PDFs (the `<object>`
+#: fallback link) do show something, so they keep the literal path.
+_INVISIBLY_BROKEN_EXTENSIONS = VIDEO_EXTENSIONS + AUDIO_EXTENSIONS + OFFICE_EXTENSIONS
 
 
 def _asset_embed_element(target: str, label: str, asset_index: dict[str, list[str]] | None) -> str | None:
@@ -785,7 +810,7 @@ def _asset_embed_element(target: str, label: str, asset_index: dict[str, list[st
 
     `label` is already HTML-escaped by the caller.
 
-    The four kinds do NOT degrade equally when the file is missing, and it is
+    The five kinds do NOT degrade equally when the file is missing, and it is
     worth being exact rather than reassuring about which do:
 
     - `<img>` shows its `alt` text. Visible.
@@ -799,25 +824,30 @@ def _asset_embed_element(target: str, label: str, asset_index: dict[str, list[st
       (HTML Standard: "User agents should not show this content to the
       user"). Confirmed in Chromium: a missing `.mp4` renders an empty
       300x150 player, `innerText` empty, `error` MEDIA_ELEMENT_ERROR.
+    - An Office attachment (2026-08-26) renders an `<a>`, which is visible --
+      and that is exactly the problem, because it is visible in a way that is
+      INDISTINGUISHABLE from a working one. An `<img>` with no file shows a
+      broken-image glyph; a link to a file that is not there looks correct
+      until a reader clicks it and gets a 404. It joins the silent kinds.
 
     The label is still passed as that child, because it costs nothing and is
     correct for the case it actually covers.
 
-    **That last case is closed here (SPEC section 4.10, step 4's open gap,
-    2026-08-25):**
+    **The silent cases are closed here (SPEC section 4.10, step 4's open gap,
+    2026-08-25; extended to Office attachments 2026-08-26):**
     when the asset index is authoritative and says the target resolves to
-    nothing, a video or audio embed renders a visible notice INSTEAD of a
-    player that would show nothing. This does reverse a piece of step 2 --
-    "an unresolved target keeps today's literal path" -- and the reversal is
-    deliberately narrow:
+    nothing, those kinds render a visible notice INSTEAD of an element that
+    would show nothing (or, for Office, nothing wrong). This does reverse a
+    piece of step 2 -- "an unresolved target keeps today's literal path" --
+    and the reversal is deliberately narrow:
 
-    - Only `<video>`/`<audio>`. The other two already degrade where a reader
-      can see it, so marking them would be cosmetic rather than closing a
-      silence, and it would churn the common case (images) for no gain. The
-      wiki's own stylesheet already states the policy this restores: a
-      missing embed "states what happened in place, rather than rendering
-      nothing -- a silently empty gap is indistinguishable from content that
-      simply isn't there". Recordings were the one embed kind not obeying it.
+    - Only the kinds a reader cannot see fail (`_INVISIBLY_BROKEN_EXTENSIONS`).
+      Images and PDFs already degrade where a reader can see it, so marking
+      them would be cosmetic rather than closing a silence, and it would churn
+      the common case (images) for no gain. The wiki's own stylesheet already
+      states the policy this restores: a missing embed "states what happened
+      in place, rather than rendering nothing -- a silently empty gap is
+      indistinguishable from content that simply isn't there".
     - Only when `asset_index is not None`. A backend that cannot enumerate
       attachments has not established that anything is missing, and step 2
       keeps those two states apart precisely so this kind of check cannot
@@ -836,12 +866,24 @@ def _asset_embed_element(target: str, label: str, asset_index: dict[str, list[st
     # shape this file keeps having to remove.
     resolved = resolve_asset_path(target, asset_index) if asset_index is not None else None
     # A recording that resolves to nothing renders a player with no content and
-    # no error a reader can see, so it says so instead. Images and PDFs fall
-    # through -- they already show something. `asset_index is not None` is the
-    # load-bearing half: without an index nothing has been established.
-    if resolved is None and asset_index is not None and lowered.endswith(VIDEO_EXTENSIONS + AUDIO_EXTENSIONS):
+    # no error a reader can see -- and an Office link that resolves to nothing
+    # looks exactly like one that does -- so both say so instead. Images and
+    # PDFs fall through; they already show something. `asset_index is not None`
+    # is the load-bearing half: without an index nothing has been established.
+    if resolved is None and asset_index is not None and lowered.endswith(_INVISIBLY_BROKEN_EXTENSIONS):
         return _asset_notice(_unresolved_asset_message(target, asset_index), label)
     src = _asset_src(target, resolved)
+    if lowered.endswith(OFFICE_EXTENSIONS):
+        # An ordinary link, and everything that makes it a preview is
+        # additive: `office_preview.js` binds its click handler to this exact
+        # class, and the file it needs is already the href. With the script
+        # gated off, blocked, or still loading, the click is a plain
+        # navigation to `/assets/...`, which answers `Content-Disposition:
+        # attachment` -- so the DOWNLOAD works with no JavaScript at all and
+        # the preview is the enhancement on top. That ordering is the
+        # requirement rather than an accident: a reader must never be left
+        # with a file they can see named and cannot obtain.
+        return f'{OFFICE_ATTACHMENT_MARKER} href="{src}">{label}</a>'
     if lowered.endswith(IMAGE_EXTENSIONS):
         return f'<img class="wiki-embed-image" src="{src}" alt="{label}">'
     # `preload="metadata"`, not the browser default of "auto": a page can

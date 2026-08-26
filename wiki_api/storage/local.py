@@ -3916,6 +3916,19 @@ class LocalFileStorage(WikiStorage):
         # a document its owner is actively using. They stay in the reference
         # scan (a name inside one can still keep an image alive is a separate,
         # documented limit) but never in the answer.
+        #
+        # `.xlsx`/`.docx` moved the OTHER way on 2026-08-26, and it is worth
+        # saying out loud because it is the one consequence of that change
+        # that touches a list a person may act on: they joined
+        # EMBEDDABLE_EXTENSIONS, so an Office attachment no page references is
+        # now reported here where it previously was not. That is the correct
+        # answer under this comment's own rule -- the app can show one, so it
+        # is an attachment this wiki has an opinion about -- and it is why
+        # this line reads the constant instead of restating the list. The
+        # report stays ADVISORY either way (see `orphan_assets`' own
+        # docstring): it names files for which no reference was FOUND, not
+        # files proven unused, and attachments have no history to recover from
+        # (D10).
         deletable = [p for p in asset_paths if p.lower().endswith(markup.EMBEDDABLE_EXTENSIONS)]
         return OrphanReport(
             orphans=sorted(set(deletable) - referenced),

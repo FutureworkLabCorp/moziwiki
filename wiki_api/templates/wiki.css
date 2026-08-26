@@ -478,6 +478,80 @@ video.wiki-embed-video { height: auto; }
 object.wiki-embed-pdf { width: 100%; height: 80vh; border: 1px solid var(--rule); }
 audio.wiki-embed-audio { display: block; width: 100%; margin: 0.6em 0; }
 
+/* The Office attachment embed and its preview dialog (SPEC 4.10 D5's
+2026-08-26 amendment). Styled as a file chip rather than as ordinary link
+text: an `.xlsx` is not somewhere to navigate to, and the only two things a
+reader can do with it -- look inside it, take a copy -- are both things they
+have to decide to do first. `::before` carries the paperclip so the glyph is
+decoration to a screen reader rather than part of the file name.
+
+Unlike the script, this CSS is NOT gated, and that is a limitation rather
+than a choice: base.html inlines the whole stylesheet into every page's
+`<style>` (see templating.CSS), so there is no per-page mechanism for it to
+use -- these 4,450 bytes ship on all ~110 pages, attachment or not. Inventing
+a second, gated CSS global for it would add another unescaped-markup
+constructor -- a new trust boundary -- to save 4 KB on a 57 KB page. The
+script IS gated because there is an existing mechanism for that and no new
+boundary in using it. */
+a.wiki-embed-office {
+  display: inline-block; padding: 0.15em 0.6em; border: 1px solid var(--rule); border-radius: 4px;
+  background: var(--bg-raised); text-decoration: none; max-width: 100%; overflow-wrap: anywhere;
+}
+a.wiki-embed-office::before { content: "\1F4CE\00a0"; }
+a.wiki-embed-office:hover { border-color: var(--accent); }
+
+/* `<dialog>` in the top layer needs no z-index of its own. `::backdrop` is
+the browser's own element for the page behind it, so the dimming needs no
+extra DOM. 92vw/85vh rather than a fixed size: a preview is a variable amount
+of content and the scroll belongs to the body below, not to the dialog. */
+dialog.office-preview-dialog {
+  width: min(92vw, 60rem); max-height: 85vh; padding: 0; border: 1px solid var(--rule); border-radius: 8px;
+  background: var(--bg); color: var(--ink); overflow: hidden;
+}
+dialog.office-preview-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+.office-preview-head {
+  display: flex; align-items: center; gap: 0.75rem; padding: 0.75rem 1rem;
+  border-bottom: 1px solid var(--rule); background: var(--bg-raised);
+}
+.office-preview-title { margin: 0; font-size: 1rem; flex: 1 1 auto; overflow-wrap: anywhere; }
+.office-preview-download, .office-preview-close {
+  flex: 0 0 auto; padding: 0.3em 0.8em; border: 1px solid var(--rule); border-radius: 4px;
+  background: var(--bg); color: var(--ink); font: inherit; text-decoration: none; cursor: pointer;
+}
+.office-preview-download { border-color: var(--accent); color: var(--accent); }
+/* max-height on the BODY, not the dialog: the header (and the download
+button in it) must stay visible while a long spreadsheet scrolls under it --
+the button being reachable at all times is the whole point of the shell
+holding it. */
+.office-preview-body { padding: 1rem; overflow: auto; max-height: calc(85vh - 3.5rem); }
+
+/* A preview table is data, not prose: tighter than the article's own tables,
+with the numeric column alignment the file's own cell types imply. The
+horizontal scroll lives on .office-scroll (a real element the macro emits)
+rather than on the table itself, so a `colspan` across a wide sheet cannot
+force the dialog wider than the viewport. */
+.office-scroll { overflow-x: auto; margin: 0 0 0.9rem; }
+table.office-table { display: table; width: auto; min-width: 100%; margin: 0; font-size: 0.9rem; }
+table.office-table td {
+  border: 1px solid var(--rule); padding: 0.25em 0.5em; vertical-align: top; white-space: pre-wrap;
+}
+td.office-b { font-weight: 600; }
+td.office-n { text-align: right; font-variant-numeric: tabular-nums; }
+.office-sheet > h3 { margin: 0 0 0.4rem; font-size: 0.95rem; color: var(--ink-dim); }
+/* pre-wrap, so a Word soft break inside a run renders as the line break it
+is without any element being built out of file content. */
+.office-preview p.office-p, .office-preview .office-li { margin: 0 0 0.6rem; white-space: pre-wrap; }
+.office-preview .office-h { margin: 1rem 0 0.4rem; }
+.office-preview .office-li { padding-left: 1.2em; position: relative; }
+.office-preview .office-li::before { content: "\2022"; position: absolute; left: 0.3em; }
+.office-preview .office-li-num::before { content: "\2013"; }
+.office-preview-notes {
+  margin: 1rem 0 0; padding: 0.6rem 0.6rem 0.6rem 1.8rem; border-top: 1px solid var(--rule);
+  color: var(--ink-dim); font-size: 0.85rem;
+}
+.office-unavailable { display: block; margin: 0 0 0.4rem; }
+.office-unavailable-hint { margin: 0; color: var(--ink-dim); font-size: 0.9rem; }
+
 /* display: block + overflow-x: auto (rather than wrapping in an extra div
 render.py would have to inject) is the standard trick for a table that can
 independently scroll instead of forcing its column wider than the shell

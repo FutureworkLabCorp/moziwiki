@@ -1,0 +1,25 @@
+{#- The `/assets/{path}/preview` response: a FRAGMENT, not a page.
+
+    It has no `{% extends %}` and no `<html>` on purpose -- `office_preview.js`
+    inserts it inside the dialog that already exists in `view_page.html`, and a
+    full document nested inside one is not a thing a browser can render.
+
+    Nothing here is `|safe`, and that is the entire security story of this
+    feature. Every string below came out of `wiki_api/office.py`, which reads
+    an attacker-supplied `.xlsx`/`.docx` and returns plain `str`/`int`/`bool`
+    -- so a cell whose literal text is `<script>alert(1)</script>` arrives here
+    as that string and leaves as `&lt;script&gt;alert(1)&lt;/script&gt;`,
+    because Jinja's autoescaping is on and nothing turns it off. The `colspan`
+    and `rowspan` attributes are the only markup built from file content at
+    all, and they are `int`s computed by `_merge_map()`/`_apply_merges()`, not
+    strings copied out of the file.
+
+    That is why this feature adds no `Markup(...)` and no third `{{ x|safe }}`:
+    the alternative shape -- a library that returns an HTML string for a
+    template to trust -- is what AGENTS.md warns the `Markup(` guard cannot
+    see. -#}
+{%- import "_macros.html" as m -%}
+{% if unavailable %}{{ m.office_unavailable(unavailable) }}
+{%- elif preview.kind == 'spreadsheet' %}{{ m.office_sheets(preview) }}
+{%- else %}{{ m.office_document(preview) }}
+{%- endif %}

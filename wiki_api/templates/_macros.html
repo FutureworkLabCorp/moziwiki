@@ -157,3 +157,63 @@
     instead of propagating past the route's own error handling. -#}
 {% if sb.state == 'error' %}<div class="sidebar-section-label">Pages</div><p class="empty-state">Unable to load the page list.</p>{% elif sb.state == 'empty' %}<div class="sidebar-section-label">Pages</div><p class="empty-state">No pages yet.</p>{% else %}<div class="sidebar-section-label">Pages ({{ sb.count }})</div>{{ sidebar_tree(sb.tree, sb.current) }}{% endif %}
 {%- endmacro %}
+
+{% macro office_notes(notes) -%}
+{#- The caveats `wiki_api/office.py` attached to this preview: what was
+    dropped (colours, images, link targets), what was truncated, what a blank
+    cell means. Rendered rather than suppressed because a preview that
+    silently omits half a spreadsheet's meaning teaches a reader that the
+    wiki is wrong about the file, which is worse than the omission -- the
+    same rule `wiki.css`'s `.wiki-embed-missing` comment already states for a
+    missing embed. -#}
+{% if notes %}<ul class="office-preview-notes">{% for note in notes %}<li>{{ note }}</li>{% endfor %}</ul>{% endif %}
+{%- endmacro %}
+
+{% macro office_cells(rows) -%}
+{#- One `<tr>` per row, including EMPTY ones: a row whose every cell is
+    covered by a `rowspan` from above renders as `<tr></tr>`, and it has to
+    exist or the span has no row to reach into and the table shears. -#}
+{% for row in rows %}<tr>{% for cell in row %}<td{% if cell.colspan > 1 %} colspan="{{ cell.colspan }}"{% endif %}{% if cell.rowspan > 1 %} rowspan="{{ cell.rowspan }}"{% endif %}{% if cell.bold or cell.numeric %} class="{% if cell.bold %}office-b{% endif %}{% if cell.bold and cell.numeric %} {% endif %}{% if cell.numeric %}office-n{% endif %}"{% endif %}>{{ cell.text }}</td>{% endfor %}</tr>{% endfor %}
+{%- endmacro %}
+
+{% macro office_sheets(preview) -%}
+{#- `cell.text` is a plain `str` off an attacker-supplied workbook and is
+    interpolated with no filter at all, which is the point: autoescape turns
+    `<script>alert(1)</script>` into visible text. The only attributes built
+    from the file are the two integer spans. -#}
+<div class="office-preview">{% for sheet in preview.sheets %}<section class="office-sheet"><h3>{{ sheet.name }}</h3>{% if sheet.rows %}<div class="office-scroll"><table class="office-table">{{ office_cells(sheet.rows) }}</table></div>{% else %}<p class="empty-state">This sheet is empty.</p>{% endif %}</section>{% endfor %}{{ office_notes(preview.notes) }}</div>
+{%- endmacro %}
+
+{% macro office_runs(runs) -%}
+{#- `white-space: pre-wrap` on the paragraph (see wiki.css) is what makes a
+    run's own `\n` -- a Word soft break -- render as a line break without any
+    element being built from file content. -#}
+{% for run in runs %}{% if run.bold %}<strong>{% endif %}{% if run.italic %}<em>{% endif %}{{ run.text }}{% if run.italic %}</em>{% endif %}{% if run.bold %}</strong>{% endif %}{% endfor %}
+{%- endmacro %}
+
+{% macro office_document(preview) -%}
+{#- A Word `Heading 1` renders as an `h3` here, not an `h1`. The fragment is
+    inserted into a dialog whose own title is an `h2` on a page whose title is
+    the `h1`, so a document's headings are subordinate to both -- emitting an
+    `h1` would put a second top-level heading on the page and break heading
+    navigation for a screen-reader user, the same failure `needs_fallback_h1`
+    exists to prevent in the other direction. `office.py` clamps `level` to
+    1..6; `min` clamps the result to a tag that exists, since 6 + 2 does not. -#}
+<div class="office-preview">{% for block in preview.blocks %}
+{%- if block.kind == 'heading' %}{% set tag = 'h' ~ [block.level + 2, 6]|min %}<{{ tag }} class="office-h">{{ office_runs(block.runs) }}</{{ tag }}>
+{%- elif block.kind == 'list-item' %}<div class="office-li{% if block.ordered %} office-li-num{% endif %}">{{ office_runs(block.runs) }}</div>
+{%- elif block.kind == 'table' %}<div class="office-scroll"><table class="office-table">{{ office_cells(block.rows) }}</table></div>
+{%- else %}<p class="office-p">{{ office_runs(block.runs) }}</p>
+{%- endif %}
+{%- endfor %}{{ office_notes(preview.notes) }}</div>
+{%- endmacro %}
+
+{% macro office_unavailable(reason) -%}
+{#- The whole reason the download button lives in the DIALOG SHELL rather than
+    in this fragment: this branch is what a reader sees for a corrupt, huge,
+    password-protected or renamed file, and the button next to it has to be
+    there whether or not this fragment ever arrived. `reason` is one of
+    `office.py`'s fixed sentences -- it never contains a filesystem path, and
+    it is escaped here regardless. -#}
+<div class="office-preview"><p class="wiki-embed-missing office-unavailable">{{ reason }}</p><p class="office-unavailable-hint">The file itself is unchanged and can still be downloaded.</p></div>
+{%- endmacro %}

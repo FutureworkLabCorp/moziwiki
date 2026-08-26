@@ -3418,10 +3418,30 @@ def test_pdf_video_and_audio_embeds_are_attachments_now():
 def test_a_format_this_app_cannot_show_is_still_not_an_attachment():
     """The set is what the renderer can DISPLAY, not "anything with a dot in
     it" -- a `.zip` has no element to render into, so it stays a page target
-    and `/assets/*` keeps 404ing it (SPEC §4.10 D5)."""
-    for content in ("![[archive.zip]]\n", "![[sheet.xlsx]]\n", "![[data.csv]]\n"):
+    and `/assets/*` keeps 404ing it (SPEC §4.10 D5).
+
+    `.xlsx` used to be in this list and moved out on 2026-08-26, which is the
+    decision D5's amendment records rather than a loosening of the rule the
+    rest of this test states: `wiki_api/office.py` reads an `.xlsx` and a
+    template renders it, so the app CAN show one. `.xls`/`.doc` stay here for
+    exactly the reason `.zip` does -- nothing in this app can read the
+    pre-OOXML container, so serving one would be a download endpoint, which is
+    a different decision (SPEC §4.10 ④)."""
+    for content in ("![[archive.zip]]\n", "![[data.csv]]\n", "![[legacy.xls]]\n", "![[legacy.doc]]\n"):
         (link,) = markup.extract_wikilinks(content)
         assert markup.is_asset_embed(link) is False, content
+
+
+def test_office_attachments_are_attachments_now():
+    """The other half of the move above, and the reason the two must land in
+    one commit: `is_asset_embed()` deciding an `.xlsx` embed is a page
+    reference while the renderer draws an attachment link for it is exactly
+    the drift §4.8 closed for images and §4.10 D5 closed for PDFs -- the wiki
+    would demand a `report.xlsx.md` nobody should write, on a page that is
+    already showing the file."""
+    for content in ("![[report.xlsx]]\n", "![[design.docx]]\n", "![[REPORT.XLSX]]\n"):
+        (link,) = markup.extract_wikilinks(content)
+        assert markup.is_asset_embed(link) is True, content
 
 
 def test_the_extension_lists_are_the_same_objects_all_three_modules_use():
@@ -3432,20 +3452,26 @@ def test_the_extension_lists_are_the_same_objects_all_three_modules_use():
     list but not the route's allowlist renders a player pointed at a 404."""
     from wiki_api.render import EMBEDDABLE_EXTENSIONS as RENDER_EMBEDDABLE  # noqa: PLC0415
     from wiki_api.render import IMAGE_EXTENSIONS as RENDER_IMAGES  # noqa: PLC0415
+    from wiki_api.render import OFFICE_EXTENSIONS as RENDER_OFFICE  # noqa: PLC0415
     from wiki_api.routers.assets import _ALLOWED_EXTENSIONS  # noqa: PLC0415
 
     assert RENDER_IMAGES is markup.IMAGE_EXTENSIONS
     assert RENDER_EMBEDDABLE is markup.EMBEDDABLE_EXTENSIONS
+    assert RENDER_OFFICE is markup.OFFICE_EXTENSIONS
     assert _ALLOWED_EXTENSIONS == frozenset(markup.EMBEDDABLE_EXTENSIONS)
 
     # Every kind reachable from the union, and no kind reachable twice --
     # `_asset_embed_element()` dispatches by first match, so an extension in
-    # two kind lists would silently pick whichever is tested first.
+    # two kind lists would silently pick whichever is tested first. The Office
+    # kind joined on 2026-08-26; the partition assertion below is what made
+    # adding it a one-line change rather than a search for every list that
+    # needed to hear about it.
     kinds = (
         markup.IMAGE_EXTENSIONS,
         markup.PDF_EXTENSIONS,
         markup.VIDEO_EXTENSIONS,
         markup.AUDIO_EXTENSIONS,
+        markup.OFFICE_EXTENSIONS,
     )
     flat = [ext for kind in kinds for ext in kind]
     assert sorted(flat) == sorted(markup.EMBEDDABLE_EXTENSIONS)

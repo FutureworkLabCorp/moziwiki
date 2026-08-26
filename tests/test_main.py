@@ -299,7 +299,15 @@ def test_no_endpoint_accepts_an_upload(client) -> None:
     assert uploads == [], "an upload route takes a file/form parameter"
 
     asset_routes = {path: sorted(route.methods) for path, route in table if path.startswith("/assets")}
-    assert asset_routes == {"/assets/{path:path}": ["GET"]}, "the attachment surface stays read-only"
+    # Enumerated, not just "every method is GET": the point of D11 is that
+    # nothing on this surface accepts bytes, and a new route appearing here
+    # should have to be looked at even when it is a GET. `/preview` was added
+    # on 2026-08-26 and is read-only in the strongest sense -- it takes a path
+    # and returns HTML, and the file it reads is one that was already on disk.
+    assert asset_routes == {
+        "/assets/{path:path}": ["GET"],
+        "/assets/{path:path}/preview": ["GET"],
+    }, "the attachment surface stays read-only"
 
     # The schema half of the old guard, kept: a declarative multipart body
     # (`Body(media_type=...)`) carries no file/form parameter to find above.

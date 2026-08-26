@@ -95,8 +95,14 @@ Markup conventions (this wiki, not generic Markdown):
   you mean for the text to appear inline.
 - `![[diagram.png]]` with a media extension is an ATTACHMENT, not a page. The
   extension has to be one of: png jpg jpeg gif svg webp avif pdf mp4 webm ogv
-  mp3 wav m4a ogg flac. Anything else -- `.heic`, `.mov`, `.zip` -- is read as
-  a PAGE name, so `![[photo.heic]]` asks for a page called `photo.heic.md`.
+  mp3 wav m4a ogg flac xlsx docx. Anything else -- `.heic`, `.mov`, `.zip`,
+  `.xls`, `.doc` -- is read as a PAGE name, so `![[photo.heic]]` asks for a
+  page called `photo.heic.md`.
+- `![[report.xlsx]]` / `![[report.docx]]` render as a file link that opens a
+  readable preview of the file's contents in a dialog, with a download button.
+  The preview is an approximation and says so: colours, fonts, images and
+  currency formats are dropped, a long sheet or document is cut short, and a
+  formula cell shows the value saved with the file.
 - The `!` is what makes it an attachment. `[[report.pdf]]` without it is a link
   to a page named `report.pdf.md`, which is almost never what you want. To
   offer a file for download, write `[the report](/assets/attachments/report.pdf)`.

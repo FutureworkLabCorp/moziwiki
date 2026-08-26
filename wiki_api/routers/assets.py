@@ -1,10 +1,24 @@
-"""`/assets/{path}` — read-only static file serving for wiki-embedded attachments.
+"""`/assets/{path}` — read-only serving and previewing of wiki-embedded attachments.
 
-Images, PDFs, video and audio: the exact set `![[embed]]` syntax promises to
-render, shared with the renderer as `markup.EMBEDDABLE_EXTENSIONS` rather than
-restated here (docs/SPEC.md §4.10 D5). Anything outside it is a 404 — serving a
-file this app cannot show would make this a general download endpoint, which is
-a different decision from embedding and not one that has been taken.
+Images, PDFs, video, audio and Office files: the exact set `![[embed]]` syntax
+promises to render, shared with the renderer as `markup.EMBEDDABLE_EXTENSIONS`
+rather than restated here (docs/SPEC.md §4.10 D5). Anything outside it is a 404
+— serving a file this app cannot show would make this a general download
+endpoint, which is a different decision from embedding and not one that has
+been taken.
+
+`.xlsx`/`.docx` joined that set on 2026-08-26 and did NOT weaken the rule, for
+the reason D5's amendment records: "can this app show it" was always the test,
+and the answer became yes when `wiki_api/office.py` learned to read them. What
+shows them is `GET /assets/{path}/preview` below — a server-rendered HTML
+fragment, built by a Jinja macro out of plain data, that the page's dialog
+fetches. `.xls`/`.doc` stay a 404 precisely because nothing here can read them.
+
+Office files, and only Office files, are served with `Content-Disposition:
+attachment`. The other four kinds must NOT get it: an `<img>`/`<video>`/
+`<object>` embed renders the response inline and `attachment` is exactly the
+header that stops it, so adding it "for consistency" would blank every image
+in the wiki.
 
 No upload endpoint exists, and that is a decision rather than an omission
 (§4.10 D11): files arrive in the vault the same way pages do — dropped in via
@@ -30,15 +44,18 @@ import stat as stat_module
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 
+from wiki_api import office
 from wiki_api.dependencies import get_storage
-from wiki_api.render import EMBEDDABLE_EXTENSIONS
+from wiki_api.render import EMBEDDABLE_EXTENSIONS, OFFICE_EXTENSIONS
 from wiki_api.schemas import ErrorDetail
 from wiki_api.storage.base import WikiStorage
 from wiki_api.storage.local import LocalFileStorage
+from wiki_api.templating import html_response
 
 # `responses={422: {"model": ErrorDetail}}` -- same fix and reasoning as
 # routers/pages.py's identical router-level override (found auditing this
@@ -69,6 +86,33 @@ _MEDIA_TYPE_OVERRIDES = {
     ".wav": "audio/wav",
     ".flac": "audio/flac",
 }
+
+# The two Office types are NOT overridden, and that is checked rather than
+# assumed: `mimetypes` carries both in its own built-in table (verified with
+# `mimetypes.init([])`, i.e. with every system mapping file ignored), so a
+# container with no `/etc/mime.types` still answers
+# `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`. The
+# audio entries above exist because that check FAILED for three of them --
+# the rule is "check, then override only what is wrong", not "override
+# everything new".
+
+_OFFICE_SUFFIXES = frozenset(OFFICE_EXTENSIONS)
+
+
+def _content_disposition(name: str) -> str:
+    """`Content-Disposition: attachment` naming `name`, RFC 6266/5987-encoded.
+
+    `filename*=UTF-8''` rather than a plain `filename=`: attachment names in
+    this wiki are ordinary Vault filenames, which are substantially Korean
+    (docs/SPEC.md §9.2) and a bare `filename=` is US-ASCII-only per RFC 6266
+    §4.1. The percent-encoding is also what makes this header injection-proof
+    -- `quote()` encodes CR and LF, so a filename containing a newline cannot
+    start a header line of its own. That is not theoretical here: page and
+    attachment paths in this app are near-unrestricted in which characters
+    they may contain (see `LocalFileStorage._normalize_rel_path`), which is
+    the same property `json_for_script()` exists for on the script side.
+    """
+    return f"attachment; filename*=UTF-8''{quote(name, safe='')}"
 
 
 def _if_none_match_matches(if_none_match: str, etag: str) -> bool:
@@ -134,6 +178,98 @@ def _if_modified_since_matches(if_modified_since: str, mtime: float) -> bool:
     return datetime.fromtimestamp(int(mtime), tz=UTC) <= since
 
 
+def _resolved_office_path(path: str, storage: WikiStorage):
+    """The on-disk path for a previewable attachment, or an `HTTPException`.
+
+    Shares `get_asset()`'s answers rather than inventing new ones: 501 for a
+    storage backend that has no filesystem, and 404 for missing, unreadable,
+    non-regular, or not-a-previewable-extension -- the same refusal to hand
+    out an existence oracle that route's own comment argues for. A caller who
+    can already tell the difference by asking for the file itself gains
+    nothing from a sharper answer here.
+    """
+    if not isinstance(storage, LocalFileStorage):
+        raise HTTPException(status_code=501, detail="Asset serving isn't supported by the active storage backend")
+    file_path = storage.resolve_readable_path(path)
+    try:
+        is_file = stat_module.S_ISREG(file_path.stat().st_mode)
+    except OSError:
+        is_file = False
+    if not is_file or file_path.suffix.lower() not in _OFFICE_SUFFIXES:
+        raise HTTPException(status_code=404, detail=f"Asset not found: {path!r}")
+    return file_path
+
+
+# Registered BEFORE the bare `/assets/{path:path}` route below, and the order
+# is load-bearing: Starlette matches in registration order, and the greedy
+# `{path:path}` would otherwise swallow `.../preview` as part of the filename.
+# routers/views.py's module docstring records the same rule for the same
+# reason -- suffix routes before the greedy bare route.
+@router.get(
+    "/assets/{path:path}/preview",
+    # An HTML FRAGMENT, not a page: no `<html>`, no shell, no sidebar. It is
+    # fetched by the dialog in `view_page.html` and inserted into it, so a
+    # full document would nest one inside another.
+    response_class=HTMLResponse,
+    responses={404: {"model": ErrorDetail}},
+)
+def preview_asset(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
+    """The readable contents of one `.xlsx`/`.docx`, as an HTML fragment.
+
+    **Always 200 when the file exists**, even when it cannot be read. A
+    corrupt workbook, a `.docx` that is really a text file, one that declares
+    a DTD -- each answers a panel that says so, because the fragment IS the
+    answer to "what can this wiki show you about this file", and "nothing, and
+    here is why" is a complete answer. The status code describes the HTTP
+    transaction, which succeeded. Making it a 4xx would push the reader-facing
+    sentence into an error body the dialog would then have to re-render, for
+    no gain to anyone: the download button lives in the dialog shell and is
+    already there either way (`render.py`'s Office branch, and the shell in
+    `view_page.html`), which is what makes "the download works even when the
+    preview cannot" a property of the markup rather than of this handler
+    getting its error path right.
+
+    That is the same shape `render.py` chose for a broken recording -- "a
+    silently empty gap is indistinguishable from content that simply isn't
+    there" -- applied one layer up.
+
+    Every failure inside `office.py` is an `OfficePreviewError`, so nothing
+    here can reach wiki_api/errors.py's 500 handler on a malformed attachment.
+    That matters more than it looks: this branch's own recent history includes
+    stopping a 500 from handing out the server's filesystem layout, and a
+    parse error over an attacker-supplied file is exactly how that class of
+    leak gets reintroduced.
+
+    This paragraph used to say "by construction", and that was the wrong word
+    for what it was: an inventory of raising expressions, taken once, that had
+    missed four (a heading style ending in a superscript digit, a `<v>1e999</v>`,
+    a merge reference with 5,000 digits in it, a corrupt deflate stream -- each
+    an unhandled exception straight out of this handler). They are fixed where
+    they happen and tested there, and `office.preview()` now ends with a
+    backstop that converts an unexpected exception type into the same panel, so
+    the sentence above is a property of that function rather than of anyone's
+    inventory staying complete.
+    """
+    file_path = _resolved_office_path(path, storage)
+    unavailable = None
+    preview = None
+    try:
+        preview = office.preview(file_path)
+    except office.OfficePreviewError as exc:
+        unavailable = str(exc)
+    response = html_response("office_preview.html", preview=preview, unavailable=unavailable)
+    # Set after rendering rather than passed in: `html_response()` forwards
+    # every keyword to the TEMPLATE context, so a `headers=` argument would
+    # have quietly become an unused template variable and shipped no header
+    # at all. Same reasoning as the asset route's own `no-cache`: the Vault is
+    # edited underneath this app (Obsidian, a sync daemon), so a
+    # heuristically-fresh preview of a file that has since been replaced is
+    # exactly the failure that guess produces.
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
 @router.get(
     "/assets/{path:path}",
     # response_class=FileResponse (not just the `-> FileResponse` return
@@ -187,6 +323,17 @@ def get_asset(path: str, request: Request, storage: Annotated[WikiStorage, Depen
     # kind of oracle worth not handing out for free.
     if not is_file or file_path.suffix.lower() not in _ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=404, detail=f"Asset not found: {path!r}")
+    # Office files only. Adding `attachment` to the other four kinds would
+    # break every embed on the wiki: `attachment` is precisely the header that
+    # tells a browser NOT to render the response where it was requested, and
+    # an `<img>`/`<video>`/`<object>` embed is exactly that request. There is
+    # nothing to render an `.xlsx` into, so for those it is the right answer
+    # and the download button in the preview dialog depends on it.
+    disposition = (
+        {"Content-Disposition": _content_disposition(file_path.name)}
+        if file_path.suffix.lower() in _OFFICE_SUFFIXES
+        else {}
+    )
     response = FileResponse(
         file_path,
         media_type=_MEDIA_TYPE_OVERRIDES.get(file_path.suffix.lower()),
@@ -255,6 +402,7 @@ def get_asset(path: str, request: Request, storage: Annotated[WikiStorage, Depen
             # URLs are plain Vault paths, not content-addressed, so the same
             # URL legitimately means different bytes after an edit.
             "Cache-Control": "no-cache",
+            **disposition,
         },
     )
     # Conditional-GET (RFC 7232) -- found auditing this in round 44:
@@ -318,6 +466,14 @@ def get_asset(path: str, request: Request, storage: Annotated[WikiStorage, Depen
                 "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": "sandbox",
                 "Cache-Control": "no-cache",
+                # Repeated for the same reason the two security headers above
+                # are: a 304 is a DELTA over a stored entry, and anything that
+                # reads it as the complete header set (a proxy assembling its
+                # own response, a client revalidating on a bare
+                # If-Modified-Since with no prior entry) would otherwise see a
+                # spreadsheet with no disposition at all -- and render it, or
+                # try to.
+                **disposition,
             },
         )
     return response

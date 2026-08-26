@@ -1311,9 +1311,16 @@ def test_asset_video_still_supports_range_requests(client, tmp_path):
 def test_asset_still_refuses_a_format_the_wiki_cannot_show(client, tmp_path):
     """The allowlist tracks what the renderer can display, not "binary files
     in general" -- widening it into a general download endpoint is a
-    different decision from embedding, and not one D5 made."""
+    different decision from embedding, and not one D5 made.
+
+    `sheet.xlsx` used to be in this list. It left on 2026-08-26 because the
+    app learned to show one (`wiki_api/office.py`), which is D5's own test
+    being satisfied rather than relaxed -- see
+    `test_a_format_this_app_cannot_show_is_still_not_an_attachment`. The two
+    legacy Office containers replace it here: nothing in this app can read a
+    `.xls`, so serving one WOULD be the download endpoint D5 declined."""
     (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
-    for name in ("archive.zip", "sheet.xlsx", "notes.txt"):
+    for name in ("archive.zip", "legacy.xls", "legacy.doc", "notes.txt", "data.csv"):
         (tmp_path / "wiki" / name).write_bytes(b"payload")
         assert client.get(f"/assets/{name}").status_code == 404, name
 

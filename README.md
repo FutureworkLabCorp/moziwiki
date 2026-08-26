@@ -19,6 +19,7 @@
 
 - 페이지 CRUD, 버전 히스토리, 버전 간 diff — 전부 SimpleRCS 위에서
 - 옵시디언 마크다운: `[[위키링크]]`(프론트매터 `aliases:`로 선언한 별칭으로도 해석 — 스펙 문서 §8), `[[페이지#헤딩]]`, `[[#헤딩]]`(같은 문서), `![[임베드]]`(실제 트랜스클루전), `#태그`, `%%코멘트%%`, YAML 프론트매터, `> [!type]` 콜아웃(`-`로 기본 접힘), `^블록참조`, 인라인/블록 수식(KaTeX), ` ```mermaid ` 다이어그램
+- 첨부: `![[diagram.png]]` 임베드(이미지·PDF·비디오·오디오), 그리고 **`![[report.xlsx]]` / `![[report.docx]]`는 클릭하면 파일 내용을 보여주는 다이얼로그가 열린다** — 다운로드 버튼과 함께. 미리보기는 서버가 표준 라이브러리만으로 읽고(`wiki_api/office.py`, 새 의존성 0개) 무엇이 빠졌는지 스스로 말한다. 못 읽는 파일이어도 다운로드는 언제나 된다 (스펙 문서 §4.10 D5 개정)
 - 백링크, 최근 변경, 태그 인덱스, 링크 그래프 뷰, **전문 검색** — 전부 인덱스 없이 온더플라이로 계산 (설계 근거는 스펙 문서 §4 참고)
 - **저장 전 링크 검사** — 편집기가 저장 직전에 `POST /check-links`로 해석 안 되는 `[[링크]]`를 확인하고 경고한다(막지는 않음)
 - **이름 변경/이동에 히스토리가 따라온다** — `POST /pages/{path}/move`. 옛 경로엔 `[moved to ...]` 툼스톤이 남고, `rewrite_links`로 `[[링크]]`까지 같이 옮길 수 있다 ([아래](#페이지-이름을-바꾸거나-옮길-때))
@@ -157,14 +158,17 @@ wiki_api/
   routing.py                    # HeadAsGetMiddleware — 모든 GET 라우트에 HTTP HEAD 지원 (ASGI 계층)
   schemas.py                    # Pydantic 요청/응답 모델
   markup.py                      # 프론트매터/위키링크/태그 추출 — 순수 함수(렌더 파이프라인 없음; mistune 패턴 상수는 가져다 쓴다)
+  office.py                       # .xlsx/.docx를 '데이터'로 읽는다 (표준 라이브러리만) — HTML은 매크로가 만든다
   render.py                       # mistune 파이프라인 조립 (위키링크/태그/콜아웃/블록참조/수식 플러그인)
   callout.py, blockref.py          # 옵시디언 콜아웃 / 블록 참조 — mistune 커스텀 그래머 플러그인
   templating.py                     # Jinja2 환경 + 필터/전역 (autoescape=on, StrictUndefined)
   templates/                         # Jinja2 템플릿 — 화면당 1개 + base.html/_macros.html
     search.html                       # 검색 화면 (/search-page) — JSON은 /search
     wiki.css                          # 전체 스타일시트 (base.html이 <style>로 인라인)
+    office_preview.html               # /assets/{path}/preview 응답 — 페이지가 아니라 조각(fragment)
     js/edit_save.js, js/graph.js,      # 인라인 <script> 본문 — 보간 없는 순수 JS
-      js/mermaid_init.js, js/sidebar.js
+      js/mermaid_init.js, js/sidebar.js,
+      js/office_preview.js
   storage/
     base.py                          # WikiStorage 추상 인터페이스
     local.py                          # SimpleRCS 기반 로컬 파일시스템 구현
@@ -175,7 +179,8 @@ wiki_api/
                                          #  /orphan-assets, /ambiguous-targets, /external-changes, /reconcile)
     views.py                              # 서버렌더 HTML 뷰 (/wiki/*, /search-page, /graph-page,
                                           #  /recent-changes-page, /tags/{tag})
-    assets.py                              # /assets/* — WIKI_ROOT 아래 첨부 서빙(이미지·PDF·비디오·오디오)
+    assets.py                              # /assets/* — WIKI_ROOT 아래 첨부 서빙(이미지·PDF·비디오·오디오·오피스),
+                                           #  /assets/{path}/preview — .xlsx/.docx 내용 미리보기(HTML 조각)
   static/vendor/
     cytoscape.min.js                        # 그래프 뷰용, self-host (main.py가 /static에 마운트)
     mermaid.min.js                           # ```mermaid 다이어그램용, self-host — 3.5MB라 다이어그램 있는 페이지에서만 로드

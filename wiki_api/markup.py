@@ -2882,15 +2882,30 @@ IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif")
 PDF_EXTENSIONS = (".pdf",)
 VIDEO_EXTENSIONS = (".mp4", ".webm", ".ogv")
 AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".ogg", ".flac")
+#: The fifth kind, added 2026-08-26 (docs/SPEC.md section 4.10 D5's
+#: amendment). Unlike the other four this kind has no browser element that
+#: displays it: `wiki_api/office.py` reads the file into data and a template
+#: renders it into the preview dialog, so the file IS shown -- by this app
+#: rather than by the browser. `.xls`/`.doc` are deliberately NOT here: they
+#: are a different, pre-OOXML container that nothing in this app can read, so
+#: they stay a 404 rather than becoming a download that pretends otherwise.
+OFFICE_EXTENSIONS = (".xlsx", ".docx")
 
 #: Everything `![[...]]` renders as an attachment, and -- deliberately the
 #: same set -- everything `/assets/*` will serve. Not two constants with
 #: identical contents: a file this app has no way to SHOW has no reason to be
 #: downloadable from an embed-serving route either, and the moment the two
 #: lists exist separately they start disagreeing about `.pdf` (docs/SPEC.md
-#: section 4.10 D5). Formats outside this set (`.zip`, `.xlsx`, `.csv`) stay a
-#: 404, which is the same answer they gave before.
-EMBEDDABLE_EXTENSIONS = IMAGE_EXTENSIONS + PDF_EXTENSIONS + VIDEO_EXTENSIONS + AUDIO_EXTENSIONS
+#: section 4.10 D5).
+#:
+#: `.xlsx`/`.docx` joined the set on 2026-08-26 and the invariant survived
+#: rather than being weakened, which is why this is still one constant and not
+#: the `SERVABLE_EXTENSIONS` split D5 anticipated: the test for membership was
+#: never "does a browser render it inline", it was "can this app show it", and
+#: the answer for the two Office formats became yes when `office.py` learned
+#: to read them. Formats outside this set (`.zip`, `.csv`, `.xls`, `.doc`)
+#: stay a 404, which is the same answer they gave before.
+EMBEDDABLE_EXTENSIONS = IMAGE_EXTENSIONS + PDF_EXTENSIONS + VIDEO_EXTENSIONS + AUDIO_EXTENSIONS + OFFICE_EXTENSIONS
 
 
 @dataclass(frozen=True)

@@ -947,6 +947,15 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
         # a repeated literal -- see MERMAID_BLOCK_MARKER's comment for why,
         # and for why page content cannot forge it).
         needs_mermaid=render.MERMAID_BLOCK_MARKER in content_html,
+        # Third gate, same shape as the two above, and deliberately NOT
+        # skipped because the saving is small. What it gates is a `<dialog>`
+        # and ~3 KB of inline script rather than a 3.5 MB bundle -- but "a
+        # page pays only for what it uses" stops being a property anyone can
+        # rely on the first time it is applied selectively. Detected by the
+        # exact opening tag render.py's Office branch emits (a shared
+        # constant, not a repeated literal -- see MERMAID_BLOCK_MARKER's
+        # comment, including why page content cannot forge it).
+        needs_office=render.OFFICE_ATTACHMENT_MARKER in content_html,
         needs_fallback_h1=not _content_has_a_top_level_h1(content_html),
         sidebar=_sidebar_model(storage, path),
         toc=True,
