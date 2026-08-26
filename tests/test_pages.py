@@ -1574,3 +1574,59 @@ def test_the_browser_editor_already_satisfies_the_requirement(client):
     )
 
     assert updated.status_code == 200
+
+
+def test_openapi_documents_409_for_put_and_all_three_of_moves_own_cases(client, monkeypatch, tmp_path: Path):
+    """Regression test for a round-47 second-pass finding: the
+    composition-twin gate added a brand-new 409 to this API and put it in
+    neither route's OpenAPI `responses`.
+
+    Two distinct gaps. On PUT the status had no entry AT ALL, so a
+    client/codegen consumer following the generated spec had no indication
+    this route can 409 -- and this one is easy to mis-handle, because it is
+    the one conflict on a route whose whole vocabulary is If-Match/
+    If-None-Match and that NO precondition value can resolve: the collision
+    is with a different path, so "retry with a fresh ETag" loops forever. On
+    the move route 409 was declared, but its description enumerated the two
+    ways a destination could be taken, and there are now three (the third
+    raising a different exception type).
+
+    The runtime half is asserted first, and through the real gate: a
+    description that documents an unreachable status is the same
+    guard-that-does-not-guard this round has been closing. The twin is
+    supplied through the `_directory_entry_names()` seam because macOS/APFS
+    folds Unicode composition -- see `tests/test_local_storage.py`'s
+    composition-twin section header for the full argument."""
+    import unicodedata
+
+    from wiki_api.storage import local as local_storage
+
+    root = tmp_path / "wiki"
+    root.mkdir(parents=True, exist_ok=True)
+    on_disk = unicodedata.normalize("NFD", "회의.md")
+    asked = unicodedata.normalize("NFC", "회의.md")
+    real = local_storage._directory_entry_names
+    monkeypatch.setattr(
+        local_storage,
+        "_directory_entry_names",
+        lambda directory: [*real(directory), on_disk] if directory == root else real(directory),
+    )
+
+    put = client.put(f"/pages/{asked}", json={"content": "meeting\n"})
+    assert put.status_code == 409
+    assert isinstance(put.json()["detail"], str)
+    # Not 412: no precondition value makes this write succeed.
+    retried = client.put(f"/pages/{asked}", json={"content": "meeting\n"}, headers={"If-None-Match": "*"})
+    assert retried.status_code == 409
+
+    client.put("/pages/Draft.md", json={"content": "d\n"})
+    moved = client.post("/pages/Draft.md/move", json={"to": asked})
+    assert moved.status_code == 409
+
+    schema = client.app.openapi()
+    put_responses = schema["paths"]["/pages/{path}"]["put"]["responses"]
+    assert "409" in put_responses, "PUT really returns 409 and the published contract has to say so"
+    assert "Unicode composition" in put_responses["409"]["description"]
+    move_409 = schema["paths"]["/pages/{path}/move"]["post"]["responses"]["409"]["description"]
+    assert "Unicode composition" in move_409, "the third way a destination can be unavailable"
+    assert "THREE" in move_409, "the enumeration has to say how many cases it is enumerating"

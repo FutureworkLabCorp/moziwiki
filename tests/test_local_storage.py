@@ -19,8 +19,10 @@ import pytest
 from simple_rcs.simple_rcs import SimpleRCS
 
 from wiki_api import markup, render
+from wiki_api.storage import local as local_storage
 from wiki_api.storage.base import PageContent, PageInfo, WikiStorage
 from wiki_api.storage.exceptions import (
+    CompositionTwinError,
     DestinationExistsError,
     InvalidPagePathError,
     PageConflictError,
@@ -34,6 +36,7 @@ from wiki_api.storage.exceptions import (
     WikiStorageError,
 )
 from wiki_api.storage.local import (
+    _ASCII_WITH_A_NON_ASCII_TWIN,
     _MAX_ORPHAN_EMBED_EXPANSIONS,
     _MAX_ORPHAN_RENDER_BYTES,
     LocalFileStorage,
@@ -7603,11 +7606,24 @@ def test_move_page_does_not_self_deadlock_on_two_compositions_of_one_directory(
 
     A Korean vault is the realistic trigger: the listing hands out the
     on-disk NFD spelling while the client sends back NFC.
+
+    BOTH spellings of the directory are created out of band first -- added
+    in round 47's second pass, when `_check_no_directory_composition_twin()`
+    landed. Without it this move CREATES the second folder, which that gate
+    now refuses on a composition-preserving filesystem, and the test failed
+    on ext4 for a reason that has nothing to do with locking. Pre-creating
+    them keeps the subject exactly intact: both spellings are still distinct
+    strings in `_locked_for_write_all()`'s prefix set and still fold to one
+    `_lock_for()` key, which is the entire trigger -- while making the move
+    an ordinary write into an ALREADY-twinned vault, which this storage
+    deliberately keeps working. `exist_ok=True` because on a FOLDING
+    filesystem the second `mkdir` is the first directory again.
     """
     nfd = unicodedata.normalize("NFD", "노트")
     nfc = unicodedata.normalize("NFC", "노트")
     assert nfd != nfc, "test needs two distinct spellings of one name"
     storage.write_page(f"{nfd}/가.md", "a\n", author="m")
+    (storage.root / nfc).mkdir(parents=True, exist_ok=True)
 
     done = threading.Event()
 
@@ -8227,3 +8243,716 @@ def test_head_meta_reports_corrupted_history_as_corruption_not_a_generic_value_e
     assert page.content == "content\n"
     assert "reported corrupted history" in caplog.text
     assert "raised ValueError opening" not in caplog.text
+
+
+# -- composition twins: refused where they are CREATED (round 47) -----------
+#
+# READ THIS BEFORE ADDING OR "SIMPLIFYING" A TEST HERE.
+#
+# macOS/APFS -- the machine this project is developed on -- FOLDS Unicode
+# composition: write the Jamo-decomposed spelling of "회의.md" and the
+# precomposed spelling is the same file. ext4, the deployment target, does
+# not. So the state these tests guard against CANNOT EXIST on the dev box,
+# and the obvious test is a trap:
+#
+#     storage.write_page(NFD, ...); with pytest.raises(...): write_page(NFC, ...)
+#
+# is green on macOS WITH the fix and green on macOS WITHOUT it, because the
+# second call is an ordinary update either way. It only ever goes red on
+# Linux. A test whose premise is impossible on the machine it runs on is a
+# guard that does not guard -- which is the category round 47 spent most of
+# its time on -- so the coverage here is deliberately in two halves:
+#
+#   (a) FILESYSTEM-INDEPENDENT, runs everywhere, and is the half that
+#       actually protects the dev box. `_check_no_composition_twin()`'s only
+#       filesystem input is the module-level `_directory_entry_names()`
+#       seam, so these substitute a LISTING containing both spellings and
+#       drive the REAL `write_page`/`move_page` -- real locks, real gate
+#       ordering, real exception, real HTTP status. Same technique, and the
+#       same reason, as `_ambiguous_targets_over()` further up this file.
+#       Delete either call site and these fail on macOS.
+#
+#   (b) REAL FILESYSTEM, skipped when the filesystem folds -- gated on a
+#       measured probe of `tmp_path`, never on `sys.platform` (a Linux dev
+#       box, or a folding network mount under a Linux CI runner, each need
+#       the answer that matches the actual filesystem). These are the only
+#       tests that can cover the self-rename, which on macOS is refused by
+#       `DestinationExistsError` before the new gate is ever reached -- fix
+#       or no fix. Run them with:
+#
+#           docker run --rm -v "$PWD":/w -w /w simplercs-wiki sh -c \
+#             'pip install -q --target /tmp/tp pytest;
+#              PYTHONPATH=/w:/tmp/tp /app/.venv/bin/python -m pytest tests/ -q -rs'
+#
+#       pytest is installed on the side because `Dockerfile`'s `uv sync
+#       --frozen --no-dev` deliberately leaves it out of the runtime image,
+#       and a plain `python:3.13-slim` cannot resolve this project's deps at
+#       all (`simple-rcs` is a git dependency and that image has no git).
+#       The `-rs` is not optional either: this repo has no CI, so a skip
+#       nobody prints is a skip nobody ever notices.
+
+_TWIN_NFC = unicodedata.normalize("NFC", "회의.md")
+_TWIN_NFD = unicodedata.normalize("NFD", "회의.md")
+assert _TWIN_NFC != _TWIN_NFD, "these two spellings are the entire premise of this section"
+
+
+def _substitute_directory_listing(
+    monkeypatch: pytest.MonkeyPatch,
+    injected: dict[Path, list[str]] | None = None,
+):
+    """Replaces the `_directory_entry_names()` seam with a RECORDING double
+    that appends `injected[directory]` to the real listing.
+
+    Returns the list of directories the double was asked about. Recording,
+    not a bare stub, on purpose: half the assertions below are that the
+    directory is NEVER read (an update, an ASCII create), and a stub cannot
+    tell "correctly skipped" from "silently stopped being called because
+    somebody reimplemented the check as two `lstat` probes"."""
+    injected = injected or {}
+    real = local_storage._directory_entry_names
+    asked: list[Path] = []
+
+    def recording(directory: Path) -> list[str]:
+        asked.append(Path(directory))
+        extra = injected.get(Path(directory))
+        try:
+            names = real(directory)
+        except FileNotFoundError:
+            if extra is None:
+                raise
+            names = []
+        return names + list(extra or [])
+
+    monkeypatch.setattr(local_storage, "_directory_entry_names", recording)
+    return asked
+
+
+def test_write_page_refuses_to_create_a_second_composition_of_one_name(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reported bug, made testable on a filesystem that cannot host it.
+
+    On ext4 `write_page(NFD)` followed by `write_page(NFC)` produced two
+    files with one visible name -- indistinguishable in a listing, and one
+    `[[회의]]` key between them, so no spelling addresses either. The NFD
+    twin is supplied through the listing seam rather than written, because
+    writing it would make the second call an ordinary update here."""
+    storage.write_page("seed.md", "s\n", author="alice")  # so the root exists
+    asked = _substitute_directory_listing(monkeypatch, {storage.root: [_TWIN_NFD]})
+
+    with pytest.raises(CompositionTwinError) as excinfo:
+        storage.write_page(_TWIN_NFC, "meeting\n", author="alice")
+
+    assert asked == [storage.root], "the check must actually read the destination's own directory"
+    assert excinfo.value.existing == _TWIN_NFD
+    assert "looks identical" in str(excinfo.value)
+
+
+def test_a_refused_composition_twin_leaves_no_page_and_no_phantom_history(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refusal has to land BEFORE `SimpleRCS(...)` is constructed, which
+    creates the `.srcs` file merely by opening it. A gate placed after that
+    would 409 the client while leaving a real, permanently-readable history
+    at a path `GET` still 404s on -- the exact failure round 33's and round
+    40's collision gates were positioned to avoid, and every naive client
+    retry appends another commit to it."""
+    storage.write_page("seed.md", "s\n", author="alice")
+    _substitute_directory_listing(monkeypatch, {storage.root: [_TWIN_NFD]})
+
+    with pytest.raises(CompositionTwinError):
+        storage.write_page(_TWIN_NFC, "meeting\n", author="alice")
+
+    assert storage.list_page_paths() == ["seed.md"]
+    assert storage.list_history_paths() == ["seed.md"], "no .srcs was seeded for the refused path"
+
+
+def test_move_page_refuses_a_destination_that_already_has_a_composition_twin(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second half of the same bug: the destination gates around this one
+    are byte-exact on `dest`, so `move_page("Draft.md", NFC)` sailed past them
+    while an NFD twin sat in the same directory."""
+    storage.write_page("Draft.md", "d\n", author="alice")
+    before = storage.read_page("Draft.md").version
+    asked = _substitute_directory_listing(monkeypatch, {storage.root: [_TWIN_NFD]})
+
+    with pytest.raises(CompositionTwinError) as excinfo:
+        storage.move_page("Draft.md", _TWIN_NFC, author="alice")
+
+    assert asked == [storage.root]
+    assert "Cannot move to" in str(excinfo.value), "the message's verb follows the operation, not the caller label"
+    assert storage.read_page("Draft.md").version == before, "a refused move must not disturb its source"
+
+
+def test_updating_an_existing_page_never_scans_its_directory(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This is what keeps a vault that ALREADY holds twins writable -- from
+    Obsidian on a Mac, a Dropbox/JuiceFS sync, or from before this gate
+    existed. The check hangs off `page_exists_live`, so every write to a page
+    that is already there is an update and never reaches it. It is also why
+    the read-then-write hot path pays nothing."""
+    storage.write_page(_TWIN_NFC, "first\n", author="alice")
+    asked = _substitute_directory_listing(monkeypatch, {storage.root: [_TWIN_NFD]})
+
+    storage.write_page(_TWIN_NFC, "second\n", author="alice", if_match="1.0")
+
+    assert asked == [], "an update must not scan, twin in the listing or not"
+    assert storage.read_page(_TWIN_NFC).content == "second\n"
+
+
+def test_creating_a_plain_ascii_page_never_scans_its_directory(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fast path, asserted as a syscall-count property rather than as a
+    timing claim: a pure-ASCII name (bar the three characters below) has no
+    canonical equivalent, so there is nothing a listing could tell it."""
+    asked = _substitute_directory_listing(monkeypatch)
+
+    storage.write_page("notes/meeting-2026.md", "a\n", author="alice")
+
+    assert asked == []
+
+
+def test_creating_an_ascii_page_whose_name_does_have_a_non_ascii_twin_scans(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`name.isascii()` alone is NOT a sound fast path, which is the whole
+    reason `_ASCII_WITH_A_NON_ASCII_TWIN` exists. U+212A KELVIN SIGN
+    canonically normalizes to a plain ASCII 'K', so `K.md` really can have a
+    twin -- and an `isascii()`-only gate would skip the scan and create it."""
+    kelvin = "K.md"
+    assert unicodedata.normalize("NFC", kelvin) == "K.md"
+    storage.write_page("seed.md", "s\n", author="alice")
+    asked = _substitute_directory_listing(monkeypatch, {storage.root: [kelvin]})
+
+    with pytest.raises(CompositionTwinError):
+        storage.write_page("K.md", "kelvin\n", author="alice")
+
+    assert asked == [storage.root]
+
+
+def test_the_ascii_fast_path_constant_is_exactly_what_unicodedata_says_it_is() -> None:
+    """Pins `_ASCII_WITH_A_NON_ASCII_TWIN` to its derivation instead of
+    leaving three magic characters in the module.
+
+    Derived rather than asserted literally: a Unicode data bump that adds a
+    fourth ASCII-targeting singleton decomposition would silently open a hole
+    in the fast path, and this is what turns that into a red suite. Cheap
+    enough to run every time (~0.08s) because it filters on
+    `decomposition()` before normalizing."""
+    derived = set()
+    for codepoint in range(0x80, 0x110000):
+        char = chr(codepoint)
+        if not unicodedata.decomposition(char):
+            continue
+        decomposed = unicodedata.normalize("NFD", char)
+        if decomposed.isascii():
+            derived.update(decomposed)
+
+    assert derived == set(_ASCII_WITH_A_NON_ASCII_TWIN), (
+        "an ASCII character reachable by canonical normalization from a non-ASCII one "
+        "has a twin the fast path must not skip"
+    )
+
+
+def test_the_check_excuses_only_the_source_it_was_told_to_excuse(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`allow=` is load-bearing, and it is a full rel path rather than a bare
+    basename. Four cases, because three of them are ways to get this wrong:
+    forgetting the parameter breaks the canonicalizing self-rename, treating
+    it as a blanket opt-out lets any move through, and comparing basenames
+    lets `A/회의(NFD).md -> B/회의(NFC).md` create a real twin in `B`.
+
+    Called directly because the self-rename cannot be driven end-to-end on a
+    folding filesystem -- `move_page(NFD, NFC)` is refused there by
+    `_safe_exists(dest_page)` with `DestinationExistsError`, before this gate
+    is reached, both before and after this fix."""
+    storage.write_page("seed.md", "s\n", author="alice")
+    _substitute_directory_listing(monkeypatch, {storage.root: [_TWIN_NFD], storage.root / "B": [_TWIN_NFD]})
+    dest_page = storage.root / _TWIN_NFC
+
+    def check(allow):
+        storage._check_no_composition_twin(_TWIN_NFC, dest_page, caller="move_page", allow=allow)
+
+    with pytest.raises(CompositionTwinError):
+        check(None)
+    check(_TWIN_NFD)  # the self-rename: the only entry that matches IS the source
+    with pytest.raises(CompositionTwinError):
+        check("seed.md")
+    with pytest.raises(CompositionTwinError):
+        storage._check_no_composition_twin(
+            "B/" + _TWIN_NFC, storage.root / "B" / _TWIN_NFC, caller="move_page", allow="A/" + _TWIN_NFD
+        )
+
+
+def test_each_call_site_passes_its_own_operation_and_exclusion(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exclusion above is only load-bearing if `move_page` actually
+    passes it -- and the message's verb is only right if the operation is
+    passed too. Delete `allow=source` and the self-rename starts 409ing on
+    ext4, which no macOS test can otherwise see."""
+    calls: list[tuple[str, str, str, str | None]] = []
+    real = LocalFileStorage._check_no_composition_twin
+
+    def recording(self, rel_path, page_path, *, caller, operation="create", allow=None):
+        calls.append((caller, rel_path, operation, allow))
+        return real(self, rel_path, page_path, caller=caller, operation=operation, allow=allow)
+
+    monkeypatch.setattr(LocalFileStorage, "_check_no_composition_twin", recording)
+
+    storage.write_page(_TWIN_NFC, "a\n", author="alice")
+    storage.move_page(_TWIN_NFC, "b/" + _TWIN_NFD, author="alice")
+
+    assert calls == [
+        ("write_page", _TWIN_NFC, "create", None),
+        ("move_page", "b/" + _TWIN_NFD, "move", _TWIN_NFC),
+    ]
+
+
+def test_a_directory_that_cannot_be_listed_is_a_mapped_500_not_a_crash(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Same handling as `_check_no_directory_collision()`'s: a permission
+    failure is a `StorageAccessError` whose message withholds the OS text
+    (it carries an absolute server path), which makes the log line the only
+    diagnostic -- so `caller` has to be in it."""
+
+    def denied(directory: Path) -> list[str]:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(local_storage, "_directory_entry_names", denied)
+
+    with caplog.at_level(logging.ERROR), pytest.raises(StorageAccessError) as excinfo:
+        storage.write_page(_TWIN_NFC, "a\n", author="alice")
+
+    assert "Permission denied" not in str(excinfo.value)
+    assert "write_page" in caplog.text
+    assert "composition twin" in caplog.text
+
+
+def test_a_destination_directory_that_does_not_exist_yet_holds_nothing_to_collide_with(
+    storage: LocalFileStorage,
+) -> None:
+    """A nested create is the common case where the parent is not there yet,
+    and `_directory_entry_names()` raises `FileNotFoundError` for it. That
+    has to mean "empty", not 500."""
+    page = storage.write_page("brand/new/" + _TWIN_NFC, "a\n", author="alice")
+
+    assert page.path == "brand/new/" + _TWIN_NFC
+
+
+# -- the same thing again, against a filesystem that really preserves both --
+
+
+@pytest.fixture
+def composition_preserving_fs(tmp_path: Path) -> None:
+    """Skips unless THIS filesystem stores both compositions separately.
+
+    A measured probe, not `sys.platform`: what matters is the behaviour of
+    the filesystem the suite is actually running on. Same shape as
+    `tests/test_vault_snapshot.py`'s `shutil.which("git")` skip."""
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    (probe / _TWIN_NFD).write_text("x")
+    if (probe / _TWIN_NFC).exists():
+        pytest.skip(
+            "this filesystem FOLDS Unicode composition (macOS/APFS does), so a "
+            "composition twin cannot be created on it at all -- the state this "
+            "test guards against is unreachable here. Run it on ext4 -- see this "
+            "section's own header comment for the container one-liner."
+        )
+
+
+def test_two_compositions_of_one_name_cannot_both_be_created(
+    storage: LocalFileStorage, composition_preserving_fs: None
+) -> None:
+    """The bug end to end, with two files that really would coexist. This is
+    the assertion the seam-substituted test above stands in for on a folding
+    filesystem -- and the one that was measured failing before the fix, with
+    `list_page_paths()` returning two identical-looking names."""
+    storage.write_page(_TWIN_NFD, "first\n", author="alice")
+
+    with pytest.raises(CompositionTwinError):
+        storage.write_page(_TWIN_NFC, "second\n", author="alice")
+
+    assert storage.list_page_paths() == [_TWIN_NFD]
+
+
+def test_a_page_can_still_be_renamed_from_one_composition_to_the_other(
+    storage: LocalFileStorage, composition_preserving_fs: None
+) -> None:
+    """Canonicalizing ONE page's name is a rename, not a twin, and it is how
+    someone cleans up after an IME that produced the other form. It cannot be
+    tested anywhere else: on a folding filesystem `move_page(NFD, NFC)` is
+    refused by `DestinationExistsError` today, fix or no fix, so the dev box
+    can observe neither the bug nor the fix here."""
+    storage.write_page(_TWIN_NFD, "meeting\n", author="alice")
+
+    storage.move_page(_TWIN_NFD, _TWIN_NFC, author="alice")
+
+    assert storage.list_page_paths() == [_TWIN_NFC]
+    assert storage.read_page(_TWIN_NFC).content == "meeting\n"
+
+
+def test_a_vault_that_already_holds_composition_twins_stays_writable(
+    storage: LocalFileStorage, composition_preserving_fs: None
+) -> None:
+    """Constraint the fix must not break: twins arrive out of band (Obsidian
+    on a Mac, a Dropbox/JuiceFS sync, `git checkout`) and this module treats
+    that as first class. Both stay writable, both stay deletable, `reconcile()`
+    sweeps them, and either can be renamed away -- which is the cleanup path.
+
+    Placed on disk behind the API's back deliberately, because that is the
+    only way the state arises now."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / _TWIN_NFD).write_text("a\n")
+    (storage.root / _TWIN_NFC).write_text("b\n")
+
+    assert storage.write_page(_TWIN_NFD, "a2\n", author="alice", if_match="").version == "1.1"
+    assert storage.write_page(_TWIN_NFC, "b2\n", author="alice", if_match="").version == "1.1"
+    assert storage.reconcile().failed == []
+    storage.delete_page(_TWIN_NFC, author="alice", if_match="1.1")
+    storage.move_page(_TWIN_NFD, "meeting.md", author="alice")
+
+    assert storage.list_page_paths() == ["meeting.md"]
+
+
+# -- round 47, second pass: what the first pass left unguarded ---------------
+#
+# The leaf-level check above survived nine mutations. These close what three
+# adversarial reviewers found around it: a gate placement nothing pinned, the
+# DIRECTORY half of the same bug, a deliberate decision that was made by
+# accident, and a log line that is the only diagnostic and had no test.
+
+_TWIN_DIR_NFC = unicodedata.normalize("NFC", "노트")
+_TWIN_DIR_NFD = unicodedata.normalize("NFD", "노트")
+assert _TWIN_DIR_NFC != _TWIN_DIR_NFD, "these two spellings are the entire premise of the directory tests below"
+
+
+def test_a_refused_move_to_a_composition_twin_seeds_no_history_at_the_source(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`move_page`'s gate PLACEMENT, pinned the way `write_page`'s already is
+    by `test_a_refused_composition_twin_leaves_no_page_and_no_phantom_history`
+    -- found auditing this in round 47's second pass. The check sits before
+    `SimpleRCS(str(source_hist))` is constructed and, until this test, nothing
+    made it stay there: moving the call below that line passed the ENTIRE
+    suite (measured, 1666 passed) while leaving a permanent zero-commit
+    `.srcs` at the SOURCE of every refused move -- `list_history_paths()` went
+    from `[]` to `['Draft.md']`.
+
+    The source has to be a page with a live `.md` and NO history yet -- the
+    "placed directly on disk / Dropbox-JuiceFS sync" page this module treats
+    as first class -- because that is the only shape where SimpleRCS's
+    constructor CREATES the file rather than opening an existing one, and so
+    the only shape where the debris is visible at all. That debris is not
+    cosmetic: `list_history_paths()` reports the path from then on, and once
+    the live file later goes away out of band, `external_changes()` reads a
+    history that yields no commits and returns `complete=False` -- the shape
+    its own comment calls "what a corrupted `.srcs` looks like from here"."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "Draft.md").write_text("d\n", encoding="utf-8")
+    _substitute_directory_listing(monkeypatch, {storage.root: [_TWIN_NFD]})
+
+    with pytest.raises(CompositionTwinError):
+        storage.move_page("Draft.md", _TWIN_NFC, author="alice")
+
+    assert storage.list_history_paths() == [], "a refused move must not seed a history at the source it refused to move"
+    assert storage.list_page_paths() == ["Draft.md"]
+
+
+def test_write_page_refuses_to_create_a_second_composition_of_a_directory_name(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reported bug's DIRECTORY half, which the leaf gate cannot see
+    because each leaf is alone in its own parent. Measured in this project's
+    container before the fix: `write_page("노트(NFD)/a.md")` then
+    `write_page("노트(NFC)/b.md")` -- two ordinary PUTs on the public API --
+    left `list_page_paths()` reporting `['노트/a.md', '노트/b.md']`.
+
+    The twin directory is supplied through the listing seam rather than
+    created, for the reason this section's header gives: on macOS creating it
+    for real would fold onto the first one and the second write would be an
+    ordinary create into the SAME directory."""
+    storage.write_page("seed.md", "s\n", author="alice")  # so the root exists
+    asked = _substitute_directory_listing(monkeypatch, {storage.root: [_TWIN_DIR_NFD]})
+
+    with pytest.raises(CompositionTwinError) as excinfo:
+        storage.write_page(_TWIN_DIR_NFC + "/b.md", "b\n", author="alice")
+
+    assert asked == [storage.root], "the check must read the parent of the DIRECTORY it would create"
+    assert excinfo.value.segment == _TWIN_DIR_NFC, "the message has to name the segment, not the leaf"
+    assert excinfo.value.existing == _TWIN_DIR_NFD
+    assert "path segment" in str(excinfo.value)
+    assert "b.md" not in str(excinfo.value).split(":", 1)[1], (
+        "the leaf is fine; blaming it sends the caller to rename the wrong thing"
+    )
+
+
+def test_a_refused_directory_composition_twin_leaves_nothing_behind(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same placement argument as the leaf gate's, one level up: the refusal
+    lands before any `mkdir`, before `SimpleRCS(...)`, and therefore before
+    the `.srcs` tree's mirrored directory exists either. A gate placed after
+    `page_path.parent.mkdir(parents=True)` would 409 the client while leaving
+    the empty twin folder on disk permanently -- and the NEXT write into it
+    would then find an existing directory, skip this check, and create the
+    very pair it just refused."""
+    storage.write_page("seed.md", "s\n", author="alice")
+    _substitute_directory_listing(monkeypatch, {storage.root: [_TWIN_DIR_NFD]})
+
+    with pytest.raises(CompositionTwinError):
+        storage.write_page(_TWIN_DIR_NFC + "/b.md", "b\n", author="alice")
+
+    assert storage.list_page_paths() == ["seed.md"]
+    assert storage.list_history_paths() == ["seed.md"]
+    assert not (storage.root / _TWIN_DIR_NFC).exists(), "no live directory was created for the refused path"
+    assert not (storage.root / ".srcs" / _TWIN_DIR_NFC).exists(), "and none in the mirrored history tree either"
+
+
+def test_writing_into_a_directory_that_already_has_a_twin_stays_allowed(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The constraint the directory gate must not break, and the reason it
+    hangs off directory CREATION rather than scanning every ancestor of every
+    write. Twins arrive out of band -- Obsidian on a Mac, a Dropbox/JuiceFS
+    sync, `git checkout` -- and this module treats an already-twinned vault as
+    fully writable. Scanning every ancestor would 409 every write into a
+    folder that is already twinned, i.e. lock the vault instead of cleaning
+    it up.
+
+    The syscall assertion is the actual guard: an existing ancestor must never
+    even be looked at. The Korean leaf is included so the one listing that IS
+    read is provably the leaf gate's, not a re-litigation of the folder."""
+    storage.write_page(_TWIN_DIR_NFD + "/a.md", "a\n", author="alice")
+    asked = _substitute_directory_listing(monkeypatch, {storage.root: [_TWIN_DIR_NFC]})
+
+    storage.write_page(_TWIN_DIR_NFD + "/b.md", "b\n", author="alice")
+    storage.write_page(_TWIN_DIR_NFD + "/" + _TWIN_NFC, "k\n", author="alice")
+
+    assert asked == [storage.root / _TWIN_DIR_NFD], (
+        "only the Korean LEAF's own parent may be scanned -- the twin in the ROOT's listing "
+        "belongs to a directory that already exists, and re-litigating it makes an "
+        "already-twinned vault unwritable"
+    )
+    assert sorted(storage.list_page_paths()) == sorted(
+        [_TWIN_DIR_NFD + "/a.md", _TWIN_DIR_NFD + "/b.md", _TWIN_DIR_NFD + "/" + _TWIN_NFC]
+    )
+
+
+def test_only_the_first_ancestor_that_does_not_exist_is_ever_scanned(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cost, asserted as a syscall count rather than a timing claim: at most
+    ONE extra `scandir` per create, however deep the new path is. Every
+    ancestor below the first missing one has a parent that does not exist, so
+    its listing is empty by construction and reading it would be a syscall
+    that can never return anything. Drop the `return` that ends the walk and
+    this goes red with a second entry."""
+    asked = _substitute_directory_listing(monkeypatch)
+
+    page = storage.write_page(_TWIN_DIR_NFC + "/" + _TWIN_DIR_NFD + "/x.md", "a\n", author="alice")
+
+    assert page.path == _TWIN_DIR_NFC + "/" + _TWIN_DIR_NFD + "/x.md"
+    assert asked == [storage.root], "the outermost missing ancestor's parent, and nothing deeper"
+
+
+def test_a_new_directory_whose_name_is_plain_ascii_never_scans(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same fast path the leaf gate has, on segments -- and it is the same
+    code (`_sibling_names_for_composition_check()`), so the same
+    `_ASCII_WITH_A_NON_ASCII_TWIN` correction applies to directory names too.
+    A pure-ASCII segment has no canonical equivalent, so a listing could tell
+    it nothing."""
+    asked = _substitute_directory_listing(monkeypatch)
+
+    storage.write_page("notes/2026/meeting.md", "a\n", author="alice")
+
+    assert asked == []
+
+
+def test_the_directory_gate_reports_the_segment_and_the_verb_of_its_caller(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`move_page` passes `operation="move"` to the directory gate as well as
+    to the leaf one. Forgetting it produces "Cannot create ..." on a
+    `POST .../move`, which sends the caller looking at the wrong request.
+
+    Deliberately NO `allow=` on this gate, unlike the leaf one: the entry it
+    would excuse is the SOURCE's own directory, and moving a page out of
+    `노트(NFD)/` into a new `노트(NFC)/` is exactly the folder-canonicalizing
+    workflow this gate refuses on purpose (see its docstring's THE TRADE THIS
+    TAKES, and `test_canonicalizing_a_folder_one_page_at_a_time_is_the_trade_this_takes`
+    below, which is the version that really moves a page OUT of the twin).
+
+    The source here sits outside the twin folder, and it has to: with the NFD
+    directory really on disk, a folding filesystem answers `exists()` for the
+    NFC spelling too, so the gate is skipped and the move is an ordinary
+    in-place rename. That case is only reachable on ext4, which is why the
+    real-filesystem test carries it and this one carries the message."""
+    storage.write_page("Draft.md", "d\n", author="alice")
+    _substitute_directory_listing(monkeypatch, {storage.root: [_TWIN_DIR_NFD]})
+
+    with pytest.raises(CompositionTwinError) as excinfo:
+        storage.move_page("Draft.md", _TWIN_DIR_NFC + "/a.md", author="alice")
+
+    assert str(excinfo.value).startswith("Cannot move to")
+    assert excinfo.value.segment == _TWIN_DIR_NFC
+    assert storage.read_page("Draft.md").content == "d\n", "a refused move must not disturb its source"
+
+
+def test_the_refusal_log_line_escapes_the_name_it_reports(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The WARNING is not decoration -- it is the ONLY place the two spellings
+    can be told apart at all. The 409 body deliberately withholds the
+    offending sibling (it renders pixel-identically to what the caller sent,
+    so printing it reads as "'회의.md' collides with '회의.md'"), which puts the
+    whole diagnostic burden on this line. Logged RAW, the log says the same
+    unhelpful thing; `unicode_escape` is what makes `\\u1112\\u116c...` legible
+    beside the caller's `\\ud68c\\uc758...`.
+
+    Both gates, because they log separately and only one of them was written
+    first."""
+    storage.write_page("seed.md", "s\n", author="alice")
+    _substitute_directory_listing(monkeypatch, {storage.root: [_TWIN_NFD, _TWIN_DIR_NFD]})
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(CompositionTwinError):
+            storage.write_page(_TWIN_NFC, "a\n", author="alice")
+        leaf_log = caplog.text
+        caplog.clear()
+        with pytest.raises(CompositionTwinError):
+            storage.write_page(_TWIN_DIR_NFC + "/b.md", "b\n", author="alice")
+        directory_log = caplog.text
+
+    # `repr()` because the format string uses `%r` on an ALREADY-escaped
+    # ASCII string, which doubles each backslash -- `'\\u1112...'` on the
+    # line. Left as `%r` rather than `%s`: `unicode_escape` does not escape
+    # spaces, so the quotes are what make a trailing-space name visible.
+    escaped_leaf = repr(_TWIN_NFD.encode("unicode_escape").decode("ascii"))
+    assert escaped_leaf in leaf_log, "the sibling's spelling has to be readable, not just present"
+    assert _TWIN_NFD not in leaf_log, "raw, it is indistinguishable from the name the caller sent"
+    assert "write_page" in leaf_log, "`caller` is the only thing saying which method refused"
+
+    escaped_dir = repr(_TWIN_DIR_NFD.encode("unicode_escape").decode("ascii"))
+    assert escaped_dir in directory_log
+    assert repr(_TWIN_DIR_NFC.encode("unicode_escape").decode("ascii")) in directory_log, (
+        "the segment the caller ASKED for, escaped too -- one escaped name beside one raw one "
+        "is still two lines a reader cannot compare"
+    )
+    assert _TWIN_DIR_NFD not in directory_log
+    assert "write_page" in directory_log
+
+
+def test_a_directory_this_process_cannot_list_fails_the_create_closed(
+    storage: LocalFileStorage, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A DELIBERATE decision, recorded here because it changed behaviour and
+    the other choice is defensible on its face -- found auditing this in round
+    47's second pass. Mode 0o333 (writable and executable, NOT readable) is a
+    real if unusual directory. Before the composition gate existed, creating a
+    page in one succeeded; now a non-ASCII name 500s there, and
+    asymmetrically, since an ASCII name in the same directory still succeeds.
+
+    Failing closed was chosen over treating "cannot list" as "nothing to
+    collide with", on the measurement in the third assertion rather than on
+    taste: a vault holding a directory this process cannot list ALREADY
+    answers `GET /pages` -- and `/graph`, `/ambiguous-targets`, backlinks,
+    every wiki-wide sweep -- with this exact `StorageAccessError`. So the
+    "prior behaviour" being preserved is a successful write into a vault that
+    cannot be listed at all, creating a page nothing in this app can
+    enumerate. Reporting the misconfiguration at the write is better than
+    silently creating, blind, the one state this gate exists to prevent.
+
+    The asymmetry is not sloppiness: for an ASCII name a listing provably has
+    nothing to say (`_ASCII_WITH_A_NON_ASCII_TWIN`), so there is no question
+    being answered blind. This is data hygiene, not a security boundary --
+    nothing is destroyed either way, and an out-of-band writer can still make
+    the pair."""
+    locked = storage.root / "locked"
+    locked.mkdir(parents=True)
+    locked.chmod(0o333)  # writable and traversable, not listable
+    try:
+        with caplog.at_level(logging.ERROR), pytest.raises(StorageAccessError) as excinfo:
+            storage.write_page("locked/" + _TWIN_NFC, "a\n", author="alice")
+        assert "Permission denied" not in str(excinfo.value), "the OS text carries an absolute server path"
+        assert "write_page" in caplog.text and "composition twin" in caplog.text
+
+        assert storage.write_page("locked/ascii.md", "a\n", author="alice").path == "locked/ascii.md"
+
+        with pytest.raises(StorageAccessError):
+            storage.list_page_paths()
+    finally:
+        locked.chmod(0o755)  # restore for pytest's own tmp_path cleanup
+
+
+# -- directory twins, against a filesystem that really preserves both -------
+
+
+def test_two_compositions_of_one_directory_name_cannot_both_be_created(
+    storage: LocalFileStorage, composition_preserving_fs: None
+) -> None:
+    """The measured bug, end to end, with two folders that really would
+    coexist. This is the assertion the seam-substituted tests above stand in
+    for on a folding filesystem, and the exact sequence reported: two ordinary
+    PUTs, no move, no out-of-band writing."""
+    storage.write_page(_TWIN_DIR_NFD + "/a.md", "a\n", author="alice")
+
+    with pytest.raises(CompositionTwinError):
+        storage.write_page(_TWIN_DIR_NFC + "/b.md", "b\n", author="alice")
+
+    assert storage.list_page_paths() == [_TWIN_DIR_NFD + "/a.md"]
+
+
+def test_a_vault_that_already_holds_twinned_directories_stays_writable(
+    storage: LocalFileStorage, composition_preserving_fs: None
+) -> None:
+    """Constraint 2 on real twins rather than injected ones. Placed on disk
+    behind the API's back deliberately, because that is the only way the state
+    arises now -- and both folders have to keep taking new pages, including
+    Korean-named ones, or the fix has traded one unusable state for another."""
+    (storage.root / _TWIN_DIR_NFD).mkdir(parents=True)
+    (storage.root / _TWIN_DIR_NFC).mkdir(parents=True)
+
+    assert storage.write_page(_TWIN_DIR_NFD + "/x.md", "x\n", author="alice").path == _TWIN_DIR_NFD + "/x.md"
+    assert storage.write_page(_TWIN_DIR_NFC + "/y.md", "y\n", author="alice").path == _TWIN_DIR_NFC + "/y.md"
+    korean = _TWIN_DIR_NFD + "/" + _TWIN_NFC
+    assert storage.write_page(korean, "k\n", author="alice").path == korean
+    assert storage.move_page(_TWIN_DIR_NFD + "/x.md", _TWIN_DIR_NFD + "/z.md", author="alice").path == (
+        _TWIN_DIR_NFD + "/z.md"
+    )
+
+
+def test_canonicalizing_a_folder_one_page_at_a_time_is_the_trade_this_takes(
+    storage: LocalFileStorage, composition_preserving_fs: None
+) -> None:
+    """The cost of the directory gate, pinned so it is a decision and not a
+    surprise. Moving pages out of `노트(NFD)/` into `노트(NFC)/` one at a time
+    is refused: the first move creates the second folder while the first still
+    holds the rest, which IS the state being guarded against, and no gate can
+    tell "step 1 of a careful migration" from "the bug".
+
+    The second half is what makes that acceptable -- renaming the directory
+    out of band on disk, both `<root>/<dir>/` and its mirror under `.srcs/`,
+    per this module's own layout convention. It moves every page AND every
+    page's history in one step, with no window in which the twin pair exists
+    at all, and out-of-band mutation of the vault is first class here."""
+    storage.write_page(_TWIN_DIR_NFD + "/a.md", "a\n", author="alice")
+    storage.write_page(_TWIN_DIR_NFD + "/b.md", "b\n", author="alice")
+
+    with pytest.raises(CompositionTwinError):
+        storage.move_page(_TWIN_DIR_NFD + "/a.md", _TWIN_DIR_NFC + "/a.md", author="alice")
+
+    (storage.root / _TWIN_DIR_NFD).rename(storage.root / _TWIN_DIR_NFC)
+    (storage.root / ".srcs" / _TWIN_DIR_NFD).rename(storage.root / ".srcs" / _TWIN_DIR_NFC)
+
+    assert sorted(storage.list_page_paths()) == [_TWIN_DIR_NFC + "/a.md", _TWIN_DIR_NFC + "/b.md"]
+    assert len(storage.get_history(_TWIN_DIR_NFC + "/a.md")) == 1, "the rename carried the history with it"
+    assert storage.write_page(_TWIN_DIR_NFC + "/c.md", "c\n", author="alice").path == _TWIN_DIR_NFC + "/c.md"

@@ -61,7 +61,14 @@ Known, deliberately-not-fixed-here limitations (proportionate to POC scope):
   alias to the same file; an unconditional write under the second spelling
   silently overwrites the first. Fixing this generally means deciding on a
   normalization policy (reject vs. case-fold) — a real design question, not
-  a quick patch, so it's left open rather than guessed at here.
+  a quick patch, so it's left open rather than guessed at here. Note this
+  is CASE only: the neighbouring Unicode-COMPOSITION question (`회의.md`
+  precomposed vs. Jamo-decomposed, two real files on ext4) was settled the
+  other way in round 47 and is refused on creation — for a page's own name
+  by `_check_no_composition_twin()`, and for each DIRECTORY on the way to it
+  by `_check_no_directory_composition_twin()`. The two look alike and are
+  not the same question, and this fix must not be read as having absorbed
+  the case one.
 - `get_history`/`get_version`/`diff_versions` scan a page's full commit log
   to validate a requested version exists; for pages with very long history
   this is O(history length) per request. No caching/indexing yet.
@@ -105,6 +112,7 @@ from wiki_api.storage.base import (
     WikiStorage,
 )
 from wiki_api.storage.exceptions import (
+    CompositionTwinError,
     DestinationExistsError,
     InvalidPagePathError,
     PageConflictError,
@@ -215,6 +223,30 @@ _CAPTURE_LOG = "[external edit]"
 # path with it and `list_history_paths()` strips it back off; two literals
 # would be two chances for those to stop being inverses of each other.
 _HISTORY_SUFFIX = ".srcs"
+
+# The only three ASCII characters that a NON-ASCII character can canonically
+# normalize onto -- found auditing this in round 47, and the reason
+# `_check_no_composition_twin()`'s fast path is not the bare `name.isascii()`
+# it looks like it should be.
+#
+# Canonical equivalence is "same NFD". An ASCII string is its own NFD, so
+# another string is canonically equivalent to it only if that string's NFD is
+# that same pure-ASCII sequence. A canonical decomposition is either a
+# SINGLETON (one codepoint -> one other codepoint) or a starter followed by
+# combining marks, and every combining mark is >= U+0300, i.e. never ASCII --
+# so the only way a non-ASCII character can fold onto an ASCII one is a
+# singleton whose target is ASCII. Enumerating all 0x110000 codepoints finds
+# exactly three (Unicode 15.1): U+037E GREEK QUESTION MARK -> ';',
+# U+1FEF GREEK VARIA -> '`', U+212A KELVIN SIGN -> 'K'. So `Report;.md` and
+# `K.md` DO have non-ASCII twins, and "an ASCII name has only one spelling"
+# -- the obvious-sounding claim this fast path was first written on -- is
+# false as stated.
+#
+# A literal rather than derived at import: the enumeration costs ~0.1-0.9s,
+# far too slow to pay on every process start. `tests/test_local_storage.py`
+# re-derives it from `unicodedata` instead, so a Unicode data bump that adds
+# a fourth turns the suite red rather than silently opening a hole here.
+_ASCII_WITH_A_NON_ASCII_TWIN = frozenset(";`K")
 
 
 def _is_tombstone_log(log: str) -> bool:
@@ -888,6 +920,41 @@ def _is_asset_filename(filename: str) -> bool:
     return not _is_page_filename(filename)
 
 
+def _directory_entry_names(directory: Path) -> list[str]:
+    """Every entry name directly inside `directory`, as the filesystem
+    actually spells them. One `getdents`, no recursion, no `stat` per entry.
+
+    Module-level, named, and one-purpose ON PURPOSE, not an inlineable
+    two-liner -- found auditing this in round 47. It is the ONLY filesystem
+    LISTING behind both composition gates (`_check_no_composition_twin()` and
+    `_check_no_directory_composition_twin()`, which reach it through
+    `_sibling_names_for_composition_check()`; the directory one also does a
+    plain `exists()` per ancestor, which needs no seam because a folding
+    filesystem answers it correctly on its own). It is the one behaviour the
+    pytest suite cannot produce on the machine this project is developed on:
+    macOS/APFS folds Unicode composition, so two spellings of
+    one name can never both appear in a real listing there, while ext4 (the
+    deployment target) preserves them. Substituting this function is what lets
+    the primary regression test drive the REAL `write_page()`/`move_page()`,
+    with their real locks, their real gate ordering and the real exception, on
+    a filesystem that cannot host the state being guarded against. Inline it
+    and that guard silently stops guarding on every dev box -- see
+    `tests/test_local_storage.py`'s composition-twin tests.
+
+    Deliberately returns names only, with no `entry.is_file()` filter: a
+    twin-named DIRECTORY is just as unaddressable as a twin-named file, and
+    filtering would make ext4 quietly permit what macOS already refuses via
+    `_check_no_directory_collision()`. Returning a plain `list[str]` (rather
+    than the `os.DirEntry`s) is what keeps the test double an honest stand-in
+    for a listing instead of a mock of the subject.
+
+    Raises whatever `os.scandir` raises, including `FileNotFoundError` for a
+    directory that isn't there yet; the caller classifies.
+    """
+    with os.scandir(directory) as entries:
+        return [entry.name for entry in entries]
+
+
 class LocalFileStorage(WikiStorage):
     def __init__(self, root: Path | str, history_dirname: str = ".srcs") -> None:
         self.root = Path(root)
@@ -1410,7 +1477,13 @@ class LocalFileStorage(WikiStorage):
         # markup.resolve_target_path's own docstring on why NFC/NFD
         # aliasing is treated as "just a bug, not a design choice", unlike
         # the deliberately-deferred case-insensitive-filesystem question,
-        # GPC-191). But the LOCK this method hands out has to key on
+        # GPC-191). Round 47 added the other half of that: this class no
+        # longer silently rewrites composition, but it no longer CREATES two
+        # compositions of one name in one directory either -- see
+        # `_check_no_composition_twin()`. This comment used to read as though
+        # nothing anywhere prevented that pair from being created; the lock
+        # folding below is still not what prevents it, but something now
+        # does. But the LOCK this method hands out has to key on
         # Unicode-canonical equivalence, not raw string equality: on a
         # normalization-folding filesystem (macOS's default APFS, various
         # network/cloud-sync mounts), two Unicode-canonically-equivalent
@@ -1723,6 +1796,312 @@ class LocalFileStorage(WikiStorage):
         except OSError as exc:
             logger.error("%s: permission/OS error checking for a directory collision on %r: %s", caller, rel_path, exc)
             raise StorageAccessError(rel_path) from exc
+
+    def _check_no_composition_twin(
+        self,
+        rel_path: str,
+        page_path: Path,
+        *,
+        caller: str,
+        operation: str = "create",
+        allow: str | None = None,
+    ) -> None:
+        """Refuses a write that would CREATE a second, canonically-equivalent
+        spelling of one visible name in a single directory -- found auditing
+        this in round 47. Sibling of the two collision gates around it, called
+        from the same places, under the same locks, and (for the same reason)
+        before `SimpleRCS` is ever opened.
+
+        `caller` is the same load-bearing log label
+        `_check_no_directory_collision()` and `_capture_out_of_band_content()`
+        carry: the client-facing message deliberately omits `str(exc)`, which
+        makes the log line the only diagnostic an OS-level failure here has.
+        `operation` is separate from it on purpose -- it picks the VERB the
+        client-facing message uses ("create" vs "move to"), which is a
+        different question from which method to blame in a log, and deriving
+        one from the other would silently mis-word the message the first time
+        a third call site appears.
+
+        WHAT IT PREVENTS. On a composition-PRESERVING filesystem -- ext4, i.e.
+        the deployment target; measured in this project's own container --
+        the precomposed and Jamo-decomposed spellings of "회의.md" are two
+        distinct directory entries, so `write_page()` and `move_page()` would
+        create two pages nothing can tell apart: not a reader, not a listing,
+        and not `[[wikilink]]` resolution, which folds to NFC and therefore
+        has exactly ONE key for the pair. Round 47 settled that once the pair
+        exists no spelling addresses either one -- which is why
+        `markup.shortest_link_target()` returns the full path rather than
+        raising, and why `ambiguous_targets()` can only REPORT the state. This
+        is the other half of that conclusion: stop the state where it is
+        created, not where it is observed. `ambiguous_targets()` stays, and
+        stays necessary -- see WHAT IT DOES NOT PREVENT below.
+
+        WHY NFC, THE SAME FOLD `_lock_for()` USES. Not a coincidence to be
+        tidied up later: it is what makes this check race-free rather than a
+        TOCTOU. `_lock_for()` keys its table on `normalize("NFC", rel_path)`
+        (round 16) and `_locked_for_write_all()` folds every prefix the same
+        way (round 47), so two threads racing `write_page(NFD)` against
+        `write_page(NFC)` contend on ONE non-reentrant lock and the loser sees
+        the winner's file in the listing below. Folding by any other rule than
+        the lock's would let a twin pair share a lock and go undetected, or be
+        detected without being serialized.
+
+        WHY IT IS ONLY EVER REACHED ON A CREATE. `write_page()` calls this in
+        the `else:` of its `page_exists_live` branch and `move_page()` calls
+        it after `_safe_exists(dest_page, dest)` already came back False -- the
+        same atomic, under-the-lock existence checks the precondition logic
+        uses, never a second probe a caller could race. Three things fall out
+        of that single condition at once: a vault that ALREADY contains twins
+        (written by Obsidian on a Mac, arriving via Dropbox/JuiceFS sync, or
+        predating this gate -- all first-class scenarios per this module's own
+        docstring) stays fully writable, because every write to a page that is
+        already there is an update and never reaches this method; the check
+        costs nothing on the hot read-then-write path; and on a FOLDING
+        filesystem it is a provable no-op, since the second spelling is never
+        a create there in the first place.
+
+        THE FAST PATH IS NOT `name.isascii()`, and the difference is not
+        pedantry -- see `_ASCII_WITH_A_NON_ASCII_TWIN`'s own comment for the
+        enumeration. The fast path itself now LIVES in
+        `_sibling_names_for_composition_check()`, shared with the directory
+        gate; this paragraph stays here because it is the reasoning behind it,
+        and the reasoning is what a reader of this method needs. Two other
+        gates that look plausible and are NOT sound, both measured against
+        `unicodedata` rather than reasoned about:
+        skipping when `name` is already NFC-normalized skips the COMMON case
+        (the client sends NFC and the NFD spelling is the one on disk); and
+        skipping when it is normalized under BOTH forms and carries no
+        combining mark still misses 1026 codepoints whose NFC form passes that
+        test -- every singleton decomposition, e.g. U+2126 OHM SIGN vs U+03A9
+        GREEK CAPITAL LETTER OMEGA. So a non-ASCII name always scans. For this
+        wiki's actual Korean content that is every create anyway: a precomposed
+        Hangul syllable decomposes and Jamo compose, so a Korean name is
+        invariant under neither form and no gate could ever skip it.
+
+        SCOPE IS ONE DIRECTORY -- one `scandir` of the destination's own
+        parent, never a vault walk (AGENTS.md's "no persisted index" convention
+        already accepts far more than this per request: `list_pages()` and
+        `get_backlinks()` each scan every page in the vault). Same-directory is
+        also the exact scope of the problem: two identical-looking names in
+        DIFFERENT directories are the ordinary GPC-185 folder tie this wiki
+        deliberately tolerates and reports, not a state nothing can address.
+
+        WHAT IT DOES NOT PREVENT, stated plainly so nobody reads more into it:
+        - Twins arriving OUT OF BAND. Anything writing into `WIKI_ROOT`
+          directly still creates them freely, and `docs/SPEC.md` §4.9 treats
+          syncing a macOS-written Korean vault onto Linux as normal. What is
+          closed is this app as a SOURCE of twins. `ambiguous_targets()`
+          remains the detection surface and must stay.
+        - Twins in the `.srcs` HISTORY tree. Creating NFC over a SOFT-DELETED
+          NFD page still leaves two visually identical history files. Guarding
+          that would contradict itself: the legitimate self-rename below
+          MANUFACTURES one, since `move_page()` leaves a `[moved to ...]`
+          tombstone at the departed spelling. Histories are not link targets
+          and the leftover reads as an ordinary deleted page.
+        - Twin DIRECTORY names (`노트(NFD)/a.md` beside `노트(NFC)/b.md`). Only
+          the leaf's parent is scanned HERE. This bullet used to end "that
+          question needs answering first", listing the state as tolerated;
+          it was answered immediately afterwards, still in round 47, and the
+          state is now refused too -- by
+          `_check_no_directory_composition_twin()` below, which is a separate
+          method precisely because it fires on a different event (a new
+          DIRECTORY being created, not a new page). Measured before that:
+          `write_page("노트(NFD)/a.md")` then `write_page("노트(NFC)/b.md")`
+          left `list_page_paths()` reporting `['노트/a.md', '노트/b.md']`.
+        - Case-insensitive aliasing (GPC-191), which is a deliberately-deferred
+          decision this must not quietly absorb: the fold here is composition
+          only and never casefolds.
+        """
+        name = page_path.name
+        names = self._sibling_names_for_composition_check(name, page_path.parent, rel_path=rel_path, caller=caller)
+        key = unicodedata.normalize("NFC", name)
+        parent_rel = posixpath.dirname(rel_path)
+        for other in names:
+            # A byte-identical entry is never its own twin. Reachable on a
+            # FOLDING filesystem, where the listing hands back the folded
+            # spelling of the very file being created -- though in practice
+            # such a file makes `page_exists_live` True and this method is
+            # never called at all.
+            if other == name:
+                continue
+            if unicodedata.normalize("NFC", other) != key:
+                continue
+            other_rel = posixpath.join(parent_rel, other)
+            # `allow` is a full rel path, never a bare basename, and that
+            # matters: `move_page("A/회의(NFD).md", "B/회의(NFC).md")` where B
+            # ALREADY holds a twin is a real twin creation, which a
+            # basename-only exclusion would wave through.
+            if allow is not None and other_rel == allow:
+                continue
+            logger.warning(
+                "%s: refusing %r -- %r in the same directory is the same name in a different Unicode composition",
+                caller,
+                rel_path,
+                other_rel.encode("unicode_escape").decode("ascii"),
+            )
+            raise CompositionTwinError(rel_path, other_rel, operation=operation)
+
+    def _sibling_names_for_composition_check(
+        self,
+        name: str,
+        directory: Path,
+        *,
+        rel_path: str,
+        caller: str,
+    ) -> list[str]:
+        """The entries `name` has to be compared against, or `[]` when there
+        is provably nothing to compare it with. Shared by both composition
+        gates so the fast path and the not-listable policy are stated ONCE --
+        found auditing this in round 47, when the directory gate was added and
+        would otherwise have carried a second, drift-prone copy of both.
+
+        THE FAST PATH IS NOT `name.isascii()`, and the difference is not
+        pedantry -- see `_ASCII_WITH_A_NON_ASCII_TWIN`'s own comment for the
+        enumeration.
+
+        AN UNLISTABLE DIRECTORY FAILS CLOSED (`StorageAccessError`, a mapped
+        500), deliberately, and it is worth writing down why since the other
+        choice is defensible on its face: before this gate existed, creating
+        a page inside a mode-0o333 directory (writable and executable but not
+        READABLE) succeeded, and now it 500s -- asymmetrically, since an
+        ASCII-named page in the same directory still succeeds, because for an
+        ASCII name there is provably nothing a listing could have told us.
+        Treating "cannot list" as "nothing to collide with" would keep that
+        create working. It was rejected on a measurement, not a preference:
+        a vault containing a directory this process cannot list ALREADY
+        answers `GET /pages`, `/graph`, `/ambiguous-targets` and every other
+        wiki-wide sweep with exactly this same `StorageAccessError` (see
+        `_list_vault_paths()`, and `tests/test_errors.py`'s
+        `test_a_storage_access_failure_does_not_put_the_servers_path_in_the_response`).
+        So the "prior behaviour" being preserved would be a successful write
+        into a vault that cannot be listed at all, and the page it creates is
+        one nothing in this app can enumerate. Failing closed reports the
+        misconfiguration at the write too, instead of silently creating the
+        one state -- an unaddressable twin -- this gate exists to prevent,
+        blind. This is data hygiene, not a security boundary: nothing is
+        destroyed either way, and an out-of-band writer can still make the
+        pair (see `_check_no_composition_twin()`'s WHAT IT DOES NOT PREVENT).
+
+        `rel_path`/`caller` are for the log line only: the client-facing
+        `StorageAccessError` withholds `str(exc)` because it carries an
+        absolute server path, which makes that log the only diagnostic.
+        """
+        if name.isascii() and not _ASCII_WITH_A_NON_ASCII_TWIN.intersection(name):
+            return []
+        try:
+            return _directory_entry_names(directory)
+        except (FileNotFoundError, NotADirectoryError):
+            # A directory that does not exist yet holds nothing to collide
+            # with. One that is a plain file was already rejected, earlier at
+            # every call site, by `_check_no_directory_collision()`.
+            return []
+        except OSError as exc:
+            logger.error(
+                "%s: permission/OS error listing the directory of %r while checking for a composition twin: %s",
+                caller,
+                rel_path,
+                exc,
+            )
+            raise StorageAccessError(rel_path) from exc
+
+    def _check_no_directory_composition_twin(self, rel_path: str, *, caller: str, operation: str = "create") -> None:
+        """The other half of `_check_no_composition_twin()` above, at the
+        other event -- found auditing this in round 47. That one fires when a
+        PAGE is created; this one fires when a DIRECTORY would be, and refuses
+        to create one whose NFC fold equals a directory entry already sitting
+        beside it.
+
+        WHAT IT CLOSES, measured in this project's own container before the
+        fix: `write_page("노트(NFD)/a.md")` followed by
+        `write_page("노트(NFC)/b.md")` -- two ordinary PUTs on the public API,
+        neither of which the leaf gate can see, since each leaf is alone in
+        its own parent -- left `list_page_paths()` reporting
+        `['노트/a.md', '노트/b.md']`. That is the reported bug itself: two
+        paths that render pixel-identically, one `[[노트/a]]` key between the
+        pair's directories, and no spelling that addresses either folder.
+
+        SCOPE IS THE FIRST ANCESTOR THAT DOES NOT EXIST YET, and only that
+        one. Not "every ancestor of every write", which is a different and
+        WRONG check: it would refuse writes into a twinned folder that
+        ALREADY exists, and an already-twinned vault staying writable is a
+        hard constraint here (twins arrive out of band -- Obsidian on a Mac,
+        Dropbox/JuiceFS, `git checkout` -- and this module treats that as
+        first class). Hanging the check on creation instead gives the same
+        `else:`-branch safety argument the leaf gate has: an existing
+        directory is skipped outright, so nothing that is already there is
+        ever re-litigated. Once the first missing ancestor is found the walk
+        STOPS: everything below it has a parent that does not exist either,
+        so there is nothing there for it to collide with, and at most one
+        `scandir` is ever paid.
+
+        THE TRADE THIS TAKES, stated plainly because it is a real loss.
+        Canonicalizing a FOLDER by moving its pages out one at a time --
+        `move_page("노트(NFD)/a.md", "노트(NFC)/a.md")`, repeated -- is now
+        refused: the first move creates the second folder while the first
+        still holds the remaining pages, which is precisely the state this
+        gate exists to prevent, and no gate can distinguish "step 1 of a
+        careful migration" from "the bug". Refusing it is the trade taken,
+        because the alternative this app explicitly supports is strictly
+        better anyway: rename the directory OUT OF BAND on disk -- both
+        `<root>/<dir>/` and `<root>/<history_dirname>/<dir>/`, the two halves
+        of this module's own layout convention -- which moves every page and
+        every page's history in one atomic step, with no window in which the
+        twin pair exists at all. Out-of-band mutation of the vault is
+        first-class here (see this module's docstring); a half-migrated twin
+        pair is not.
+
+        NOT APPLIED TO THE `.srcs` TREE, for the same reason the leaf gate
+        isn't: the history tree mirrors the live tree, so a live-tree refusal
+        that lands before any `mkdir`/`SimpleRCS(...)` means the mirrored
+        directory is never created either. Verified by
+        `test_a_refused_directory_composition_twin_leaves_nothing_behind`.
+        """
+        parts = Path(rel_path).parts
+        for i in range(1, len(parts)):
+            segment = parts[i - 1]
+            ancestor = self.root.joinpath(*parts[:i])
+            try:
+                if ancestor.exists():
+                    continue
+            except OSError as exc:
+                logger.error(
+                    "%s: permission/OS error checking ancestor %r of %r for a composition twin: %s",
+                    caller,
+                    "/".join(parts[:i]),
+                    rel_path,
+                    exc,
+                )
+                raise StorageAccessError(rel_path) from exc
+            parent_rel = "/".join(parts[: i - 1])
+            names = self._sibling_names_for_composition_check(
+                segment, ancestor.parent, rel_path=rel_path, caller=caller
+            )
+            key = unicodedata.normalize("NFC", segment)
+            for other in names:
+                # Byte-identical is never a twin -- and on a FOLDING
+                # filesystem it is also unreachable, since `ancestor.exists()`
+                # above already returned True for the folded spelling.
+                if other == segment or unicodedata.normalize("NFC", other) != key:
+                    continue
+                # No `is_dir()` filter, same as `_directory_entry_names()`'s
+                # own docstring argues for the leaf gate: a twin-named FILE
+                # standing where this directory would go is just as
+                # indistinguishable on screen, and filtering would cost a
+                # `stat` per entry to permit it.
+                other_rel = posixpath.join(parent_rel, other)
+                logger.warning(
+                    "%s: refusing %r -- its %r segment would be a second folder beside %r, "
+                    "the same name in a different Unicode composition",
+                    caller,
+                    rel_path,
+                    segment.encode("unicode_escape").decode("ascii"),
+                    other_rel.encode("unicode_escape").decode("ascii"),
+                )
+                raise CompositionTwinError(rel_path, other_rel, operation=operation, segment=segment)
+            # The first missing ancestor is the last one worth looking at:
+            # every deeper one has a parent that does not exist, so its own
+            # listing is empty by construction.
+            return
 
     def _check_no_history_directory_collision(self, rel_path: str) -> None:
         """The `.srcs`-history-tree counterpart to
@@ -4141,6 +4520,26 @@ class LocalFileStorage(WikiStorage):
                 # cannot occur.
                 if require_precondition and if_match is None and if_none_match is None:
                     raise PreconditionRequiredError(rel_path)
+            else:
+                # found auditing this in round 47 -- see
+                # `_check_no_composition_twin()`'s own docstring. The `else:`
+                # is the whole safety argument, not a shortcut: this fires
+                # ONLY on a create, so an existing page (twin or not) stays
+                # writable and the read-then-write hot path never pays for
+                # it. Placed here, before any `SimpleRCS(...)` is opened,
+                # for the identical reason the two collision gates above sit
+                # where they do -- merely opening SimpleRCS creates the
+                # `.srcs` file as a side effect, so a refusal after that
+                # point leaves a phantom history behind. Measured: a refusal
+                # here leaves the tree byte-identical.
+                #
+                # The DIRECTORY gate runs first, and the order is deliberate:
+                # a nested create makes the directories before the file, so
+                # the outermost thing that would be newly created is the one
+                # worth naming in the refusal. Reversing it would report the
+                # leaf when the real collision is three segments up.
+                self._check_no_directory_composition_twin(rel_path, caller="write_page")
+                self._check_no_composition_twin(rel_path, page_path, caller="write_page")
             if not history_exists:
                 # A page with no .srcs history yet can still have a real
                 # live .md file with real content -- the "directly placed
@@ -6286,6 +6685,30 @@ class LocalFileStorage(WikiStorage):
                 # page's entire past, the one thing this storage's
                 # never-destroy-history rule forbids.
                 raise DestinationExistsError(dest, occupied_by_history=True)
+            # The third way a destination can be unavailable -- found
+            # auditing this in round 47. The two gates above are byte-exact
+            # on `dest` itself; this one refuses a `dest` that is free as
+            # bytes but renders identically to a DIFFERENT entry already in
+            # that directory. Reached only once `_safe_exists(dest_page)`
+            # has come back False, i.e. only for a name being created.
+            #
+            # `allow=source` is what keeps the canonicalizing self-rename
+            # (`move_page(NFD, NFC)` on ONE page) working -- the only entry
+            # it excuses is the source itself. The `source == dest` guard at
+            # the top of this method cannot do that job and must not be made
+            # to: it is byte equality, and the entire point of this operation
+            # is that the two spellings are NOT byte-equal, so folding it to
+            # NFC would reject the canonicalizing rename outright.
+            #
+            # Directory gate first, same ordering argument as `write_page()`'s.
+            # It takes no `allow=`: the source's own directory is exactly the
+            # entry that must NOT be excused here -- moving a page from
+            # `노트(NFD)/` into a new `노트(NFC)/` is the folder-canonicalizing
+            # workflow this gate deliberately refuses in favour of an
+            # out-of-band directory rename (see its docstring's own THE TRADE
+            # THIS TAKES).
+            self._check_no_directory_composition_twin(dest, caller="move_page", operation="move")
+            self._check_no_composition_twin(dest, dest_page, caller="move_page", operation="move", allow=source)
 
             self._refuse_if_hard_linked(source_page, source)
             history_exists = self._safe_exists(source_hist, source)

@@ -16,6 +16,7 @@ from starlette.responses import Response
 from starlette.routing import BaseRoute, Match
 
 from wiki_api.storage.exceptions import (
+    CompositionTwinError,
     DestinationExistsError,
     InvalidPagePathError,
     PageConflictError,
@@ -50,6 +51,15 @@ _SIMPLE_DETAIL_HANDLERS: tuple[tuple[type[Exception], int], ...] = (
     # `_handle_conflict` below, whose own comment draws exactly this line
     # for PageConflictError.
     (DestinationExistsError, 409),
+    # 409 for the same reason, one step earlier -- found auditing this in
+    # round 47. `DestinationExistsError` is "that exact path is taken";
+    # this is "a DIFFERENT path in the same directory renders identically
+    # to the one you asked for", which is equally something the client had
+    # no way to predict and equally nothing an If-Match could have fixed.
+    # Its whole message is client-supplied `rel_path` plus fixed prose --
+    # no OSError text, no server filesystem path -- so it is safe under
+    # this table's bare `{"detail": str(exc)}` handler.
+    (CompositionTwinError, 409),
     # 422: a real resource, but its current on-disk representation can't be processed.
     (PageEncodingError, 422),
     # 500s: never the client's fault -- str(exc) is safe to expose for all

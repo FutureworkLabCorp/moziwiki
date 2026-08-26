@@ -5,6 +5,8 @@ HTTP responses, so the storage layer stays importable and unit-testable
 without FastAPI in the loop.
 """
 
+import unicodedata
+
 
 class WikiStorageError(Exception):
     """Base class for all storage-layer errors."""
@@ -210,12 +212,19 @@ class DestinationExistsError(WikiStorageError):
     discovered on its own with nothing for the client to have predicted.
 
     `occupied_by_history` distinguishes the two ways a destination can be
-    taken. A live page there is obvious. A path with only `.srcs` and no
-    live file is a SOFT-DELETED page -- invisible to `GET`, so a caller can
-    reasonably believe the name is free -- and moving onto it would
-    overwrite that page's entire past to make room. Saying which one it is
-    is the difference between "pick another name" and "that name is
-    haunted, here is why".
+    taken by a page AT THAT EXACT PATH. A live page there is obvious. A path
+    with only `.srcs` and no live file is a SOFT-DELETED page -- invisible to
+    `GET`, so a caller can reasonably believe the name is free -- and moving
+    onto it would overwrite that page's entire past to make room. Saying
+    which one it is is the difference between "pick another name" and "that
+    name is haunted, here is why".
+
+    A THIRD way a destination can be unavailable grew a type of its own in
+    round 47 -- `CompositionTwinError` below: the path itself is free, but a
+    DIFFERENT path in the same directory renders identically to it. This
+    docstring used to say "the two ways a destination can be taken", which
+    stopped being true then; the flag still distinguishes exactly two, but it
+    is no longer the whole enumeration.
     """
 
     def __init__(self, path: str, *, occupied_by_history: bool = False) -> None:
@@ -227,6 +236,108 @@ class DestinationExistsError(WikiStorageError):
             else "a page already exists there"
         )
         super().__init__(f"Cannot move to {path!r}: {detail}.")
+
+
+class CompositionTwinError(WikiStorageError):
+    """Raised when CREATING a page -- or one of the DIRECTORIES on the way to
+    it -- would put a second, canonically-equivalent spelling of one visible
+    name into a single directory. Found auditing this in round 47.
+
+    Unicode gives one visible name many byte spellings: precomposed "회의"
+    versus the same syllables decomposed into Jamo, "e"+U+0301 versus
+    U+00E9, and so on -- routinely produced by different IME/OS/keyboard
+    layers, a real concern for this wiki's actual Korean content rather than
+    a contrived one. A composition-PRESERVING filesystem (ext4, i.e. the
+    deployment target; measured in this project's own container) stores both
+    as two distinct files, so `write_page()` and `move_page()` would happily
+    create a pair of pages that are indistinguishable to a reader, in a
+    listing, and to `[[wikilink]]` resolution -- which folds to NFC and
+    therefore has exactly one key for the pair. Round 47 established that no
+    spelling can address either twin once the pair exists, which is why
+    `markup.shortest_link_target()` deliberately gives up rather than raises
+    and why `ambiguous_targets()` can only REPORT the state. Refusing at the
+    one place the state gets CREATED is the other half of that conclusion.
+
+    409, not 400/412/428, by `errors.py`'s own stated rule:
+    - not 400 (`InvalidPagePathError`): the path is perfectly well-formed and
+      would be accepted in any other vault; it is this vault's current
+      contents that make the name unavailable.
+    - not 412 (`PageConflictError`): the client stated no expectation that
+      turned out false.
+    - not 428 (`PreconditionRequiredError`): no precondition value makes this
+      write succeed -- the collision is with a DIFFERENT path.
+    - 409, like `DestinationExistsError` beside it: a conflict the server
+      discovered on its own with nothing for the client to have predicted.
+
+    A distinct type rather than a third `DestinationExistsError` flag, for
+    the same reason that class's own docstring gives for not being a
+    `PageConflictError`: its message hardcodes "Cannot move to", which is the
+    wrong verb for a PUT, and `mcp_server._as_tool_error` renders
+    `f"{type(exc).__name__}: {exc}"`, so the type name is the first thing an
+    agent reads and has to name the actual condition.
+
+    Deliberately NOT in `PAGE_LEVEL_READ_ERRORS` below. That tuple classifies
+    failures READING one page which a wiki-wide sweep may shrug off, and its
+    own comment says an unclassified new subclass is a bug; this one is
+    raised only by a write gate, so no sweep can ever see it. Its absence
+    there is the correct classification, not an oversight.
+
+    `existing` -- the offending sibling's own rel path -- is kept on the
+    instance for the server-side log and for programmatic callers, and is
+    deliberately kept OUT of the message: it renders byte-differently but
+    PIXEL-IDENTICALLY to what the caller just sent, so printing it produces
+    "'회의.md' collides with '회의.md'", which is the confusion itself rather
+    than an explanation. The message names which normal form the existing
+    file is stored in instead, which is the discriminator a client can
+    actually act on.
+
+    `segment` says WHICH name collided, and is the only part of the message
+    taken from anywhere but fixed prose besides `path` itself. `None` (the
+    default) means the leaf -- the page's own filename. A string means one of
+    `path`'s DIRECTORY segments would have been created as a second folder
+    beside an identical-looking one (`_check_no_directory_composition_twin()`,
+    the second half of this gate). It is a segment of the CALLER's own
+    `path`, never of the sibling on disk, so it is exactly as safe to echo as
+    `path` is -- and naming it is what stops the message reading as though the
+    page's filename were the problem when the actual collision is three
+    segments up.
+    """
+
+    def __init__(self, path: str, existing: str, *, operation: str = "create", segment: str | None = None) -> None:
+        self.path = path
+        self.existing = existing
+        self.operation = operation
+        self.segment = segment
+        # `is_normalized` on the EXISTING name, not on `path`: the caller
+        # already knows how it spelled its own request, and what it cannot
+        # see is the spelling that is already on disk. Both forms can be
+        # false at once (a name whose combining marks are in non-canonical
+        # order, or one built from a singleton like U+212A KELVIN SIGN), in
+        # which case there is no short name for it and "another" is the
+        # honest answer -- `GET /pages` still lists the exact bytes.
+        name = existing.rsplit("/", 1)[-1]
+        if unicodedata.is_normalized("NFC", name):
+            form = "NFC"
+        elif unicodedata.is_normalized("NFD", name):
+            form = "NFD"
+        else:
+            form = "another"
+        verb = "move to" if operation == "move" else "create"
+        if segment is None:
+            collision = "a page whose name looks identical already exists here"
+            remedy = "Use that page's exact spelling (GET /pages lists it)"
+        else:
+            collision = (
+                f"its {segment!r} path segment would be a second folder whose name looks "
+                "identical to a folder that already exists here"
+            )
+            remedy = "Use that folder's exact spelling (GET /pages lists the pages inside it)"
+        super().__init__(
+            f"Cannot {verb} {path!r}: {collision}, "
+            f"stored in {form} Unicode form -- the two names differ only in Unicode composition, "
+            f"so nothing could tell them apart on screen or in a [[wikilink]]. {remedy}, "
+            "or pick a visibly different name.",
+        )
 
 
 #: Failures reading ONE page that a wiki-wide sweep can shrug off -- the page

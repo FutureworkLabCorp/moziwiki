@@ -401,10 +401,17 @@ def get_backlinks(
         409: {
             "model": ErrorDetail,
             "description": (
-                "The destination is taken -- either by a live page, or by a DELETED page whose "
-                "history still lives there. The second case is the one worth reading the message "
-                "for: a soft-deleted page has no live file, so `GET` 404s on that path and the "
-                "name looks free, but moving onto it would destroy that page's past."
+                "The destination is unavailable, in one of THREE ways. (1) A live page is "
+                "already there. (2) A DELETED page's history still lives there -- it has no "
+                "live file, so `GET` 404s on that path and the name looks free, but moving "
+                "onto it would destroy that page's past. (3) The path itself is free, but a "
+                "DIFFERENT name in that directory -- the page's own, or one of its parent "
+                "folders' -- differs from it only in Unicode composition, so the two render "
+                "identically and no `[[wikilink]]` could tell them apart. Cases 1-2 are "
+                "`DestinationExistsError`, case 3 `CompositionTwinError`; the message says "
+                "which, and case 3 names the Unicode normal form the existing name is stored "
+                "in, since that is the only thing that distinguishes them on screen. This "
+                "description covered only the first two until round 47 added the third."
             ),
         },
         412: {"model": ConflictErrorDetail, "description": "The If-Match precondition on the SOURCE page failed."},
@@ -496,7 +503,10 @@ def read_page(
     # handler. Undocumented, a client/codegen consumer following the
     # generated spec would have no indication this route can return the
     # very precondition-failure response its own headers exist to produce.
-    # 400/404 are the other real, reachable outcomes here -- both from the
+    # 400/404 are the other real, reachable outcomes here -- 409 was too
+    # from round 47 on, and this sentence used to read as though 400/404
+    # were the only ones left; see the 409 entry's own comment below for
+    # why it earned a declaration where 400/404 did not -- both from the
     # path itself: a well-formed request to a path this app rejects
     # (`InvalidPagePathError`, e.g. no `.md` suffix) 400s, and one whose
     # `..` segments Starlette normalizes away before routing 404s. This
@@ -516,6 +526,31 @@ def read_page(
     responses={
         200: {"headers": _ETAG_RESPONSE_HEADER},
         201: {"model": PageRead, "description": "Page created", "headers": _ETAG_RESPONSE_HEADER},
+        # 409 added in round 47's second pass, alongside the storage-layer
+        # gate that produces it. This is the only 409 this route can return
+        # and it is NOT a precondition failure -- no If-Match/If-None-Match
+        # value makes the write succeed, because the collision is with a
+        # DIFFERENT path -- so a client/codegen consumer that reads 412 as
+        # "retry with a fresh ETag" would loop forever on it. Same
+        # undocumented-but-reachable gap round 23 closed for 412 on this
+        # route, and it matters more here: 412's shape is at least
+        # documented on the sibling routes, while this status had no entry
+        # anywhere in the generated spec.
+        409: {
+            "model": ErrorDetail,
+            "description": (
+                "The page cannot be CREATED under this name because a different name already "
+                "in that directory -- the page's own, or one of its parent folders' -- differs "
+                "from it only in Unicode composition (e.g. precomposed `회의` vs. the same "
+                "syllables decomposed into Jamo). The two render identically, in a listing and "
+                "in a `[[wikilink]]`, so nothing could address either one. Not a precondition "
+                "failure: no `If-Match`/`If-None-Match` value makes it succeed. The message "
+                "names the Unicode normal form the existing name is stored in -- the one thing "
+                "that distinguishes them -- and never echoes that name, which would print as "
+                "the caller's own. Updating a page that already exists is unaffected, so an "
+                "already-twinned vault stays writable."
+            ),
+        },
         412: {"model": ConflictErrorDetail, "description": "Precondition Failed (If-Match/If-None-Match)"},
         428: {
             "model": ErrorDetail,

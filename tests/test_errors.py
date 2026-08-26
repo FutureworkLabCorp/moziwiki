@@ -4,6 +4,7 @@ real routes. Some registered exceptions (ResponseValidationError) aren't
 reachable through any route this app actually ships today, so testing them
 needs a throwaway app/route built directly against register_exception_handlers."""
 
+import unicodedata
 from typing import Annotated
 
 from fastapi import FastAPI, Header
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, field_validator
 
 from wiki_api.errors import register_exception_handlers
+from wiki_api.storage.exceptions import CompositionTwinError
 
 
 def test_response_validation_error_is_normalized_to_detail_string() -> None:
@@ -377,3 +379,111 @@ def test_a_storage_access_failure_does_not_put_the_servers_path_in_the_response(
         (root / "locked").chmod(0o755)
         app.dependency_overrides.clear()
         _local_storage.cache_clear()
+
+
+def test_composition_twin_error_is_a_409_that_does_not_echo_the_offending_sibling() -> None:
+    """`CompositionTwinError` (round 47) is registered in
+    `_SIMPLE_DETAIL_HANDLERS`, whose handler is a bare
+    `{"detail": str(exc)}` -- so the whole message has to be safe to hand an
+    unauthenticated caller, and useful to it.
+
+    409 rather than 412 for the reason `DestinationExistsError` beside it
+    already gives: the client stated no expectation that turned out false,
+    and no `If-Match` value would make the write succeed -- the collision is
+    with a DIFFERENT path.
+
+    RENAMED in round 47's second pass. This was called
+    `..._whose_detail_names_no_server_path`, a name promising a property its
+    body never checked: the only assertion is the one below, that the
+    SIBLING's rel path is withheld, and no assertion looked for a server path
+    at all. The premise could not fire here either -- this test constructs the
+    exception itself and hands it two rel paths, so an absolute path was never
+    a possible outcome. The server-path property is real and now has its own
+    test (below), driven through the storage layer where the substitution
+    that would break it could actually happen."""
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    asked = unicodedata.normalize("NFC", "회의.md")
+    on_disk = "notes/" + unicodedata.normalize("NFD", "회의.md")
+
+    @app.get("/twin")
+    def twin():
+        raise CompositionTwinError(asked, on_disk)
+
+    resp = TestClient(app, raise_server_exceptions=False).get("/twin")
+
+    assert resp.status_code == 409
+    detail = resp.json()["detail"]
+    assert asked in detail
+    assert "notes/" not in detail, (
+        "the offending sibling renders pixel-identically to what the caller sent, so printing "
+        "it reads as 'X collides with X' -- it belongs in the log, not the response"
+    )
+    assert "NFD" in detail, "the normal form the existing file is stored in IS the actionable half"
+
+
+def test_a_composition_twin_refusal_does_not_put_the_servers_path_in_the_response(tmp_path) -> None:
+    """The property the test above only claimed in its name -- given a real
+    test in round 47's second pass, at the layer where it can actually break.
+
+    This HTTP surface has no authentication, so a 409 body reaches anyone who
+    can reach the port. `_SIMPLE_DETAIL_HANDLERS` renders `str(exc)` verbatim,
+    and the two arguments the storage gate passes are `rel_path` and the
+    sibling's rel path -- both relative. Its sibling
+    `test_a_storage_access_failure_does_not_put_the_servers_path_in_the_response`
+    above exists because `StorageAccessError` was once raised with the
+    ABSOLUTE path a directory walk was touching, and the gate here has both
+    absolute paths in scope (`page_path`, `page_path.parent`, `self.root`);
+    handing either one to the exception instead is a one-word edit that
+    nothing else would notice.
+
+    Driven through the real router, real storage and the real gate, with the
+    twin supplied through the `_directory_entry_names()` seam -- macOS/APFS
+    folds Unicode composition, so the collision cannot be staged on disk on
+    the machine this is developed on (see `tests/test_local_storage.py`'s
+    composition-twin section header)."""
+    from wiki_api.config import Settings, get_settings
+    from wiki_api.dependencies import _local_storage
+    from wiki_api.main import app
+    from wiki_api.storage import local as local_storage
+
+    root = tmp_path / "wiki"
+    (root / "notes").mkdir(parents=True)
+    on_disk = unicodedata.normalize("NFD", "회의.md")
+    asked = unicodedata.normalize("NFC", "회의.md")
+    real = local_storage._directory_entry_names
+
+    def listing_with_the_twin(directory):
+        names = real(directory)
+        return [*names, on_disk] if directory == root / "notes" else names
+
+    _local_storage.cache_clear()
+    app.dependency_overrides[get_settings] = lambda: Settings(root=root, history_dirname=".srcs")
+    local_storage._directory_entry_names = listing_with_the_twin
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response = client.put(f"/pages/notes/{asked}", json={"content": "meeting\n"})
+
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert str(root) not in response.text
+        assert str(tmp_path) not in response.text
+        quoted = detail.split("'", 2)[1]
+        assert quoted == f"notes/{asked}", (
+            "the path the message quotes must be the client's own REL path, exactly -- an "
+            "absolute one publishes the deployment's filesystem layout to an unauthenticated "
+            f"caller; got {quoted!r}"
+        )
+    finally:
+        local_storage._directory_entry_names = real
+        app.dependency_overrides.clear()
+        _local_storage.cache_clear()
+
+
+def test_composition_twin_error_says_move_when_that_is_what_was_attempted() -> None:
+    """One message, two verbs. `write_page` and `move_page` share the gate
+    but not the operation, and "Cannot create" on a `POST .../move` sends the
+    caller looking at the wrong request."""
+    assert str(CompositionTwinError("a.md", "b.md", operation="move")).startswith("Cannot move to 'a.md'")
+    assert str(CompositionTwinError("a.md", "b.md")).startswith("Cannot create 'a.md'")
