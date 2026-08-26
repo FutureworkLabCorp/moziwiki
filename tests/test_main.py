@@ -244,15 +244,75 @@ def test_every_http_route_is_named_in_the_readme(client) -> None:
 
     It cost something this session: `/ambiguous-targets` and
     `/external-changes` were added to AGENTS.md and missed in README, so the
-    surface a person reads about did not mention two endpoints that exist."""
+    surface a person reads about did not mention two endpoints that exist.
+
+    Walks the ROUTE TABLE, not `app.openapi()` -- found auditing this in
+    round 47. The schema only carries routes with `include_in_schema=True`,
+    and every server-rendered HTML route sets it False, so the nine screens
+    a person actually browses were the one part of the surface this guard
+    could not see -- and three of them (`/graph-page`,
+    `/recent-changes-page`, `/tags/{tag}`) were undocumented the whole time
+    it was passing. A guard blind to the half most likely to drift is worse
+    than none, because it reads as coverage."""
     readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
 
+    # FastAPI's own machinery, not this app's surface -- nothing for a
+    # reader of README to look up.
+    builtin = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
+
+    def paths(routes, prefix=""):
+        for route in routes:
+            # `app.include_router()` wraps each router in an opaque
+            # `_IncludedRouter` that keeps the real one on `original_router`.
+            if (original := getattr(route, "original_router", None)) is not None:
+                yield from paths(original.routes, prefix)
+            elif (nested := getattr(route, "routes", None)) is not None:
+                yield from paths(nested, prefix + getattr(route, "path", ""))
+            elif path := getattr(route, "path", ""):
+                yield prefix + path
+
     missing = sorted(
-        path
-        for path in client.app.openapi()["paths"]
-        # `/pages/{path}/history` documents as `/pages`; the prefix is what a
-        # reader looks for, not the templated tail.
-        if (prefix := path.split("{")[0].rstrip("/")) and prefix not in readme
+        {
+            path
+            for path in paths(client.app.routes)
+            if path not in builtin
+            # `/pages/{path}/history` documents as `/pages`; the prefix is
+            # what a reader looks for, not the templated tail.
+            and (prefix := path.split("{")[0].rstrip("/"))
+            and prefix not in readme
+        }
     )
 
     assert missing == [], missing
+
+    # The walk itself needs a guard: if it silently stopped descending into
+    # the routers, `missing` would be empty for the wrong reason.
+    found = set(paths(client.app.routes))
+    assert {"/wiki/{path:path}", "/tags/{tag:path}", "/pages/{path:path}"} <= found, sorted(found)
+
+
+def test_the_image_pins_one_worker_rather_than_inheriting_web_concurrency() -> None:
+    """ "ONE worker, deliberately" is an invariant `LocalFileStorage`'s
+    per-page lock table depends on -- the table lives on the instance,
+    memoized per process, so a second worker over one WIKI_ROOT leaves
+    concurrent writes to the same page racing with no lock between them.
+
+    uvicorn reads `$WEB_CONCURRENCY` whenever `--workers` is absent
+    (`uvicorn/config.py`: `if workers is None and "WEB_CONCURRENCY" in
+    os.environ`), so leaving it to the default made the invariant a
+    property of `compose.yaml` -- which pins `WEB_CONCURRENCY: 1` -- rather
+    than of the IMAGE. A plain `docker run -e WEB_CONCURRENCY=4`, a
+    Kubernetes manifest, or a platform that injects that variable by
+    convention got four processes and no lock (found auditing this in
+    round 47).
+    """
+    root = Path(__file__).resolve().parent.parent
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+
+    cmd = [line for line in dockerfile.splitlines() if line.startswith("CMD ")]
+    assert len(cmd) == 1, cmd
+    assert '"--workers", "1"' in cmd[0], cmd[0]
+
+    # compose.yaml's belt-and-braces pin stays, and stays at 1.
+    compose = (root / "compose.yaml").read_text(encoding="utf-8")
+    assert "WEB_CONCURRENCY: 1" in compose
