@@ -98,7 +98,20 @@ USER wiki
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD ["python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"]
 
-# ONE worker, deliberately. `LocalFileStorage`'s per-page lock table lives on
+# ONE worker, deliberately -- and `--workers 1` is PASSED, not left to the
+# default, because the default is not 1. Found auditing this in round 47:
+# uvicorn reads `$WEB_CONCURRENCY` whenever the flag is absent
+# (`uvicorn/config.py`: `if workers is None and "WEB_CONCURRENCY" in
+# os.environ`), so this comment described a property the CMD below did not
+# actually have. `compose.yaml` pins `WEB_CONCURRENCY: 1` and explains the
+# same trap, but the IMAGE is what ships: a plain `docker run -e
+# WEB_CONCURRENCY=4`, a Kubernetes manifest, or any platform that injects
+# that variable as a convention (Heroku-style buildpacks do) silently got
+# four processes racing over one WIKI_ROOT. An explicit flag wins over the
+# env var, so the invariant now travels with the image instead of with one
+# deployment file.
+#
+# `LocalFileStorage`'s per-page lock table lives on
 # the instance, memoized per process (see wiki_api/dependencies.py), so it
 # provides mutual exclusion only within a single process. Running
 # `--workers N` would leave concurrent writes to the same page racing with
@@ -106,4 +119,4 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 # catch a stale write, but two writes that both pass their preconditions
 # could interleave inside SimpleRCS's own commit. Scale with more containers
 # only if they don't share a WIKI_ROOT.
-CMD ["uvicorn", "wiki_api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "wiki_api.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

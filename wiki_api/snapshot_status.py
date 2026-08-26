@@ -119,7 +119,24 @@ def read_snapshot_status(
         return SnapshotStatus("absent", "No vault snapshot configured.")
     except OSError as exc:
         logger.warning("could not read %s: %s", path, exc)
-        return SnapshotStatus("unreadable", "Vault snapshot status could not be read.", _clip(str(exc)))
+        # `exc.strerror` ("Permission denied"), never `str(exc)` -- found
+        # auditing this in round 47. An OSError stringifies with the
+        # FILENAME it failed on ("[Errno 13] Permission denied:
+        # '/srv/wiki_data/.vault-snapshot-status.json'"), and this
+        # `detail` is rendered by `templates/base.html` -- the shell every
+        # single page uses -- so one unreadable status file put the
+        # server's absolute WIKI_ROOT on every page of the wiki, to every
+        # reader, for as long as the permission problem lasted. That is
+        # the same filesystem-layout disclosure the round-46 commit
+        # ("stop a 500 from handing out the server's filesystem layout")
+        # closed on the error path, arriving here in a 200 instead. The
+        # operator still gets the full path: it is in the log line above,
+        # which is where a path belongs.
+        return SnapshotStatus(
+            "unreadable",
+            "Vault snapshot status could not be read.",
+            _clip(exc.strerror or ""),
+        )
 
     try:
         data = json.loads(raw)

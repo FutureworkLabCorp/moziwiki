@@ -720,6 +720,26 @@ async def update_page(path: str, content: str, base_version: str, author: str, m
     """
 
     def _update() -> dict[str, Any]:
+        # `"*"` refused here, not in storage -- found auditing this in
+        # round 47. `base_version` is handed straight to `if_match`, and
+        # RFC 7232 §3.1 defines `If-Match: *` as "matches any current
+        # representation", so `base_version="*"` satisfied the
+        # precondition against WHATEVER the page says now: a plain
+        # last-write-wins overwrite, reachable from this surface, which
+        # the docstring above tells the agent is impossible ("there is no
+        # way to force the write past this check from here, by design")
+        # and which AGENTS.md makes a hard rule for the whole MCP module.
+        # A model that reads "there is no way" and then guesses a wildcard
+        # is doing the ordinary thing; the surface has to be the one that
+        # refuses. It stays legal on the HTTP API, where a caller sends
+        # the header deliberately and owns the decision -- which is why
+        # this belongs in the adapter and not in `write_page`.
+        if base_version.strip() == "*":
+            raise RuntimeError(
+                "base_version must be a real version from read_page, not '*'. "
+                "'*' would overwrite whatever the page says now, discarding any "
+                "edit made since your read. Re-read the page and use its version."
+            )
         try:
             page = _storage().write_page(
                 path,

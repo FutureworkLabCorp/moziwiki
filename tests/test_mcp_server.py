@@ -961,3 +961,31 @@ def test_move_page_tool_honours_an_optional_base_version(wiki: Path):
 
     run(move_page(path="Old.md", new_path="New.md", author="m", base_version="1.1"))
     assert run(read_page(path="New.md"))["content"] == "v2\n"
+
+
+# -- round 47 ---------------------------------------------------------------
+
+
+def test_update_page_refuses_the_wildcard_base_version(wiki: Path):
+    """`base_version` goes straight to `if_match`, and RFC 7232 §3.1 makes
+    `If-Match: *` match ANY current representation -- so `"*"` was a plain
+    last-write-wins overwrite, reachable from the one surface AGENTS.md
+    makes "no unconditional write" a hard rule for.
+
+    `update_page`'s own docstring tells the agent "there is no way to force
+    the write past this check from here, by design", so a model that reads
+    that and reaches for a wildcard is doing the ordinary thing; the surface
+    has to be what refuses. It stays legal on the HTTP API, where a caller
+    sends the header deliberately.
+    """
+    run(create_page(path="Alpha.md", content="alice's work\n", author="alice"))
+
+    with pytest.raises(RuntimeError, match=r"base_version"):
+        run(update_page(path="Alpha.md", content="clobbered\n", base_version="*", author="bob"))
+
+    assert run(read_page(path="Alpha.md"))["content"] == "alice's work\n"
+
+    # ...and a real version still works, so this did not just break updates.
+    base = run(read_page(path="Alpha.md"))["version"]
+    run(update_page(path="Alpha.md", content="bob's edit\n", base_version=base, author="bob"))
+    assert run(read_page(path="Alpha.md"))["content"] == "bob's edit\n"

@@ -225,3 +225,28 @@ def test_a_bare_client_does_not_read_the_real_vault(tmp_path: Path) -> None:
     resp = TestClient(app, raise_server_exceptions=False).get("/wiki/does-not-exist.md")
     assert resp.status_code == 404
     assert 'class="vault-warning"' not in resp.text
+
+
+def test_an_unreadable_status_file_does_not_put_the_vault_path_in_the_banner(tmp_path):
+    """`detail` is rendered by `templates/base.html`, the shell EVERY page
+    uses, so anything in it is shown to every reader of the wiki.
+
+    An OSError stringifies with the filename it failed on, so `str(exc)`
+    put the server's absolute WIKI_ROOT on every page for as long as the
+    permission problem lasted -- the same filesystem-layout disclosure
+    round 46 closed on the error path, arriving in a 200 instead. The
+    operator still gets the full path, in the log line.
+    """
+    status = tmp_path / STATUS_FILENAME
+    status.write_text("{}", encoding="utf-8")
+    status.chmod(0)
+    try:
+        result = read_snapshot_status(tmp_path, stale_after_hours=24)
+    finally:
+        status.chmod(0o644)
+
+    assert result.state == "unreadable"
+    assert str(tmp_path) not in result.detail
+    assert STATUS_FILENAME not in result.detail
+    # Still says something actionable, rather than going blank.
+    assert result.detail
