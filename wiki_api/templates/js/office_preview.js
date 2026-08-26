@@ -20,11 +20,13 @@
 //     message -- goes through `textContent`, which cannot create an element.
 //   * No `href` is ever built from a string: `link.href` is copied from the
 //     anchor the reader clicked, which the server rendered and escaped.
-//   * The grid enhancement below (`initGrid`) adds NO sink of its own: the
+//   * Neither enhancement below adds a sink of its own. `initGrid`: the
 //     readout bar is built with `createElement` and filled with
 //     `textContent`, the cell references it shows are read back out of the
 //     header cells this server rendered, and everything else it touches is a
-//     class name or the `hidden` property. `innerHTML` stays at one.
+//     class name or the `hidden` property. `initDoc`: it reads an `id` off an
+//     anchor this server rendered, looks it up inside the panel, and calls
+//     `scrollIntoView`/`focus`. `innerHTML` stays at one.
 (function () {
   var dialog = document.getElementById("office-preview");
   if (!dialog || typeof dialog.showModal !== "function") return;
@@ -60,6 +62,7 @@
         panel.innerHTML = html;
         try {
           initGrid(panel);
+          initDoc(panel);
         } catch (error) {
           // The fragment is already on screen and every pane in it is
           // visible and carries its own `<h3>`, so the fallback for a bug in
@@ -282,6 +285,73 @@
       show(checked ? radios.indexOf(checked) : 0);
     }
   }
+
+  // -- the document outline --------------------------------------------------
+  //
+  // The pane itself is entirely server-rendered and entirely CSS: real
+  // `<nav><details open><ol><li><a href="#office-hN">`, sticky beside the page
+  // on a wide viewport, stacked above it on a narrow one. Two things are left,
+  // and neither is decoration:
+  //
+  //   * CLICKING A ROW. Native fragment navigation ALMOST works -- measured
+  //     with this function disabled, it does scroll the dialog body and the
+  //     dialog does stay open -- but it costs one history entry per click, so
+  //     Back un-scrolls a dialog instead of closing it. And `getElementById`
+  //     is DOCUMENT-wide: a host page that happens to carry `id="office-h2"`
+  //     wins over the heading inside the dialog, and the row scrolls nothing
+  //     at all. `preventDefault()` plus a lookup scoped to the panel fixes
+  //     both. The worst case it is fixing is a dead link, never an element the
+  //     file chose -- the id is an integer this server counted.
+  //   * COLLAPSING the pane under 62rem, and RE-OPENING it above. It ships
+  //     `open`, the same rule `sidebar_tree` follows, so a failure in here
+  //     leaves a reader an expanded table of contents rather than a widget
+  //     nobody can open. The re-opening half is not symmetry for its own
+  //     sake: the collapse used to be a one-shot write at fragment-load time,
+  //     so a reader who opened the preview narrow and then widened the window
+  //     was left with 240px of outline column holding a 63px collapsed box
+  //     (measured) -- the "column of dead space beside the page" the CSS
+  //     comment argues against, arrived at from the other direction.
+  //
+  // No sink of its own: this reads `getAttribute`/`textContent` and sets
+  // `tabindex`, a class and `scrollIntoView`. `innerHTML` stays at one.
+  function initDoc(root) {
+    var outline = root.querySelector(".office-outline");
+    if (!outline) return;
+    outline.addEventListener("click", function (event) {
+      var anchor = event.target.closest ? event.target.closest("a[href^='#']") : null;
+      if (!anchor || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+      // Scoped to the panel, and by attribute rather than by
+      // `getElementById`, which would answer with the host page's element.
+      var id = anchor.getAttribute("href").slice(1);
+      var target = id && root.querySelector("[id='" + (window.CSS && CSS.escape ? CSS.escape(id) : id) + "']");
+      if (!target) return;
+      event.preventDefault();
+      target.scrollIntoView({ block: "start" });
+      // Focus follows the jump, so a keyboard reader continues from the
+      // heading rather than from the outline row. `tabindex="-1"` makes a
+      // heading focusable without putting it in the tab order.
+      target.setAttribute("tabindex", "-1");
+      target.focus({ preventScroll: true });
+    });
+    syncOutline();
+  }
+
+  // ONE MediaQueryList and ONE listener, at module scope, that look the box up
+  // when they fire. A listener registered inside `initDoc` would be registered
+  // again for every attachment the reader opens, and each one would keep a
+  // discarded fragment's `<details>` reachable from `window`'s own
+  // MediaQueryList -- the panel's other listeners are all on elements inside
+  // `panel` and go when `innerHTML` replaces them.
+  //
+  // It fires on the CROSSING, not on every resize, so it is the layout mode
+  // changing that reopens the pane, not a reader's own toggle being overruled
+  // while they stay on one side of the query.
+  var narrow = window.matchMedia ? window.matchMedia("(max-width: 61.99rem)") : null;
+  function syncOutline() {
+    var box = panel.querySelector(".office-outline-box");
+    if (box && narrow) box.open = !narrow.matches;
+  }
+  if (narrow && narrow.addEventListener) narrow.addEventListener("change", syncOutline);
 
   // Delegated, so an embed inside a transcluded note or a table cell is
   // covered without the renderer having to know where it ended up.

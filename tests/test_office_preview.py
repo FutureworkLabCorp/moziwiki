@@ -25,6 +25,11 @@ import pytest
 
 from wiki_api import office, render, templating
 
+#: The template directory, for the tests that assert on a stylesheet or a
+#: script as a FILE -- a comment pointing at the wrong file, or a rule the
+#: fragment silently inherits from the other stylesheet, is a bug here.
+_TEMPLATES = Path(__file__).resolve().parent.parent / "wiki_api" / "templates"
+
 # -- fixture builders ----------------------------------------------------------
 
 _CONTENT_TYPES = (
@@ -765,12 +770,15 @@ def test_a_document_keeps_headings_lists_tables_and_emphasis(tmp_path):
     preview = office.preview(source)
     kinds = [block.kind for block in preview.blocks]
 
-    assert kinds == ["heading", "paragraph", "paragraph", "list-item", "table"]
+    # `list`, not `list-item`: a run of items is folded into one block whose
+    # `items` are a real tree, so the macro can emit a real `<ul>`.
+    assert kinds == ["heading", "paragraph", "paragraph", "list", "table"]
     assert preview.blocks[0].level == 1
     assert [(run.text, run.bold, run.italic) for run in preview.blocks[2].runs] == [
         ("bold", True, False),
         ("italic", False, True),
     ]
+    assert [item.runs[0].text for item in preview.blocks[3].items] == ["a bullet"]
     assert preview.blocks[4].rows[0][0].colspan == 2
     assert any("embedded image" in note for note in preview.notes)
 
@@ -1846,3 +1854,679 @@ def test_a_workbook_that_fits_the_budget_is_shown_whole(tmp_path):
     assert ledger.rows[-1].number == 323, "the last row the file has"
     assert not any(sheet.truncated or sheet.wide or sheet.capped for sheet in preview.sheets)
     assert not [note for note in preview.notes if "are shown" in note and "”" in note]
+
+
+# -- the Word document: the page, the outline, and the one invariant -----------
+#
+# The spreadsheet half of this file guards ONE named invariant against a table
+# of shapes (`test_the_grid_the_fragment_emits_is_the_grid_the_budget_counted`)
+# rather than accumulating a point fix per bug. The document half now has the
+# same shape and for the same reason: everything below is one property --
+# *what the fragment emits is bounded by what this reader counted, every
+# attribute in it is an integer this server minted, and producing it COSTS no
+# more than what this reader counted* -- checked against every document shape
+# that has broken some clause of it.
+#
+# That last clause is new, and it is the generalisation the eighth round of
+# this module's one bug class forced. The class was written down twice as "a
+# quantity the file declares is trusted, or the budget's unit is not the
+# output's unit". `_outline()` was neither: its budget was in the right unit
+# (characters of outline) and it read no number out of the file. It simply
+# spent the budget AFTER paying the cost -- `" ".join("".join(run.text for run
+# in block.runs).split())` materialises every run of a heading and only then
+# keeps 80 characters. So the class is really three shapes, and only the third
+# is invisible to an output-shaped assertion: **the bound is applied after the
+# work it was supposed to prevent.** Clause (6) is what makes that shape
+# structural rather than a ninth point fix -- it prices the projection and the
+# whole read in ALLOCATED BYTES, which is the unit that shape shows up in, and
+# it is a ceiling rather than a stopwatch so it fails rather than hangs and
+# does not depend on this machine's speed (the same choice
+# `test_a_merge_is_counted_not_built` already makes).
+
+
+def _list_item(text: str, *, level: str | None = None, style: str = "ListParagraph") -> str:
+    """A Word list paragraph. `level` goes into `<w:ilvl w:val>` VERBATIM, so a
+    fixture can hand it a value no `ilvl` could hold."""
+    numbering = "<w:numPr>" + (f'<w:ilvl w:val="{level}"/>' if level is not None else "") + "</w:numPr>"
+    return f'<w:p><w:pPr><w:pStyle w:val="{style}"/>{numbering}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>'
+
+
+#: Exactly `office._MAX_TEXT` characters, so a run of it survives `_clip()`
+#: whole and the only thing left to bound is how MANY of them a paragraph has.
+#: One repeated token, so the fixture zips to a few kilobytes -- the point is
+#: the ratio between the attachment and what reading it costs, and `str.split()`
+#: allocates a fresh object per word whether or not the words repeat.
+_LONG_RUN = ("token " * 400)[: office._MAX_TEXT]
+
+#: `(name, document body)`. Every one of these breaks a clause of the invariant
+#: below against some plausible-looking version of this code.
+_HOSTILE_DOCUMENTS = {
+    # `ilvl` values that are not a nesting depth. 4,400 digits is what put a
+    # 4,300-digit style through `int()` and out of the route as a 500 before
+    # `_HEADING_STYLE_RE`; the rest are what a bare `int()` accepts happily.
+    "ilvl values no list has": "".join(
+        _list_item(f"i{index}", level=level)
+        for index, level in enumerate(["999999999", "-5", "9" * 4400, "&lt;script&gt;", "8", "0", ""])
+    ),
+    # 380 items alternating between depth 0 and depth 8. Without the
+    # descend-one rule this opens and closes eight wrappers per item.
+    "list depth whiplash": "".join(_list_item(f"w{index}", level="0" if index % 2 else "8") for index in range(380)),
+    # A list longer than the block cap. The cap counts PARAGRAPHS; folding the
+    # run into one block before it is applied would make this one block and
+    # stop the cap binding, with the notes still reporting the document whole.
+    "a list longer than the block cap": "".join(_list_item(f"L{index}") for index in range(3000)),
+    # More headings than the outline can list, each longer than a row can show.
+    "more headings than the outline holds": "".join(
+        _paragraph(f"{index} " + "제목" * 140, style="Heading2") for index in range(400)
+    ),
+    # Every style branch at once, plus a heading level past the six tags.
+    "every paragraph style": (
+        _paragraph("The title", style="Title")
+        + _paragraph("The subtitle", style="Subtitle")
+        + _paragraph("A pull quote", style="IntenseQuote")
+        + _paragraph("h1", style="Heading1")
+        + _paragraph("h9", style="Heading9")
+        + _list_item("bullet")
+        + _list_item("numbered", style="ListNumber")
+        + "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+    ),
+    # A style name chosen to reach an attribute, and heading text chosen to
+    # reach one too. Neither may appear anywhere but in text position.
+    "styles and text that want to be attributes": (
+        _paragraph('"&gt;&lt;img src=x onerror=alert(1)&gt;', style="Heading1")
+        + _paragraph("t", style="Title&quot; onmouseover=&quot;alert(1)")
+        + _list_item("x", level="1&quot; onload=&quot;alert(1)")
+        + _paragraph("javascript:alert(1)", style="Heading2")
+    ),
+    # A single heading: no outline at all, which is a shape the outline's own
+    # CSS column had to be taught about.
+    "one heading only": _paragraph("Alone", style="Heading1") + _paragraph("body", style=""),
+    # ONE heading, 1,900 runs, 2,000 characters each -- the input-side cost of
+    # an output-side bound. `_MAX_TEXT` clips each RUN; nothing bounds the
+    # NUMBER of runs in a paragraph but `_MEMBER_BYTE_LIMIT`, and 4 MiB of
+    # `<w:r><w:t>` is one heading of ~3.8M characters. Every fixture above has
+    # single-run headings, so none of them can see this: the ROW it produces
+    # is 81 characters either way, and only clause (6) tells the two apart.
+    "one heading made of thousands of runs": (
+        '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+        + f"<w:r><w:t>{_LONG_RUN}</w:t></w:r>" * 1900
+        + "</w:p>"
+        + _paragraph("second", style="Heading1")
+    ),
+    # Headings whose text is only whitespace, in the four shapes a real file
+    # writes one: a space, a non-breaking space (`str.split()` treats it as
+    # whitespace), a tab, a soft break. Each used to survive as a block and
+    # produce an outline row that is an `<a href="#office-hN">` with NO
+    # accessible name, inside a `navigation` landmark -- and each counted
+    # toward the two-heading threshold, so a document could get a pane made
+    # entirely of unnamed links.
+    "headings that are only whitespace": (
+        _paragraph(" ", style="Heading1")
+        + _paragraph("\u00a0", style="Heading2")
+        + '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:tab/></w:r></w:p>'
+        + '<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:br/></w:r></w:p>'
+        + _paragraph("Real", style="Heading1")
+        + _paragraph("Also real", style="Heading2")
+    ),
+    # Page breaks, in the three places one lands: between two runs (which is
+    # how Word writes Ctrl+Enter), inside one run, and alone in a paragraph of
+    # its own. Dropping the break glued `before`/`after` into one word that is
+    # in no document; keeping it unconditionally left a phantom blank
+    # paragraph spending one of `_MAX_BLOCKS`.
+    "page breaks in every position": (
+        _paragraph("1. 개요", style="Heading1")
+        + '<w:p><w:r><w:t>before</w:t></w:r><w:r><w:br w:type="page"/></w:r><w:r><w:t>after</w:t></w:r></w:p>'
+        + '<w:p><w:r><w:t>left</w:t><w:br w:type="page"/><w:t>right</w:t></w:r></w:p>'
+        + '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
+        + '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+        + '<w:r><w:br w:type="page"/><w:t>2. 부문별 실적</w:t></w:r></w:p>'
+    ),
+    # One table cell holding one paragraph of a thousand runs. A cell shows
+    # `_MAX_TEXT` characters and `_clip()` is a bound on the RESULT, so the
+    # `"\n".join(...)` in front of it built every character the file put in
+    # the cell first -- the same shape as the heading above, and older.
+    "a table cell made of thousands of runs": (
+        "<w:tbl><w:tr><w:tc><w:p>"
+        + f"<w:r><w:t>{_LONG_RUN}</w:t></w:r>" * 1900
+        + "</w:p></w:tc></w:tr></w:tbl>"
+        + _paragraph("after the table")
+    ),
+}
+
+#: Every attribute the document fragment is allowed to emit, and what makes it
+#: safe. The point of enumerating them is that the set is CLOSED: adding one
+#: has to be argued here rather than noticed in review.
+_DOCUMENT_ATTRIBUTE_SHAPES = {
+    # A heading level, 1..6, as a class suffix -- a six-element set.
+    ("class", re.compile(r"^office-h office-h[1-6]$")),
+    ("class", re.compile(r"^office-lv[1-6]$")),
+    # `Block.anchor`: an integer this server counted, bounded by `_MAX_BLOCKS`.
+    ("id", re.compile(r"^office-h[0-9]{1,4}$")),
+    ("href", re.compile(r"^#office-h[0-9]{1,4}$")),
+    # Table spans, unchanged: `int`s from `office_cells`.
+    ("colspan", re.compile(r"^[0-9]{1,3}$")),
+    ("rowspan", re.compile(r"^[0-9]{1,3}$")),
+}
+#: Attribute values that are fixed literals in the macro, not derived from
+#: anything: class names, the outline's label, `<details open>`.
+_DOCUMENT_FIXED_ATTRIBUTES = {
+    "class": {
+        "office-preview office-doc",
+        "office-outline",
+        "office-outline-box",
+        "office-outline-count",
+        "office-outline-list",
+        "office-desk",
+        "office-page",
+        "office-title",
+        "office-subtitle",
+        "office-quote",
+        "office-list",
+        "office-li-num",
+        "office-p",
+        "office-scroll",
+        "office-table",
+        "office-preview-notes",
+        "office-b",
+        "office-n",
+        "office-b office-n",
+    },
+    "aria-label": {"Document outline"},
+    "open": {None, "", "open"},
+}
+
+
+#: What the outline projection is allowed to allocate, derived from its own
+#: bound rather than picked: the rows themselves are at most
+#: `_MAX_OUTLINE_ROWS * (_MAX_OUTLINE_TEXT + 1)` characters, and 100x that is
+#: room for the entry objects, the heading list and every transient in between.
+#: The version that built the whole heading before clipping it peaked at
+#: 54.0 MB here, so the margin is three orders of magnitude wide and this
+#: ceiling is not a performance assertion about this machine.
+_OUTLINE_COST_CEILING = 100 * office._MAX_OUTLINE_ROWS * (office._MAX_OUTLINE_TEXT + 1)
+
+#: What reading a whole `.docx` is allowed to allocate, stated as a multiple of
+#: the ONLY input bound this path has: `_MEMBER_BYTE_LIMIT`, 4 MiB of
+#: `word/document.xml`. A reader may hold the part it is reading and the
+#: structures it builds over it -- measured, the worst shape in the table below
+#: is 4.89 MB, about 1.2x -- and 1.5x is that with room. What it may NOT do is
+#: materialise ANOTHER whole copy of a member-limited part in order to keep
+#: 80 or 2,000 characters of it, which is what the third shape of this
+#: module's bug class looks like from the outside and what every clause above
+#: is blind to. Both instances of it clear this ceiling by a wide margin
+#: (measured against the same 9.8 KB fixtures): the heading built before it was
+#: clipped, 42.9 MB; the table cell joined before it was clipped, 8.50 MB.
+_DOCUMENT_COST_CEILING = 3 * office._MEMBER_BYTE_LIMIT // 2
+
+
+def _peak_bytes(work) -> int:
+    """Bytes allocated at the high-water mark of `work()`, and its result."""
+    tracemalloc.start()
+    try:
+        work()
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return peak
+
+
+def _assert_document_invariant(preview) -> str:
+    """The document invariant, against the REAL fragment. Returns it."""
+    fragment = _fragment(preview)
+    parsed = _Attributes()
+    parsed.feed(fragment)
+
+    # (1) Nothing the file wrote reaches an attribute. Every attribute value is
+    # either a fixed literal or matches one of the integer-shaped patterns.
+    for tag, name, value in parsed.attributes:
+        if name in _DOCUMENT_FIXED_ATTRIBUTES and value in _DOCUMENT_FIXED_ATTRIBUTES[name]:
+            continue
+        assert any(key == name and pattern.fullmatch(value or "") for key, pattern in _DOCUMENT_ATTRIBUTE_SHAPES), (
+            f"<{tag} {name}={value!r}> is not one of the shapes this fragment is allowed to emit"
+        )
+
+    # (2) The outline and the headings agree, exactly. One `id` per heading,
+    # one row per listed heading, no dangling row and no duplicate id.
+    ids = [value for _tag, name, value in parsed.attributes if name == "id"]
+    hrefs = [value for _tag, name, value in parsed.attributes if name == "href"]
+    assert len(ids) == len(set(ids)), f"duplicate heading id: {ids}"
+    assert all(href[1:] in set(ids) for href in hrefs), "an outline row points at no heading in this fragment"
+    assert len(hrefs) == len(preview.outline)
+    # And every row NAMES the heading it points at. An outline row is an
+    # anchor inside a `navigation` landmark, so a row whose text collapses to
+    # nothing is a link with no accessible name -- which is what a heading
+    # holding one space, one NBSP or one `<w:br>` used to produce. The rule
+    # that makes this true is `office._trim_runs()`: such a paragraph is
+    # Word's blank line and never becomes a block at all, so it is also not
+    # counted toward the two-heading threshold.
+    for entry in preview.outline:
+        assert entry.text.strip(), "an outline row is an anchor with no accessible name"
+
+    # (3) The outline is bounded in the unit the fragment emits -- characters,
+    # not headings -- because it is a second copy of every heading's text.
+    assert len(preview.outline) <= office._MAX_OUTLINE_ROWS
+    for entry in preview.outline:
+        assert len(entry.text) <= office._MAX_OUTLINE_TEXT + 1, entry.text
+        assert 1 <= entry.level <= 6
+
+    # (4) `_MAX_BLOCKS` counts paragraphs, and the FRAGMENT has to stay in that
+    # unit. Grouping a run of list items into one block before the cap is
+    # applied would make a 100,000-item list one block and stop the cap
+    # binding, with `notes` still reporting the document shown whole.
+    assert len(preview.blocks) <= office._MAX_BLOCKS
+    # The page only -- `office_notes` emits `<li>`s of its own, and they are
+    # this module's fixed sentences, not the file's items.
+    page = fragment.split('<ul class="office-preview-notes"')[0]
+    assert page.count("<li") <= office._MAX_BLOCKS, "more list items were emitted than blocks were counted"
+    # (5) The descend-one rule: at most one `<ul>` wrapper per item, so a file
+    # that alternates depth 0 and depth 8 cannot multiply the element count by
+    # its own claimed depth.
+    assert page.count('<ul class="office-list"') <= page.count("<li") + 1
+
+    # (6) THE COST IS BOUNDED IN THE SAME UNIT AS THE OUTPUT. Clauses (1)-(5)
+    # are all assertions about the fragment, and the eighth round of this
+    # module's bug class produced a byte-identical fragment: `_outline()`
+    # emitted the same 81-character row whether it clipped before or after
+    # building the whole heading. What separated them was 54.0 MB. So the
+    # projection is priced too -- re-run over the blocks the preview kept,
+    # which is the identical call with the identical result.
+    assert _peak_bytes(lambda: office._outline(preview.blocks)) <= _OUTLINE_COST_CEILING, (
+        "the outline cost more to produce than the outline is allowed to be"
+    )
+    return fragment
+
+
+@pytest.mark.parametrize("shape", sorted(_HOSTILE_DOCUMENTS))
+def test_the_document_the_fragment_emits_is_the_document_the_budget_counted(tmp_path, shape):
+    source = _docx(tmp_path / f"{shape.replace(' ', '-')}.docx", _HOSTILE_DOCUMENTS[shape])
+
+    preview = None
+
+    def read():
+        nonlocal preview
+        preview = office.preview(source)
+
+    # Clause (6), end to end: the whole read, not just the projection. Priced
+    # here rather than inside `_assert_document_invariant` so it covers
+    # `_document_blocks`/`_table_block` too and so the ceiling is checked
+    # against a file on disk with a size to compare it to.
+    peak = _peak_bytes(read)
+
+    _assert_document_invariant(preview)
+    assert peak <= _DOCUMENT_COST_CEILING, f"{peak} bytes of heap out of a {source.stat().st_size}-byte attachment"
+
+
+def test_every_real_vault_document_satisfies_the_document_invariant():
+    """The synthetic shapes above are the hostile half; these are the files the
+    reader actually has. Skipped where the vault is not checked out."""
+    documents = sorted(Path("wiki_data/attachments").glob("*.docx"))
+    if not documents:
+        pytest.skip("no vault attachments in this checkout")
+    for source in documents:
+        _assert_document_invariant(office.preview(source))
+
+
+def test_the_documents_own_title_is_not_rendered_as_body_text(tmp_path):
+    """`<w:pStyle w:val="Title"/>` had no branch, so the vault's own
+    `2026-상반기-운영보고서.docx` rendered its title as an ordinary paragraph --
+    indistinguishable from the sentence under it. `Title` is not promoted to a
+    heading TAG: the tags are already shifted down two so the dialog owns `h2`,
+    and shifting again would collapse Word's levels 3-6 into a single `h6`."""
+    source = _docx(
+        tmp_path / "titled.docx",
+        _paragraph("2026 상반기 보고서", style="Title")
+        + _paragraph("작성 2026-08-26", style="Subtitle")
+        + _paragraph("본문", style=""),
+    )
+
+    preview = office.preview(source)
+
+    assert [block.kind for block in preview.blocks] == ["title", "subtitle", "paragraph"]
+    fragment = _fragment(preview)
+    assert '<p class="office-title">2026 상반기 보고서</p>' in fragment
+    assert '<p class="office-subtitle">작성 2026-08-26</p>' in fragment
+
+
+def test_a_list_is_a_real_list_and_its_nesting_comes_from_ilvl(tmp_path):
+    """`<div class="office-li">` per item is not a list: a screen reader is
+    told nothing about depth that a sighted reader reads off the indent. The
+    depth is `<w:numPr><w:ilvl>`, which Word writes and this reader ignored."""
+    source = _docx(
+        tmp_path / "nested.docx",
+        _list_item("one", level="0")
+        + _list_item("one a", level="1")
+        + _list_item("one a i", level="2")
+        + _list_item("two", level="0"),
+    )
+
+    preview = office.preview(source)
+
+    (block,) = preview.blocks
+    assert block.kind == "list"
+    assert [item.runs[0].text for item in block.items] == ["one", "two"]
+    assert [item.runs[0].text for item in block.items[0].children] == ["one a"]
+    assert [item.runs[0].text for item in block.items[0].children[0].children] == ["one a i"]
+    fragment = _fragment(preview)
+    assert fragment.count('<ul class="office-list"') == 3
+    assert '<div class="office-li"' not in fragment
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("0", 0), ("8", 8), ("999", 8), ("999999999", 0), ("-5", 0), ("9" * 4400, 0), ("&lt;script&gt;", 0), ("", 0)],
+)
+def test_a_list_level_is_a_depth_a_word_list_could_have(tmp_path, value, expected):
+    """The regex is the bound, not `int()`. `int("9" * 4400)` RAISES (CPython
+    refuses past 4,300 digits) and was a 500 out of an unauthenticated GET the
+    last two times this module read a number without a pattern in front of it;
+    `int("999999999")` succeeds and is not a nesting depth either. Both are
+    level 0, which is the branch an item with no `<w:numPr>` already takes."""
+    source = _docx(tmp_path / "lvl.docx", _list_item("root") + _list_item("x", level=value))
+
+    blocks = office._document_blocks(zipfile.ZipFile(source).open("word/document.xml"))[0]
+
+    assert blocks[1].level == expected
+
+
+def test_a_page_break_breaks_the_line_it_is_on_and_draws_no_page(tmp_path):
+    r"""A `<w:br w:type="page">` has two effects in Word and this preview keeps
+    exactly one of them. It ENDS THE LINE, which is text the file contains, and
+    it starts a new sheet, which this preview never draws -- `notes` says so
+    and there is no `<hr>` anywhere.
+
+    Both halves have been wrong here, in opposite directions:
+
+    * mapping it to `"\n"` unconditionally left a break at the head of a
+      paragraph as a leading blank line under `pre-wrap`, and a paragraph
+      holding nothing else as a phantom blank paragraph spending one of
+      `_MAX_BLOCKS`. `_trim_runs()` closes that -- it is Word's blank line in
+      the shape a `<w:br>` writes it.
+    * dropping it entirely -- the fix for the above -- INVENTED A WORD. Word
+      writes Ctrl+Enter as `<w:r>before</w:r><w:r><w:br w:type="page"/></w:r>
+      <w:r>after</w:r>`, so dropping the break rendered `beforeafter`, one
+      word that appears nowhere in the document. A fabricated word is worse
+      than a stray newline, and this is the assertion that says so.
+    """
+    source = _docx(tmp_path / "broken.docx", _HOSTILE_DOCUMENTS["page breaks in every position"])
+
+    preview = office.preview(source)
+
+    texts = ["".join(run.text for run in block.runs) for block in preview.blocks]
+    # Between two runs and inside one run: a separator, never a join.
+    assert texts == ["1. 개요", "before\nafter", "left\nright", "2. 부문별 실적"], texts
+    # The paragraph that was ONLY a page break is Word's blank line and costs
+    # no block; the break at the head of the heading costs no leading newline.
+    assert len(preview.blocks) == 4
+    assert preview.outline[1].text == "2. 부문별 실적"
+    # And no page boundary is drawn for any of them.
+    assert "<hr" not in _fragment(preview)
+
+
+def test_the_outline_costs_no_more_than_the_outline_is_allowed_to_be(tmp_path):
+    """The eighth round of this module's bug class, and the first one whose
+    output was byte-identical to the fixed version's.
+
+    `_MAX_TEXT` clips each RUN to 2,000 characters; nothing bounds the NUMBER
+    of runs in one paragraph but `_MEMBER_BYTE_LIMIT`, so 4 MiB of
+    `<w:r><w:t>` is a single heading of ~3.8M characters out of a 9.8 KB
+    attachment. `" ".join("".join(run.text for run in block.runs).split())`
+    built all of it and then kept 80 characters: measured, `office.preview()`
+    went 0.034 s / 4.8 MB to **0.333 s / 58.1 MB**, of which `_outline()`
+    alone was 0.307 s / 54.0 MB, in the one process that serves the wiki, on
+    an unauthenticated GET.
+
+    Asserted as an allocation ceiling and not a stopwatch -- the same choice
+    `test_a_merge_is_counted_not_built` makes -- so it fails rather than hangs
+    and says nothing about this machine's speed.
+    """
+    source = _docx(tmp_path / "runs.docx", _HOSTILE_DOCUMENTS["one heading made of thousands of runs"])
+    assert source.stat().st_size < 20_000, "the point is that this is a small file"
+
+    preview = office.preview(source)
+
+    assert len(preview.blocks[0].runs) == 1900, "the runs are all still there; only the outline is bounded"
+    assert len(preview.outline[0].text) == office._MAX_OUTLINE_TEXT + 1, "the row is what it always was"
+    assert _peak_bytes(lambda: office._outline(preview.blocks)) <= _OUTLINE_COST_CEILING
+
+
+def test_a_heading_that_is_only_whitespace_is_a_blank_line_not_an_outline_row(tmp_path):
+    r"""An outline row is an `<a href="#office-hN">` inside a `navigation`
+    landmark, so a heading whose text collapses to nothing was a link with no
+    accessible name -- and `_paragraph_block` dropped only a heading with NO
+    runs, while a run holding one space is truthy. Four whitespace headings
+    gave four such rows, i.e. a whole pane of unnamed links, and they counted
+    toward the two-heading threshold that decides whether there is a pane at
+    all. `str.split()` treats a non-breaking space as whitespace, so a Word
+    heading holding only ` ` -- an ordinary thing in a hand-formatted
+    report -- hits this too.
+    """
+    source = _docx(tmp_path / "blank-headings.docx", _HOSTILE_DOCUMENTS["headings that are only whitespace"])
+
+    preview = office.preview(source)
+
+    assert [block.kind for block in preview.blocks] == ["heading", "heading"]
+    assert [entry.text for entry in preview.outline] == ["Real", "Also real"]
+    fragment = _fragment(preview)
+    assert "></a>" not in fragment, "an anchor with no accessible name"
+    assert '<a href="#office-h1">Real</a>' in fragment
+
+
+def test_a_word_table_cell_is_clipped_before_it_is_built_not_after(tmp_path):
+    """`_clip()` is a bound on the RESULT, so the `"\\n".join(...)` in front of
+    it built every character the file put in a cell before anything looked at
+    how many of them a cell shows. Same shape as `_outline()`'s and older than
+    it: a single `<w:p>` in a `<w:tc>` is bounded only by
+    `_MEMBER_BYTE_LIMIT`, so one 9.8 KB attachment made this join a 3.8M-
+    character string in order to keep 2,000. Measured end to end on that
+    fixture: 8.50 MB against 4.89 MB, and it is clause (6) of the document
+    invariant that separates them -- the cell's TEXT is identical either way.
+    """
+    source = _docx(tmp_path / "fat-cell.docx", _HOSTILE_DOCUMENTS["a table cell made of thousands of runs"])
+    assert source.stat().st_size < 20_000, "the point is that this is a small file"
+
+    peak = _peak_bytes(lambda: office.preview(source))
+    preview = office.preview(source)
+
+    assert len(preview.blocks[0].rows[0][0].text) == office._MAX_TEXT + 1, "the cell shows what it always showed"
+    assert peak <= _DOCUMENT_COST_CEILING, f"{peak} bytes of heap out of a {source.stat().st_size}-byte attachment"
+
+
+def test_the_outline_is_server_rendered_and_works_with_the_script_dead(tmp_path):
+    """The pane is real markup, not something the script builds: fetch
+    `/assets/{path}/preview` on its own and it is a `navigation` landmark
+    holding an ordered list of anchors that resolve. `<details open>`, the
+    `sidebar_tree` rule -- the un-scripted state is the complete one."""
+    source = _docx(
+        tmp_path / "outlined.docx",
+        "".join(_paragraph(f"Section {index}", style=f"Heading{1 + index % 3}") for index in range(6)),
+    )
+
+    fragment = _fragment(office.preview(source))
+
+    assert '<nav class="office-outline" aria-label="Document outline">' in fragment
+    assert '<details class="office-outline-box" open>' in fragment
+    assert fragment.count('<a href="#office-h') == 6
+    assert '<h3 id="office-h1" class="office-h office-h1">Section 0</h3>' in fragment
+
+
+def test_an_outline_row_names_the_heading_it_points_at(tmp_path):
+    """The `id` and the `href` are the same number because ONE piece of code
+    mints it (`office._with_anchors`), not because a macro's `loop.index0` and
+    an outline entry happen to iterate the same list. Two headings with
+    identical text are still two distinct rows -- which is the other reason the
+    anchor is a counter rather than a slug of the text."""
+    source = _docx(tmp_path / "dupes.docx", _paragraph("같은 제목", style="Heading1") * 3)
+
+    preview = office.preview(source)
+
+    assert [entry.anchor for entry in preview.outline] == [1, 2, 3]
+    fragment = _fragment(preview)
+    assert fragment.count('id="office-h2"') == 1
+    assert fragment.count('href="#office-h2"') == 1
+
+
+def test_the_outline_is_bounded_in_the_bytes_it_adds_not_in_the_headings_it_has(tmp_path):
+    """The outline is a SECOND COPY of every heading, so unbounded it doubles
+    the response: measured at +358,404 bytes on a 357,841-byte Korean fragment
+    (+100.2%). Clipping the text alone still leaves +112,734. Both bounds
+    together hold it to a constant, and `notes` says when the row cap bit."""
+    long_heading = "가" * 400
+    source = _docx(
+        tmp_path / "huge-outline.docx",
+        "".join(_paragraph(f"{index} {long_heading}", style="Heading1") for index in range(400)),
+    )
+
+    preview = office.preview(source)
+    fragment = _fragment(preview)
+
+    assert len(preview.outline) == office._MAX_OUTLINE_ROWS
+    assert all(len(entry.text) <= office._MAX_OUTLINE_TEXT + 1 for entry in preview.outline)
+    assert any(str(office._MAX_OUTLINE_ROWS) in note for note in preview.notes)
+    # The outline's whole contribution, against the page it sits beside.
+    outline_bytes = len(fragment.encode()) - len(
+        _fragment(office.Preview(kind="document", blocks=preview.blocks, notes=preview.notes)).encode()
+    )
+    assert outline_bytes < 40_000, outline_bytes
+
+
+def test_a_document_with_one_heading_gets_no_outline_column(tmp_path):
+    """An "outline" of one row is a list of one and a column of dead space
+    beside the page. It is also the shape that broke the two-column CSS: a bare
+    `grid-template-columns` rule squeezed the sheet to a 200px strip, which is
+    why the rule is gated on `:has(.office-outline)` and why the absence has to
+    be a property of the MARKUP rather than of the stylesheet."""
+    source = _docx(tmp_path / "single.docx", _paragraph("Only", style="Heading1") + _paragraph("body"))
+
+    fragment = _fragment(office.preview(source))
+
+    assert "office-outline" not in fragment
+    assert "<h3" in fragment
+
+
+def test_the_notes_say_pages_are_not_drawn_and_numbering_is_not_read(tmp_path):
+    """A white sheet with 1in margins is a strong cue, and these two sentences
+    are what stop it reading as a claim the file cannot support. Neither is
+    deleted by this round's work -- both describe something still missing."""
+    source = _docx(tmp_path / "noted.docx", _paragraph("h", style="Heading1") + _list_item("item"))
+
+    notes = office.preview(source).notes
+
+    assert "Pages are not shown: a Word file does not record where its pages break." in notes
+    assert any("numbering is not read" in note for note in notes)
+
+
+def test_the_notes_say_the_sheet_is_this_previews_own_page_and_not_the_files():
+    r"""The paper is a fixed US-Letter portrait sheet with 1in margins, and the
+    file's own `<w:sectPr><w:pgSz>`/`<w:pgMar>` are NOT read.
+
+    That is a decision, not an omission, and it is the same one `docs/SPEC.md`
+    D5 already makes about `w:ind`/`w:spacing`/`w:jc`: a number the file
+    declares reaching layout is the line this module exists not to cross, and
+    it could only arrive as a `style=` attribute or a CSS variable built from
+    file content -- the first attribute value in this fragment not minted by
+    this server, which clause (1) of the document invariant enumerates as a
+    closed set.
+
+    Unlike a page BREAK, though, page setup genuinely is in the file: the
+    vault's own report declares `w:w="12240" w:h="15840"` and 1.25in side
+    margins and renders here at 1in. So the sheet is a claim the file does not
+    support, and this note is what scopes it -- exactly the job the pagination
+    note does for the boundary that is not drawn.
+    """
+    vault = sorted(Path("wiki_data/attachments").glob("*.docx"))
+    if not vault:
+        pytest.skip("no vault attachments in this checkout")
+
+    notes = office.preview(vault[0]).notes
+
+    assert "The page size and margins are this preview's own; the file's own page setup is not read." in notes
+    assert "Pages are not shown: a Word file does not record where its pages break." in notes
+
+
+def test_the_paper_declares_its_own_long_token_wrapping():
+    """`.office-page` is an `<article>`, so `wiki.css`'s
+    `article { overflow-wrap: anywhere }` was reaching it -- by the tag the
+    macro happened to pick, from a stylesheet the Office rules have now left.
+    The measure is 624px and a 120-character URL in a Word paragraph is
+    ~960px, so the difference is text spilling past the sheet's visible border
+    onto the desk.
+
+    Pinned the same way `table.office-table { display: table }` is: where a
+    global rule is load-bearing for this fragment, `office.css` restates it
+    rather than depending on a tag name in another file.
+    """
+    office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
+    paper = office_css[office_css.index(".office-page {") :].split("}")[0]
+
+    assert "overflow-wrap" in paper, paper
+
+
+def test_every_office_macro_comment_names_the_stylesheet_that_holds_the_rule():
+    """A comment pointing at the wrong file is this repo's kind of bug: the
+    whole value of "see wiki.css" is that the next reader finds the rule there.
+    Moving the Office block into `office.css` made two of them false --
+    `office_grid`'s `position: sticky` pointer and `office_runs`'
+    `white-space: pre-wrap` pointer.
+
+    Enforced rather than corrected once: inside the `office_*` macros, a
+    mention of `wiki.css` is allowed only on a line that also names
+    `.wiki-embed-missing`, which is the one rule those macros reference that
+    really did stay behind.
+    """
+    macros = (_TEMPLATES / "_macros.html").read_text(encoding="utf-8")
+    wiki_css = (_TEMPLATES / "wiki.css").read_text(encoding="utf-8")
+    office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
+    office_region = macros[macros.index("{% macro office_notes") :]
+
+    stray = [line.strip() for line in office_region.splitlines() if "wiki.css" in line and "embed-missing" not in line]
+
+    assert stray == [], stray
+    # And the rules those comments used to point at really are next door now:
+    # NO `office-` selector is left in the global sheet at all, which is the
+    # same property `test_a_page_without_an_office_attachment_does_not_ship_
+    # the_office_stylesheet` asserts from the served page's side.
+    assert "office-" not in wiki_css, "an Office rule is still in the sheet every page inlines"
+    assert ".office-rownum" in office_css and "position: sticky" in office_css
+    assert "white-space: pre-wrap" in office_css
+    assert ".wiki-embed-missing" in wiki_css
+
+
+def test_the_outline_reopens_when_the_viewport_stops_being_narrow():
+    """`initDoc` wrote `box.open = false` once, at fragment-load time, from the
+    viewport as it was then. A reader who opened the preview narrow and then
+    widened the window was left with a 240px outline column holding a 63px
+    collapsed summary (measured in the browser: `gridCols: "240px 958px"`,
+    `detailsOpen: false`) -- the column of dead space the CSS comment and
+    `test_a_document_with_one_heading_gets_no_outline_column` both argue
+    against, reached from the other side.
+
+    Two properties, and the second is why this is not a one-line change: the
+    listener is registered ONCE at module scope, not inside `initDoc`, because
+    `initDoc` runs for every attachment the reader opens and a MediaQueryList
+    lives on `window` -- a per-fragment listener would keep every discarded
+    `<details>` reachable and would fire on all of them.
+    """
+    script = (_TEMPLATES / "js" / "office_preview.js").read_text(encoding="utf-8")
+    code = re.sub(r"//[^\n]*", "", script)
+    body = code[code.index("function initDoc(") :]
+
+    assert 'addEventListener("change"' in code, "the collapse is still a one-shot write"
+    assert code.count("matchMedia(") == 1, "one MediaQueryList, not one per preview opened"
+    assert "matchMedia(" not in body[: body.index("\n  }")], "the listener must not be registered inside initDoc"
+
+
+def test_a_page_without_an_office_attachment_does_not_ship_the_office_stylesheet(client, tmp_path):
+    """23 KB of chip-and-dialog CSS used to be inlined into every page by
+    `base.html`, because it lived in `wiki.css`. It rides the script's gate
+    now. Both directions, the same way the script's gate is pinned."""
+    client.put("/pages/plain.md", json={"content": "no attachments here"})
+    source = _xlsx(tmp_path / "r.xlsx", [("S", _rows('<row r="1"><c r="A1"><v>1</v></c></row>'))])
+    _vault(tmp_path / "wiki", ("r.xlsx", source))
+    client.put("/pages/withdoc.md", json={"content": "![[r.xlsx]]"})
+
+    plain = client.get("/wiki/plain.md").text
+    embed = client.get("/wiki/withdoc.md").text
+
+    assert ".office-preview-body" not in plain
+    assert ".office-preview-body" in embed
+    assert len(embed) - len(plain) > 20_000

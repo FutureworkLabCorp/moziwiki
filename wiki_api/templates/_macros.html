@@ -179,7 +179,7 @@
 {% macro office_grid(sheet) -%}
 {#- One sheet as a SPREADSHEET rather than as a table: an A/B/C header row, the
     file's own row numbers down the left, and both frozen by `position: sticky`
-    (wiki.css) with no JS at all. That gutter is the whole difference between
+    (office.css) with no JS at all. That gutter is the whole difference between
     "a table" and "a sheet" -- it is what lets a reader name the cell they are
     looking at and find it again in Excel.
 
@@ -198,9 +198,21 @@
       * the padding cells are empty;
       * the sheet NAME is in `<caption>`, which is text position and gives the
         table its accessible name for free. It is deliberately not an
-        `aria-label`, so this fragment still contains no attribute value
-        derived from the file at all -- see office_preview.html's comment,
-        which stays true word for word. -#}
+        `aria-label`, so THIS macro still emits no attribute value derived
+        from the file at all.
+
+    That last claim is scoped to `office_grid` on purpose, and it used to say
+    "see office_preview.html's comment, which stays true word for word". That
+    stopped being true when the document branch landed: `office_document`
+    below emits `class="office-h office-h{N}"`, `class="office-lv{N}"`,
+    `id="office-hN"` and `href="#office-hN"`. The PROPERTY still holds
+    everywhere -- every one of those is an integer this server counted, a
+    heading level clamped to 1..6 or a block counter bounded by `_MAX_BLOCKS`,
+    and not one character of any of them is copied out of the file -- but the
+    SET is no longer two integers, and `office_preview.html`'s header still
+    describes the two-integer version. `tests/test_office_preview.py`'s
+    `_DOCUMENT_ATTRIBUTE_SHAPES` is the enumerated, enforced copy of the real
+    set; treat it as the one that cannot rot. -#}
 <div class="office-grid-scroll" tabindex="0" role="region" aria-label="Sheet grid">
 <table class="office-grid"><caption class="sr-only">{{ sheet.name }}</caption>
 <thead><tr><td class="office-corner"></td>{% for column in range(sheet.columns) %}<th scope="col">{{ column|column_letter }}</th>{% endfor %}</tr></thead>
@@ -248,10 +260,55 @@
 {%- endmacro %}
 
 {% macro office_runs(runs) -%}
-{#- `white-space: pre-wrap` on the paragraph (see wiki.css) is what makes a
-    run's own `\n` -- a Word soft break -- render as a line break without any
-    element being built from file content. -#}
+{#- `white-space: pre-wrap` on the paragraph (see office.css) is what makes a
+    run's own `\n` -- a Word soft break, and the line break half of a
+    `<w:br w:type="page">` -- render as a line break without any element being
+    built from file content. `office.py` trims the whitespace at a
+    paragraph's two ENDS (`_trim_runs`) so that never becomes a leading blank
+    line, and never the other way either: a break BETWEEN two runs stays a
+    separator, because dropping it glued `before`/`after` into a word that is
+    in no document. -#}
 {% for run in runs %}{% if run.bold %}<strong>{% endif %}{% if run.italic %}<em>{% endif %}{{ run.text }}{% if run.italic %}</em>{% endif %}{% if run.bold %}</strong>{% endif %}{% endfor %}
+{%- endmacro %}
+
+{% macro office_list(items) -%}
+{#- A real `<ul>` tree, recursive over `office.Item` -- the same shape
+    `sidebar_tree` above uses, and for the same reason: the nesting is built
+    by the TEMPLATE opening and closing literal tags, so no element name is
+    ever assembled as a string in Python. What the file chose is how deep an
+    item sits, and `office._list_tree()` has already clamped that to at most
+    one level below its parent.
+
+    `<ul>` for every list, ordered or not, and the marker for an ordered one
+    is a class rather than an `<ol>`. That is deliberate and `notes` says so:
+    Word keeps a list's start value, its restarts and its format in
+    `word/numbering.xml`, which `office.py` does not open -- so an `<ol>`
+    here would print `1.` where Word prints `5.`, and a wrong number on
+    screen is exactly the failure this feature's notes exist to refuse. A
+    bullet claims nothing. -#}
+<ul class="office-list">{% for item in items %}<li{% if item.ordered %} class="office-li-num"{% endif %}>{{ office_runs(item.runs) }}{% if item.children %}{{ office_list(item.children) }}{% endif %}</li>{% endfor %}</ul>
+{%- endmacro %}
+
+{% macro office_outline(outline) -%}
+{#- The document outline, the way Docs' outline pane works, and it needs no
+    new parsing at all: `office.py` already had every heading: level, text and
+    an anchor NUMBER it minted itself.
+
+    Server-rendered, real `<a href="#...">`, and `<details open>` -- the
+    `sidebar_tree` rule again: the un-scripted state is the COMPLETE one, and
+    office_preview.js collapses it on a narrow viewport rather than the markup
+    shipping collapsed. Fetch `/assets/{path}/preview` on its own with no
+    stylesheet and this is still a `navigation` landmark holding an ordered
+    list of working links.
+
+    `href`/`id` carry `office.Block.anchor`, an `int` this server counted and
+    `_MAX_BLOCKS` bounds -- not a slug of the heading's text. So there is no
+    normalisation to get wrong, no dedup for two identically-named headings,
+    and no collision rule against `render.slugify_heading()`. What it CAN
+    collide with is an id the host page already minted, which would make the
+    row dead rather than dangerous; office_preview.js closes that by looking
+    the target up scoped to the panel. -#}
+<nav class="office-outline" aria-label="Document outline"><details class="office-outline-box" open><summary>Outline <span class="office-outline-count">{{ outline|length }}</span></summary><ol class="office-outline-list">{% for entry in outline %}<li class="office-lv{{ entry.level }}"><a href="#office-h{{ entry.anchor }}">{{ entry.text }}</a></li>{% endfor %}</ol></details></nav>
 {%- endmacro %}
 
 {% macro office_document(preview) -%}
@@ -261,14 +318,36 @@
     `h1` would put a second top-level heading on the page and break heading
     navigation for a screen-reader user, the same failure `needs_fallback_h1`
     exists to prevent in the other direction. `office.py` clamps `level` to
-    1..6; `min` clamps the result to a tag that exists, since 6 + 2 does not. -#}
-<div class="office-preview">{% for block in preview.blocks %}
-{%- if block.kind == 'heading' %}{% set tag = 'h' ~ [block.level + 2, 6]|min %}<{{ tag }} class="office-h">{{ office_runs(block.runs) }}</{{ tag }}>
-{%- elif block.kind == 'list-item' %}<div class="office-li{% if block.ordered %} office-li-num{% endif %}">{{ office_runs(block.runs) }}</div>
+    1..6; `min` clamps the result to a tag that exists, since 6 + 2 does not.
+
+    The heading's SIZE comes from `office-h{{ level }}`, not from the tag,
+    precisely because the tag is shifted down by two: without it a Word
+    `Heading 4` is an `h6` and would render as a footnote purely because the
+    dialog owns `h2`. Levels 5 and 6 both land on `h6` for the same reason,
+    and only the class tells them apart.
+
+    A `<article class="office-page">` on a `<div class="office-desk">` is the
+    paper: a sheet with real margins on a darker backdrop, which is Google
+    Docs' PAGELESS mode -- paper, a measure, a heading gallery, an outline,
+    and deliberately no page boundaries, because in that mode Docs does not
+    draw them either. Nothing about it is a claim the file cannot support, and
+    `notes` says the pagination part out loud.
+
+    `title`/`subtitle` are `<p>`, not headings. Promoting the title to a
+    heading tag would mean shifting Word's `Heading1..6` down one to make room
+    and flattening levels 3-6 into a single `h6`, which makes heading
+    navigation worse, not better -- the document's own title is worth less
+    than the six levels under it. -#}
+<div class="office-preview office-doc">{% if preview.outline %}{{ office_outline(preview.outline) }}{% endif %}<div class="office-desk"><article class="office-page">{% for block in preview.blocks %}
+{%- if block.kind == 'heading' %}{% set tag = 'h' ~ [block.level + 2, 6]|min %}<{{ tag }} id="office-h{{ block.anchor }}" class="office-h office-h{{ block.level }}">{{ office_runs(block.runs) }}</{{ tag }}>
+{%- elif block.kind == 'title' %}<p class="office-title">{{ office_runs(block.runs) }}</p>
+{%- elif block.kind == 'subtitle' %}<p class="office-subtitle">{{ office_runs(block.runs) }}</p>
+{%- elif block.kind == 'quote' %}<blockquote class="office-quote">{{ office_runs(block.runs) }}</blockquote>
+{%- elif block.kind == 'list' %}{{ office_list(block.items) }}
 {%- elif block.kind == 'table' %}<div class="office-scroll"><table class="office-table">{{ office_cells(block.rows) }}</table></div>
 {%- else %}<p class="office-p">{{ office_runs(block.runs) }}</p>
 {%- endif %}
-{%- endfor %}{{ office_notes(preview.notes) }}</div>
+{%- endfor %}</article></div>{{ office_notes(preview.notes) }}</div>
 {%- endmacro %}
 
 {% macro office_unavailable(reason) -%}

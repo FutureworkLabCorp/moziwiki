@@ -96,7 +96,8 @@ import xml.etree.ElementTree as ET  # noqa: S405, N817
 import zipfile
 import zlib
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -258,6 +259,39 @@ _MAX_ROW_NUMBER = 1_048_576
 #: was always there.
 _HEADING_STYLE_RE = re.compile(r"heading([0-9]{1,3})")
 
+#: The three paragraph styles that are not headings and are not body text.
+#: Matched by SET MEMBERSHIP, case-folded, so a style name the file invents
+#: produces no class at all -- nothing from the file reaches the output, and
+#: no number is read from any of them. `Title` is here because the vault's own
+#: `2026-상반기-운영보고서.docx` carries `<w:pStyle w:val="Title"/>` and had no
+#: branch: the document's own title rendered as an ordinary paragraph,
+#: indistinguishable from the sentence under it.
+_TITLE_STYLES = frozenset({"title"})
+_SUBTITLE_STYLES = frozenset({"subtitle"})
+_QUOTE_STYLES = frozenset({"quote", "intensequote"})
+
+#: `<w:numPr><w:ilvl w:val="2"/>` -> list depth 2, under the same rule every
+#: other count the file declares is read by: a regex FIRST, then a clamp. A
+#: bare `int()` is not a bound -- it refuses only above CPython's 4,300-digit
+#: limit -- and this number decides how many `<ul>` elements the macro opens.
+#: `_MAX_LIST_DEPTH` is 8 because that is ECMA-376's own `ilvl` maximum, so a
+#: file cannot ask for a nesting Word itself could not have written.
+_LIST_LEVEL_RE = re.compile(r"^[0-9]{1,3}$")
+_MAX_LIST_DEPTH = 8
+
+#: The outline is a SECOND COPY of every heading in the document, so it is a
+#: quantity of payload the file controls and both halves of it need a ceiling.
+#: Measured on a 400-heading fixture (`_MAX_BLOCKS` is the most headings that
+#: can exist): unbounded it is +106,004 bytes on a 105,441-byte fragment in
+#: Latin and +358,404 on 357,841 in Hangul -- it DOUBLES the response. Clipping
+#: the text alone still leaves +52,514 / +112,734. Both together hold it to
+#: +15,834 / +34,054, which are constants rather than multiples of the
+#: document. 80 characters is already about three times what a reader sees:
+#: an outline row is one CSS-ellipsised line in a 15rem column, which fits
+#: roughly 28 Latin or 14 Hangul characters.
+_MAX_OUTLINE_ROWS = 120
+_MAX_OUTLINE_TEXT = 80
+
 #: The two tokens that open a DTD, and how much of the previous chunk a scan
 #: has to carry to see one that straddles a boundary.
 _DTD_TOKENS = (b"<!doctype", b"<!entity")
@@ -386,20 +420,67 @@ class Run:
 
 
 @dataclass(frozen=True)
+class Item:
+    """One `<li>` of a Word list, with the items nested under it.
+
+    A tree, because real `<ul>`/`<li>` nesting is the only shape that gives a
+    screen reader the depth a sighted reader gets from the indent -- and
+    because a `<div class="office-li">` per item, which is what this rendered
+    before, is not a list at all.
+
+    Built by `_list_tree()` AFTER `_MAX_BLOCKS` has been applied. The order
+    matters: see `_group_lists()`.
+    """
+
+    runs: list[Run] = field(default_factory=list)
+    ordered: bool = False
+    children: list[Item] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class Block:
     """One top-level piece of a Word document.
 
-    `kind` is one of `heading`, `paragraph`, `list-item`, `table`. A single
-    flat list rather than a tree: the only nesting a preview needs is a
-    table's rows, and a flat list is what a Jinja `{% for %}` can render
-    without recursion.
+    `kind` is one of `title`, `subtitle`, `heading`, `paragraph`, `quote`,
+    `list`, `table`. `list-item` exists too, but only INSIDE the walker: it is
+    what a paragraph carrying `<w:numPr>` or a `List*` style becomes, and
+    `_group_lists()` folds a consecutive run of them into one `list` block
+    before a template ever sees it.
+
+    `level` is a heading's 1..6 or a list item's 0..`_MAX_LIST_DEPTH`,
+    depending on `kind`; both are bounded where they are read.
+
+    `anchor` is the heading's id number, and it is minted HERE rather than in
+    the macro so the heading's `id` and the outline row's `href` have one
+    source of truth instead of agreeing by both happening to iterate the same
+    list. It is an `int` this server counted, bounded by `_MAX_BLOCKS`:
+    nothing about it comes from the file, so it needs no slug, no dedup and no
+    collision rule against `render.slugify_heading()`.
     """
 
     kind: str
     runs: list[Run] = field(default_factory=list)
     rows: list[list[Cell]] = field(default_factory=list)
+    items: list[Item] = field(default_factory=list)
     level: int = 0
     ordered: bool = False
+    anchor: int = 0
+
+
+@dataclass(frozen=True)
+class OutlineEntry:
+    """One row of the document outline: a heading, projected.
+
+    A projection of blocks already parsed, not a new read -- so it cannot
+    outlive `_MAX_BLOCKS`. What it CAN outgrow is the response, because it is
+    a second copy of every heading's text; `_MAX_OUTLINE_ROWS`/
+    `_MAX_OUTLINE_TEXT` are that bound, and they are spent in characters,
+    which is the unit the fragment emits.
+    """
+
+    text: str
+    level: int
+    anchor: int
 
 
 @dataclass(frozen=True)
@@ -416,6 +497,7 @@ class Preview:
     kind: str
     sheets: list[Sheet] = field(default_factory=list)
     blocks: list[Block] = field(default_factory=list)
+    outline: list[OutlineEntry] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
 
@@ -592,6 +674,40 @@ _BLANK = Cell(text="")
 
 def _clip(text: str) -> str:
     return text if len(text) <= _MAX_TEXT else text[:_MAX_TEXT] + "…"
+
+
+def _take(pieces: Iterable[str], limit: int, separator: str = "") -> str:
+    """The first `limit`-ish characters of `pieces` -- and nothing after them
+    is ever asked for.
+
+    **The bound goes in FRONT of the work, which is the half `_clip()` cannot
+    do.** `_clip()` is a bound on the RESULT: by the time it runs, the whole
+    string has been built, so `"".join(...)` over a heading's 1,900 runs pays
+    3.8M characters to produce the 80 this module keeps. That is the same bug
+    class this module has now had eight rounds of -- *a quantity the file
+    declares is trusted, or the budget's unit is not the output's unit* -- in
+    its third shape: **the bound is spent in the output's unit and the cost is
+    paid in the input's**. Measured on a 22 KB `.docx` holding one heading of
+    1,900 runs x 2,000 characters: `office.preview()` was 0.333 s and a
+    **58.1 MB** allocation peak, of which `_outline()` alone was 0.307 s and
+    54.0 MB, to emit one 81-character row. Feeding the same runs through here
+    is 0.031 s and 5.2 MB for the byte-identical row.
+
+    `pieces` is an ITERABLE and is meant to be lazy: the caller's generator is
+    abandoned mid-way, so the work it would have done is never done either.
+    The overshoot is one piece, which every caller keeps bounded by `_MAX_TEXT`
+    (a `Run.text` is clipped where it is built) -- so what comes back is at
+    most `limit + _MAX_TEXT` characters and the caller still clips the result
+    to whatever it actually shows.
+    """
+    taken: list[str] = []
+    size = 0
+    for piece in pieces:
+        taken.append(piece)
+        size += len(piece) + len(separator)
+        if size > limit:
+            break
+    return separator.join(taken)
 
 
 def _no_content_error(archive: zipfile.ZipFile, prefix: str, sentence: str) -> OfficePreviewError:
@@ -1424,6 +1540,24 @@ def _paragraph_runs(paragraph: ET.Element) -> list[Run]:
             if child_name == "t":
                 text += child.text or ""
             elif child_name in ("br", "cr"):
+                # EVERY `<w:br>` is a line break here, `w:type="page"`
+                # included, and the page break's own `w:type` is deliberately
+                # not read. A page break has two effects in Word: it ends the
+                # line, and it starts a new sheet. This preview draws no sheet
+                # boundary (see `_read_document()`'s note), but the line break
+                # is not the boundary -- it is text this file does contain.
+                #
+                # This branch briefly special-cased `"page"` and dropped it,
+                # which traded a real defect for a worse one: Word writes
+                # Ctrl+Enter as `<w:r><w:t>before</w:t></w:r><w:r><w:br
+                # w:type="page"/></w:r><w:r><w:t>after</w:t></w:r>`, and
+                # dropping the break rendered `beforeafter` -- one word that
+                # appears nowhere in the document. Inventing a word is worse
+                # than an extra newline. The real defect that change was after
+                # is the one `_trim_runs()` closes below: a break at the head
+                # of a paragraph put a leading `"\n"` in a `pre-wrap` block,
+                # and a paragraph holding nothing else became a phantom blank
+                # paragraph that burned one of `_MAX_BLOCKS`.
                 text += "\n"
             elif child_name == "tab":
                 text += "\t"
@@ -1432,35 +1566,120 @@ def _paragraph_runs(paragraph: ET.Element) -> list[Run]:
     return runs
 
 
+def _trim_runs(runs: list[Run]) -> list[Run]:
+    """Drops the whitespace at the two ENDS of a paragraph, and with it any
+    run that was only whitespace.
+
+    Word's own blank line is an empty `<w:p>`, and `_paragraph_block()` has
+    always dropped one. This is the same paragraph written the other three
+    ways a real file writes it -- a `<w:br>` (a page break included), a run of
+    spaces, a `<w:tab/>`, a non-breaking space -- and it has to be the same
+    decision, for two reasons that are not aesthetic:
+
+    * `.office-p`/`.office-quote`/`.office-list li` carry `white-space:
+      pre-wrap`, so a leading or trailing `"\n"` is a BLANK LINE on the paper,
+      and a paragraph that is nothing else is a blank paragraph that also
+      spends one of `_MAX_BLOCKS`.
+    * a HEADING whose text is only whitespace still got an outline row, and an
+      outline row is an `<a href="#office-hN">` -- so it was a link with no
+      accessible name inside a `navigation` landmark, and three of them were
+      a whole pane of unnamed links. Dropping the block is what makes
+      "every outline row names the heading it points at" true by construction
+      rather than by a filter in `_outline()` that the two-heading threshold
+      would then have to repeat.
+
+    Only the ends: whitespace BETWEEN two runs is content, and this is the
+    function that must not repeat the page-break mistake of deleting a
+    separator the file contains.
+    """
+    start, end = 0, len(runs)
+    while start < end and not runs[start].text.strip():
+        start += 1
+    while end > start and not runs[end - 1].text.strip():
+        end -= 1
+    trimmed = runs[start:end]
+    if not trimmed:
+        return []
+    trimmed[0] = replace(trimmed[0], text=trimmed[0].text.lstrip())
+    trimmed[-1] = replace(trimmed[-1], text=trimmed[-1].text.rstrip())
+    return [run for run in trimmed if run.text]
+
+
+def _list_level(numbering: ET.Element | None) -> int:
+    """`<w:numPr><w:ilvl w:val>` -> 0..`_MAX_LIST_DEPTH`.
+
+    Regex before `int()`, then a clamp, which is the shape every count this
+    module reads out of a file goes through (`_ROW_REF_RE`, `_CELL_REF_RE`,
+    the `w:gridSpan` clamp): `int()` alone accepts `999999999` and refuses
+    only above CPython's 4,300-digit limit, and this number is what decides
+    how many `<ul>` elements the macro opens. Anything that is not a real
+    `ilvl` is level 0, which is the branch a list item without `<w:numPr>`
+    already takes.
+    """
+    if numbering is None:
+        return 0
+    level = numbering.find(f"{_DOCUMENT_NS}ilvl")
+    if level is None:
+        return 0
+    raw = level.get(f"{_DOCUMENT_NS}val") or ""
+    return min(int(raw), _MAX_LIST_DEPTH) if _LIST_LEVEL_RE.fullmatch(raw) else 0
+
+
 def _paragraph_block(paragraph: ET.Element) -> Block | None:
-    runs = _paragraph_runs(paragraph)
+    runs = _trim_runs(_paragraph_runs(paragraph))
+    if not runs:
+        # Word's blank line, in every shape a file writes it: an empty
+        # `<w:p>`, a paragraph of spaces, a lone `<w:br>`/`<w:br w:type=
+        # "page">`, a `<w:tab/>`. Dropped rather than rendered, and dropped
+        # here rather than per style, so no branch below can forget: a
+        # document written with a blank line between every paragraph would
+        # otherwise double its own height in the modal, and a blank HEADING
+        # would put an anchor with no accessible name in the outline pane.
+        return None
     properties = paragraph.find(f"{_DOCUMENT_NS}pPr")
     style = ""
-    numbered = False
+    numbering = None
     if properties is not None:
         style_element = properties.find(f"{_DOCUMENT_NS}pStyle")
         style = (style_element.get(f"{_DOCUMENT_NS}val") or "") if style_element is not None else ""
-        numbered = properties.find(f"{_DOCUMENT_NS}numPr") is not None
+        numbering = properties.find(f"{_DOCUMENT_NS}numPr")
     lowered = style.lower()
     heading = _HEADING_STYLE_RE.fullmatch(lowered)
     if heading is not None:
-        if not runs:
-            return None
         # Clamped to 1..6, which is the range `_macros.html` says it can rely
         # on when it maps a level to `h(level + 2)`: `Heading0` is a style name
         # a file may carry, and level 0 put an `h2` -- the dialog's own title
         # level -- inside the dialog.
         return Block(kind="heading", runs=runs, level=max(1, min(int(heading.group(1)), 6)))
-    if numbered or lowered.startswith("list"):
-        if not runs:
-            return None
-        return Block(kind="list-item", runs=runs, ordered="number" in lowered)
-    if not runs:
-        # An empty paragraph is Word's blank line. Dropped rather than
-        # rendered: a document written with a blank line between every
-        # paragraph would otherwise double its own height in the modal.
-        return None
+    if lowered in _TITLE_STYLES:
+        return Block(kind="title", runs=runs)
+    if lowered in _SUBTITLE_STYLES:
+        return Block(kind="subtitle", runs=runs)
+    if lowered in _QUOTE_STYLES:
+        return Block(kind="quote", runs=runs)
+    if numbering is not None or lowered.startswith("list"):
+        # `ordered` stays what it always was: a style name that says so. It
+        # picks a MARKER, never a number -- see `_read_document()`'s note.
+        return Block(kind="list-item", runs=runs, level=_list_level(numbering), ordered="number" in lowered)
     return Block(kind="paragraph", runs=runs)
+
+
+def _cell_pieces(cell: ET.Element) -> Iterator[str]:
+    """One `<w:tc>`'s text, run by run, with `"\n"` between its paragraphs.
+
+    A generator so `_take()` can stop it: every piece it yields is a
+    `Run.text`, which `_clip()` has already held to `_MAX_TEXT`, so the caller
+    overshoots its bound by at most one run rather than by the whole cell.
+    """
+    first = True
+    for child in cell:
+        if _local(child, _DOCUMENT_NS) != "p":
+            continue
+        if not first:
+            yield "\n"
+        first = False
+        for run in _paragraph_runs(child):
+            yield run.text
 
 
 def _table_block(table: ET.Element) -> Block | None:
@@ -1490,11 +1709,13 @@ def _table_block(table: ET.Element) -> Block | None:
                         colspan = min(max(1, int(span.get(f"{_DOCUMENT_NS}val") or "1")), _MAX_COLUMNS)
                     except ValueError:
                         colspan = 1
-            text = "\n".join(
-                "".join(run.text for run in _paragraph_runs(child))
-                for child in cell
-                if _local(child, _DOCUMENT_NS) == "p"
-            ).strip()
+            # `_take` and not `"\n".join(...)`: a cell shows `_MAX_TEXT`
+            # characters, and the join built every one the file put in it
+            # first. Same shape as `_outline()` below and pre-dating it -- a
+            # single `<w:p>` in a cell is bounded only by
+            # `_MEMBER_BYTE_LIMIT`, so `_clip()` was clipping a 4 MiB string
+            # to 2,000 characters.
+            text = _take(_cell_pieces(cell), _MAX_TEXT).strip()
             cells.append(Cell(text=_clip(text), colspan=colspan))
         if cells:
             rows.append(cells)
@@ -1547,6 +1768,122 @@ def _document_blocks(handle) -> tuple[list[Block], bool]:
     return blocks, False
 
 
+def _list_tree(items: list[Block]) -> list[Item]:
+    """A run of `list-item` blocks -> a real tree, descending at most one level.
+
+    **The descend-one rule is the bound**, and it is a different bound from
+    `_MAX_LIST_DEPTH`. Clamping `ilvl` to 8 says how deep one item may claim
+    to be; it does not say what a *sequence* of items costs. A file that
+    alternates `ilvl` 0 and 8 opens and closes eight wrappers per item, so the
+    emitted element count becomes `2 x depth x items` instead of `2 x items`.
+    Attaching an item at most one level below its parent makes the wrapper
+    count at most one per item by construction: measured on a 380-item
+    0-then-8 fixture, the tree comes out 2 deep with 191 wrappers for 385
+    items, and the fragment is SMALLER than the flat `<div>` rendering it
+    replaces (13,925 bytes against 15,902).
+
+    Note what `min()` also buys: `block.level` is only ever an INDEX into a
+    stack this code built, never a count to loop over. A version that opened
+    filler wrappers up to the depth the file asked for would loop 999,999,999
+    times on one attribute -- which is why `_list_level()`'s regex and this
+    line are two independent guards over the same number, and why removing
+    either one alone still fails a test in under a second.
+    """
+    root: list[Item] = []
+    #: `stack[d]` is the item currently open at depth `d`.
+    stack: list[Item] = []
+    for block in items:
+        depth = min(block.level, len(stack))
+        del stack[depth:]
+        node = Item(runs=block.runs, ordered=block.ordered)
+        (stack[-1].children if stack else root).append(node)
+        stack.append(node)
+    return root
+
+
+def _group_lists(blocks: list[Block]) -> list[Block]:
+    """Folds each consecutive run of `list-item` blocks into one `list` block.
+
+    **This runs AFTER `del blocks[_MAX_BLOCKS:]`, and the order is the whole
+    of the cap.** `_document_blocks()` counts one paragraph as one block, so a
+    100,000-item list is 100,000 blocks and the cap bites at 400. Group first
+    and that same document is ONE block, the cap stops binding entirely, and
+    nothing notices -- the notes would go on saying the document was shown
+    whole. This module has had a run of exactly that bug ("the budget's unit
+    is not the output's unit"); grouping is where the next one would be.
+    """
+    grouped: list[Block] = []
+    run: list[Block] = []
+    for block in blocks:
+        if block.kind == "list-item":
+            run.append(block)
+            continue
+        if run:
+            grouped.append(Block(kind="list", items=_list_tree(run), ordered=run[0].ordered))
+            run = []
+        grouped.append(block)
+    if run:
+        grouped.append(Block(kind="list", items=_list_tree(run), ordered=run[0].ordered))
+    return grouped
+
+
+def _with_anchors(blocks: list[Block]) -> list[Block]:
+    """Numbers the headings, once, so `id` and `href` cannot disagree."""
+    anchor = 0
+    numbered: list[Block] = []
+    for block in blocks:
+        if block.kind != "heading":
+            numbered.append(block)
+            continue
+        anchor += 1
+        numbered.append(replace(block, anchor=anchor))
+    return numbered
+
+
+def _heading_words(runs: list[Run]) -> Iterator[str]:
+    """A heading's whitespace-separated words, lazily, run by run.
+
+    `str.split()` per run rather than over the joined heading: a `Run.text` is
+    already held to `_MAX_TEXT`, so one `split()` here is bounded work and
+    `_take()` abandons the generator as soon as the row is full. Splitting the
+    JOIN instead is what allocated a word object per word of a 3.8M-character
+    heading before anything looked at how many of them fit in 80 characters.
+    """
+    for run in runs:
+        yield from run.text.split()
+
+
+def _outline(blocks: list[Block]) -> tuple[list[OutlineEntry], bool]:
+    """The document outline, and whether it was clipped.
+
+    Nothing here opens a part or reads an attribute: it is the headings this
+    reader already parsed, in order. Emitted only from two headings up,
+    because a one-heading "outline" is a list of one and a column of dead
+    space beside the page.
+    """
+    headings = [block for block in blocks if block.kind == "heading"]
+    if len(headings) < 2:
+        return [], False
+    entries: list[OutlineEntry] = []
+    for block in headings[:_MAX_OUTLINE_ROWS]:
+        # Collapsed to one line, because an outline row IS one line and a
+        # heading carrying a soft break would otherwise put a `\n` in the
+        # middle of it -- and collapsed THROUGH `_take()`, because the version
+        # that wrote `" ".join("".join(run.text for run in block.runs).split())`
+        # paid the whole heading to keep 80 characters of it. That was this
+        # module's eighth round of one bug class and the third shape of it:
+        # not a number the file declared and not a budget in the wrong unit,
+        # but a bound applied AFTER its cost. Measured on a 22 KB `.docx`
+        # whose one heading is 1,900 runs x 2,000 characters: 0.307 s and a
+        # 54.0 MB allocation peak for an 81-character row, against 0.031 s
+        # and 5.2 MB here for the byte-identical row.
+        text = _take(_heading_words(block.runs), _MAX_OUTLINE_TEXT + 1, " ")
+        if len(text) > _MAX_OUTLINE_TEXT:
+            text = text[:_MAX_OUTLINE_TEXT] + "…"
+        entries.append(OutlineEntry(text=text, level=block.level, anchor=block.anchor))
+    return entries, len(headings) > _MAX_OUTLINE_ROWS
+
+
 def _read_document(archive: zipfile.ZipFile) -> Preview:
     if "word/document.xml" not in archive.namelist():
         raise OfficePreviewError("This does not look like a Word document.")
@@ -1558,15 +1895,50 @@ def _read_document(archive: zipfile.ZipFile) -> Preview:
     del blocks[_MAX_BLOCKS:]
     if not blocks:
         raise _no_content_error(archive, "word/media/", "No readable text could be found in this document.")
+    blocks = _with_anchors(_group_lists(blocks))
+    outline, outline_clipped = _outline(blocks)
     notes = [
+        # The paper this renders on is Google Docs' PAGELESS mode, and this is
+        # the sentence that keeps it from reading as a claim about pagination.
+        # A `.docx` does not store where its pages break -- Word computes that
+        # from the font metrics, the paper size and the printer -- so drawing
+        # a boundary anywhere would be inventing a fact. An explicit
+        # `<w:br w:type="page">` IS in the file, and is deliberately not drawn
+        # either: a 40-page document with one explicit break would show one
+        # rule and read as "two pages", which is a worse lie than none.
+        "Pages are not shown: a Word file does not record where its pages break.",
+        # `<w:sectPr><w:pgSz>`/`<w:pgMar>` ARE in the file -- unlike a page
+        # break -- and are deliberately not read. Reading them would put a
+        # number the file declares straight into layout, which is the one line
+        # this module exists not to cross (`docs/SPEC.md` D5: `w:ind`,
+        # `w:spacing`, `w:jc` are refused for exactly that reason), and it
+        # would have to arrive as a `style=` attribute or a CSS variable built
+        # from file content -- the first attribute value in this fragment not
+        # minted by this server, which is the closed set clause (1) of the
+        # document invariant enumerates. So the sheet is a fixed US-Letter
+        # portrait page, and this sentence is what stops that being read as a
+        # claim about the file: the vault's own report declares 1.25in side
+        # margins and renders here with 1in.
+        "The page size and margins are this preview's own; the file's own page setup is not read.",
         "Colours, fonts, sizes and alignment are not shown.",
         "Hyperlinks show their text; the link target is deliberately not rendered.",
     ]
+    if any(block.kind == "list" for block in blocks):
+        # The marker a list item gets here is this preview's, not the file's.
+        # Word keeps start values, restarts and formats (`i`, `①`, `1.1`) in
+        # `word/numbering.xml`, which this module does not open -- so every
+        # list is a bullet and nothing on screen claims to be the file's own
+        # number. That is the point: a `<ol>` renumbered from 1 shows `1.`
+        # where Word shows `5.`, which is a false fact on screen, and this
+        # feature's whole notes policy exists to refuse that shape.
+        notes.append("List markers are this preview's own; the file's own numbering is not read.")
+    if outline_clipped:
+        notes.append(f"The outline lists the first {_MAX_OUTLINE_ROWS} headings only.")
     if over_budget:
         notes.insert(0, f"This document is longer than {_MAX_BLOCKS} paragraphs; only the beginning is shown.")
     if (media := _media_note(archive, "word/media/")) is not None:
         notes.insert(0, media)
-    return Preview(kind="document", blocks=blocks, notes=notes)
+    return Preview(kind="document", blocks=blocks, outline=outline, notes=notes)
 
 
 # -- entry point ---------------------------------------------------------------

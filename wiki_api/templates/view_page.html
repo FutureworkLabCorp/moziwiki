@@ -84,6 +84,12 @@
    framework is involved and none is wanted (AGENTS.md, "Lightweight by
    construction"). -#}
 {% if needs_office %}
+{#- The office stylesheet rides the SAME gate as the script, and for the
+    same reason: it is 23 KB that only a page with an attachment embed on it
+    has anything to apply. It was in wiki.css -- which base.html inlines into
+    every page -- until the pageless-document rendering made that 17 KB of
+    dead weight on ~110 pages. See templates/office.css's own header. -#}
+<style>{{ OFFICE_CSS }}</style>
 <dialog id="office-preview" class="office-preview-dialog" aria-labelledby="office-preview-title">
 <form method="dialog" class="office-preview-head">
 <h2 class="office-preview-title" id="office-preview-title"></h2>

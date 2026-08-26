@@ -9,10 +9,19 @@
     an attacker-supplied `.xlsx`/`.docx` and returns plain `str`/`int`/`bool`
     -- so a cell whose literal text is `<script>alert(1)</script>` arrives here
     as that string and leaves as `&lt;script&gt;alert(1)&lt;/script&gt;`,
-    because Jinja's autoescaping is on and nothing turns it off. The `colspan`
-    and `rowspan` attributes are the only markup built from file content at
-    all, and they are `int`s computed by `_merge_map()`/`_apply_merges()`, not
-    strings copied out of the file.
+    because Jinja's autoescaping is on and nothing turns it off.
+
+    Every attribute VALUE in this fragment is an integer this server minted,
+    and that set is closed. On the spreadsheet path: `colspan`/`rowspan`,
+    `int`s computed by `_merge_map()`/`_apply_merges()`. On the document path:
+    a heading level clamped to 1..6, as the suffix of an `office-h{N}` /
+    `office-lv{N}` class, and `Block.anchor` -- a block counter bounded by
+    `_MAX_BLOCKS` -- as the suffix of an `id`/`href`. Not one character of any
+    of them is copied out of the file. This sentence used to name only
+    `colspan`/`rowspan`; the document viewer added the other two and left it
+    false, which is why the authority now lives in a test rather than here:
+    `tests/test_office_preview.py`'s `_DOCUMENT_ATTRIBUTE_SHAPES` enumerates
+    the set and fails if a shape is added.
 
     That is why this feature adds no `Markup(...)` and no third `{{ x|safe }}`:
     the alternative shape -- a library that returns an HTML string for a
