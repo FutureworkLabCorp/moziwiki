@@ -1562,13 +1562,27 @@ def test_extract_wikilinks_a_single_line_dollar_dollar_span_is_unaffected():
     assert links[0].target == "RealLink"
 
 
-def test_extract_wikilinks_an_unclosed_math_block_does_not_crash():
-    # Regression guard: EOF reached while still "inside" an unclosed $$
-    # block must degrade gracefully (no exception, no infinite loop) --
-    # an accepted, documented edge case, not required to match mistune's
-    # own fallback-to-plain-text behavior with full fidelity.
-    content = "$$\nnever closes\n[[Real]]\n"
-    extract_wikilinks(content)  # must not raise
+def test_an_unclosed_delimiter_leaves_the_extractor_agreeing_with_the_renderer():
+    """Was a "does not crash" test that asserted nothing about the ANSWER.
+
+    Not crashing is the smaller half. The property that matters on this path
+    is the one the masking exists for -- the extractor and the renderer agree
+    about what is a link -- and an unclosed delimiter is exactly where a
+    masker can run away and swallow the rest of the document. Each case takes
+    the renderer's verdict as the oracle rather than a hand-written
+    expectation, the same way the indented-code tests do."""
+    from wiki_api.render import render_page_html  # noqa: PLC0415
+
+    for name, content in (
+        ("unclosed $$", "$$\nnever closes\n[[Real]]\n"),
+        ("closed $$ then a link", "$$\nx\n$$\n\n[[Real]]\n"),
+        ("link inside closed $$", "$$\n[[Real]]\n$$\n"),
+        ("unclosed code fence", "```\n[[Real]]\n"),
+        ("unclosed %%comment%%", "%%\n[[Real]]\n"),
+    ):
+        extracted = [link.target for link in markup.extract_wikilinks(content)]
+        rendered_as_link = 'class="wikilink' in render_page_html(content, ["Real.md"])
+        assert bool(extracted) is rendered_as_link, f"{name}: extractor {extracted}, renderer {rendered_as_link}"
 
 
 def test_extract_wikilinks_an_unclosed_math_block_does_not_permanently_disable_block_detection():
