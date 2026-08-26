@@ -4248,7 +4248,16 @@ def test_delete_page_also_rejects_a_srcs_suffixed_segment_preventively(storage: 
     # never successfully writable via the API can't be deleted either) --
     # regression guard, not expected to be reachable in practice since
     # write_page() already refuses to ever create such a page.
-    with pytest.raises((InvalidPagePathError, PageNotFoundError)):
+    #
+    # `InvalidPagePathError` ALONE -- found auditing this in round 47. This
+    # used to accept `(InvalidPagePathError, PageNotFoundError)`, and the
+    # page does not exist, so deleting the preventive check outright still
+    # satisfied the test: `PageNotFoundError` is exactly what the
+    # unguarded path raises. It named the check it was guarding and then
+    # accepted its absence. The distinction is the whole point of a
+    # PREVENTIVE check -- it must refuse the shape before it ever asks
+    # whether the file is there.
+    with pytest.raises(InvalidPagePathError):
         storage.delete_page("meeting-notes.md.srcs/x.md", author="alice")
 
 
@@ -7549,3 +7558,145 @@ def test_alias_index_replaying_a_cached_failure_does_not_grow_its_traceback(
     # each other; growth would show up as each one being bigger than the last.
     replay_counts = counts[1:]
     assert len(set(replay_counts)) == 1, f"traceback frame count grew across replays: {counts}"
+
+
+# -- round 47 ---------------------------------------------------------------
+
+
+def test_move_page_does_not_self_deadlock_on_two_compositions_of_one_directory(
+    storage: LocalFileStorage,
+) -> None:
+    """`_locked_for_write_all()` deduplicated its prefix set by RAW string
+    while `_lock_for()` keys its table on NFC (round 16, so two
+    compositions of one page name share one lock).
+
+    So two canonically-equivalent spellings of a directory both survived
+    the `set()` and then resolved to the SAME non-reentrant lock, which
+    `ExitStack` took twice in one thread -- exactly the self-deadlock the
+    method's own docstring calls impossible, and `move_page()`'s
+    `source == dest` guard is raw string equality, so it does not stop it.
+    The existing sibling-prefix guard only ever uses byte-identical
+    prefixes.
+
+    A Korean vault is the realistic trigger: the listing hands out the
+    on-disk NFD spelling while the client sends back NFC.
+    """
+    nfd = unicodedata.normalize("NFD", "노트")
+    nfc = unicodedata.normalize("NFC", "노트")
+    assert nfd != nfc, "test needs two distinct spellings of one name"
+    storage.write_page(f"{nfd}/가.md", "a\n", author="m")
+
+    done = threading.Event()
+
+    def move() -> None:
+        storage.move_page(f"{nfd}/가.md", f"{nfc}/나.md", author="m")
+        done.set()
+
+    thread = threading.Thread(target=move, daemon=True)
+    thread.start()
+    thread.join(timeout=10)
+    assert done.is_set(), "move_page self-deadlocked on two compositions of one directory"
+
+
+def test_a_symlink_cannot_launder_a_control_character_into_the_resolved_path(
+    storage: LocalFileStorage,
+) -> None:
+    """Round 28 re-applied the reserved-namespace check to the RESOLVED
+    identity but left the control-character check applied only to the
+    literal client-supplied string.
+
+    So an ordinary non-escaping internal symlink -- `_normalize_rel_path`'s
+    own "artifact of many sync tools" -- whose TARGET name carries a
+    control character laundered it into the identity every downstream path
+    is built from. `_history_fs_path()` then yields a string containing
+    `\\n`, which `SimpleRCS.__init__` treats as literal RCS CONTENT rather
+    than a path: no `.srcs` is ever created, so history stays empty
+    forever and `commit()`'s return value -- served verbatim as the public
+    `ETag` -- comes back carrying the server's absolute filesystem path.
+    """
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "targ\net.md").write_text("hello\n", encoding="utf-8")
+    (storage.root / "link.md").symlink_to("targ\net.md")
+
+    with pytest.raises(InvalidPagePathError):
+        storage._normalize_rel_path("link.md")
+    with pytest.raises(InvalidPagePathError):
+        storage.read_page("link.md")
+
+
+def test_a_crlf_page_does_not_capture_a_phantom_external_edit(
+    storage: LocalFileStorage,
+) -> None:
+    """`_capture_out_of_band_content()` read the live file in `read_text()`'s
+    DEFAULT universal-newline mode, which collapses `\\r\\n` to `\\n`, and
+    compared that against `rcs.checkout()`, which returns HEAD
+    untranslated. For any page whose bytes contain `\\r` the two could
+    never be equal, so every write after the first fabricated an
+    `(external edit)` version -- into the page history AND the wiki-wide
+    recent-changes feed -- describing an edit by a person who does not
+    exist, forever.
+
+    `test_a_write_to_an_undrifted_page_captures_nothing` names exactly this
+    property but only ever uses LF content.
+    """
+    for body in ("a\r\nb\r\nc\r\n", "a\r\nB\r\nc\r\n", "a\r\nC\r\nc\r\n"):
+        storage.write_page("p.md", body, author="alice")
+
+    authors = [entry.author for entry in storage.get_history("p.md")]
+    assert authors == ["alice", "alice", "alice"], authors
+
+    # A REAL out-of-band edit must still be caught -- this must not have
+    # been fixed by making the drift test blind.
+    (storage.root / "p.md").write_text("edited outside\n", encoding="utf-8")
+    storage.write_page("p.md", "a\nD\nc\n", author="alice")
+    assert "(external edit)" in [entry.author for entry in storage.get_history("p.md")]
+
+
+def test_every_version_of_a_crlf_page_reconstructs_to_what_was_committed(
+    storage: LocalFileStorage,
+) -> None:
+    """SimpleRCS's reverse delta cannot represent a `\\r`: it stores each
+    payload line with `rstrip("\\n")` (leaving a trailing `\\r`), joins the
+    script with `"\\n"`, and re-splits it with `splitlines()`, which breaks
+    on `\\r` too.
+
+    `get_version()` therefore answered 200 with content that was never
+    committed, and for a bare `\\r` it returned ANOTHER VERSION's text --
+    silently, with no exception for any of its corruption guards to catch.
+    Folding `\\r` on the way into history (`_without_cr`) is what makes the
+    chain reconstructible; see that helper's docstring for why the fold,
+    not byte-fidelity, is the resolvable half.
+    """
+    for body in ("a\r\nb\r\nc\r\n", "a\r\nB\r\nc\r\n", "a\r\nC\r\nc\r\n"):
+        storage.write_page("n.md", body, author="alice")
+    assert [storage.get_version("n.md", v).content for v in ("1.0", "1.1", "1.2")] == [
+        "a\nb\nc\n",
+        "a\nB\nc\n",
+        "a\nC\nc\n",
+    ]
+
+    # The bare-CR shape, which used to hand back version 1.1's content as 1.0.
+    for body in ("a\rb\nc\n", "a\rB\nc\n"):
+        storage.write_page("q.md", body, author="bo")
+    assert storage.get_version("q.md", "1.0").content == "a\nb\nc\n"
+
+    # Disk and history stay in agreement, which is what external_changes(),
+    # reconcile() and the capture path all rest on.
+    assert (storage.root / "n.md").read_bytes() == b"a\nC\nc\n"
+    assert storage.read_page("n.md").content == "a\nC\nc\n"
+
+
+def test_get_version_refuses_a_history_written_before_the_carriage_return_fold(
+    storage: LocalFileStorage,
+) -> None:
+    """A `.srcs` written before round 47 can still hold `\\r`, and nothing
+    can recover the right bytes from such a chain -- the information is not
+    in the file. What this must NOT do is keep answering 200 with another
+    version's content."""
+    storage.write_page("legacy.md", "a\n", author="a")
+    rcs = SimpleRCS(str(storage._history_fs_path("legacy.md")))
+    rcs.commit("a\r\nb\r\n", author="a", log="pre-fold")
+    rcs.commit("a\r\nB\r\n", author="a", log="pre-fold")
+
+    with pytest.raises(StorageCorruptionError):
+        storage.get_version("legacy.md", "1.1")

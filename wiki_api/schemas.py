@@ -57,6 +57,16 @@ def _has_dangerous_control_character(value: str) -> bool:
     history and echoed back verbatim in every `PageRead` JSON response --
     exactly like the page-path and author gaps round 42 also fixed.
 
+    Round 47 note, because "accepted" is easy to over-read here: `\\r` is
+    accepted at THIS layer and is not stored as `\\r`. `LocalFileStorage`
+    folds it to `\\n` on the way into SimpleRCS (see `_without_cr`'s own
+    docstring -- the reverse-delta format cannot represent a `\\r` and
+    silently reconstructs another version's content for pages that have
+    one), and `write_page()` writes the `.md` file from HEAD read back,
+    so the vault is LF-canonical. Nothing about the rule below changes:
+    the 422 this fix removed stays removed, which is the whole of what
+    round 43 decided.
+
     `\\r` (0x0D) added to the allow-list in round 43: this check's own
     `\\n`/`\\t` exceptions were carved out specifically because `content`/
     `message` are "genuinely multi-line free text" where those two

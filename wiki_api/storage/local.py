@@ -698,6 +698,69 @@ def _with_simple_rcs_eol(content: str) -> str:
     return content + "\n" if content and not content.endswith("\n") else content
 
 
+def _without_cr(content: str) -> str:
+    """`content` with every `\\r\\n` and bare `\\r` folded to `\\n`.
+
+    SimpleRCS history is LF-canonical, and has to be: its reverse-delta
+    format cannot represent a `\\r` and silently reconstructs the WRONG
+    BYTES for every non-HEAD version of any page whose content contains
+    one (found auditing this in round 47). `_generate_reverse_delta`
+    stores each payload line as `line.decode(...).rstrip("\\n")` -- which
+    leaves a trailing `\\r` in place -- and joins the script with `"\\n"`,
+    while `_apply_reverse_delta` re-splits it with `str.splitlines()`,
+    which ALSO breaks on `\\r`. Measured against the installed package,
+    same as every other SimpleRCS-quirk note in this module:
+
+        commit("a\\r\\nb\\r\\nc\\r\\n"); commit("a\\r\\nB\\r\\nc\\r\\n")
+        checkout("1.0") -> 'a\\r\\nb\\nc\\r\\n'      # a CR silently dropped
+        commit("a\\rb\\nc\\n");     commit("a\\rB\\nc\\n")
+        checkout("1.0") -> 'a\\nB\\nc\\n'         # version 1.1's content, as 1.0
+
+    The second shape is the one that decides this. It is not lossy, it is
+    WRONG: `get_version()` answers 200 with another version's text, and
+    `diff_versions()` builds a diff neither committed version contains.
+    No exception is raised anywhere along the way, so none of
+    `get_version()`'s three corruption guards and neither of its
+    `except` branches ever fires -- a silent wrong answer, which this
+    module treats as strictly worse than a loud failure.
+
+    So `\\r` is folded on the way INTO history, which makes this whole
+    store LF-canonical rather than history alone: `write_page()` already
+    writes the `.md` file from HEAD read back after the commit, not from
+    its own input, precisely so that disk and history cannot disagree
+    (`external_changes()`, `reconcile()` and the capture below all rest
+    on that). Folding only one side would have traded a corrupt history
+    for a permanently drifted vault, so a page SAVED THROUGH THIS APP
+    lands on disk with LF endings even if the caller sent CRLF. A page
+    nobody has saved keeps whatever bytes are on disk untouched.
+
+    No client can see the difference on the way out: `read_page()`
+    already returns every page through `read_text()`'s default
+    universal-newline translation, so CRLF has never reached an API
+    consumer as CRLF. What is genuinely given up is the `.md` file's own
+    CR bytes on the next save, and history's ability to record them --
+    which it never actually had, only appeared to. CRLF stays a
+    first-class INPUT, exactly as round 43 decided; it is simply no
+    longer a storage format.
+    """
+    return content.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _for_simple_rcs(content: str) -> str:
+    """`content` as SimpleRCS will actually store it: LF-canonical
+    (`_without_cr`) and carrying SimpleRCS's own trailing newline
+    (`_with_simple_rcs_eol`).
+
+    Every commit goes through this, and so does every comparison of a
+    caller's input against stored HEAD -- the no-op guards in
+    `write_page()` and `_capture_out_of_band_content()`. The two have to
+    use the SAME transform or they disagree about whether anything
+    changed, which is how a page acquires a version whose diff against
+    its parent is empty.
+    """
+    return _with_simple_rcs_eol(_without_cr(content))
+
+
 def _alias_index_thunk(
     page_content: dict[str, str | None],
     also: Callable[[], list[tuple[str, str]]] | None = None,
@@ -1231,6 +1294,45 @@ class LocalFileStorage(WikiStorage):
                 path,
                 f"path resolves (via a symlink) into the reserved {self.history_dirname}/ namespace",
             )
+        # The control-character and length checks get the same treatment,
+        # and for the same reason -- found auditing this in round 47.
+        # Round 28 re-applied the reserved-namespace check to the resolved
+        # identity but left these three applied only to the literal
+        # client-supplied string, so an ordinary NON-escaping internal
+        # symlink -- this docstring's own "artifact of many sync tools,
+        # shared-notes setups, or an admin linking in a shared doc" --
+        # whose TARGET filename carries a control character laundered that
+        # character into the identity every downstream path is built from.
+        # `_history_fs_path()` then yields a string containing `\n`, and
+        # `SimpleRCS.__init__` treats any non-existent string containing a
+        # newline as literal RCS CONTENT rather than a path: no `.srcs`
+        # file is ever created (so `get_history()` stays `[]` forever and
+        # every If-Match/If-None-Match on that page is inert), and
+        # `rcs.commit()`'s return value -- set verbatim into the public
+        # `ETag` header and the JSON `version` field -- comes back
+        # carrying the server's absolute filesystem path and raw internal
+        # RCS block text, with an embedded newline inside an HTTP header
+        # value. That is the disclosure `_has_control_character`'s own
+        # docstring describes, which claims this method already guards
+        # the page-path side; it guarded the literal path, not the
+        # resolved one. The dot-segment check needs no counterpart here:
+        # `resolve()` cannot leave a `.` or `..` segment behind, and
+        # `relative_to().as_posix()` cannot produce an empty one.
+        if _has_control_character(resolved_rel_path):
+            raise InvalidPagePathError(
+                path,
+                "path resolves (via a symlink) onto a name containing control characters",
+            )
+        if len(resolved_rel_path.encode("utf-8")) > _MAX_PATH_BYTES:
+            raise InvalidPagePathError(
+                path,
+                f"path resolves (via a symlink) to more than {_MAX_PATH_BYTES} bytes",
+            )
+        if any(len(part.encode("utf-8")) > _MAX_SEGMENT_BYTES for part in resolved_rel_path.split("/")):
+            raise InvalidPagePathError(
+                path,
+                f"path resolves (via a symlink) onto a segment exceeding {_MAX_SEGMENT_BYTES} bytes",
+            )
         return resolved_rel_path
 
     def _page_fs_path(self, rel_path: str) -> Path:
@@ -1360,11 +1462,34 @@ class LocalFileStorage(WikiStorage):
         back the same non-reentrant `threading.Lock` object for a given
         prefix -- taking it twice in one thread is a guaranteed self-
         deadlock, not a slow path.
+
+        Both the dedup and the sort key are the NFC-normalized prefix --
+        found auditing this in round 47. `_lock_for()` keys its table on
+        `unicodedata.normalize("NFC", ...)` (round 16, so that two
+        compositions of one page name share one lock), so deduplicating
+        the RAW strings deduplicated the wrong thing: two prefixes that
+        are distinct strings but Unicode-canonically equivalent both
+        survived the `set()` and then resolved to the SAME `Lock`, which
+        `ExitStack` acquired twice in one thread -- exactly the self-
+        deadlock the paragraph above calls impossible. `move_page()`'s
+        `source == dest` guard is raw string equality and does not stop
+        it either, and the thread is already holding the shared directory
+        prefix when it blocks, so every later write under that directory
+        hangs forever too. The sort key has to be the same function for
+        the same reason: the ordering argument above needs a total order
+        on LOCK IDENTITY, and NFC is not order-preserving (raw
+        "e"+combining-acute sorts before "f", its NFC form after), so
+        sorting raw strings let two concurrent moves take one pair of
+        locks in opposite orders. Normalizing each prefix independently
+        is equivalent to normalizing the joined path: "/" is a starter
+        that composes with nothing on either side, so it is a
+        normalization boundary, and "shortest prefix first" still equals
+        "sorted" after the transform.
         """
         prefixes = set()
         for rel_path in rel_paths:
             parts = Path(rel_path).parts
-            prefixes.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+            prefixes.update(unicodedata.normalize("NFC", "/".join(parts[:i])) for i in range(1, len(parts) + 1))
         with contextlib.ExitStack() as stack:
             for prefix in sorted(prefixes):
                 stack.enter_context(self._lock_for(prefix))
@@ -1929,7 +2054,27 @@ class LocalFileStorage(WikiStorage):
         if not page_exists_live:
             return "clean"
         try:
-            live_content = page_path.read_text(encoding="utf-8")
+            # `newline=""`, i.e. newline translation OFF -- found auditing
+            # this in round 47. `read_text()`'s DEFAULT universal-newline
+            # mode collapses every `\r\n` (and every bare `\r`) to `\n`,
+            # while `rcs.checkout()` below returns HEAD's stored text
+            # untranslated, so for any page whose live bytes contain `\r`
+            # the two could never compare equal and the drift test said
+            # "drifted" forever. CRLF is a first-class input here, not an
+            # edge case: round 43 changed `schemas.
+            # _has_dangerous_control_character` specifically to allow
+            # `\r`, and this file's own round-43 comment calls CRLF "a
+            # real, common shape". The result was that every `PUT` after
+            # the first fabricated an `(external edit)` version describing
+            # an out-of-band edit by a person who does not exist, into both
+            # the page history and the wiki-wide recent-changes feed, and
+            # it repeated on every save forever -- the exact phantom-
+            # version pollution the `_with_simple_rcs_eol()` comment below
+            # already guards the OTHER half of. It also broke this
+            # mechanism's whole point: the fabricated commit's content had
+            # the CRs stripped, so it was not "exactly what was there"
+            # either. Reading the real bytes fixes both.
+            live_content = page_path.read_text(encoding="utf-8", newline="")
         except UnicodeDecodeError:
             return "unreadable"
         except OSError as exc:
@@ -1976,10 +2121,17 @@ class LocalFileStorage(WikiStorage):
         # whose diff against its parent is empty -- the same phantom-version
         # pollution of `get_recent_changes()` that `write_page()`'s no-op
         # guard exists to prevent, reintroduced here.
-        if head is not None and head == _with_simple_rcs_eol(live_content):
+        # `_for_simple_rcs`, which folds `\r` as well as applying the
+        # trailing-newline policy -- round 47. Reading the live file with
+        # `newline=""` above keeps the author's real bytes for the
+        # comparison; folding both sides through the SAME transform is
+        # what makes a CRLF file that nobody has touched compare equal to
+        # its own LF-canonical HEAD, instead of reporting drift on every
+        # single call forever.
+        if head is not None and head == _for_simple_rcs(live_content):
             return "clean"
 
-        rcs.commit(live_content, author=_CAPTURE_AUTHOR, log=_CAPTURE_LOG)
+        rcs.commit(_without_cr(live_content), author=_CAPTURE_AUTHOR, log=_CAPTURE_LOG)
         # Same defense as `write_page()`'s own post-commit check, applied
         # to THIS commit: SimpleRCS's HEAD-detection bug (see that check's
         # extensive comment) can silently corrupt a commit whenever the
@@ -4216,7 +4368,16 @@ class LocalFileStorage(WikiStorage):
                 # rather than quietly "succeeding" because there happened
                 # to be nothing to write.
                 head_content = rcs.checkout() if (existing or captured) else None
-                if head_content is not None and head_content == _with_simple_rcs_eol(content):
+                # `_for_simple_rcs(content)`, not `_with_simple_rcs_eol(
+                # content)` -- round 47 added the `\r`-folding half of
+                # "what SimpleRCS will actually store" (see
+                # `_without_cr`'s docstring). Both this guard and the
+                # `rcs.commit()` below have to apply it, and apply the
+                # same one: HEAD comes back LF-canonical, so comparing a
+                # CRLF input against it raw reports a difference that
+                # isn't one and commits a version whose diff against its
+                # parent is empty.
+                if head_content is not None and head_content == _for_simple_rcs(content):
                     # `log(limit=1)`, not the `current_version` computed
                     # further up: on the capture branch that value predates
                     # the capture commit, so reusing it would report a
@@ -4228,7 +4389,7 @@ class LocalFileStorage(WikiStorage):
                     new_version = meta["ver"]
                     stored_content = head_content
                 else:
-                    new_version = rcs.commit(content, author=author, log=message)
+                    new_version = rcs.commit(_without_cr(content), author=author, log=message)
                     # SimpleRCS may normalize content (e.g. appends a trailing
                     # newline for text — see SimpleRCS.commit's EOL policy), so
                     # read HEAD back rather than trusting the input we sent it:
@@ -5131,6 +5292,24 @@ class LocalFileStorage(WikiStorage):
                 content = rcs.checkout(version)
                 if isinstance(content, bytes):
                     content = content.decode("utf-8", errors="replace")
+                # A `\r` in a reconstructed version means this `.srcs`
+                # predates round 47's `_without_cr()` fold, and every
+                # non-HEAD version in it is untrustworthy -- see that
+                # helper's own docstring for the measured failure. Nothing
+                # can recover the right bytes from such a chain: the
+                # information is not in the file. What this DOES do is
+                # stop the silent part -- a 200 carrying another version's
+                # content -- and say so, which is the same trade every
+                # other corruption guard in this method makes. It cannot
+                # fire on history written since the fold, because no
+                # committed content contains a `\r` any more, and a
+                # reverse delta drops CRs, it never invents them.
+                if "\r" in content:
+                    raise StorageCorruptionError(
+                        rel_path,
+                        f"version {version} comes from a history containing carriage returns, "
+                        "which this page's delta chain cannot reconstruct correctly",
+                    )
                 meta = entries_by_version[version]
                 if not content.strip() and not (meta.get("author") or meta.get("date")):
                     # Defense against the same SimpleRCS HEAD-detection

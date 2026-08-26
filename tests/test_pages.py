@@ -193,13 +193,33 @@ def test_content_and_message_with_windows_style_crlf_line_endings_are_accepted(c
     # (r"\A---\r?\n...\r?\n(?:---|\.\.\.)[ \t]*\r?\n?"), which explicitly
     # anticipates \r?\n but could never actually be reached with a real
     # \r via the public write API before this fix.
+    #
+    # Round 47 narrowed what "accepted" means, and this test with it.
+    # ACCEPTED is still the whole point -- a 422 here is the round-43
+    # regression -- but CRLF is no longer a STORAGE format: content is
+    # folded to LF on the way into SimpleRCS, because its reverse-delta
+    # cannot represent a `\r` and silently reconstructs the wrong bytes
+    # (sometimes another version's content entirely) for every non-HEAD
+    # version of a page that contains one. See `_without_cr`'s docstring.
+    #
+    # This assertion used to read `== "line1\r\nline2\r\n"`, and it was
+    # pinning an artifact: the PUT response echoed stored HEAD while
+    # `read_page()` has always returned every page through `read_text()`'s
+    # universal-newline translation, so a GET of this very page answered
+    # `"line1\nline2\n"` on the line after this one passed. The two API
+    # halves contradicted each other; they now agree.
     resp = client.put(
         "/pages/hello.md",
         json={"content": "line1\r\nline2\r\n", "message": "Fixed typo\r\nSecond line"},
     )
     assert resp.status_code == 201
-    assert resp.json()["content"] == "line1\r\nline2\r\n"
+    assert resp.json()["content"] == "line1\nline2\n"
+    # The commit MESSAGE is untouched by the fold, and does not need to be:
+    # it lands in the `.srcs` log header, never in a delta payload, so it
+    # round-trips a `\r` verbatim (measured, round 47).
     assert resp.json()["message"] == "Fixed typo\r\nSecond line"
+    # What the write API accepts, every read API must now agree on.
+    assert client.get("/pages/hello.md").json()["content"] == "line1\nline2\n"
 
     # CRLF-delimited frontmatter specifically -- the exact shape
     # _FRONTMATTER_RE anticipates -- must now be reachable end-to-end.
