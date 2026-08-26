@@ -488,11 +488,24 @@ decoration to a screen reader rather than part of the file name.
 Unlike the script, this CSS is NOT gated, and that is a limitation rather
 than a choice: base.html inlines the whole stylesheet into every page's
 `<style>` (see templating.CSS), so there is no per-page mechanism for it to
-use -- these 4,450 bytes ship on all ~110 pages, attachment or not. Inventing
+use -- these bytes ship on all ~110 pages, attachment or not. Inventing
 a second, gated CSS global for it would add another unescaped-markup
-constructor -- a new trust boundary -- to save 4 KB on a 57 KB page. The
+constructor -- a new trust boundary -- to save them on a 57 KB page. The
 script IS gated because there is an existing mechanism for that and no new
-boundary in using it. */
+boundary in using it.
+
+The grid below (2026-08-27) took this block from 4,450 to 13,376 bytes, of
+which 3,527 are rules and 5,399 are comments -- the same ratio as the rest of
+this file, which is 21 KB of rules and 29 KB of comments. The measured page
+cost is +8,926 bytes on a 96,320-byte page. That is the largest this
+tradeoff has been asked to carry, and the honest reading is that it is now
+close to its limit: the NEXT thing that wants a few kilobytes here should
+buy the gated mechanism instead of extending this one. What the gate would
+cost is one `<style>` inside view_page.html's existing `{% if needs_office %}`
+block plus an `OFFICE_CSS = Markup(...)` beside `OFFICE_PREVIEW_JS` in
+templating.py -- a new INSTANCE of an already-enumerated, already-tested
+boundary rather than a new kind of one, which is a materially smaller
+objection than the one this paragraph originally raised. */
 a.wiki-embed-office {
   display: inline-block; padding: 0.15em 0.6em; border: 1px solid var(--rule); border-radius: 4px;
   background: var(--bg-raised); text-decoration: none; max-width: 100%; overflow-wrap: anywhere;
@@ -529,7 +542,12 @@ holding it. */
 with the numeric column alignment the file's own cell types imply. The
 horizontal scroll lives on .office-scroll (a real element the macro emits)
 rather than on the table itself, so a `colspan` across a wide sheet cannot
-force the dialog wider than the viewport. */
+force the dialog wider than the viewport.
+
+.office-scroll and .office-table are the WORD document's table now -- the
+spreadsheet moved to the grid below. They are deliberately not shared: a Word
+table has no column letters, no sheet row numbers, and wants its text to wrap
+rather than be clipped to a uniform column width. */
 .office-scroll { overflow-x: auto; margin: 0 0 0.9rem; }
 table.office-table { display: table; width: auto; min-width: 100%; margin: 0; font-size: 0.9rem; }
 table.office-table td {
@@ -537,7 +555,165 @@ table.office-table td {
 }
 td.office-b { font-weight: 600; }
 td.office-n { text-align: right; font-variant-numeric: tabular-nums; }
-.office-sheet > h3 { margin: 0 0 0.4rem; font-size: 0.95rem; color: var(--ink-dim); }
+/* Shipped for EVERY sheet, not only for a one-sheet workbook, and hidden by
+   office_preview.js once the tabs carry the name instead. Without it the
+   no-JS state of a four-sheet workbook was four stacked grids with nothing
+   naming any of them -- strictly worse than the stack this feature replaced,
+   which titled every sheet. `display` is unset here, so the `hidden` property
+   the script sets works without a rule of its own (unlike `.office-tabs`). */
+.office-sheet-name { margin: 0 0 0.4rem; font-size: 0.95rem; color: var(--ink-dim); }
+
+/* ---- the spreadsheet grid --------------------------------------------------
+
+What makes an .xlsx read as a SHEET rather than as a table: an A/B/C header
+row, the file's own row numbers down the left, and both frozen while the grid
+scrolls. All of it is CSS -- `position: sticky` needs no scroll listener, no
+measurement and no JS, so it cannot break the way a hand-written one does.
+
+Four things here are load-bearing and three of them were wrong first:
+
+1. THE SCROLLPORT. `position: sticky` resolves against the nearest ancestor
+   scroll container, so the element that scrolls must be the one the sticky
+   cells live in. .office-preview-body is the dialog's scroller, and an
+   .office-scroll with only `overflow-x: auto` computes `overflow-y` to `auto`
+   as well -- it is already a scroll container, just one with no height, so it
+   never scrolls and the whole table slides away underneath a header that
+   stuck to nothing. Giving .office-grid-scroll a max-height is what makes it
+   a real scrollport in both axes. Doing it this way rather than turning the
+   dialog into a flex column also leaves the NOTES below the grid in the body's
+   own scroll, where they cannot be clipped mid-sentence.
+2. `border-collapse: separate` + `border-spacing: 0`. The global
+   `table { border-collapse: collapse }` above applies here too, and a
+   collapsed border belongs to the TABLE, not to the cell: a sticky header
+   keeps its text and loses its rule the moment you scroll. Separate borders
+   travel with the cell.
+3. EVERY CELL NEEDS AN OPAQUE BACKGROUND. A transparent cell lets the rows
+   underneath show through the frozen header while scrolling. `var(--bg)` on
+   the body cells and `var(--bg-raised)` on the gutter, both real tokens, so
+   this holds in dark mode with no second palette.
+4. `table-layout: fixed` + a uniform column width + `text-overflow: ellipsis`.
+   This is the spreadsheet trade: uniform row heights, and a long value cut
+   off with an ellipsis instead of wrapping. It is also why a big grid lays
+   out faster than the wrapping table it replaced -- fixed layout skips the
+   auto-layout measuring pass. The readout bar office_preview.js builds is
+   what keeps it honest, and `notes` says so. */
+.office-grid-scroll {
+  overflow: auto; max-height: calc(85vh - 15rem); margin: 0 0 0.9rem;
+  border: 1px solid var(--rule); border-radius: 4px; background: var(--bg);
+}
+.office-grid-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+table.office-grid {
+  --office-gutter: 3.4rem; --office-head: 1.8rem;
+  /* `display: table` and `overflow: visible` UNDO the global `table` rule
+     further down (`display: block; overflow-x: auto`, the article's own
+     "a wide table must not blow out the page grid" trick). A `display: block`
+     table with `overflow: auto` is its OWN scroll container, so every sticky
+     cell resolved against the table instead of against .office-grid-scroll --
+     measured: after scrolling the pane to (700, 900) the header row sat 899px
+     above the top of the pane and the gutter 699px to its left, i.e. exactly
+     as far away as if nothing were sticky at all. This is the same reset
+     `table.office-table` above already needed, for the same reason. */
+  display: table; overflow: visible;
+  border-collapse: separate; border-spacing: 0; table-layout: fixed;
+  /* `width: max-content`, NOT `auto`. Under `table-layout: fixed` an auto
+     width resolves against the containing block, so a 38-column sheet was
+     squeezed into the 924px scrollport -- fixed layout dutifully divided the
+     space and every column came out 24px wide, with nothing to scroll
+     horizontally (measured). max-content is the sum of the column widths
+     below, which is what makes the grid wider than its scrollport and the
+     frozen gutter worth having. `min-width: 100%` keeps a one-column sheet
+     from leaving a stripe of empty scrollport beside it. */
+  width: max-content; min-width: 100%;
+  margin: 0; font-size: 0.85rem; line-height: 1.5;
+}
+table.office-grid td, table.office-grid th {
+  box-sizing: border-box; width: 9rem; padding: 0.15em 0.45em;
+  border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule);
+  background: var(--bg); text-align: left; font-weight: inherit; vertical-align: top;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  /* Without these, arrow-navigating up or left parks the selected cell
+     UNDERNEATH the frozen header or gutter -- it is scrolled into view and
+     still invisible. Sized off the same custom properties the header and
+     gutter use so the two cannot drift apart. */
+  scroll-margin-top: var(--office-head); scroll-margin-left: var(--office-gutter);
+}
+table.office-grid thead th, table.office-grid td.office-corner {
+  position: sticky; top: 0; z-index: 2; height: var(--office-head);
+  background: var(--bg-raised); color: var(--ink-dim);
+  text-align: center; font-size: 0.72rem; letter-spacing: 0.03em;
+}
+table.office-grid th.office-rownum, table.office-grid td.office-corner {
+  position: sticky; left: 0; z-index: 1; width: var(--office-gutter);
+  background: var(--bg-raised); color: var(--ink-dim);
+  text-align: right; font-size: 0.72rem; font-variant-numeric: tabular-nums;
+}
+/* The corner is frozen in both axes, so it has to sit above both. */
+table.office-grid td.office-corner { z-index: 3; }
+/* Restated at the grid's own specificity. The bare `td.office-b`/`td.office-n`
+   rules above are (0,1,1) and lose to this block's (0,1,2) `text-align: left;
+   font-weight: inherit`, so every number in the grid came out left-aligned and
+   unbolded -- visible in the first screenshot of the real ledger. */
+table.office-grid td.office-b { font-weight: 600; }
+table.office-grid td.office-n { text-align: right; font-variant-numeric: tabular-nums; }
+/* Selection is an OUTLINE, not a background: it composes with whatever a cell
+   already has instead of replacing it. */
+table.office-grid td.office-cur { outline: 2px solid var(--accent); outline-offset: -2px; }
+table.office-grid .office-cur-head { color: var(--accent); background: var(--bg); }
+
+/* The formula-bar readout. Built by office_preview.js with createElement and
+   filled with textContent -- it is NOT in the fragment, so a reader whose
+   grid script never ran sees no empty strip, and no second HTML sink exists
+   for it to be written through. */
+.office-readout {
+  display: flex; align-items: baseline; gap: 0.6rem; margin: 0 0 0.5rem;
+  padding: 0.25em 0.5em; border: 1px solid var(--rule); border-radius: 4px;
+  background: var(--bg-raised); font-size: 0.85rem; min-height: 1.9rem;
+}
+.office-readout-ref {
+  flex: 0 0 4.5rem; font-weight: 600; color: var(--ink-dim); font-variant-numeric: tabular-nums;
+}
+.office-readout-value {
+  flex: 1 1 auto; min-width: 0; max-height: 4.5rem; overflow: auto;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+
+/* Sheet tabs. The radio is the state -- arrow keys, the "3 of 4" a screen
+   reader announces and the checked styling are all the browser's, so nothing
+   here has to be kept in sync with the pane that is showing. The input is
+   visually hidden rather than `display: none`, which would take it out of the
+   tab order and out of the accessibility tree along with it. */
+.office-tabs {
+  display: flex; gap: 0.2rem; overflow-x: auto; margin: 0 0 0.7rem;
+  border-bottom: 1px solid var(--rule);
+}
+/* `display: flex` above is an AUTHOR rule and beats the UA sheet's
+   `[hidden] { display: none }` no matter the specificity, so the strip the
+   fragment ships hidden would be visible and inert until office_preview.js
+   wired it -- which is the exact state it ships hidden to avoid. */
+.office-tabs[hidden] { display: none; }
+.office-tab { flex: 0 0 auto; cursor: pointer; }
+.office-tab > input { position: absolute; width: 1px; height: 1px; opacity: 0; margin: 0; }
+.office-tab > span {
+  display: block; max-width: 14rem; padding: 0.3em 0.8em; border: 1px solid transparent;
+  border-bottom: none; border-radius: 4px 4px 0 0; color: var(--ink-dim); font-size: 0.9rem;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.office-tab > input:checked + span {
+  background: var(--bg-raised); border-color: var(--rule); color: var(--ink); font-weight: 600;
+}
+.office-tab > input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* On a phone the dialog is the screen: a 92vw box with rounded corners wastes
+   the only axis a spreadsheet needs. The tab strip keeps its own horizontal
+   scroll, and the grid keeps its frozen header and gutter. */
+@media (max-width: 40rem) {
+  dialog.office-preview-dialog {
+    width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border: none; border-radius: 0;
+  }
+  .office-preview-body { max-height: calc(100dvh - 3.5rem); padding: 0.75rem; }
+  .office-grid-scroll { max-height: calc(100dvh - 17rem); }
+  table.office-grid td, table.office-grid th { width: 7rem; }
+}
 /* pre-wrap, so a Word soft break inside a run renders as the line break it
 is without any element being built out of file content. */
 .office-preview p.office-p, .office-preview .office-li { margin: 0 0 0.6rem; white-space: pre-wrap; }

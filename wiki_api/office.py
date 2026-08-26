@@ -142,9 +142,49 @@ _MEMBER_READ_ERRORS = (zipfile.BadZipFile, OSError, RuntimeError, EOFError, Valu
 #: budgets, not safety limits (`_MEMBER_BYTE_LIMIT` is the safety limit): a
 #: reader scrolling a 30,000-row export inside a dialog is not the feature.
 #: Exceeding one is reported in `Preview.notes`, never silently swallowed.
+#:
+#: **The budget that actually binds is `_MAX_CELLS`, and it is workbook-wide.**
+#: The per-sheet ceilings used to be the only limit and they multiplied: 4
+#: sheets x 200 rows x 30 columns is 24,000 cells, and the cost of this route
+#: is per cell, not per sheet. Measured on this machine, a 4-sheet synthetic
+#: whose sheets are all bigger than the caps: at 200/30 it answers in 145-252
+#: ms with a 467 KB fragment; raising the per-sheet ceilings alone to 1000/50
+#: takes the same file to 200,000 cells, 1,346 ms and a 3.98 MB fragment --
+#: an 8.5x regression on an unauthenticated GET, in the one process that
+#: serves every page of the wiki (AGENTS.md, "One worker, one process, per
+#: `WIKI_ROOT`"). So the shared budget is pinned to exactly what the old caps
+#: could already cost, and the per-sheet ceilings are raised behind it to stop
+#: being the primary limit: a single-sheet workbook now renders far more than
+#: 200 rows while the worst case is unchanged BY CONSTRUCTION rather than by
+#: hoping no one has four big sheets.
+#:
+#: **The unit is `grid_cells()` -- what the macro EMITS, not what the reader
+#: read.** That distinction is the whole of the claim, and the first version
+#: of this budget did not make it: it charged `len(cells)` off each `<row>`
+#: while the fragment emits `len(row.cells) + row.padding`, so a ragged sheet
+#: (one 40-column row, then 899 one-cell rows) paid 900 and rendered 35,960.
+#: Four of them rendered 160,000 cells out of a 34,626-byte attachment --
+#: 6.6x this number, with `truncated` false on every sheet, so `notes` told
+#: the reader the workbook was shown whole. It was; it just cost 6.6x what
+#: this line promised. "By construction" is now literally true: every row is
+#: padded to the sheet's width, so the grid's area is `rows x columns`, and
+#: `_apply_merges()` clips the rows to `budget // columns`.
+#:
+#: `_MAX_COLUMNS` is 40 because the vault's widest real sheet is 38 columns
+#: (`2026-집행원장.xlsx`, `월별 집행 상세`) and was losing 8 of them; with 40
+#: and the shared budget, that workbook renders complete -- 5,388 cells, 159
+#: KB, ~60 ms, against 3,890 cells and 117 KB before.
 _MAX_SHEETS = 4
-_MAX_ROWS = 200
-_MAX_COLUMNS = 30
+_MAX_ROWS = 1000
+_MAX_COLUMNS = 40
+_MAX_CELLS = 24_000
+#: What a later sheet is guaranteed even if an earlier one is enormous. The
+#: budget is spent in reading order, and with sheet TABS an exhausted budget
+#: is no longer a shorter page -- it is a tab that opens onto nothing, which
+#: is the silent-failure shape this module's `notes` policy exists to refuse.
+#: Every sheet gets at least this many cells; the first sheet simply cannot
+#: spend the reserve the others are holding.
+_MIN_SHEET_CELLS = 2_000
 _MAX_BLOCKS = 400
 _MAX_TABLE_ROWS = 100
 #: One cell/run holding megabytes of text is a legitimate shape (a pasted
@@ -189,6 +229,24 @@ _FORMAT_LITERAL_RE = re.compile(r'"[^"]*"|\[[^\]]*\]|\\.')
 #: arithmetic. Anything longer than a real reference is not one, and both
 #: callers already have a "this is not a cell reference" branch.
 _CELL_REF_RE = re.compile(r"^([A-Za-z]{1,3})([0-9]{1,7})$")
+
+#: `<row r="12">` -> 12, under the SAME bound `_CELL_REF_RE` already puts on a
+#: cell reference's row half, because it is the same quantity read from a
+#: different attribute. It was left unbounded when the row-number gutter
+#: landed, and a bare `int()` is not a bound: `int()` only refuses above
+#: CPython's 4,300-digit int/str limit, which is not a number anyone here
+#: chose. Measured on this branch before this regex: 4 sheets x 1200 rows of
+#: `<row r="9"*4000>` zips to 31,502 bytes and rendered a **16,250,618-byte**
+#: fragment in 346 ms of parse plus 608 ms of Jinja -- 35x the worst case
+#: `_MAX_CELLS` exists to pin, out of an attachment that costs one cell of
+#: that budget per row. The gutter is an ADDRESS, so the same file could also
+#: write `r="0"` and `r="-5"` and have a preview show a reader row `0` and row
+#: `-5`, which no spreadsheet has.
+_ROW_REF_RE = re.compile(r"^[0-9]{1,7}$")
+
+#: ECMA-376's last row (`XFD1048576` is the last cell Excel has). What makes
+#: `_row_number()`'s output a real address rather than whatever the file said.
+_MAX_ROW_NUMBER = 1_048_576
 
 #: `Heading3` -> level 3, anchored, ASCII-only and length-bounded. The gate
 #: this replaces was `lowered.startswith("heading") and lowered[7:].isdigit()`
@@ -261,16 +319,54 @@ class Cell:
 
 
 @dataclass(frozen=True)
+class Row:
+    """One rendered spreadsheet row, carrying the number the FILE gave it.
+
+    `number` is 1-based and comes from `<row r="...">`, not from the row's
+    position in this list, because a worksheet's rows are SPARSE: the vault's
+    own `2026-집행원장.xlsx` declares `<row r="1">` and then `<row r="3">`, so
+    322 row elements end at row 323. A gutter numbered from the loop index
+    would be off by one from the second row down and would name a cell `B200`
+    that the file calls `B201` -- an address a reader takes back to Excel and
+    finds the wrong value in. The numbers were always here; `_apply_merges()`
+    simply used to throw them away on the way out.
+
+    `padding` is how many empty grid columns to emit after the row's own
+    cells so the sheet has a straight right edge. Computed here rather than in
+    the template because a `rowspan` reaching down from an earlier row
+    occupies a column in this one WITHOUT putting a `<td>` in it, so
+    `sum(colspan)` is not the row's width and a template that subtracted it
+    from the sheet width would pad a merged row too far and shear the grid.
+    """
+
+    number: int
+    cells: list[Cell] = field(default_factory=list)
+    padding: int = 0
+
+
+@dataclass(frozen=True)
 class Sheet:
-    #: `truncated`: rows past `_MAX_ROWS` (or past the byte cap) were not read.
+    #: `truncated`: a row arrived that this reader would not render. It is set
+    #: by the arrival of that row, not by `len(rows) >= _MAX_ROWS`, and the
+    #: difference is a note that lies -- the same off-by-one the `wide` flag
+    #: was split out to fix, which was still live on the row side: a sheet of
+    #: exactly `_MAX_ROWS` rows, every one of them shown, was told it was
+    #: longer than `_MAX_ROWS`.
+    #: `capped`: the 4 MiB member limit stopped the read. Reported separately
+    #: and worded as "reading stopped" rather than "the sheet is longer",
+    #: because that one genuinely cannot tell whether anything was left.
     #: `wide`: some row had a cell past `_MAX_COLUMNS` that was not rendered.
-    #: Both are facts about what this reader REFUSED, reported by the code that
-    #: refused it -- neither is recoverable afterwards from the rows that
-    #: survived, which is how the column note came to claim a truncation that
-    #: had not happened.
+    #: All three are facts about what this reader REFUSED, reported by the code
+    #: that refused it -- none is recoverable afterwards from the rows that
+    #: survived.
+    #: `columns`: how many grid columns the widest row occupies, which is what
+    #: the A/B/C header row is built from. Not `max(len(row))`: after
+    #: `_apply_merges()` a merged row holds fewer cells than it is wide.
     name: str
-    rows: list[list[Cell]] = field(default_factory=list)
+    rows: list[Row] = field(default_factory=list)
+    columns: int = 0
     truncated: bool = False
+    capped: bool = False
     wide: bool = False
 
 
@@ -489,6 +585,11 @@ def _local(element: ET.Element, namespace: str) -> str:
     return tag[len(namespace) :] if isinstance(tag, str) and tag.startswith(namespace) else ""
 
 
+#: The cell a padded column stands in for. Shared because `Cell` is frozen
+#: and every one of these is identical.
+_BLANK = Cell(text="")
+
+
 def _clip(text: str) -> str:
     return text if len(text) <= _MAX_TEXT else text[:_MAX_TEXT] + "…"
 
@@ -540,6 +641,30 @@ def _column_index(ref: str | None, previous: int) -> int:
     for character in match.group(1).upper():
         index = index * 26 + (ord(character) - 64)
     return index - 1
+
+
+#: The column-letter alphabet. A constant, and the header row's ONLY source.
+_COLUMN_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def column_label(index: int) -> str:
+    """`0` -> `"A"`, `26` -> `"AA"`. The text of one gutter column header.
+
+    Public because a template filter calls it (`templating.column_letter`),
+    and the inverse of `_column_index()` above. It is generated from a fixed
+    alphabet over an `int`, never copied out of the file -- which is what
+    keeps the claim in `office_preview.html` true after the gutter landed:
+    not one character of the header row is attacker-influenced, so the grid
+    adds no new place file content could reach an attribute or a tag name.
+    """
+    if index < 0:
+        return ""
+    label = ""
+    while True:
+        label = _COLUMN_ALPHABET[index % 26] + label
+        index = index // 26 - 1
+        if index < 0:
+            return label
 
 
 def _format_kinds(data: bytes) -> tuple[dict[int, str], set[int]]:
@@ -673,8 +798,17 @@ def _si_text(element: ET.Element) -> str:
     return "".join(node.text or "" for node in element.iter(f"{_SPREADSHEET_NS}t"))
 
 
-def _merge_map(elements: list[ET.Element], rows) -> tuple[dict[tuple[int, int], tuple[int, int]], set[tuple[int, int]]]:
-    """`<mergeCell ref="A1:D1"/>` -> spans for the anchor, and the set of cells it covers.
+def _merge_map(elements: list[ET.Element], rows) -> dict[tuple[int, int], tuple[int, int]]:
+    """`<mergeCell ref="A1:D1"/>` -> `(declared height, clipped colspan)` per anchor.
+
+    It used to return a second value, the SET of coordinates the honoured
+    merges cover, and `_apply_merges()` suppressed a cell whose coordinate was
+    in it. That set is a statement about the file's declared ranges, not about
+    the table that gets emitted, and the two part company on any file whose
+    merges overlap or whose `<row>` elements are not in ascending order --
+    both of which shear the grid (see `_apply_merges()`, which now derives
+    coverage from the spans it has actually emitted instead). Nothing needs
+    the set any more, so nothing materialises it.
 
     Only available for sheets small enough to be read to the end:
     `mergeCells` follows `sheetData` in schema order, so a sheet cut off at
@@ -712,8 +846,11 @@ def _merge_map(elements: list[ET.Element], rows) -> tuple[dict[tuple[int, int], 
     rendered = {(number, index) for number, cells in rows for index in range(len(cells))}
     numbers = sorted({number for number, _cells in rows})
     spans: dict[tuple[int, int], tuple[int, int]] = {}
-    covered: set[tuple[int, int]] = set()
-    budget = _MAX_ROWS * _MAX_COLUMNS
+    # The window this preview will RENDER, not the caps it could have used:
+    # `_MAX_ROWS` is a per-sheet ceiling that the workbook-wide cell budget
+    # normally stops long before, so spending it here would let a sheet of
+    # three rows pay for a thousand.
+    budget = max(1, len(rows)) * _MAX_COLUMNS
     for element in elements:
         if _local(element, _SPREADSHEET_NS) != "mergeCell":
             continue
@@ -725,15 +862,15 @@ def _merge_map(elements: list[ET.Element], rows) -> tuple[dict[tuple[int, int], 
             continue
         spanned = numbers[bisect_left(numbers, top) : bisect_right(numbers, bottom)]
         columns = range(left, min(right, _MAX_COLUMNS - 1) + 1)
-        if len(spanned) * len(columns) > budget:
+        # The area is COUNTED, never materialised -- `len()` on two ranges,
+        # which is what makes a whole-sheet `A1:XFD1048576` cost the same
+        # arithmetic as `A1:B2`.
+        area = len(spanned) * len(columns)
+        if area > budget:
             break
-        budget -= len(spanned) * len(columns)
+        budget -= area
         spans[(top, left)] = (bottom - top + 1, len(columns))
-        for row in spanned:
-            for column in columns:
-                if (row, column) != (top, left):
-                    covered.add((row, column))
-    return spans, covered
+    return spans
 
 
 def _merge_corners(ref: str) -> tuple[int, int, int, int] | None:
@@ -762,8 +899,17 @@ def _sheet_targets(archive: zipfile.ZipFile) -> list[tuple[str, str]]:
     order, and a workbook whose first tab is `sheet3.xml` is ordinary.
     """
     data, _truncated = _read_capped(archive, "xl/workbook.xml")
+    # `_clip()`, like every other string this module takes out of a file.
+    # `xl/workbook.xml` is bounded only by `_MEMBER_BYTE_LIMIT`, and a sheet
+    # name is now emitted THREE times per sheet (the tab, the pane's heading
+    # and the `<caption>`): four 900,001-character names in a 5,565-byte
+    # workbook rendered a 7,202,662-byte fragment, none of it visible --
+    # `.office-tab > span` clips at 14rem and `.sr-only` hides the caption
+    # outright. Excel's own maximum is 31 characters; `_MAX_TEXT` is the
+    # limit every other string here already gets, and one limit is easier to
+    # keep true than two.
     sheets = [
-        (element.get("name") or "Sheet", element.get(f"{_OFFICE_REL_NS}id") or "")
+        (_clip(element.get("name") or "Sheet"), element.get(f"{_OFFICE_REL_NS}id") or "")
         for element in _elements(data)
         if _local(element, _SPREADSHEET_NS) == "sheet"
     ]
@@ -785,7 +931,75 @@ def _sheet_targets(archive: zipfile.ZipFile) -> list[tuple[str, str]]:
     return resolved
 
 
-def _read_sheet(archive: zipfile.ZipFile, name: str, part: str, strings: list[str], styles) -> Sheet:
+def _row_number(element: ET.Element, previous: int) -> int:
+    """The 0-based row number off `<row r="...">`, or the next one along.
+
+    The fallback is not defensive padding: `r` is optional in ECMA-376 and
+    real exporters omit it, in which case position IS the row -- the row
+    twin of `_column_index()`'s own fallback. It is also what an `r` OUTSIDE
+    the sheet's address space gets, which is the row twin of the refusal
+    `_CELL_REF_RE` already performs on a cell reference: this used to be a
+    bare `int()`, and a bare `int()` bounds nothing a reader would call a row
+    number (see `_ROW_REF_RE` for what a 4,000-digit `r` cost).
+
+    Every value this returns is a real 0-based address, `0 <=
+    number < _MAX_ROW_NUMBER` -- including the fallback, which is clamped
+    rather than allowed to walk past the last row Excel has. The clamp can
+    only bind on a file that declared the very last row and then omitted `r`
+    on the next one, where two rows sharing a number is the smaller lie.
+    """
+    match = _ROW_REF_RE.match(element.get("r") or "")
+    if match is not None:
+        number = int(match.group(0))
+        if 1 <= number <= _MAX_ROW_NUMBER:
+            return number - 1
+    return min(max(previous + 1, 0), _MAX_ROW_NUMBER - 1)
+
+
+def _collect_merge(tail: list[ET.Element], rows, element: ET.Element) -> bool:
+    """Keeps one `<mergeCell>` if `_merge_map()` could still honour it.
+
+    HOW MANY merge elements there are is a quantity the file declares, and it
+    was the last one in this module taken on trust. `_merge_map()` bounds the
+    work each merge costs, but a merge it will never honour still had to be
+    parsed and held: 140,000 `<mergeCell ref="A1:A2"/>` on a two-row sheet is
+    a 9,205-byte attachment that cost 341 ms and 53.9 MB of traced heap
+    (measured), and 8 ms and 1.5 MB with this bound.
+
+    The bound is `_merge_map()`'s own window budget -- it can honour at most
+    one merge per cell of the window it spends -- so nothing that could have
+    been shown is dropped. `mergeCells` follows `sheetData` in schema order,
+    so `rows` is final by the time any of this runs.
+
+    `False` means "and there is no point reading further", which is what stops
+    the caller feeding the parser.
+    """
+    if len(tail) >= max(1, len(rows)) * _MAX_COLUMNS:
+        return False
+    tail.append(element)
+    return True
+
+
+def _read_sheet(archive: zipfile.ZipFile, name: str, part: str, strings: list[str], styles, budget: int) -> Sheet:
+    """One sheet, bounded by `budget` GRID cells as well as by the per-sheet caps.
+
+    `budget` is this sheet's slice of the workbook-wide `_MAX_CELLS`; see
+    `_read_spreadsheet()` for how it is divided, and `grid_cells()` for the
+    unit. Spent twice, in the same unit both times:
+
+    * here, against `len(rows) * widest`, to stop READING rows whose cells
+      the fragment would not be allowed to emit. Approximate on the high side
+      only where a merge makes the sheet wider than any row's own cell count;
+    * exactly, in `_apply_merges()`, which knows the final width and clips the
+      rows to it.
+
+    This used to charge `len(cells)` -- the cells READ off a `<row>` -- while
+    the macro emits `len(row.cells) + row.padding`. On a ragged sheet those
+    are not the same number: one 40-column row followed by 899 one-cell rows
+    cost 900 of the budget and rendered 35,960 cells (measured, from 5,940
+    bytes), and four such sheets rendered 160,000 against a 24,000-cell
+    budget with `truncated` false on every one of them.
+    """
     number_formats, bold_styles = styles
     try:
         handle = archive.open(part)
@@ -799,9 +1013,12 @@ def _read_sheet(archive: zipfile.ZipFile, name: str, part: str, strings: list[st
     # rows below the one the file actually merged.
     rows: list[tuple[int, list[Cell]]] = []
     tail: list[ET.Element] = []
+    merges_full = False
     truncated = False
+    capped = False
     wide = False
     consumed = 0
+    widest = 0
     row_number = -1
     with handle:
         part = _XmlPart()
@@ -814,25 +1031,59 @@ def _read_sheet(archive: zipfile.ZipFile, name: str, part: str, strings: list[st
             for element in part.drain():
                 tag = _local(element, _SPREADSHEET_NS)
                 if tag == "row":
-                    try:
-                        row_number = int(element.get("r") or "") - 1
-                    except ValueError:
-                        row_number += 1
-                    if len(rows) < _MAX_ROWS:
+                    row_number = _row_number(element, row_number)
+                    if not truncated and len(rows) < _MAX_ROWS and len(rows) * widest < budget:
                         cells, clipped = _read_row(element, strings, number_formats, bold_styles)
                         rows.append((row_number, cells))
+                        # The grid is a RECTANGLE: every row is padded out to
+                        # the widest one, so a row costs the sheet's width and
+                        # not its own cell count. An empty `<row/>` costs a
+                        # full row too -- it is still a `<tr>` the macro pads.
+                        widest = max(widest, len(cells), 1)
                         wide = wide or clipped
+                    else:
+                        # The ARRIVAL of a row this reader will not render is
+                        # what makes the note true. `len(rows) >= _MAX_ROWS`
+                        # cannot tell a sheet of exactly `_MAX_ROWS` rows from
+                        # a longer one, and told the first that it was the
+                        # second.
+                        truncated = True
                     element.clear()
                 elif tag == "mergeCell":
-                    tail.append(element)
-            if len(rows) >= _MAX_ROWS or consumed > _MEMBER_BYTE_LIMIT:
+                    merges_full = not _collect_merge(tail, rows, element)
+            if truncated or merges_full:
                 # Stop DECOMPRESSING, not just stop collecting: this is what
                 # makes a huge sheet cost the same as a small one, and it is
-                # why merges are missing here (they follow `sheetData`).
-                truncated = True
+                # why merges are missing from a sheet cut off at the row cap
+                # (they follow `sheetData`). The same rule now ends the merge
+                # list itself, so the tree the parser holds is bounded by one
+                # chunk rather than by the file.
                 break
-    spans, covered = _merge_map(tail, rows)
-    return Sheet(name=name, rows=_apply_merges(rows, spans, covered), truncated=truncated, wide=wide)
+            if consumed > _MEMBER_BYTE_LIMIT:
+                capped = True
+                break
+    # ASCENDING, before anything reasons about what a `rowspan` reaches. A
+    # `<row>` element out of order is not a shape Excel writes and is a shape
+    # a hostile file can: a span anchored on a row emitted BELOW the row it
+    # covers can never reach it, so the covered cell vanished and the rest of
+    # its row slid left under the wrong column letters. Sorted by row number
+    # and stable, so two rows the file gave the same number keep their file
+    # order and are simply two rows.
+    rows.sort(key=lambda entry: entry[0])
+    spans = _merge_map(tail, rows)
+    merged, columns, overflowed = _apply_merges(rows, spans, budget)
+    return Sheet(
+        name=name,
+        rows=merged,
+        columns=columns,
+        # Two ways for a row not to be shown, one note: the file kept going
+        # past the caps, or the budget could not pay for the width the merges
+        # gave this sheet. Both are "only the first N rows are shown", which
+        # is what the reader needs to know either way.
+        truncated=truncated or overflowed,
+        capped=capped,
+        wide=wide,
+    )
 
 
 def _read_row(element: ET.Element, strings: list[str], number_formats: dict[int, str], bold_styles: set[int]):
@@ -871,9 +1122,18 @@ def _read_cell(node: ET.Element, strings: list[str], number_formats: dict[int, s
     raw = (value.text or "") if value is not None else ""
     if cell_type == "s":
         try:
-            return Cell(text=strings[int(raw)], bold=bold)
-        except (ValueError, IndexError):
+            index = int(raw)
+        except ValueError:
             return Cell(text="", bold=bold)
+        if not 0 <= index < len(strings):
+            # `>= 0` is not redundant: `strings[-1]` is not an error in Python,
+            # it is the LAST shared string. `<c t="s"><v>-1</v></c>` showed a
+            # reader a value from the other end of the file in a cell that
+            # holds nothing (measured), which is the quiet kind of wrong this
+            # module's `notes` policy exists to refuse -- an index the FILE
+            # declares, used without being checked against what it indexes.
+            return Cell(text="", bold=bold)
+        return Cell(text=strings[index], bold=bold)
     if cell_type == "inlineStr":
         inline = node.find(f"{_SPREADSHEET_NS}is")
         return Cell(text=_clip(_si_text(inline)) if inline is not None else "", bold=bold)
@@ -893,14 +1153,41 @@ def _read_cell(node: ET.Element, strings: list[str], number_formats: dict[int, s
     return Cell(text=_format_number(raw, number_formats.get(style)), bold=bold, numeric=True)
 
 
-def _apply_merges(rows, spans, covered) -> list[list[Cell]]:
-    """Turns `<mergeCell>` ranges into `colspan`/`rowspan` on the anchor cell.
+def _apply_merges(rows, spans, budget) -> tuple[list[Row], int, bool]:
+    """Turns `<mergeCell>` ranges into `colspan`/`rowspan`, in RENDER order.
 
-    Every span here is anchored on a cell that rendered -- `_merge_map()`
-    drops the rest -- so a `covered` cell is always suppressed in favour of a
-    span a reader can see. Without that rule a merge whose anchor row was
-    missing deleted a cell from a DIFFERENT row and shifted the rest left,
-    under headers that no longer described them.
+    Returns `(rows, sheet width, overflowed)`. The width is what the A/B/C
+    header row is built from, and it is the widest row's OCCUPIED column count
+    -- not `max(len(row))`, which undercounts every merged row.
+
+    **This runs the same anchoring algorithm the browser will**, which is the
+    property the grid's straight right edge rests on and the one this used to
+    approximate. A cell is suppressed because a `rowspan` THIS FUNCTION
+    ALREADY EMITTED reaches down into its slot (`carry`, the exact shape
+    `office_preview.js`'s `buildIndex` and the suite's `_Slots` parser both
+    use), never because the file's declared merge ranges say the coordinate is
+    covered. The two disagree on any file that contradicts itself, and each
+    disagreement is a sheared grid -- values sliding left under column letters
+    that no longer describe them, which is the failure `_merge_map()`'s "a
+    cell must never vanish under a span that is not visible" rule exists to
+    stop. Both were reproduced against the declared-coverage version:
+
+    * `<row>` elements out of ascending order, plus one ordinary `A2:A5`
+      merge, no overlap anywhere: `A5` vanished and `B5` rendered under column
+      header **A** (slot widths [3, 2, 3] for a two-column sheet). The rowspan
+      that suppressed it was anchored on the row emitted BELOW it, so it could
+      never have reached it. `rows` is sorted by row number before it gets
+      here for the same reason -- a `rowspan` only ever reaches downward.
+    * overlapping merges `A1:B1`, `B1:C1`, `C1:D1` on a six-cell row: `B1:C1`
+      was swallowed by the first span's own columns while its covered
+      coordinates still counted as occupied, so `padding` came out 0 and the
+      cell the file calls `E1` rendered under header **C** (widths [7, 5]).
+      Here the second merge is simply never consulted -- the column it
+      anchors on was already consumed -- and `C1:D1`, which does not overlap,
+      is honoured.
+    * two `<row r="3">` elements (widths [3, 3, 4]). `carry` is per emitted
+      row, so a duplicate is just another row, occupied exactly as the browser
+      will occupy it.
 
     A `rowspan` is CLAMPED to the rows this preview actually rendered, not
     copied from the file. The two differ whenever a merge covers a row Excel
@@ -908,33 +1195,115 @@ def _apply_merges(rows, spans, covered) -> list[list[Cell]]:
     display cap: a `rowspan="2"` on the last rendered row would reach into a
     row that is not in the table, which browsers absorb by stretching the
     table -- a layout that no longer resembles the sheet it is previewing.
+    The clamp is a `bisect` over the rendered row numbers rather than a scan
+    of them: the scan was O(rows) per span and a sheet may hold one span per
+    rendered cell, which is 24 million comparisons at the budget's own limits.
+
+    **`budget` is charged in the unit the FRAGMENT emits**, which is the whole
+    reason it is a parameter here rather than only in `_read_sheet()`. See
+    `grid_cells()`.
     """
-    present = [row_number for row_number, _cells in rows]
-    if not spans:
-        return [cells for _row_number, cells in rows]
-    merged: list[list[Cell]] = []
-    for row_number, row in rows:
+    numbers = [row_number for row_number, _cells in rows]
+    # `carry[column]` is how many FURTHER rows that grid column is still
+    # occupied by a `rowspan` this function emitted above -- set to the span's
+    # own height and decremented at the end of every row, so a `rowspan="3"`
+    # blocks the next two. This is the whole of "what is really occupied":
+    # nothing else can take a slot without a `<td>` in it.
+    carry: dict[int, int] = {}
+    built: list[tuple[int, list[Cell], int]] = []
+    for position, (row_number, row) in enumerate(rows):
         line: list[Cell] = []
-        for column_index, cell in enumerate(row):
-            if (row_number, column_index) in covered:
+        # How many grid columns this row has to account for: its own cells,
+        # and anything reaching into it from above -- a row that stopped at
+        # its own last cell would be padded past a carried column and shear.
+        reach = max((column + 1 for column, left in carry.items() if left), default=0)
+        width = max(len(row), reach)
+        column = 0
+        occupied = 0
+        while column < width:
+            if carry.get(column):
+                # Occupied from ABOVE, by a span already on screen: a grid
+                # column this row fills without emitting anything into it.
+                occupied += 1
+                column += 1
                 continue
-            span = spans.get((row_number, column_index))
+            cell = row[column] if column < len(row) else _BLANK
+            span = spans.get((row_number, column))
             if span is None:
                 line.append(cell)
+                occupied += 1
+                column += 1
                 continue
             height, colspan = span
-            rowspan = sum(1 for other in present if row_number <= other < row_number + height)
+            rowspan = max(1, bisect_left(numbers, row_number + height, position) - position)
             line.append(
                 Cell(
                     text=cell.text,
                     colspan=colspan,
-                    rowspan=max(1, rowspan),
+                    rowspan=rowspan,
                     bold=cell.bold,
                     numeric=cell.numeric,
                 )
             )
-        merged.append(line)
-    return merged
+            if rowspan > 1:
+                for offset in range(colspan):
+                    carry[column + offset] = rowspan
+            occupied += colspan
+            column += colspan
+        for key in carry:
+            if carry[key]:
+                carry[key] -= 1
+        built.append((row_number, line, occupied))
+    columns = min(max((occupied for _number, _line, occupied in built), default=0), _MAX_COLUMNS)
+    # THE BUDGET, in the unit the macro emits. Every row is padded to
+    # `columns`, so the grid's area is `len(rows) * columns` no matter how
+    # ragged the file was -- and charging cells READ instead let a 5,940-byte
+    # sheet (one 40-column row, then 899 one-cell rows) render 35,960 cells
+    # against a 24,000-cell budget, with nothing in `notes` to say so. Clipped
+    # here rather than estimated during the read because `columns` is only
+    # knowable once the merges are applied. `max(1, ...)` cannot cost more
+    # than one row of overshoot, and cannot cost even that as long as
+    # `_MIN_SHEET_CELLS` (2,000) exceeds `_MAX_COLUMNS` (40) -- the smallest
+    # budget any sheet is given still buys 50 of the widest rows there are.
+    limit = max(1, budget // max(1, columns))
+    overflowed = len(built) > limit
+    if overflowed:
+        del built[limit:]
+        # Recounted over what survived, so the header row is never wider than
+        # the grid under it. It can only shrink, so the clip still holds.
+        columns = min(max((occupied for _number, _line, occupied in built), default=0), _MAX_COLUMNS)
+    return (
+        [Row(number=number + 1, cells=line, padding=max(0, columns - occupied)) for number, line, occupied in built],
+        columns,
+        overflowed,
+    )
+
+
+def grid_cells(sheet: Sheet) -> int:
+    """The AREA of the grid `_macros.html`'s `office_grid` lays out for `sheet`.
+
+    `rows x columns`, and that is a rectangle rather than a sum because
+    `Row.padding` makes it one: every row is padded out to the sheet's width,
+    so a row costs the sheet's width whatever its own cell count was. The
+    number of `<td>` that come out is this or fewer -- a `colspan`/`rowspan`
+    covers several slots with one element -- so this bounds the payload as
+    well as describing the layout.
+
+    **The unit `_MAX_CELLS` is spent in**, defined once and in one place
+    because it used to be written out by hand in three places in two different
+    units: `_read_sheet()` charged cells READ (`len(cells)` off the `<row>`),
+    the macro emitted `len(row.cells) + row.padding`, and on a ragged sheet
+    those differ by a factor of `_MAX_COLUMNS`. Public for the same reason
+    `column_label()` is: the tests assert against the definition rather than
+    against a copy of it.
+
+    The `<th>` gutter cell is deliberately NOT counted -- it is exactly one
+    per row either way, `_MAX_CELLS` is pinned to a measurement of the grid's
+    own body, and `_MAX_ROWS` is what bounds the one shape where it is the
+    whole cost (a sheet of nothing but empty `<row/>` elements, which is
+    `_MAX_ROWS` gutter cells and no grid at all).
+    """
+    return len(sheet.rows) * sheet.columns
 
 
 def _read_spreadsheet(archive: zipfile.ZipFile) -> Preview:
@@ -946,9 +1315,46 @@ def _read_spreadsheet(archive: zipfile.ZipFile) -> Preview:
     if "xl/styles.xml" in archive.namelist():
         style_data, _truncated = _read_capped(archive, "xl/styles.xml")
         styles = _format_kinds(style_data)
-    sheets = [_read_sheet(archive, name, part, strings, styles) for name, part in targets[:_MAX_SHEETS]]
+    shown = targets[:_MAX_SHEETS]
+    sheets: list[Sheet] = []
+    remaining = _MAX_CELLS
+    for position, (name, part) in enumerate(shown):
+        # Every later sheet is holding `_MIN_SHEET_CELLS` back, so an enormous
+        # first sheet cannot leave tab 4 empty.
+        reserved = _MIN_SHEET_CELLS * (len(shown) - position - 1)
+        sheet = _read_sheet(archive, name, part, strings, styles, max(_MIN_SHEET_CELLS, remaining - reserved))
+        sheets.append(sheet)
+        # Charged for what the fragment actually emits, padding included --
+        # that is the quantity the reader's browser and this process both pay,
+        # and now also the quantity `_read_sheet()` spent to produce it.
+        remaining -= grid_cells(sheet)
     notes = [
-        "Cell colours, fonts, borders and column widths are not shown.",
+        # Named one attribute at a time rather than by the family, because
+        # "fonts are not shown" was the almost-true kind: `_read_cell()` reads
+        # `<b/>` off the cell's style and the macro emits `class="office-b"`,
+        # so the file's BOLD is shown and has been all along (the vault's own
+        # `2026-집행원장.xlsx` has 90 bold cells). A reader who checks one
+        # sentence of `notes` against the file and finds it wrong has no
+        # reason to believe the other four.
+        "Cell colours, borders, italics and the file's own column widths are not shown; bold is.",
+        # The grid's own trade, said out loud: `table-layout: fixed` is what
+        # makes the frozen header and row numbers hold their place while a
+        # sheet scrolls, and it is also what clips a long value.
+        #
+        # It used to go on: "select a cell to read its value above the grid".
+        # That half is an instruction about a control that does not exist
+        # unless `office_preview.js` built it -- the readout bar is
+        # deliberately not in this fragment, and `initGrid()` is deliberately
+        # wrapped in a `try/catch` that degrades to the plain stack. Clipping
+        # is CSS and happens either way, so the true half stays here and the
+        # instruction moved into the bar's own placeholder ("Select a cell to
+        # see its value."), where it cannot appear unless it works.
+        "Every column is the same width here, so a value wider than its column is cut off on screen.",
+        # Why the gutter skips numbers. Without this a reader who sees 1, 3, 4
+        # concludes the preview dropped row 2 rather than that the file has no
+        # such row.
+        "Row numbers and column letters are the sheet's own addresses, so a gap in the numbers is a row "
+        "the file left empty.",
         # "at full precision" earns its place: the KIND of a number format is
         # honoured (a percentage reads as a percentage) but the format code's
         # digit places are not, so a cell stored as 0.7758 under `0.0%` shows
@@ -962,10 +1368,22 @@ def _read_spreadsheet(archive: zipfile.ZipFile) -> Preview:
     ]
     if len(targets) > _MAX_SHEETS:
         notes.insert(0, f"Showing the first {_MAX_SHEETS} of {len(targets)} sheets.")
-    if any(sheet.truncated for sheet in sheets):
-        notes.insert(0, f"A sheet was longer than {_MAX_ROWS} rows; only the first {_MAX_ROWS} are shown.")
-    if any(sheet.wide for sheet in sheets):
-        notes.insert(0, f"Only the first {_MAX_COLUMNS} columns of a wide sheet are shown.")
+    # PER SHEET, and naming the sheet. With tabs, three of the four sheets are
+    # off screen, so "a sheet was longer than 200 rows" no longer tells a
+    # reader which grid in front of them is the incomplete one -- and with a
+    # shared budget it is not even a fixed number any more. Built in reverse
+    # so the first sheet's fact ends up first.
+    for sheet in reversed(sheets):
+        if sheet.capped:
+            notes.insert(
+                0,
+                f"“{sheet.name}”: this sheet stores more data than a preview reads, so reading stopped "
+                f"after {len(sheet.rows)} rows.",
+            )
+        elif sheet.truncated:
+            notes.insert(0, f"“{sheet.name}”: only the first {len(sheet.rows)} rows are shown.")
+        if sheet.wide:
+            notes.insert(0, f"“{sheet.name}”: only the first {_MAX_COLUMNS} columns are shown.")
     if (media := _media_note(archive, "xl/media/")) is not None:
         notes.insert(0, media)
     return Preview(kind="spreadsheet", sheets=sheets, notes=notes)
@@ -1062,7 +1480,14 @@ def _table_block(table: ET.Element) -> Block | None:
                 span = properties.find(f"{_DOCUMENT_NS}gridSpan")
                 if span is not None:
                     try:
-                        colspan = max(1, int(span.get(f"{_DOCUMENT_NS}val") or "1"))
+                        # Clamped to `_MAX_COLUMNS`, which is the same refusal
+                        # `_row_number()` and `_CELL_REF_RE` make: a count the
+                        # FILE declares, emitted straight into an attribute.
+                        # `int()` alone let `<w:gridSpan w:val="9"*300/>` put a
+                        # 300-digit `colspan` in the fragment (measured) -- an
+                        # `int`, so not an injection, but not a column count
+                        # either, and HTML clamps it to 1000 anyway.
+                        colspan = min(max(1, int(span.get(f"{_DOCUMENT_NS}val") or "1")), _MAX_COLUMNS)
                     except ValueError:
                         colspan = 1
             text = "\n".join(

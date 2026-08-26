@@ -176,12 +176,75 @@
 {% for row in rows %}<tr>{% for cell in row %}<td{% if cell.colspan > 1 %} colspan="{{ cell.colspan }}"{% endif %}{% if cell.rowspan > 1 %} rowspan="{{ cell.rowspan }}"{% endif %}{% if cell.bold or cell.numeric %} class="{% if cell.bold %}office-b{% endif %}{% if cell.bold and cell.numeric %} {% endif %}{% if cell.numeric %}office-n{% endif %}"{% endif %}>{{ cell.text }}</td>{% endfor %}</tr>{% endfor %}
 {%- endmacro %}
 
+{% macro office_grid(sheet) -%}
+{#- One sheet as a SPREADSHEET rather than as a table: an A/B/C header row, the
+    file's own row numbers down the left, and both frozen by `position: sticky`
+    (wiki.css) with no JS at all. That gutter is the whole difference between
+    "a table" and "a sheet" -- it is what lets a reader name the cell they are
+    looking at and find it again in Excel.
+
+    Deliberately NOT `office_cells`, which stays exactly as it was: that macro
+    is shared with the Word document's `table` block, and a Word table has no
+    column letters, no sheet row numbers and no fixed column width. Two callers
+    with different requirements are two macros.
+
+    Nothing here is built from file content except `cell.text` (text position,
+    autoescaped) and the two integer spans, exactly as before:
+
+      * the column letters come from `office.column_label()`, a fixed
+        26-letter alphabet indexed by an `int` -- a workbook cannot influence
+        one character of the header row;
+      * the row numbers are `int`s off `<row r="...">`;
+      * the padding cells are empty;
+      * the sheet NAME is in `<caption>`, which is text position and gives the
+        table its accessible name for free. It is deliberately not an
+        `aria-label`, so this fragment still contains no attribute value
+        derived from the file at all -- see office_preview.html's comment,
+        which stays true word for word. -#}
+<div class="office-grid-scroll" tabindex="0" role="region" aria-label="Sheet grid">
+<table class="office-grid"><caption class="sr-only">{{ sheet.name }}</caption>
+<thead><tr><td class="office-corner"></td>{% for column in range(sheet.columns) %}<th scope="col">{{ column|column_letter }}</th>{% endfor %}</tr></thead>
+<tbody>{% for row in sheet.rows %}<tr><th scope="row" class="office-rownum">{{ row.number }}</th>{% for cell in row.cells %}<td{% if cell.colspan > 1 %} colspan="{{ cell.colspan }}"{% endif %}{% if cell.rowspan > 1 %} rowspan="{{ cell.rowspan }}"{% endif %}{% if cell.bold or cell.numeric %} class="{% if cell.bold %}office-b{% endif %}{% if cell.bold and cell.numeric %} {% endif %}{% if cell.numeric %}office-n{% endif %}"{% endif %}>{{ cell.text }}</td>{% endfor %}{% for _ in range(row.padding) %}<td></td>{% endfor %}</tr>{% endfor %}</tbody>
+</table>
+</div>
+{%- endmacro %}
+
 {% macro office_sheets(preview) -%}
 {#- `cell.text` is a plain `str` off an attacker-supplied workbook and is
     interpolated with no filter at all, which is the point: autoescape turns
     `<script>alert(1)</script>` into visible text. The only attributes built
-    from the file are the two integer spans. -#}
-<div class="office-preview">{% for sheet in preview.sheets %}<section class="office-sheet"><h3>{{ sheet.name }}</h3>{% if sheet.rows %}<div class="office-scroll"><table class="office-table">{{ office_cells(sheet.rows) }}</table></div>{% else %}<p class="empty-state">This sheet is empty.</p>{% endif %}</section>{% endfor %}{{ office_notes(preview.notes) }}</div>
+    from the file are the two integer spans.
+
+    Sheets are TABS, not a vertical stack. A real `<input type="radio">` per
+    sheet inside its `<label>`, so the group is a native radiogroup: arrow
+    keys move between sheets, a screen reader announces "3 of 4", and the
+    checked state is the browser's, not a class this file has to keep in sync.
+    `value` is the loop index, not the sheet name -- office_preview.js reads it
+    to decide which pane to show.
+
+    **Every pane is VISIBLE in this markup, and every pane carries its own
+    name**, and `office_preview.js` hides all but the first as it initialises
+    -- the same rule `sidebar_tree` follows with `<details open>`. Shipping
+    `hidden` on the panes instead would mean that any failure in that script
+    leaves a reader looking at one sheet of four with no way to reach the
+    others; this way the failure mode is the vertical stack this feature
+    replaced, which is what they had yesterday.
+
+    The `<h3>` used to be emitted only for a single-sheet workbook, which
+    meant the degraded state was WORSE than that stack rather than equal to
+    it: for four sheets the name existed only in the tab and in the `sr-only`
+    caption, so un-hiding the panes gave four stacked grids a sighted reader
+    could not tell apart. It ships for every sheet and the script hides it
+    once the tabs are wired, which is the same shipping rule as the panes.
+
+    The TAB STRIP is the mirror image and ships `hidden`, because it is the
+    one part of this fragment that does nothing without the script: the radios
+    still check and restyle on click with no `change` listener behind them, so
+    an inert tab bar looks live and changes nothing. `initGrid` reveals it
+    only once it has wired it -- and `.office-tabs[hidden]` needs a CSS rule
+    of its own, since this file's `display: flex` would otherwise beat the
+    UA sheet's `[hidden] { display: none }`. -#}
+<div class="office-preview office-workbook">{% if preview.sheets|length > 1 %}<div class="office-tabs" role="radiogroup" aria-label="Sheets" hidden>{% for sheet in preview.sheets %}<label class="office-tab"><input type="radio" name="office-sheet" value="{{ loop.index0 }}"{% if loop.first %} checked{% endif %}><span>{{ sheet.name }}</span></label>{% endfor %}</div>{% endif %}<div class="office-panes">{% for sheet in preview.sheets %}<section class="office-pane"><h3 class="office-sheet-name">{{ sheet.name }}</h3>{% if sheet.rows %}{{ office_grid(sheet) }}{% else %}<p class="empty-state">This sheet is empty.</p>{% endif %}</section>{% endfor %}</div>{{ office_notes(preview.notes) }}</div>
 {%- endmacro %}
 
 {% macro office_runs(runs) -%}

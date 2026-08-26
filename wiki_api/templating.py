@@ -65,6 +65,7 @@ from fastapi.responses import HTMLResponse
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 from markupsafe import Markup
 
+from wiki_api import office
 from wiki_api.config import get_settings
 from wiki_api.snapshot_status import read_snapshot_status
 
@@ -207,6 +208,13 @@ env = Environment(
 # two other places this same rule is applied.
 env.filters["urlpath"] = lambda value: quote(str(value))
 env.filters["format_date"] = format_date
+# The spreadsheet gutter's column headers: `0` -> `A`, `26` -> `AA`. A filter
+# rather than a precomputed list on the `Sheet` dataclass, because the labels
+# are a pure function of an index over a fixed alphabet -- nothing about them
+# comes from the workbook, and carrying `_MAX_COLUMNS` copies of "A".."AN"
+# through the data model would only make that harder to see. Lives in
+# `office.py` so the alphabet sits next to `_column_index()`, its inverse.
+env.filters["column_letter"] = office.column_label
 # These are Markup because they ARE markup: static asset files that
 # ship with this package, read off disk at import, containing no request data
 # and no interpolation of any kind. Nothing user-controlled reaches them --
