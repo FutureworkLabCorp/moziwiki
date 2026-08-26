@@ -949,7 +949,15 @@ def _read_spreadsheet(archive: zipfile.ZipFile) -> Preview:
     sheets = [_read_sheet(archive, name, part, strings, styles) for name, part in targets[:_MAX_SHEETS]]
     notes = [
         "Cell colours, fonts, borders and column widths are not shown.",
-        "Currency and accounting formats show the stored number; dates, times and percentages are converted.",
+        # "at full precision" earns its place: the KIND of a number format is
+        # honoured (a percentage reads as a percentage) but the format code's
+        # digit places are not, so a cell stored as 0.7758 under `0.0%` shows
+        # 77.58% here and 77.6% in Excel. Found checking this note against a
+        # real file. Without the clause the note is the almost-true kind --
+        # a reader who reconciles the two columns concludes the wiki is
+        # wrong about the number rather than fuller about it.
+        "Currency and accounting formats show the stored number; dates, times and percentages "
+        "are converted, at full precision rather than the file's chosen digit places.",
         "A formula cell shows the value saved with the file, and is blank if the file saved none.",
     ]
     if len(targets) > _MAX_SHEETS:
