@@ -2193,6 +2193,15 @@ def _mask_footnote_definitions(text: str) -> str:
     vanishing from backlinks/the link graph entirely), not perfecting the
     extracted string's exact whitespace shape in this one narrow case.
 
+    This is the SURROUNDING PARAGRAPH's view of a definition and only that.
+    The blanked text is not absent content -- it is a separate block mistune
+    renders in the page's own footnotes section -- so both of the extractors
+    that consume this scan re-read those same spans afterwards:
+    `_mask_hidden_content_in_footnote_definitions()` below for tags, and
+    `_scan_footnote_definitions()` for wikilinks/embeds. Blanking here and
+    scanning there is deliberate: a mask narrow enough for the definition's
+    own text reopens round 44 for the paragraph's.
+
     `"[^" not in text` fast bail-out: the overwhelming majority of pages
     contain no footnote syntax at all, and `_REF_FOOTNOTE_RE`'s own
     nested-quantifier shape (`_FOOTNOTE_LABEL`'s `{1,500}` on an
@@ -2392,6 +2401,15 @@ def _scan_real_content(text: str) -> list[tuple]:
     document, same "precompute once outside the loop" discipline this
     module already applies elsewhere (e.g. `_split_into_scan_chunks()`'s
     own `has_closer_at_or_after` math-block lookahead).
+
+    That mask is the SURROUNDING PARAGRAPH's view of a definition, and the
+    definition's own text is a separate, live block underneath it -- so
+    those spans are scanned a second time by `_scan_footnote_definitions()`
+    below, whose items are merged into the same list and re-sorted into
+    document order. See there for the round-47 finding (a wikilink inside a
+    footnote definition rendered as a live link and appeared in no graph at
+    all) and for why the answer is a second pass rather than a narrower
+    mask.
     """
     items: list[tuple] = []
     # Line endings first, so every block boundary below is decided on the
@@ -2407,6 +2425,102 @@ def _scan_real_content(text: str) -> list[tuple]:
     masked_text = _mask_code(_mask_footnote_definitions(text), chunks)
     for start, end in chunks:
         items.extend(_scan_range(masked_text, start, end))
+    spans = _footnote_definition_spans(text)
+    if not spans:
+        return items
+    items.extend(_scan_footnote_definitions(text, chunks, spans))
+    # The two passes are interleaved by position, not concatenated: a
+    # definition-interior item can start BEFORE a later item of its own
+    # chunk. `retarget_wikilinks()` applies its edits in `reversed()` order
+    # and therefore needs them ascending -- without this sort it rewrites a
+    # definition-interior link at an offset already invalidated by a later
+    # edit, corrupting the page (measured in round 47:
+    # `'[^1]: see [[Old]] end\n\nref[^1] and [[Old]] here\n'` came back as
+    # `'... ref[^1] aNew Page[[Old]] here\n'`). It also restores the
+    # document order `extract_wikilinks()` documents as "a single
+    # left-to-right scan", which is what this function claims to be.
+    items.sort(key=_item_start)
+    return items
+
+
+def _item_start(item: tuple) -> int:
+    """The ORIGINAL-text offset an item begins at, whichever kind it is --
+    a `("text", start, end)` run carries it directly, a `("link", m)` item
+    inside its match object.
+    """
+    return item[1] if item[0] == "text" else item[1].start()
+
+
+def _scan_footnote_definitions(text: str, chunks: list[tuple[int, int]], spans: list[tuple[int, int]]) -> list[tuple]:
+    """The `("link", m)` items inside footnote DEFINITIONS -- the one region
+    `_scan_real_content()`'s main pass above deliberately cannot see.
+
+    Found auditing this in round 47. `_mask_footnote_definitions()` blanks a
+    definition's whole span because the SURROUNDING paragraph is what the
+    main pass is scanning and mistune splices the definition line out of it
+    (round 44, see there). But the definition's own text is not gone: it is
+    a separate block, re-parsed and rendered in the page's
+    `<section class="footnotes">`, so `[^1]: note [[Kappa]]` draws a live
+    `<a class="wikilink">` while `extract_wikilinks()` returned nothing --
+    the link missing from backlinks, the graph, and `move_page`'s rewrite,
+    with no red link anywhere to notice. `extract_tags()` had the same gap
+    and closed it from the other side (round 47's
+    `_mask_hidden_content_in_footnote_definitions()`, which scans exactly
+    these spans), so the two extractors also disagreed with each other.
+
+    Scanning the region a SECOND time, rather than narrowing the mask, is
+    what keeps both truths: the definition's characters must be absent for
+    the paragraph's scan and present for its own. Weakening the mask to
+    serve both is what would reopen round 44 -- verified: masking only the
+    `[^key]:` marker lets `_WIKILINK_RE` match `[[A\\n       b]]` across a
+    paragraph/definition block boundary the renderer never crosses.
+
+    Three details are load-bearing, each measured against the renderer:
+
+    - Spans come from the RAW `text` (the same `_REF_FOOTNOTE_RE` matches
+      the mask blanks), so the two passes cover exactly complementary
+      regions. Deriving them from the code-masked copy instead fabricates
+      definitions: `` `a`[^1]: see [[Old]] here `` is an ordinary paragraph
+      to mistune (the line does not start with `[^`), but blanking the code
+      span makes it look like a definition and the link is then counted
+      twice.
+    - Each span is INTERSECTED with `chunks`, not scanned whole. A
+      definition's own span can contain a blank line (`_REF_FOOTNOTE_RE`'s
+      continuation part allows `\\n+`), and mistune block-parses that text,
+      so a `[[` can no more cross a blank line inside a definition than
+      anywhere else. Measured: `[^1]: a [[Kap\\n\\n more Kappa]] x` renders
+      NO link, and an unbounded scan of the span invents one.
+    - `("link", m)` items only. A definition's text runs are already
+      covered by the main pass (the blanked span comes back as one ordinary
+      text run) and `extract_tags()` re-scans them through
+      `_mask_hidden_content_in_footnote_definitions()`, so dropping them
+      here leaves that extractor's item stream byte-identical rather than
+      handing it the same prose twice.
+
+    `_mask_code(text, chunks)` -- the un-footnote-masked copy, same
+    boundaries the main pass already computed -- is what keeps a code span,
+    a `%%comment%%`, a `$math$` span or a fenced/indented definition inside
+    one dead, all confirmed to agree with the renderer. The walk over
+    `chunks` x `spans` is a MERGE-JOIN rather than a nested loop: both are
+    ascending and non-overlapping, and the nested form is quadratic on the
+    document shape `test_extract_tags_does_not_quadratically_blow_up_on_
+    many_footnotes` exists to catch.
+    """
+    definition_text = _mask_code(text, chunks)
+    items: list[tuple] = []
+    next_span = 0
+    for start, end in chunks:
+        # A span can straddle two chunks, so only advance past the ones
+        # that end at or before this chunk begins -- never past one this
+        # chunk still overlaps.
+        while next_span < len(spans) and spans[next_span][1] <= start:
+            next_span += 1
+        index = next_span
+        while index < len(spans) and spans[index][0] < end:
+            lo, hi = max(start, spans[index][0]), min(end, spans[index][1])
+            if lo < hi:
+                items.extend(item for item in _scan_range(definition_text, lo, hi) if item[0] == "link")
+            index += 1
     return items
 
 
@@ -3480,12 +3594,19 @@ def extract_asset_embed_targets(content: str) -> set[str]:
     false positive means a phantom graph edge or a spurious warning. It is
     wrong here, where a false NEGATIVE deletes a file.
 
-    Two of those masks hide references that are genuinely live. mistune parses
-    the inline content of a footnote definition and renders an embed there
-    normally, so `[^src]: chart: ![[chart.png]]` displays the image while
-    `extract_wikilinks()` sees an empty line. And a frontmatter `banner:`
-    property is ordinary Obsidian-plugin usage even though the web view does
-    not render it.
+    One of those masks still hides a reference that is genuinely live: a
+    frontmatter `banner:` property is ordinary Obsidian-plugin usage even though
+    the web view does not render it. The footnote mask used to be a second one
+    -- mistune parses the inline content of a footnote definition and renders an
+    embed there normally, so `[^src]: chart: ![[chart.png]]` displayed the image
+    while `extract_wikilinks()` saw an empty line -- and this paragraph said so
+    until round 47 gave `_scan_real_content()` a second pass over exactly those
+    spans (`_scan_footnote_definitions()`). That extractor now finds the embed;
+    what remains is the narrower case of a definition's continuation block
+    indented 4+ spaces after a blank line, which `_mask_indented_code_blocks()`
+    reads as code because mistune dedents a definition's text before block-
+    parsing it and that function cannot know. This one is unaffected either way,
+    which is the point of masking nothing.
 
     Counting an embed inside a fenced code block too -- a documentation page
     quoting `![[example.png]]` keeps that file alive -- is the same trade taken
@@ -3645,14 +3766,17 @@ _WIKILINK_HOSTILE_CHARS = "#|[]"
 
 
 def shortest_link_target(path: str, path_index: dict[str, list[str]]) -> str:
-    """The shortest way to write `[[path]]` that names it UNAMBIGUOUSLY.
+    """The shortest way to write `[[path]]` that names it unambiguously --
+    or, where no spelling of it does, the full path.
 
     Obsidian's "Shortest path when possible" rule -- its default, and its
     answer to same-basename collisions. A link is written bare
     (`[[Meeting]]`) while that name belongs to exactly one page, and gains
     leading path (`[[projects/Meeting]]`) when it does not. Obsidian never
     warns about an ambiguous link; it prevents one from being written, and
-    this is that prevention.
+    the loop below is that prevention -- for the collisions it CAN prevent.
+    The closing paragraphs are the ones it cannot, where the fallback
+    emits a name that owns more than one page because no name owns fewer.
 
     The test is "does this candidate name exactly one page", NOT "does it
     happen to resolve to the right one". Those differ precisely in the case
@@ -3662,6 +3786,15 @@ def shortest_link_target(path: str, path_index: dict[str, list[str]]) -> str:
     rival silently re-points every such link at the other page. Requiring
     the name to be unambiguous qualifies both, which is what Obsidian
     writes and what keeps a link meaning one thing over time.
+
+    "Qualifies both" holds only while both pages HAVE a longer spelling.
+    This paragraph used to state it flatly; corrected in round 47 after
+    measuring it. `Meeting.md` sitting beside `projects/Meeting.md` has no
+    longer spelling -- its full path IS the basename -- so it falls through
+    to the fallback and gets bare `Meeting`, and deleting it really does
+    re-point that link at `projects/Meeting.md`. Obsidian writes bare
+    `[[Meeting]]` there too, for the same reason: there is nothing else to
+    write.
 
     Why this is load-bearing rather than cosmetic: a bare ambiguous name
     does not produce a BROKEN link, it produces a WORKING link to the wrong
@@ -3682,6 +3815,49 @@ def shortest_link_target(path: str, path_index: dict[str, list[str]]) -> str:
     The `.md` suffix is dropped from the returned text, matching how these
     links are normally written; `retarget_wikilinks()` puts it back when
     the link it replaces had one.
+
+    THE FALLBACK (the last line, and the round-47 finding that documented
+    it -- it carried no comment at all). The loop can find nothing, and the
+    full path is then returned WITHOUT the uniqueness test above,
+    deliberately. That test is SUFFICIENT, not necessary: the full path is
+    still the right answer everywhere it can be, for a reason that lives in
+    the OTHER function. `resolve_target_path()` gives an exact full-path
+    match precedence over a suffix match (SPEC §4.9), so a full path names
+    its own page even when a DEEPER page ends with it -- with `notes/Foo.md`
+    and `a/notes/Foo.md` the key `notes/Foo.md` owns two paths, no spelling
+    of the first page is unique, and `[[notes/Foo]]` still names it exactly,
+    and keeps naming it if that rival is deleted or new ones appear. This is
+    not an exotic branch: any page whose full path is another's suffix
+    reaches it, which in a nested vault is a double-digit percentage of
+    pages (measured: ~18% of paths over 20k random path sets, depths 0-2,
+    and ZERO of them failed to resolve back to their own page). SPEC §4.13
+    says the same thing from the reporting side -- a full path with ONE
+    exact match is structurally unambiguous, which is why
+    `ambiguous_targets()` does not report it. That coupling is load-bearing:
+    reducing `resolve_target_path()`'s candidate handling back to a bare
+    `min()` would silently break this fallback in every collision case.
+
+    The one case it leaves is two paths that NFC-normalize to the same
+    string -- an NFC and an NFD spelling of one name, both real files on a
+    composition-preserving filesystem (ext4, this app's deployment target;
+    `WikiStorage.ambiguous_targets()` models exactly this and
+    `resolve_asset_path()` refuses it, SPEC §4.10 D4). There the promise
+    above is false, and no return value could keep it: `build_target_index()`
+    NFC-normalizes every key and `resolve_target_path()` NFC-normalizes the
+    target, so EVERY spelling of either twin -- bare or full, NFC or NFD --
+    resolves to whichever one comes first in index order (measured: all four
+    spellings, one winner; and `sorted()` does not settle which, since NFD
+    sorts first for Latin but NFC does for 34 characters including Greek
+    tonos and `Ё`). Returning the full path rather than raising is the
+    deliberate choice for the sole caller: `_rewrite_backlinks()` catches
+    `ValueError` per page, so raising would abandon the rewrite for EVERY
+    page linking to the moved one, leaving them all on a name that no longer
+    exists -- and the move did not create the ambiguity, since every
+    pre-existing link to that name already resolved by index order.
+    `ambiguous_targets()` is the surface that reports it. Unlike the
+    `_WIKILINK_HOSTILE_CHARS` refusal in `retarget_wikilinks()`, the text
+    emitted here does not MISPARSE; it parses correctly and lands on a page
+    with the same visible name.
     """
     parts = path.split("/")
     for i in range(len(parts) - 1, -1, -1):
@@ -3689,6 +3865,10 @@ def shortest_link_target(path: str, path_index: dict[str, list[str]]) -> str:
         owners = path_index.get(unicodedata.normalize("NFC", normalize_wikilink_target(candidate)))
         if owners == [path]:
             return candidate[:-3] if candidate.lower().endswith(".md") else candidate
+    # No spelling names this page alone. The full path anyway, un-tested --
+    # see "THE FALLBACK" above: `resolve_target_path()`'s exact-full-path
+    # precedence makes it correct except for NFC/NFD twins, where nothing
+    # would be.
     return path[:-3] if path.lower().endswith(".md") else path
 
 

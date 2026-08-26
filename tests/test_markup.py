@@ -2205,6 +2205,132 @@ def test_extract_tags_a_hashtag_inside_a_footnote_definition_is_still_found():
     assert extract_tags(content) == {"hiddentag"}
 
 
+# -- regression tests for a confirmed round-47 audit finding: a wikilink
+# inside a footnote DEFINITION renders as a live <a class="wikilink"> in the
+# page's own <section class="footnotes">, and appeared in NO graph at all.
+# extract_wikilinks() reads _scan_real_content(), which scans a copy where
+# _mask_footnote_definitions() has blanked the whole definition -- right for
+# the SURROUNDING paragraph (round 44 above), wrong for the definition's own
+# text. extract_tags() had already been given a second look at exactly those
+# spans (round 47's _mask_hidden_content_in_footnote_definitions), so the two
+# extractors disagreed with each other as well as with the renderer. Fixed by
+# _scan_footnote_definitions(): a second, chunk-bounded pass over the same
+# spans on a code-masked-but-NOT-footnote-masked copy, whose "link" items are
+# merged back into the item list and re-sorted into document order.
+
+
+def test_extract_wikilinks_a_link_inside_a_footnote_definition_is_found():
+    # The exact round-47 repro: the renderer draws a live link, the graph
+    # saw nothing.
+    from wiki_api.render import render_page_html
+
+    content = "ref[^1]\n\n[^1]: note [[Kappa]] end\n"
+    assert '<a class="wikilink' in render_page_html(content, ["Kappa.md"])
+    assert [link.target for link in extract_wikilinks(content)] == ["Kappa"]
+
+
+def test_extract_wikilinks_a_footnote_definition_link_keeps_its_heading_and_display():
+    # The definition's text is inline-parsed in full, not just matched for
+    # a bare target -- `#heading|display` has to survive the second pass.
+    content = "ref[^1]\n\n[^1]: see [[Kappa#Sec|disp]] end\n"
+    (link,) = extract_wikilinks(content)
+    assert (link.target, link.heading, link.display) == ("Kappa", "Sec", "disp")
+
+
+def test_extract_wikilinks_embeds_inside_a_footnote_definition_are_found():
+    # Both embed kinds render inside a definition -- an <img> for an
+    # attachment, a transclusion for a note -- so both must reach the graph.
+    # extract_asset_embed_targets() masks nothing and already found the
+    # attachment; this is the side that did not.
+    content = "ref[^1]\n\n[^1]: chart ![[diagram.png]] and ![[Kappa]] end\n"
+    links = extract_wikilinks(content)
+    assert [(link.target, link.is_embed) for link in links] == [("diagram.png", True), ("Kappa", True)]
+
+
+def test_extract_wikilinks_a_footnote_definitions_code_and_comments_stay_dead():
+    # The second pass scans a CODE-MASKED copy and resolves comments the
+    # same way the main pass does, so a definition's interior obeys the
+    # same rules as the rest of the page -- confirmed against the renderer,
+    # which emits no link for either of these.
+    from wiki_api.render import render_page_html
+
+    content = "ref[^1]\n\n[^1]: code `[[Kappa]]` and %%[[Zeta]]%% end\n"
+    assert '<a class="wikilink' not in render_page_html(content, ["Kappa.md", "Zeta.md"])
+    assert extract_wikilinks(content) == []
+
+
+def test_extract_wikilinks_a_footnote_definition_link_cannot_cross_a_blank_line():
+    # _REF_FOOTNOTE_RE's continuation part allows blank lines, so a
+    # definition's own SPAN can contain one -- but mistune block-parses that
+    # text, so a `[[` crosses a blank line inside a definition no more than
+    # anywhere else. This is why the second pass intersects each span with
+    # _split_into_scan_chunks(); scanning the span whole invents this link.
+    from wiki_api.render import render_page_html
+
+    content = "ref[^1]\n\n[^1]: a [[Kap\n\n more Kappa]] x\n"
+    assert '<a class="wikilink' not in render_page_html(content, [])
+    assert extract_wikilinks(content) == []
+
+
+def test_extract_wikilinks_a_backticked_line_is_not_turned_into_a_footnote_definition():
+    # The second pass takes its spans from the RAW text, the same matches
+    # the mask blanks. Deriving them from the code-masked copy instead
+    # fabricates a definition here -- this line does not start with `[^`, so
+    # mistune reads an ordinary paragraph -- and counts the link twice.
+    content = "`a`[^1]: see [[Kappa]] here\n"
+    assert [link.target for link in extract_wikilinks(content)] == ["Kappa"]
+
+
+def test_retarget_rewrites_a_link_inside_a_footnote_definition_and_one_after_it():
+    """Ordering, not just reachability. `retarget_wikilinks()` applies its
+    edits in `reversed()` order, which is only valid while they ascend --
+    and the definition pass produces items out of order by construction.
+    Without the merge sort this came back as `ref[^1] aNew Page[[Old]]`."""
+    content = "[^1]: see [[Old]] end\n\nref[^1] and [[Old]] here\n"
+
+    out, count = markup.retarget_wikilinks(
+        content,
+        old_path="Old.md",
+        new_path="New Page.md",
+        path_index=_index("Old.md"),
+        link_index=_index("New Page.md"),
+    )
+
+    assert count == 2
+    assert out == "[^1]: see [[New Page]] end\n\nref[^1] and [[New Page]] here\n"
+
+
+def test_retarget_leaves_a_footnote_definition_byte_exact_around_the_link():
+    # The rewrite is by character offset into the ORIGINAL text, and the
+    # second pass reports offsets into that same string (it scans a
+    # SAME-LENGTH masked copy) -- so the definition's own marker,
+    # continuation indent and CRLF line endings all have to survive intact.
+    content = "ref[^1]\r\n\r\n[^1]: line one [[Old.md#H|D]]\r\n    continuation\r\n"
+
+    out, count = markup.retarget_wikilinks(
+        content,
+        old_path="Old.md",
+        new_path="New.md",
+        path_index=_index("Old.md"),
+        link_index=_index("New.md"),
+    )
+
+    assert count == 1
+    assert out == "ref[^1]\r\n\r\n[^1]: line one [[New.md#H|D]]\r\n    continuation\r\n"
+
+
+def test_extract_wikilinks_does_not_quadratically_blow_up_on_many_footnotes():
+    # The link pass now walks chunks against definition spans; both lists
+    # ascend, so it is a merge-join. The obvious nested-loop form is
+    # quadratic on exactly this shape -- the same document the tag guard
+    # below uses, measured at 42s before the merge-join.
+    content = "".join(f"para{i}.[^{i}]\n\n[^{i}]: footnote {i} body.\n\n" for i in range(20_000))
+    start = time.monotonic()
+    extract_wikilinks(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
 def test_extract_tags_does_not_quadratically_blow_up_on_many_footnotes():
     content = "".join(f"para{i}.[^{i}]\n\n[^{i}]: footnote {i} body.\n\n" for i in range(20_000))
     start = time.monotonic()
@@ -2768,6 +2894,48 @@ def test_shortest_link_target_qualifies_both_sides_of_a_collision():
     assert markup.shortest_link_target("archive/Meeting.md", index) == "archive/Meeting"
     assert markup.shortest_link_target("projects/Meeting.md", index) == "projects/Meeting"
     assert markup.shortest_link_target("Solo.md", index) == "Solo"
+
+
+def test_shortest_link_target_falls_back_to_the_full_path_when_no_suffix_is_unique():
+    """The branch the docstring's "unambiguously" promise does not cover,
+    pinned in round 47. A page whose full path is ANOTHER page's suffix owns
+    no unique key -- for a root-level page the full path IS the basename --
+    so the loop finds nothing and the fallback returns the full path
+    untested. It is still exactly right, for a reason that lives in
+    `resolve_target_path()`: an exact full-path match beats a suffix match.
+    Every other collision test here uses two NESTED pages, which is the
+    arrangement that never reaches this line."""
+    index = _index("Meeting.md", "projects/Meeting.md")
+
+    assert index["Meeting.md"] == ["Meeting.md", "projects/Meeting.md"]  # no spelling names it alone
+    assert markup.shortest_link_target("Meeting.md", index) == "Meeting"
+    assert resolve_target_path("Meeting", index) == "Meeting.md"
+
+    deeper = _index("notes/Foo.md", "a/notes/Foo.md")
+    assert markup.shortest_link_target("notes/Foo.md", deeper) == "notes/Foo"
+    assert resolve_target_path("notes/Foo", deeper) == "notes/Foo.md"
+
+
+def test_shortest_link_target_cannot_name_one_composition_twin_over_the_other():
+    """The one case where the fallback's answer really does resolve
+    elsewhere, and the reason it still returns rather than raises: no return
+    value would do better. An NFC and an NFD spelling of one name are two
+    files on a composition-preserving filesystem (ext4, the deployment
+    target -- `ambiguous_targets()` reports exactly this), and both
+    `build_target_index()` and `resolve_target_path()` normalize to NFC, so
+    EVERY spelling of either twin resolves to whichever comes first in index
+    order. Pinned so the documented exception is measured, not just
+    described."""
+    nfc = unicodedata.normalize("NFC", "café.md")
+    nfd = unicodedata.normalize("NFD", "café.md")
+    index = _index(*sorted([nfc, nfd]))
+
+    winner = sorted([nfc, nfd])[0]
+    assert {resolve_target_path(spelling, index) for spelling in (nfc, nfd, nfc[:-3], nfd[:-3])} == {winner}
+    # Each twin gets its own spelling back -- and both of them, whichever
+    # page they were asked for, name the same one page.
+    for twin in (nfc, nfd):
+        assert resolve_target_path(markup.shortest_link_target(twin, index), index) == winner
 
 
 def test_shortest_link_target_uses_an_intermediate_suffix_when_that_is_enough():

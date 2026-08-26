@@ -6534,9 +6534,19 @@ def test_orphaned_assets_follows_the_filesystems_own_case_rules(storage: LocalFi
 
 def test_orphaned_assets_sees_an_embed_inside_a_footnote_definition(storage: LocalFileStorage) -> None:
     """mistune parses a footnote definition's inline content and renders the
-    embed normally, but `extract_wikilinks()` blanks definitions wholesale
-    (round 44). That masking is right where a false positive means a phantom
-    graph edge and wrong here, where a false negative means a deleted file."""
+    embed normally, and this report has never depended on the extractors to
+    notice: it reads the URLs the RENDERED page asks for.
+
+    That independence is the point of the test, and it is what round 47
+    changed around it. `extract_wikilinks()` used to blank definitions
+    wholesale (round 44) and this docstring used to say that masking was
+    "right for the graph and wrong here" -- both halves are now stale.
+    Round 47 found the masking was wrong for the graph too (a live,
+    rendered link inside a definition never became an edge) and made the
+    extractor scan definitions, so nothing here is compensating for a mask
+    any more. Keep the test: it pins that this report survives whatever the
+    extractors do, which is the property that matters when the answer is
+    read as "files you can delete"."""
     storage.root.mkdir(parents=True, exist_ok=True)
     (storage.root / "attachments").mkdir()
     (storage.root / "attachments" / "chart.png").write_bytes(b"x")

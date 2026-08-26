@@ -3404,7 +3404,9 @@ class LocalFileStorage(WikiStorage):
         feature end to end turned up three more paths than the design
         anticipated (ordinary CommonMark images, symlink aliases and case-only
         differences that the serving route resolves but the index does not, and
-        embeds inside footnote definitions that `extract_wikilinks()` masks).
+        embeds inside footnote definitions, which `extract_wikilinks()` used to
+        mask wholesale -- it now scans them, round 47, so this path is covered
+        twice rather than once).
         Treat any new syntax the renderer learns as a new path into this list.
 
         An AMBIGUOUS embed counts as referencing EVERY candidate, via
