@@ -2006,6 +2006,26 @@ _DOCUMENT_ATTRIBUTE_SHAPES = {
     # Table spans, unchanged: `int`s from `office_cells`.
     ("colspan", re.compile(r"^[0-9]{1,3}$")),
     ("rowspan", re.compile(r"^[0-9]{1,3}$")),
+    # THE PAPER, and the one shape this set grew by when `<w:sectPr>` started
+    # being read. It is a CLASS LIST drawn from a closed set, not a number:
+    # `office.py` bounds `w:pgSz`/`w:pgMar` and then quantizes them to one of
+    # `office._PAPERS` and to a quarter-inch count 1..8, so the file's numbers
+    # decide WHICH of `office.css`'s hand-written rules applies and never what
+    # any of them says. The alternative -- `style="--page-w:816;..."` -- is a
+    # genuinely different KIND of sink and is refused for that reason:
+    # autoescape closes the HTML container completely and provides nothing at
+    # all inside a CSS one, so `816;background:url(https://evil.example/x)`
+    # would be emitted verbatim and fetched. The paper names are spelled out
+    # here rather than imported so that adding one to `office.py` fails this
+    # test until it is argued here too.
+    (
+        "class",
+        re.compile(
+            r"^office-page(?: office-pg-(?:letter|letter-land|legal|legal-land"
+            r"|a4|a4-land|a5|a5-land|b5|b5-land)"
+            r" office-pmv-[1-8] office-pmh-[1-8])?$"
+        ),
+    ),
 }
 #: Attribute values that are fixed literals in the macro, not derived from
 #: anything: class names, the outline's label, `<details open>`.
@@ -2017,7 +2037,6 @@ _DOCUMENT_FIXED_ATTRIBUTES = {
         "office-outline-count",
         "office-outline-list",
         "office-desk",
-        "office-page",
         "office-title",
         "office-subtitle",
         "office-quote",
@@ -2030,9 +2049,25 @@ _DOCUMENT_FIXED_ATTRIBUTES = {
         "office-b",
         "office-n",
         "office-b office-n",
+        # The note groups, and there are TWO pairs because the fragment can be
+        # wrong about two different things. `office_notes` ships the
+        # continuous-sheet row visible and the paged rows `hidden`, and
+        # `office_preview.js` swaps them only once it has actually laid pages
+        # out -- so the un-scripted state carries the note that is true of it.
+        "office-note-flat",
+        "office-note-paged",
+        # The other pair is the file's own paper against the window's, and it
+        # is swapped by a MEDIA QUERY rather than by script: below
+        # `office.css`'s phone breakpoint `--page-squeeze` overrides the width
+        # and both margins, so "The page size is the file's own" is false
+        # there -- for a reader with a dead script exactly as much as for one
+        # without, which is why no script may be involved in choosing.
+        "office-note-paper",
+        "office-note-squeezed",
     },
     "aria-label": {"Document outline"},
     "open": {None, "", "open"},
+    "hidden": {None, "", "hidden"},
 }
 
 
@@ -2284,7 +2319,13 @@ def test_the_outline_costs_no_more_than_the_outline_is_allowed_to_be(tmp_path):
 
     preview = office.preview(source)
 
-    assert len(preview.blocks[0].runs) == 1900, "the runs are all still there; only the outline is bounded"
+    # The runs are now clipped by `_MAX_PARAGRAPH_TEXT` as well, which is the
+    # ROUND-NINE bound and a different one: it stops the paragraph reaching the
+    # template at all, where this test's bound stops the outline projecting it.
+    # Both still have to hold, and this is the one that fails if `_outline()`
+    # goes back to building before it clips -- 10 runs of 2,000 characters is
+    # still 250x the row it produces.
+    assert 2 <= len(preview.blocks[0].runs) <= office._MAX_PARAGRAPH_TEXT // office._MAX_TEXT + 1
     assert len(preview.outline[0].text) == office._MAX_OUTLINE_TEXT + 1, "the row is what it always was"
     assert _peak_bytes(lambda: office._outline(preview.blocks)) <= _OUTLINE_COST_CEILING
 
@@ -2403,44 +2444,777 @@ def test_a_document_with_one_heading_gets_no_outline_column(tmp_path):
     assert "<h3" in fragment
 
 
-def test_the_notes_say_pages_are_not_drawn_and_numbering_is_not_read(tmp_path):
-    """A white sheet with 1in margins is a strong cue, and these two sentences
-    are what stop it reading as a claim the file cannot support. Neither is
-    deleted by this round's work -- both describe something still missing."""
+def test_the_notes_track_which_of_the_two_states_the_reader_is_looking_at(tmp_path):
+    r"""The note that had to be replaced, and the shape of its replacement.
+
+    "Pages are not shown: a Word file does not record where its pages break."
+    became false the moment a boundary was drawn, and deleting a caveat that
+    was not fixed is the one option that was never available. What replaces it
+    is three groups, because the fragment can be in either of two states and
+    only one sentence is true of each:
+
+    * `notes` -- true either way (the page setup, the author's own page break,
+      colours, hyperlinks, list markers).
+    * `flat_notes` -- true while the document is one continuous sheet, which is
+      what the SERVER sends and what a reader with a dead script keeps forever.
+    * `paged_notes` -- true only once `office_preview.js` has actually laid
+      pages out. Shipped `hidden`; the script reveals them and removes the flat
+      one at the moment it paginates.
+
+    Shipping "these are this preview's pages" unconditionally would put a claim
+    about pages next to a document that has none in exactly the state -- a
+    broken script -- where nobody is left to correct it.
+    """
     source = _docx(tmp_path / "noted.docx", _paragraph("h", style="Heading1") + _list_item("item"))
 
-    notes = office.preview(source).notes
+    preview = office.preview(source)
 
-    assert "Pages are not shown: a Word file does not record where its pages break." in notes
-    assert any("numbering is not read" in note for note in notes)
+    assert "Pages are not shown here: this is one continuous sheet." in preview.flat_notes
+    assert any("this preview's pages" in note for note in preview.paged_notes)
+    assert not any("page" in note and "preview's pages" in note for note in preview.notes)
+    # The author's own `<w:br w:type="page">` is still not drawn as a boundary,
+    # and that caveat survived rather than being deleted with the old one.
+    assert "A page break the author inserted ends its line, but is not drawn as a page boundary." in preview.notes
+    assert any("numbering is not read" in note for note in preview.notes)
+
+    fragment = _fragment(preview)
+
+    # The un-scripted state ships COMPLETE and the scripted one ships hidden,
+    # the same rule `office_sheets` follows with its panes and its tab strip.
+    assert '<li class="office-note-flat">' in fragment
+    assert '<li class="office-note-paged" hidden>' in fragment
 
 
-def test_the_notes_say_the_sheet_is_this_previews_own_page_and_not_the_files():
-    r"""The paper is a fixed US-Letter portrait sheet with 1in margins, and the
-    file's own `<w:sectPr><w:pgSz>`/`<w:pgMar>` are NOT read.
+def _sect(
+    size: str, margins: str = 'w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"', *, revoked: str = ""
+) -> str:
+    """A `<w:sectPr>` with both attribute strings passed through VERBATIM, so a
+    hostile value reaches the parser exactly as a file would write it.
 
-    That is a decision, not an omission, and it is the same one `docs/SPEC.md`
-    D5 already makes about `w:ind`/`w:spacing`/`w:jc`: a number the file
-    declares reaching layout is the line this module exists not to cross, and
-    it could only arrive as a `style=` attribute or a CSS variable built from
-    file content -- the first attribute value in this fragment not minted by
-    this server, which clause (1) of the document invariant enumerates as a
-    closed set.
+    `revoked` is a `<w:sectPr>` to bury in a `<w:sectPrChange>` inside this
+    one -- the shape Word writes with Track Changes on, and the reason a
+    `<w:sectPr>` cannot be recognised by its own tag: the nested one holds the
+    setup the author REPLACED and closes FIRST."""
+    change = f'<w:sectPrChange w:id="1" w:author="reviewer" w:date="2026-08-27T00:00:00Z">{revoked}</w:sectPrChange>'
+    return f"<w:sectPr><w:pgSz {size}/><w:pgMar {margins}/>{change if revoked else ''}</w:sectPr>"
 
-    Unlike a page BREAK, though, page setup genuinely is in the file: the
-    vault's own report declares `w:w="12240" w:h="15840"` and 1.25in side
-    margins and renders here at 1in. So the sheet is a claim the file does not
-    support, and this note is what scopes it -- exactly the job the pagination
-    note does for the boundary that is not drawn.
+
+_LETTER = 'w:w="12240" w:h="15840"'
+
+#: Page setups this preview must refuse, each falling back to its own sheet.
+#: Nothing here may raise, hang, or reach layout. The first four are the shapes
+#: a bare `int()` accepts and no OOXML writer produces; the middle group is what
+#: makes a paginator's divisor zero or negative; the last group is a page this
+#: module simply has no paper for, which is a refusal and not a failure.
+_HOSTILE_PAGE_SETUPS = {
+    "a width of four thousand digits": _sect(f'w:w="{"9" * 4000}" w:h="15840"'),
+    # 4,400 digits is past CPython's int/str limit, so a bare `int()` here is a
+    # `ValueError` out of an unauthenticated GET -- this module's round-eight
+    # lesson, arriving through a new attribute.
+    "a height past what int() will parse": _sect(f'w:w="12240" w:h="{"9" * 4400}"'),
+    "fullwidth digits": _sect('w:w="１２２４０" w:h="15840"'),
+    "arabic-indic digits": _sect('w:w="١٢٢٤٠" w:h="15840"'),
+    "underscored digits": _sect('w:w="1_2_2_4_0" w:h="15840"'),
+    "whitespace-padded digits": _sect('w:w="  12240  " w:h="15840"'),
+    "a schema-legal inch measure": _sect('w:w="8.5in" w:h="11in"'),
+    "a fractional twip": _sect('w:w="12240.5" w:h="15840"'),
+    "an empty width": _sect('w:w="" w:h="15840"'),
+    "a zero page": _sect('w:w="0" w:h="0"'),
+    "a negative page": _sect('w:w="-12240" w:h="-15840"'),
+    "margins wider than the page": _sect(_LETTER, 'w:top="1440" w:right="6000" w:bottom="1440" w:left="6000"'),
+    "margins exactly the page": _sect(_LETTER, 'w:top="7920" w:right="6120" w:bottom="7920" w:left="6120"'),
+    "margins taller than the page": _sect(_LETTER, 'w:top="8000" w:right="1440" w:bottom="8000" w:left="1440"'),
+    "a margin past what the stylesheet has": _sect(
+        _LETTER, 'w:top="1440" w:right="4320" w:bottom="1440" w:left="4320"'
+    ),
+    "top and bottom margins that differ": _sect(_LETTER, 'w:top="1440" w:right="1440" w:bottom="720" w:left="1440"'),
+    "no pgSz at all": '<w:sectPr><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>',
+    "no pgMar at all": f"<w:sectPr><w:pgSz {_LETTER}/></w:sectPr>",
+    "one twip past Word's largest page": _sect('w:w="31681" w:h="31681"'),
+    "a paper this preview has no sheet for": _sect('w:w="10000" w:h="13000"'),
+    # THE PAIR CHECK's own fixture, and the only shape that reaches it: every
+    # value here is individually inside its range -- A5 is paper this preview
+    # has, and 2in is a margin the stylesheet has a rule for -- and the two
+    # together leave a 175px column. What each margin is says nothing about
+    # what they leave behind, and what they leave behind is the number a
+    # paginator divides by.
+    "the widest margins the stylesheet has, on the smallest paper it has": _sect(
+        'w:w="8391" w:h="11906"', 'w:top="2880" w:right="2880" w:bottom="2880" w:left="2880"'
+    ),
+    # A LIVE setup this preview has no paper for, with a perfectly good one
+    # buried in the tracked change beside it. The revoked copy must not be
+    # promoted just because the live one was refused: falling back is a
+    # statement about the file's CURRENT page setup, and "the page size is the
+    # file's own" would be false in the one direction that matters if a
+    # cancelled setup could stand in for it.
+    "a paper this preview has no sheet for, with a usable one revoked beside it": _sect(
+        'w:w="10000" w:h="13000"', revoked=_sect(_LETTER)
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_HOSTILE_PAGE_SETUPS))
+def test_a_page_setup_this_preview_cannot_draw_falls_back_and_says_so(tmp_path, shape):
+    r"""Every quantity read out of `<w:sectPr>` is bounded BEFORE `int()` sees
+    it, and a page setup that survives the bounds but is not paper this
+    preview has falls back WHOLE -- never clamped.
+
+    Two reasons it is a refusal and not a clamp. A clamped margin is a third
+    number that is neither the file's nor the preview's, and there is no note
+    that describes it truthfully. And the pair check (`w - left - right`) is
+    the one bound that actually stops something: that difference is what any
+    "how many pages is this" computation DIVIDES by, and `<w:pgMar
+    w:left="6000" w:right="6000"/>` on ordinary Letter paper is one attribute
+    away from an ordinary file -- with a naive reader it makes the column
+    negative and the paginator does not terminate.
+
+    Asserted as "no class reaches the fragment, and the note says the sheet is
+    this preview's own", plus an allocation ceiling, so it fails rather than
+    hangs.
     """
-    vault = sorted(Path("wiki_data/attachments").glob("*.docx"))
-    if not vault:
-        pytest.skip("no vault attachments in this checkout")
+    source = _docx(tmp_path / "hostile-page.docx", _paragraph("body") + _HOSTILE_PAGE_SETUPS[shape])
 
-    notes = office.preview(vault[0]).notes
+    preview = None
 
-    assert "The page size and margins are this preview's own; the file's own page setup is not read." in notes
-    assert "Pages are not shown: a Word file does not record where its pages break." in notes
+    def read():
+        nonlocal preview
+        preview = office.preview(source)
+
+    peak = _peak_bytes(read)
+
+    assert preview.page_class == "", f"{shape} reached the stylesheet as {preview.page_class!r}"
+    assert (
+        "The page size and margins are this preview's own; the file's own page setup could not be shown."
+        in preview.notes
+    )
+    assert peak <= _DOCUMENT_COST_CEILING, f"{peak} bytes of heap out of a {source.stat().st_size}-byte attachment"
+    fragment = _assert_document_invariant(preview)
+    assert 'class="office-page"' in fragment
+
+
+@pytest.mark.parametrize(
+    ("size", "margins", "expected"),
+    [
+        # The vault's own report, and the inaccuracy this round fixes: Letter
+        # with 1in top/bottom and 1.25in sides, rendered until now at 1in.
+        (
+            _LETTER,
+            'w:top="1440" w:right="1800" w:bottom="1440" w:left="1800"',
+            "office-pg-letter office-pmv-4 office-pmh-5",
+        ),
+        # A4 landscape as Word writes it: `w`/`h` already swapped, which is
+        # why `w:orient` is not read at all.
+        (
+            'w:w="16838" w:h="11906"',
+            'w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"',
+            "office-pg-a4-land office-pmv-3 office-pmh-3",
+        ),
+        (
+            'w:w="11906" w:h="16838"',
+            'w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"',
+            "office-pg-a4 office-pmv-4 office-pmh-4",
+        ),
+        (
+            'w:w="12240" w:h="20160"',
+            'w:top="720" w:right="720" w:bottom="720" w:left="720"',
+            "office-pg-legal office-pmv-2 office-pmh-2",
+        ),
+        # A writer that disagrees about A4 by a twip is still writing A4.
+        (
+            'w:w="11907" w:h="16840"',
+            'w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"',
+            "office-pg-a4 office-pmv-4 office-pmh-4",
+        ),
+        # `w:orient` is unread, so a value chosen to reach an attribute reaches
+        # nothing -- and a landscape claim that contradicts portrait dimensions
+        # has no resolution to get wrong.
+        (
+            'w:w="12240" w:h="15840" w:orient="&lt;script&gt;alert(1)&lt;/script&gt;"',
+            'w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"',
+            "office-pg-letter office-pmv-4 office-pmh-4",
+        ),
+        # Word writes a negative body margin when a header overlaps the text.
+        # `w:top` is `ST_SignedTwipsMeasure`, so it is a margin of nothing --
+        # and 0 quantizes out of the stylesheet's range, so this falls back.
+        (_LETTER, 'w:top="-720" w:right="1440" w:bottom="-720" w:left="1440"', ""),
+    ],
+)
+def test_the_paper_is_the_files_own_page_setup_quantized_to_a_sheet_this_preview_has(tmp_path, size, margins, expected):
+    r"""`<w:sectPr><w:pgSz>`/`<w:pgMar>` ARE in the file -- unlike where its
+    pages break -- and refusing to read them made the FIXED US-Letter sheet the
+    less truthful of the two options: a file that says A4 landscape rendered
+    portrait, and once boundaries are drawn a wrong page size is a wrong page
+    COUNT on screen rather than a typographic slip.
+
+    What reaches the fragment is a CLASS LIST out of a closed set, never a
+    number. The file's dimensions choose WHICH of `office.css`'s hand-written
+    rules applies; the margins are rounded to a quarter inch inside 1..8 steps.
+    So the alternative -- `style="--page-w:816;..."` -- never arises, and it is
+    the one shape that would matter: Jinja's autoescape closes the HTML
+    container completely and provides nothing whatever inside a CSS one.
+    """
+    source = _docx(tmp_path / "geometry.docx", _paragraph("body") + _sect(size, margins))
+
+    preview = office.preview(source)
+
+    assert preview.page_class == expected
+    fragment = _assert_document_invariant(preview)
+    assert (f'class="office-page {expected}"' if expected else 'class="office-page"') in fragment
+
+
+def test_the_paper_classes_office_py_can_emit_all_have_a_rule_in_office_css():
+    """The closed set lives in two files and has to agree in both.
+
+    `office.py` picks a class name; `office.css` is where the only numbers are.
+    A paper added to `_PAPERS` with no rule beside it renders at the default
+    sheet while `notes` says the page size is the file's own -- a false fact on
+    screen produced by a set that drifted, which is exactly the failure mode
+    the enumerated `_DOCUMENT_ATTRIBUTE_SHAPES` exists to prevent on the other
+    side.
+    """
+    office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
+
+    for paper in office._PAPERS:
+        assert f".office-pg-{paper} " in office_css, f"office.py can emit office-pg-{paper} and office.css has no rule"
+    for steps in range(office._MIN_MARGIN_STEPS, office._MAX_MARGIN_STEPS + 1):
+        assert f".office-pmv-{steps} " in office_css
+        assert f".office-pmh-{steps} " in office_css
+    # And nothing in the stylesheet claims a paper Python cannot choose.
+    assert set(re.findall(r"\.office-pg-([a-z0-9-]+) ", office_css)) == set(office._PAPERS)
+
+
+def test_the_first_section_wins_and_a_block_cap_cannot_change_the_paper(tmp_path):
+    r"""A `.docx` may carry several `<w:sectPr>`, and which one is taken is not
+    a matter of taste.
+
+    Word stores every section's geometry but the last on the LAST PARAGRAPH of
+    that section (`<w:pPr><w:sectPr>`), and the last one as the final child of
+    `<w:body>`. So the body-level element of a single-section document is at
+    the very END of the part -- which means LAST-WINS gives the same file a
+    different page size depending on whether the walk hit `_MAX_BLOCKS`: a cap
+    deciding a paper size, and a page count with it.
+
+    First-wins is section 1's own setup, it is exactly one `_page_setup()` call
+    however many sections the file declares, and it is stable under truncation.
+    The cost is stated rather than hidden: a single-section document long
+    enough to hit the cap never reaches its geometry and falls back -- it
+    already carries "only the beginning is shown", and the geometry note sits
+    beside it.
+    """
+    two = (
+        _paragraph("section one")
+        + f"<w:p><w:pPr>{_sect('w:w="16838" w:h="11906"')}</w:pPr></w:p>"
+        + _paragraph("section two")
+        + _sect(_LETTER)
+    )
+    source = _docx(tmp_path / "sections.docx", two)
+    # Long enough that the cap bites several chunks before the body-level
+    # `<w:sectPr>` is ever fed to the parser -- the walk stops READING, which
+    # is the property that makes the cap cheap and the reason it can outrun
+    # the one element that carries the geometry.
+    long = _docx(
+        tmp_path / "long.docx",
+        "".join(_paragraph(f"p{n} " + "본문" * 100) for n in range(office._MAX_BLOCKS * 8)) + _sect(_LETTER),
+    )
+
+    preview = office.preview(source)
+    truncated = office.preview(long)
+
+    assert preview.page_class.startswith("office-pg-a4-land"), "the first section's paper, not the body-level one"
+    assert "This file changes its page setup part-way through; every page below uses the first one." in preview.notes
+    # A single-section document past the cap never reaches its own `sectPr`,
+    # and the note it gets is the fallback one rather than a wrong claim.
+    assert truncated.page_class == ""
+    assert any("only the beginning is shown" in note for note in truncated.notes)
+    assert (
+        "The page size and margins are this preview's own; the file's own page setup could not be shown."
+        in truncated.notes
+    )
+
+
+@pytest.mark.parametrize("owner", ["body", "paragraph"])
+def test_a_page_setup_the_author_revoked_is_not_the_paper_this_preview_draws(tmp_path, owner):
+    r"""A `<w:sectPr>` cannot be recognised by its own tag, because it NESTS.
+
+    `<w:sectPrChange>` -- what Word writes with Track Changes on -- legally
+    contains a whole `<w:sectPr>` holding the setup the author REPLACED, and
+    `drain()` reports end events innermost-first, so "the first `<w:sectPr>`
+    this walk drains wins" took the revoked one. Measured before the fix: a
+    document whose live setup is A4 landscape with 0.5in margins, carrying a
+    `<w:sectPrChange>` with the old Letter/1in setup, rendered
+    `office-pg-letter office-pmv-4 office-pmh-4` -- the wrong paper, the wrong
+    measure and so a wrong "Preview page N of M" -- under a note reading "The
+    page size is the file's own". That is precisely the false-fact-on-screen
+    this whole design exists to refuse, arriving through a revision record.
+
+    The rule is about the OWNER, not the element: a `<w:sectPr>` is a section
+    where a section may legally live, as a child of `<w:body>` or of a
+    `<w:pPr>`, and `find()` on the owner cannot see a revision copy at all.
+    Both owners are tested because they are two different code paths through
+    the same rule, and both are shapes Word really writes.
+    """
+    a4_land = ('w:w="16838" w:h="11906"', 'w:top="720" w:right="720" w:bottom="720" w:left="720"')
+    live = _sect(*a4_land, revoked=_sect(_LETTER))
+    body = (
+        _paragraph("body") + live
+        if owner == "body"
+        # Section 1's setup, where Word puts every section's but the last: on
+        # that section's last paragraph. The document's own final section
+        # declares the same geometry, so nothing here CHANGES the page setup
+        # -- only the revision record claims a different one.
+        else f"<w:p><w:pPr>{live}</w:pPr></w:p>" + _paragraph("body") + _sect(*a4_land)
+    )
+    source = _docx(tmp_path / f"revoked-{owner}.docx", body)
+
+    preview = office.preview(source)
+
+    assert preview.page_class == "office-pg-a4-land office-pmv-2 office-pmh-2", "the revoked setup reached the sheet"
+    # And the revision copy is not a SECTION either, so it cannot produce the
+    # "this file changes its page setup part-way through" note on a file whose
+    # author changed the setup once and left one setup behind.
+    assert not any("changes its page setup" in note for note in preview.notes)
+    if owner == "body":
+        assert not any("divided into several sections" in note for note in preview.notes)
+    _assert_document_invariant(preview)
+
+
+def test_the_page_setup_note_reports_a_difference_that_was_seen_and_not_a_count(tmp_path):
+    r"""`sections > 1` is a count, and "this file changes its page setup
+    part-way through" is a claim about the setups themselves.
+
+    They are not the same statement, and the gap is the COMMON case rather
+    than an exotic one: a continuous section break -- the ordinary way a
+    `.docx` changes column count mid-page -- copies the page setup verbatim,
+    so every such file was told its page setup changes when it does not. A
+    note that says something the file does not is the same failure as a page
+    boundary the file does not support; this feature's notes exist to refuse
+    exactly that.
+
+    Two sections, byte-identical geometry, and the sentence that survives is
+    the one the counter really does support.
+    """
+    same = _paragraph("one") + f"<w:p><w:pPr>{_sect(_LETTER)}</w:pPr></w:p>" + _paragraph("two") + _sect(_LETTER)
+    differs = (
+        _paragraph("one")
+        + f"<w:p><w:pPr>{_sect(_LETTER)}</w:pPr></w:p>"
+        + _paragraph("two")
+        + _sect('w:w="16838" w:h="11906"')
+    )
+
+    unchanged = office.preview(_docx(tmp_path / "same.docx", same))
+    changed = office.preview(_docx(tmp_path / "differs.docx", differs))
+
+    assert not any("changes its page setup" in note for note in unchanged.notes)
+    assert "This file is divided into several sections; every page below uses the first one's page setup." in (
+        unchanged.notes
+    )
+    assert "This file changes its page setup part-way through; every page below uses the first one." in changed.notes
+    # Both are laid out on section 1's paper, which is what both sentences say.
+    assert unchanged.page_class == changed.page_class == "office-pg-letter office-pmv-4 office-pmh-4"
+
+
+def test_which_documents_reach_their_own_page_setup_does_not_depend_on_a_read_boundary(tmp_path):
+    r"""A cap deciding a paper size is the thing first-wins exists to prevent,
+    and for one round it still happened -- keyed on compression rather than on
+    block count.
+
+    `_MAX_BLOCKS` was tested once per 64 KiB chunk, so a document that hit the
+    cap mid-chunk went on draining the REST of that chunk, and a short-but-
+    capped document could reach the body-level `<w:sectPr>` at the end of the
+    part while a longer one could not. Measured, two 450-paragraph documents
+    that both declare A4 and both truncate to 400 blocks: 17,225 bytes of
+    `word/document.xml` gave `office-pg-a4 office-pmv-4 office-pmh-4`, and
+    332,225 bytes gave `""`. Same rule, same cap, different paper, because of
+    where a read boundary fell.
+
+    The pair is the test, not one long document -- a single fixture passes on
+    whichever side of the boundary it happens to sit, which is how the
+    property was got wrong.
+    """
+    sources = [
+        _docx(
+            tmp_path / f"trunc-{pad}.docx",
+            "".join(_paragraph(f"p{n} " + "x" * pad) for n in range(office._MAX_BLOCKS + 50))
+            + _sect('w:w="11906" w:h="16838"'),
+        )
+        for pad in (0, 700)
+    ]
+
+    previews = [office.preview(source) for source in sources]
+
+    for preview, source in zip(previews, sources, strict=True):
+        with zipfile.ZipFile(source) as archive:
+            part = len(archive.read("word/document.xml"))
+        assert any("only the beginning is shown" in note for note in preview.notes), part
+        # Truncated before the parser reaches the body-level `<w:sectPr>`, so
+        # the sheet is this preview's own -- and it says so.
+        assert preview.page_class == "", f"{part} bytes of document.xml reached a page setup {part} bytes did not"
+        assert (
+            "The page size and margins are this preview's own; the file's own page setup could not be shown."
+            in preview.notes
+        )
+
+
+def test_a_paragraph_costs_the_characters_it_shows_and_not_the_characters_it_has(tmp_path):
+    r"""Round nine, and the same bug class in the same shape as round eight:
+    the budget's unit is not the output's unit.
+
+    `_MAX_TEXT` clips a RUN. `_MAX_BLOCKS` counts PARAGRAPHS. Nothing counted
+    the characters a paragraph puts on paper, so a `.docx` of three paragraphs
+    was under every cap this module had while reaching the template as ~1.1M
+    characters -- measured, a **5,914-byte** attachment rendering a 411,896px
+    sheet, 478 pages of continuous paper, with `notes` reporting the document
+    shown whole because 3 < 400.
+
+    That was already wrong before anything drew a page boundary. It matters
+    more now because the client-side paginator's cost is driven by pages and
+    lines rather than by blocks -- so this is the SERVER half of the bound the
+    paginator's own page ceiling is the client half of.
+
+    Asserted in characters (the unit the fragment emits) and in allocated
+    bytes, so it fails rather than hangs.
+    """
+    body = ("<w:p>" + f"<w:r><w:t>{_LONG_RUN}</w:t></w:r>" * 700 + "</w:p>") * 3
+    source = _docx(tmp_path / "huge.docx", body)
+    assert source.stat().st_size < 20_000, "the point is that this is a small file"
+
+    preview = None
+
+    def read():
+        nonlocal preview
+        preview = office.preview(source)
+
+    peak = _peak_bytes(read)
+    fragment = _assert_document_invariant(preview)
+
+    for block in preview.blocks:
+        characters = sum(len(run.text) for run in block.runs)
+        assert characters <= office._MAX_PARAGRAPH_TEXT + office._MAX_TEXT + 1, characters
+    assert len(fragment) < 5 * len(preview.blocks) * office._MAX_PARAGRAPH_TEXT
+    assert peak <= _DOCUMENT_COST_CEILING, f"{peak} bytes of heap out of a {source.stat().st_size}-byte attachment"
+    # And the truncation is VISIBLE, the same way `_clip()`'s is: a cut a
+    # reader cannot see is the failure this module's notes policy refuses.
+    assert preview.blocks[0].runs[-1].text == "…"
+
+
+def test_no_page_boundary_exists_in_anything_the_server_sends(tmp_path):
+    r"""The whole of the degraded story, asserted from both ends.
+
+    Every paged rule hangs off `.office-paged`, a class only `paginate()` sets,
+    and `.office-sheet`, an element only `paginate()` creates. So with the
+    script dead, thrown, or refusing -- a document over the page ceiling, a
+    window too narrow to hold the paper -- not one of those rules matches and
+    the reader gets the continuous sheet this feature shipped last round,
+    outline and notes intact. That is the same rule `office_sheets` follows by
+    shipping every pane visible: the un-scripted state is the complete one.
+    """
+    macros = (_TEMPLATES / "_macros.html").read_text(encoding="utf-8")
+    office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
+    script = (_TEMPLATES / "js" / "office_preview.js").read_text(encoding="utf-8")
+    source = _docx(tmp_path / "flat.docx", _paragraph("h", style="Heading1") + _paragraph("body"))
+
+    fragment = _fragment(office.preview(source))
+
+    # `office-sheet-flow`/`office-sheet-num` and not the bare `office-sheet`,
+    # which is a substring of the SPREADSHEET pane's `office-sheet-name`.
+    for marker in ("office-sheet-flow", "office-sheet-num", "office-paged"):
+        assert marker not in macros, f"the macro emits {marker}; then a dead script leaves it half-styled"
+        assert marker not in fragment
+        assert marker in office_css and marker in script
+    # And the un-scripted note is the one that is true of the un-scripted page.
+    assert "Pages are not shown here: this is one continuous sheet." in fragment
+
+
+def test_the_paginator_refuses_before_it_measures_a_single_line():
+    r"""The bound in front of the work, one more time, on the client.
+
+    `_MAX_BLOCKS` bounds BLOCKS; this paginator's cost is driven by PAGES and
+    LINES, which the file controls and no server cap counts. A document of
+    three paragraphs can be hundreds of pages (office.py's
+    `_MAX_PARAGRAPH_TEXT` is the server half of this bound), and planning cuts
+    across them is real main-thread time on an unauthenticated GET's response.
+
+    One `getBoundingClientRect()` on the continuous article decides it -- and
+    it has to come BEFORE the read loop, before `unitsOf`, and before anything
+    is written, or the bound is paid for rather than applied. Asserted by
+    SOURCE ORDER, which is the only thing a Python test can see and is exactly
+    the property that was got wrong the first time.
+    """
+    script = (_TEMPLATES / "js" / "office_preview.js").read_text(encoding="utf-8")
+    code = re.sub(r"//[^\n]*", "", script)
+    body = code[code.index("function paginate(") :]
+
+    ceiling = body.index("MAX_PAGES")
+
+    assert ceiling < body.index("unitsOf("), "lines are measured before the page ceiling is checked"
+    assert ceiling < body.index("tops.push("), "every block is measured before the page ceiling is checked"
+    assert ceiling < body.index('classList.add("office-paged")'), "the DOM is written before the ceiling is checked"
+    # The same rule for the width refusal: measuring at one width and laying
+    # out at another put four of seven pages over their own paper.
+    assert body.index("paperBox(") < ceiling
+    assert "refuse(" in body, "a refused mode that says nothing leaves the reader with no idea one was refused"
+
+
+def _paginate_body() -> str:
+    """`paginate()`'s source with the comments stripped, split at its two
+    phases. Source order is the only thing a Python test can see of this
+    function, and it is exactly the property three of these bugs were."""
+    script = (_TEMPLATES / "js" / "office_preview.js").read_text(encoding="utf-8")
+    code = re.sub(r"//[^\n]*", "", script)
+    return code[code.index("function paginate(") :]
+
+
+def test_a_sheet_no_block_was_put_on_is_never_drawn_and_never_counted():
+    r""" "Preview page N of M" is a number on screen, so M has to be the number
+    of sheets a reader can actually see.
+
+    A block that cannot be cut -- one `<li>`, one heading, one enormous table
+    row -- stays whole and its sheet GROWS (`.office-sheet-tall`). The packer
+    also ran the page counter forward across the pages that block would have
+    spanned, and `flowFor()` then created an empty sheet for every number that
+    was skipped: measured in Chromium, a three-block document whose middle
+    block is one long `<li>` produced 11 sheets, flow heights
+    [0, 8556, 0, 0, 0, 0, 0, 0, 0, 0, 28], NINE of them empty, with blank
+    paper captioned "Preview page 4 of 11". The honest count is 3.
+
+    Two assertions because there are two halves: the arithmetic does not skip
+    pages any more, and a childless sheet is dropped before anything is
+    labelled -- the same "prevent it, then also refuse to count it" shape the
+    tall sweep already has for the opposite failure.
+    """
+    body = _paginate_body()
+    split = body.index("var flows = [];")
+    packing = body[body.index("for (i = 0; i < kids.length; i++)") : split]
+    write = body[split:]
+
+    assert "while (cur > H)" not in packing, "the counter still charges pages to a sheet that grew instead"
+    assert "children.length" in write, "nothing checks whether a sheet was given anything to hold"
+    assert write.index("children.length") < write.index("labelSheets("), "blank sheets are counted before being dropped"
+
+
+def test_the_page_ceiling_bounds_the_pages_that_are_packed_and_not_only_the_estimate():
+    r"""`MAX_PAGES` is called the page ceiling in this file and in SPEC.md, and
+    for one round it bounded a number the packer routinely exceeded.
+
+    The pre-flight `estimate` is `articleH / H`, which assumes perfect packing
+    -- while every block that cannot be cut wastes the rest of its page. It is
+    therefore a LOWER BOUND on the pages, and a correct bound on the WORK,
+    which is why it stays: measured, 400 one-row tables each just over half a
+    page tall estimated 212 (accepted) and then packed 400 sheets, labelled
+    "Preview page 400 of 400" for a document the ceiling exists to refuse past
+    300.
+
+    So the same number is applied twice: once in front of the work, and once
+    to the pages the packer actually produced -- still before a node is moved,
+    so the refusal is the ordinary fallback to the continuous sheet.
+    """
+    body = _paginate_body()
+    split = body.index("var flows = [];")
+
+    packed = [match.start() for match in re.finditer(r"page \+ 1 > MAX_PAGES", body)]
+
+    assert packed, "the ceiling is still applied to the estimate alone"
+    assert body.index("estimate > MAX_PAGES") < packed[0], "the cheap early exit must come first"
+    assert max(packed) < split, "the ceiling must be decided before anything is written"
+    assert "refuse(root, TOO_LONG)" in body, "a refusal that says nothing leaves the reader with no idea one happened"
+
+
+def test_a_throw_while_the_pages_are_being_cut_puts_the_document_back():
+    r"""The half-cut state is worse than either state it sits between, and it
+    was reachable.
+
+    `office-paged` went on at the TOP of the write phase and the notes were
+    swapped at the BOTTOM, so a throw in between left drawn, UNLABELLED page
+    boundaries under "Pages are not shown here: this is one continuous sheet."
+    Reproduced by making one `appendChild` throw: 9 `.office-sheet` elements,
+    0 `.office-sheet-num` labels, the flat note still on screen -- and
+    `schedulePagination`'s catch, whose comment claimed this could not happen,
+    performs no rollback and cannot, since by the time it runs the DOM has
+    already been rewritten.
+
+    The transition is atomic instead: the class goes on only once every cut
+    and every move has worked, and the write phase's own catch puts every
+    block back, deletes its sheets and drops the class before re-raising.
+    """
+    body = _paginate_body()
+
+    paged = body.index('classList.add("office-paged")')
+
+    assert body.index("var flows = [];") < paged, "the class is set before the sheets it describes exist"
+    assert body.index("try {") < paged, "the class is set outside the block that can undo it"
+    assert body.index("cutText(") < paged, "the class is set before the cuts that can throw"
+    assert paged < body.index("labelSheets(") < body.index("notePaged(")
+    assert 'classList.remove("office-paged")' in body, "nothing takes the class off again"
+    rollback = body[body.index("catch (error)") :]
+    assert "undo();" in rollback and "throw error;" in rollback, rollback
+
+
+def test_a_page_label_cannot_be_read_without_the_word_preview():
+    r""" "Page 8 of 37" is a claim about the document. "Preview page 8 of 37" is
+    a claim about this rendering, and it is the true one.
+
+    The qualifier travels IN THE SAME PHRASE as the number, on every sheet,
+    because a note at the foot of a 37-page scroll is not read by someone who
+    scrolled to page 8 -- and an unlabelled boundary is precisely the invented
+    fact the note this round replaced was refusing. `M` is honest for the same
+    reason the boundaries are: it is the number of sheets this browser just
+    laid out, exact by construction, not the file's own claim. (Word's own
+    count IS in `docProps/app.xml` and is deliberately never shown: both vault
+    files say `<Pages>1</Pages>` for documents of 21 and 342 blocks.)
+    """
+    script = (_TEMPLATES / "js" / "office_preview.js").read_text(encoding="utf-8")
+
+    label = script[script.index("function labelSheets(") : script.index("function paperBox(")]
+
+    assert '"Preview page "' in label
+    assert '" of "' in label
+    assert "app.xml" not in script, "Word's own cached page count is not a number this preview may show"
+    # And it is a caption on the sheet, not a word in the document. Without
+    # `user-select: none` a selection dragged across a boundary takes the
+    # label with it: measured on the paginated vault report,
+    # `article.textContent` reads "...이어진다.Preview page 2 of 122-1문장이...",
+    # the label spliced between the last word of one sheet and the first of the
+    # next -- concrete enough that it broke a paged-vs-continuous text diff.
+    # Deliberately NOT `aria-hidden`: this qualifier is exactly what a screen
+    # reader needs to hear at a boundary, so it stays in the accessibility
+    # tree and leaves the clipboard alone.
+    office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
+    caption = office_css[office_css.index(".office-sheet-num {") :].split("}")[0]
+    assert "user-select: none" in caption, caption
+    assert "aria-hidden" not in script
+
+
+def _media_blocks(css: str) -> list[tuple[str, str]]:
+    """`[(query, body)]` for every `@media` block in a stylesheet, one nesting
+    level deep -- enough for this file, which has no nested at-rules."""
+    return [
+        (match.group(1).strip(), match.group(2))
+        for match in re.finditer(r"@media\s*([^{]+)\{((?:[^{}]|\{[^{}]*\})*)\}", css)
+    ]
+
+
+def test_every_state_this_fragment_can_be_in_agrees_about_the_paper(tmp_path):
+    r"""Five states, and the sentence about the paper has to be true in each.
+
+    They are: PAGED (the script laid pages out), FLAT (it has not yet, or
+    never will), FALLBACK (no page setup this preview has a sheet for),
+    TOO NARROW (the phone breakpoint squeezes the paper), and SCRIPT DIED
+    part-way (which `paginate()` rolls back into FLAT). "The page size is the
+    file's own; its margins are shown to the nearest quarter inch." shipped
+    from the server in ALL of them for one round, and in TOO NARROW it is
+    false -- measured at a 390px viewport, a 390px-wide sheet with 22.4px
+    padding, under that sentence, with `refuse()`'s correction sitting in the
+    same list CONTRADICTING it, and with no correction at all if the script
+    was dead.
+
+    So the claim ships as a pair and the swap is a MEDIA QUERY, at the same
+    breakpoint that does the squeezing -- not a script, because a reader whose
+    script never ran is in exactly these two states as well. The fallback
+    state needs no pair: this preview's own sheet is this preview's own at
+    every width, and one sentence is the whole truth.
+    """
+    read = office.preview(_docx(tmp_path / "paper.docx", _paragraph("body") + _sect(_LETTER)))
+    fallback = office.preview(_docx(tmp_path / "nopaper.docx", _paragraph("body") + _sect('w:w="10000" w:h="13000"')))
+    office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
+    script = re.sub(r"//[^\n]*", "", (_TEMPLATES / "js" / "office_preview.js").read_text(encoding="utf-8"))
+
+    assert read.paper_notes and read.squeezed_notes, "the geometry claim is unconditional again"
+    assert not any("page size" in note for note in read.notes), read.notes
+    assert fallback.paper_notes == [] and fallback.squeezed_notes == []
+    assert (
+        "The page size and margins are this preview's own; the file's own page setup could not be shown."
+        in fallback.notes
+    )
+    # The flat/paged pair is untouched by any of this and still says what it said.
+    for preview in (read, fallback):
+        assert preview.flat_notes == ["Pages are not shown here: this is one continuous sheet."]
+        assert any("this preview's pages" in note for note in preview.paged_notes)
+
+    fragment = _fragment(read)
+
+    assert '<li class="office-note-paper">' in fragment
+    assert '<li class="office-note-squeezed">' in fragment
+    # NOT `hidden`: `hidden` is what the script toggles, and neither of these
+    # two may depend on a script having run.
+    assert '<li class="office-note-paper" hidden' not in fragment
+    assert '<li class="office-note-squeezed" hidden' not in fragment
+    assert "office-note-paper" not in script and "office-note-squeezed" not in script
+
+    # ONE BREAKPOINT, in two places, and if they ever differ there is a band of
+    # window widths where the sheet and the sentence disagree.
+    squeezes = {query for query, block in _media_blocks(office_css) if "--page-squeeze" in block}
+    swaps = {query for query, block in _media_blocks(office_css) if ".office-note-paper" in block}
+    assert squeezes and squeezes == swaps, f"the paper is squeezed at {squeezes} and the note swaps at {swaps}"
+    # The default has to be declared AFTER every other note rule, or a later
+    # `display` beats it and both sentences show at once.
+    assert office_css.index(".office-note-squeezed { display: none; }") > office_css.index(
+        ".office-preview-notes li[hidden]"
+    )
+    # And the refusal the script appends in that state does not restate the
+    # size claim the fragment is already making correctly -- two sentences
+    # about one fact is how the contradiction got on screen in the first place.
+    assert "page size" not in script
+
+
+def test_the_sheet_is_laid_out_on_the_paper_it_was_measured_on():
+    r"""Measure where you lay out, or the packer is wrong by construction.
+
+    The continuous sheet and the paged sheet both take their width from
+    `--page-w` and their padding from `--page-mv`/`--page-mh`, so the content
+    box the blocks were measured in is the content box they are moved into.
+    Measured with a harness that got this wrong (one global `box-sizing` short)
+    four of seven pages overflowed their own paper by up to 133px.
+
+    BOTH sheets are a FIXED `width`, not a `max-width`, and that is the half of
+    this test that was wrong. With `max-width` the measure shrinks with the
+    dialog: the same document paginates to 85, 96 or 281 pages at panel widths
+    of 1400, 1000 and 700px, and a page holding 154px of text is not a page.
+    The continuous sheet was still a `max-width` for one round, which made
+    `paginate()`'s "measure where you lay out" check fail across a whole band
+    of window widths -- 940-980px paged, 1000-1160px continuous, 1180px+ paged
+    again, so WIDENING the window from 980 to 1000 lost the pages.
+
+    And a fixed `width` is only fixed if nothing overrides it. This test used
+    to grep `width: var(--page-w)` out of the sheet's own rule and stop, which
+    a CASCADE DEFEAT walks straight past: `.office-page > * { max-width: 100% }`
+    was written for the continuous sheet's blocks and also matched every
+    `.office-sheet`, so narrowing to 700px re-flowed the paper to 594px and ran
+    five sheets past their own bottom edge by up to 246px. So the rule that can
+    reach a sheet is asserted to be SCOPED, not just to exist.
+    """
+    office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
+    script = (_TEMPLATES / "js" / "office_preview.js").read_text(encoding="utf-8")
+    page = office_css[office_css.index(".office-page {") :].split("}")[0]
+    sheet = office_css[office_css.index(".office-sheet {") :].split("}")[0]
+
+    assert "width: var(--page-w)" in page and "max-width: none" in page
+    assert "var(--page-mv)" in page and "var(--page-mh)" in page
+    assert "width: var(--page-w)" in sheet and "height: var(--page-h)" in sheet
+    assert "padding: var(--page-mv) var(--page-mh)" in sheet
+    # No rule may hand a `max-width` to a `.office-page` CHILD without saying
+    # which state it is for -- in the paged state those children are the
+    # sheets. `:not(.office-paged)` (or an explicit `.office-sheet` exemption)
+    # is what keeps the sheet the width it was measured at.
+    for rule in re.findall(r"([^{}]*\.office-page\s*>\s*\*[^{}]*)\{([^{}]*)\}", office_css):
+        if "max-width" in rule[1]:
+            assert ":not(.office-paged)" in rule[0] or ".office-sheet" in rule[0], rule
+    # And the desk is what absorbs a window narrower than the paper, in both
+    # states, instead of the paper absorbing it.
+    desk = office_css[office_css.index(".office-desk {") :].split("}")[0]
+    assert "overflow-x: auto" in desk
+    # A unit that could not be cut grows its sheet rather than spilling onto
+    # the desk or being clipped.
+    assert ".office-sheet.office-sheet-tall { height: auto; min-height: var(--page-h); }" in office_css
+    assert "paper.width" in script, "the paginator must compare the measured width against the paper's"
+    # PRINT is deliberately not done and the stylesheet says why: a `<dialog>`
+    # opened with `showModal()` is in the top layer, which Chromium does not
+    # fragment into the print flow, so every rule in a `@media print` block for
+    # this fragment would be unreachable. Measured, not assumed -- `page.pdf()`
+    # returns the same 6 pages of the wiki page underneath with the dialog open
+    # or closed. Pinned so the next reader finds the measurement before
+    # re-adding the block.
+    assert "@media print" not in office_css
+    assert "PRINT: NOT DONE" in office_css
 
 
 def test_the_paper_declares_its_own_long_token_wrapping():

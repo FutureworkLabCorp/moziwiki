@@ -158,15 +158,42 @@
 {% if sb.state == 'error' %}<div class="sidebar-section-label">Pages</div><p class="empty-state">Unable to load the page list.</p>{% elif sb.state == 'empty' %}<div class="sidebar-section-label">Pages</div><p class="empty-state">No pages yet.</p>{% else %}<div class="sidebar-section-label">Pages ({{ sb.count }})</div>{{ sidebar_tree(sb.tree, sb.current) }}{% endif %}
 {%- endmacro %}
 
-{% macro office_notes(notes) -%}
+{% macro office_notes(preview) -%}
 {#- The caveats `wiki_api/office.py` attached to this preview: what was
     dropped (colours, images, link targets), what was truncated, what a blank
     cell means. Rendered rather than suppressed because a preview that
     silently omits half a spreadsheet's meaning teaches a reader that the
     wiki is wrong about the file, which is worse than the omission -- the
     same rule `wiki.css`'s `.wiki-embed-missing` comment already states for a
-    missing embed. -#}
-{% if notes %}<ul class="office-preview-notes">{% for note in notes %}<li>{{ note }}</li>{% endfor %}</ul>{% endif %}
+    missing embed.
+
+    FIVE GROUPS, because four of them are true in only one state of the sheet
+    they are describing, and the two PAIRS are swapped by different machinery
+    for different reasons.
+
+    `preview.notes` is true in every state.
+
+    `office-note-flat` is true while the document is one continuous sheet --
+    which is what is on screen until `office_preview.js` has laid the pages
+    out, and forever if that script never runs -- and `office-note-paged` is
+    true only once it has. The un-scripted state ships COMPLETE and visible
+    and the scripted one ships `hidden`, the same rule `office_sheets` follows
+    with its panes and its tab strip: a note promising "this preview's pages"
+    beside a document that has none is the same invented fact as a page
+    boundary the file cannot support, and it is the one a broken script would
+    leave behind. `office.css` carries the `[hidden]` rule these need, because
+    `[hidden]` loses to any author rule that sets `display`.
+
+    `office-note-paper`/`office-note-squeezed` are the file's own page size
+    against the window's, and they are swapped by a MEDIA QUERY in
+    `office.css` and not by script -- deliberately, because a reader whose
+    script is dead still has to get the true one. "The page size is the file's
+    own" is a claim about what is on screen, and on a phone `--page-squeeze`
+    overrides the width and both margins; it shipped through that state
+    unconditionally for one round. Neither is `hidden`: `[hidden]` is what the
+    script toggles, and a rule that hides one of these has to be able to win
+    at a breakpoint without a script running at all. -#}
+{% if preview.notes or preview.paper_notes or preview.squeezed_notes or preview.flat_notes or preview.paged_notes %}<ul class="office-preview-notes">{% for note in preview.notes %}<li>{{ note }}</li>{% endfor %}{% for note in preview.paper_notes %}<li class="office-note-paper">{{ note }}</li>{% endfor %}{% for note in preview.squeezed_notes %}<li class="office-note-squeezed">{{ note }}</li>{% endfor %}{% for note in preview.flat_notes %}<li class="office-note-flat">{{ note }}</li>{% endfor %}{% for note in preview.paged_notes %}<li class="office-note-paged" hidden>{{ note }}</li>{% endfor %}</ul>{% endif %}
 {%- endmacro %}
 
 {% macro office_cells(rows) -%}
@@ -205,7 +232,8 @@
     "see office_preview.html's comment, which stays true word for word". That
     stopped being true when the document branch landed: `office_document`
     below emits `class="office-h office-h{N}"`, `class="office-lv{N}"`,
-    `id="office-hN"` and `href="#office-hN"`. The PROPERTY still holds
+    `id="office-hN"`, `href="#office-hN"` and the paper's
+    `office-pg-{paper} office-pmv-{N} office-pmh-{N}`. The PROPERTY still holds
     everywhere -- every one of those is an integer this server counted, a
     heading level clamped to 1..6 or a block counter bounded by `_MAX_BLOCKS`,
     and not one character of any of them is copied out of the file -- but the
@@ -256,7 +284,7 @@
     only once it has wired it -- and `.office-tabs[hidden]` needs a CSS rule
     of its own, since this file's `display: flex` would otherwise beat the
     UA sheet's `[hidden] { display: none }`. -#}
-<div class="office-preview office-workbook">{% if preview.sheets|length > 1 %}<div class="office-tabs" role="radiogroup" aria-label="Sheets" hidden>{% for sheet in preview.sheets %}<label class="office-tab"><input type="radio" name="office-sheet" value="{{ loop.index0 }}"{% if loop.first %} checked{% endif %}><span>{{ sheet.name }}</span></label>{% endfor %}</div>{% endif %}<div class="office-panes">{% for sheet in preview.sheets %}<section class="office-pane"><h3 class="office-sheet-name">{{ sheet.name }}</h3>{% if sheet.rows %}{{ office_grid(sheet) }}{% else %}<p class="empty-state">This sheet is empty.</p>{% endif %}</section>{% endfor %}</div>{{ office_notes(preview.notes) }}</div>
+<div class="office-preview office-workbook">{% if preview.sheets|length > 1 %}<div class="office-tabs" role="radiogroup" aria-label="Sheets" hidden>{% for sheet in preview.sheets %}<label class="office-tab"><input type="radio" name="office-sheet" value="{{ loop.index0 }}"{% if loop.first %} checked{% endif %}><span>{{ sheet.name }}</span></label>{% endfor %}</div>{% endif %}<div class="office-panes">{% for sheet in preview.sheets %}<section class="office-pane"><h3 class="office-sheet-name">{{ sheet.name }}</h3>{% if sheet.rows %}{{ office_grid(sheet) }}{% else %}<p class="empty-state">This sheet is empty.</p>{% endif %}</section>{% endfor %}</div>{{ office_notes(preview) }}</div>
 {%- endmacro %}
 
 {% macro office_runs(runs) -%}
@@ -327,18 +355,31 @@
     and only the class tells them apart.
 
     A `<article class="office-page">` on a `<div class="office-desk">` is the
-    paper: a sheet with real margins on a darker backdrop, which is Google
-    Docs' PAGELESS mode -- paper, a measure, a heading gallery, an outline,
-    and deliberately no page boundaries, because in that mode Docs does not
-    draw them either. Nothing about it is a claim the file cannot support, and
-    `notes` says the pagination part out loud.
+    paper: a sheet with real margins on a darker backdrop. It ships as ONE
+    continuous sheet and `office_preview.js` cuts it into `.office-sheet`
+    elements once it has measured them -- so the un-scripted state is Google
+    Docs' PAGELESS mode, exactly as it was, and the paged state is the same
+    markup with boundaries this browser computed. No `.office-sheet` exists in
+    anything this macro emits.
+
+    `preview.page_class` is the ONE new thing in this attribute, and it is a
+    class list, never a number: `office.py` bounds `<w:sectPr><w:pgSz>`/
+    `<w:pgMar>`, then quantizes them to paper `office.css` has a rule for, and
+    what arrives here is `office-pg-a4-land office-pmv-4 office-pmh-5` -- a
+    literal drawn from `office._PAPERS` plus two quarter-inch counts this
+    server computed. A `style="--page-w: ..."` would have been the obvious
+    alternative and is the one shape refused outright: autoescape closes the
+    HTML container completely and does nothing whatever inside a CSS one, so
+    that value's whole safety would rest on a Python bound with nothing under
+    it. It is empty for a page setup this preview cannot draw, and `notes`
+    says which of the two the reader got.
 
     `title`/`subtitle` are `<p>`, not headings. Promoting the title to a
     heading tag would mean shifting Word's `Heading1..6` down one to make room
     and flattening levels 3-6 into a single `h6`, which makes heading
     navigation worse, not better -- the document's own title is worth less
     than the six levels under it. -#}
-<div class="office-preview office-doc">{% if preview.outline %}{{ office_outline(preview.outline) }}{% endif %}<div class="office-desk"><article class="office-page">{% for block in preview.blocks %}
+<div class="office-preview office-doc">{% if preview.outline %}{{ office_outline(preview.outline) }}{% endif %}<div class="office-desk"><article class="office-page{% if preview.page_class %} {{ preview.page_class }}{% endif %}">{% for block in preview.blocks %}
 {%- if block.kind == 'heading' %}{% set tag = 'h' ~ [block.level + 2, 6]|min %}<{{ tag }} id="office-h{{ block.anchor }}" class="office-h office-h{{ block.level }}">{{ office_runs(block.runs) }}</{{ tag }}>
 {%- elif block.kind == 'title' %}<p class="office-title">{{ office_runs(block.runs) }}</p>
 {%- elif block.kind == 'subtitle' %}<p class="office-subtitle">{{ office_runs(block.runs) }}</p>
@@ -347,7 +388,7 @@
 {%- elif block.kind == 'table' %}<div class="office-scroll"><table class="office-table">{{ office_cells(block.rows) }}</table></div>
 {%- else %}<p class="office-p">{{ office_runs(block.runs) }}</p>
 {%- endif %}
-{%- endfor %}</article></div>{{ office_notes(preview.notes) }}</div>
+{%- endfor %}</article></div>{{ office_notes(preview) }}</div>
 {%- endmacro %}
 
 {% macro office_unavailable(reason) -%}

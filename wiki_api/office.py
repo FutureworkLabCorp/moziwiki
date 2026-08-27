@@ -193,6 +193,27 @@ _MAX_TABLE_ROWS = 100
 #: an ellipsis so it cannot be mistaken for the whole value.
 _MAX_TEXT = 2000
 
+#: What ONE paragraph may contribute, and the reason it is a separate number
+#: from `_MAX_TEXT`. `_MAX_TEXT` clips a RUN; nothing bounded how many runs a
+#: `<w:p>` has but `_MEMBER_BYTE_LIMIT`, and `_MAX_BLOCKS` counts paragraphs,
+#: so a document of three paragraphs is under every cap this module had while
+#: still reaching the template as megabytes of text. Measured on a
+#: **5,914-byte** `.docx` of three paragraphs x ~700 runs: the fragment was
+#: **1,155,029 characters** and the paper it renders on is 411,896px tall --
+#: 478 pages of one continuous sheet, with `notes` reporting the document
+#: shown whole because 3 < 400.
+#:
+#: That was already wrong before anything drew a page boundary; drawing one
+#: makes it worse, because the client-side paginator's cost is driven by
+#: PAGES and LINES rather than by blocks. It is the same bug class as the
+#: eight above in its third shape -- the budget's unit (`_MAX_BLOCKS`,
+#: paragraphs) is not the output's unit (characters on paper) -- and it is
+#: bounded the way `_take()` is: in front of the work, by abandoning the run
+#: loop, not by clipping the result afterwards. 20,000 characters is about
+#: seven pages of prose in a single paragraph, which no document has and
+#: every reader would rather see truncated than wait for.
+_MAX_PARAGRAPH_TEXT = 20_000
+
 #: Excel's day-zero. 1899-12-30 rather than 1900-01-01 because serial 60 is
 #: the day that does not exist (Excel keeps Lotus 1-2-3's 1900-leap-year bug),
 #: and offsetting the epoch by two days is how every implementation absorbs it
@@ -278,6 +299,128 @@ _QUOTE_STYLES = frozenset({"quote", "intensequote"})
 #: file cannot ask for a nesting Word itself could not have written.
 _LIST_LEVEL_RE = re.compile(r"^[0-9]{1,3}$")
 _MAX_LIST_DEPTH = 8
+
+#: -- page setup ---------------------------------------------------------------
+#:
+#: `<w:sectPr><w:pgSz w:w= w:h=>` / `<w:pgMar w:top= w:right= w:bottom=
+#: w:left=>`, in twips (1/1440 in). This module used to refuse to read them at
+#: all, on the ground that a number the file declares must not reach layout.
+#: What made that refusal wrong is that the sheet was a fixed US-Letter
+#: portrait page ANYWAY -- so for a file that says A4 landscape the fixed
+#: geometry is the LESS truthful of the two, and once page boundaries are
+#: drawn a wrong page size stops being a typographic slip and becomes a wrong
+#: page COUNT on screen. (The vault's own report declares Letter with 1.25in
+#: side margins and rendered at 1in.)
+#:
+#: **What reaches the fragment is a class name, never a number.** The read is
+#: bounded (below), and then it is QUANTIZED: the page dimensions have to
+#: match one of `_PAPERS` and the margins are rounded to a quarter inch inside
+#: `_MIN_MARGIN_STEPS`..`_MAX_MARGIN_STEPS`. What the macro emits is
+#: `office-pg-a4-land office-pmv-4 office-pmh-5` -- a literal drawn from a
+#: frozen set plus two small integers this server counted -- and the pixel
+#: values live in `office.css`, written by hand. So the closed set that
+#: `tests/test_office_preview.py`'s `_DOCUMENT_ATTRIBUTE_SHAPES` enumerates
+#: grows by one enumerated shape and NOT by "a file-derived integer in a
+#: `style=` attribute", which is a genuinely new kind of sink: Jinja's
+#: autoescape closes the HTML container completely and provides no defence at
+#: all inside a CSS one (`816;background:url(https://evil.example/x)` is
+#: emitted verbatim and the browser makes the request -- measured), so the
+#: whole safety of that shape would rest on a Python bound with nothing under
+#: it. A class name cannot carry a value at all.
+#:
+#: The cost of quantizing is stated rather than hidden: a page this preview
+#: has no paper for falls back to its own sheet and `notes` says so, and the
+#: margins are the file's own only to the nearest quarter inch -- which the
+#: note also says. Every common value (0.5, 0.75, 1, 1.25, 1.5, 2 in) is
+#: exact; 2cm lands on 0.75in, 3.6px out per side.
+#:
+#: A twips measure, by SHAPE, before `int()`. `[0-9]` and not `\d`, because
+#: `\d` matches U+FF11 FULLWIDTH DIGIT ONE and `int("１２２４０")` is 12240;
+#: `int()` on its own is worse still, since it also takes underscores
+#: (`int("1_2_2_4_0") == 12240`, PEP 515) and surrounding whitespace, and
+#: refuses only above CPython's 4,300-digit limit -- which is this module's
+#: recurring lesson, not a bound anyone here chose. The optional sign is
+#: because `w:top`/`w:bottom` are `ST_SignedTwipsMeasure`: Word writes a
+#: negative body margin for a header that overlaps the text.
+_TWIPS_RE = re.compile(r"^-?[0-9]{1,7}$")
+
+#: Word's own Page Setup limits: 1in..22in a side. Smaller is not paper.
+_MIN_PAGE_TWIPS = 1440
+_MAX_PAGE_TWIPS = 31680
+
+#: The quantum a margin is rounded to, and the range it must land in: a
+#: quarter inch, 0.25in..2.00in. `office.css` carries one rule per step.
+_MARGIN_STEP_TWIPS = 360
+_MIN_MARGIN_STEPS = 1
+_MAX_MARGIN_STEPS = 8
+
+#: How far a declared page may sit from a named paper and still be it. Two
+#: pixels: writers disagree about A4 by a twip or two (11906 vs 11907).
+_PAPER_TOLERANCE_TWIPS = 30
+
+#: 96dpi: 1440 twips to the inch, 96 px to the inch, so 15 twips to the pixel
+#: exactly and the conversion is integral. The margin step is 24px.
+_TWIPS_PER_PX = 15
+_MARGIN_STEP_PX = _MARGIN_STEP_TWIPS // _TWIPS_PER_PX
+
+#: The papers this preview has a sheet for, keyed by their name in
+#: `office.css`. Written out as literals rather than derived, so the SET of
+#: class names the fragment can emit is visible here and enumerable in a test.
+#: Landscape is its own entry because Word swaps `w:w`/`w:h` itself for a
+#: landscape page -- which is also why `w:orient` is deliberately not read:
+#: the dimensions already ARE the orientation, and reading `orient` only
+#: manufactures a file that contradicts itself with no correct resolution.
+_PAPERS: dict[str, tuple[int, int]] = {
+    "letter": (12240, 15840),
+    "letter-land": (15840, 12240),
+    "legal": (12240, 20160),
+    "legal-land": (20160, 12240),
+    "a4": (11906, 16838),
+    "a4-land": (16838, 11906),
+    "a5": (8391, 11906),
+    "a5-land": (11906, 8391),
+    "b5": (10318, 14570),
+    "b5-land": (14570, 10318),
+}
+
+#: The text column a page must still have after its margins, in PIXELS,
+#: because pixels are what reaches layout. **This is the bound that matters**:
+#: each margin can be individually plausible while the pair is impossible, and
+#: the pair is what a paginator DIVIDES by. A page whose content height is
+#: zero or negative is a division by zero or a loop that never advances in any
+#: "how many pages is this" computation, and a `<w:pgMar w:left="6000"
+#: w:right="6000"/>` on ordinary Letter paper is one attribute away from
+#: ordinary. Checked on the quantized values, since those are the ones that
+#: reach the stylesheet.
+_MIN_MEASURE_PX = 192
+
+#: The two elements a `<w:sectPr>` is a SECTION inside of. Everywhere else it
+#: is something else wearing the same tag -- and the case that matters is real,
+#: not theoretical: `<w:sectPrChange>` is what Word writes with Track Changes
+#: on, and it contains a whole `<w:sectPr>` holding the setup the author
+#: REPLACED. Matching on the OWNER rather than on the element is what keeps a
+#: revoked page setup off the screen; see `_document_blocks()`.
+_SECTION_OWNERS = frozenset({"body", "pPr"})
+
+#: How many later sections are COMPARED against the first before this module
+#: stops looking, and it is a bound in front of the work like every other one
+#: here. The note it feeds used to fire on a COUNT -- `sections > 1` -- which
+#: made it a claim the counter could not support: a continuous section break,
+#: the ordinary way a `.docx` changes column count mid-page, copies the page
+#: setup verbatim, so every such file was told "this file changes its page
+#: setup part-way through" when nothing changed. Comparing is what justifies
+#: that sentence, and comparing costs one `_page_setup()` per section, which
+#: is a quantity the file chooses. Measured on the worst shape that fits under
+#: `_MEMBER_BYTE_LIMIT` -- 28,000 sections, a **16,707-byte** attachment
+#: holding 4,144,269 bytes of `word/document.xml`: 261.7 ms with this bound
+#: against 340.8 ms without it, on a 256.1 ms floor that is the parse itself.
+#: (The owner rule's own cost, one `find()` per `<w:pPr>` over all 28,000, is
+#: the 5.6 ms between 256.1 and 261.7.) So: stop at the first difference, and
+#: never make more than this many comparisons. Past the bound the weaker
+#: sentence -- several sections, all laid out on the first one's paper -- is
+#: still true, because "every page below uses the first one's setup" does not
+#: depend on having looked.
+_MAX_SECTIONS_COMPARED = 64
 
 #: The outline is a SECOND COPY of every heading in the document, so it is a
 #: quantity of payload the file controls and both halves of it need a ceiling.
@@ -484,6 +627,38 @@ class OutlineEntry:
 
 
 @dataclass(frozen=True)
+class PageSetup:
+    """The file's own page geometry, quantized to paper this preview has.
+
+    Three fields and not six: `paper` is one of `_PAPERS`' keys and the two
+    margins are quarter-inch counts. That is the whole point -- the file's
+    numbers decide WHICH of a closed set of sheets the reader gets, they never
+    become the sheet's dimensions. `css_class` is the only thing that leaves
+    this module, and it is a literal plus two small integers.
+
+    **The bound is structural, not a check somewhere upstream.** `__post_init__`
+    refuses anything else, so a `PageSetup` cannot exist holding a value the
+    stylesheet has no rule for -- which is what makes the class name safe by
+    construction rather than by `_page_setup()` having been written correctly.
+    """
+
+    paper: str
+    margin_v: int
+    margin_h: int
+
+    def __post_init__(self) -> None:
+        if self.paper not in _PAPERS:
+            raise ValueError(f"no paper named {self.paper!r}")
+        for steps in (self.margin_v, self.margin_h):
+            if not isinstance(steps, int) or not (_MIN_MARGIN_STEPS <= steps <= _MAX_MARGIN_STEPS):
+                raise ValueError(f"margin {steps!r} is not a quarter-inch count this preview has a rule for")
+
+    @property
+    def css_class(self) -> str:
+        return f"office-pg-{self.paper} office-pmv-{self.margin_v} office-pmh-{self.margin_h}"
+
+
+@dataclass(frozen=True)
 class Preview:
     """What the modal shows: a kind, the content, and the honest caveats.
 
@@ -499,6 +674,31 @@ class Preview:
     blocks: list[Block] = field(default_factory=list)
     outline: list[OutlineEntry] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    #: The class list the paper carries, or `""` for this preview's own sheet.
+    page_class: str = ""
+    #: Notes that are true only where NO page boundary is drawn, and notes that
+    #: are true only where one IS. They are separate lists because the boundary
+    #: is drawn by `office_preview.js` and the fragment is served before that
+    #: script has run -- or without it ever running. The un-scripted state is
+    #: the complete one (`flat_notes` ship visible, `paged_notes` ship
+    #: `hidden`), the same rule `office_sheets` follows with its panes, and the
+    #: script swaps them only once it has actually laid the pages out. A note
+    #: about "this preview's pages" served next to a document that has none is
+    #: the same invented fact as a page boundary the file cannot support.
+    flat_notes: list[str] = field(default_factory=list)
+    paged_notes: list[str] = field(default_factory=list)
+    #: Notes that are true only where the paper is drawn AT THE SIZE THIS
+    #: MODULE CHOSE FOR IT, and the ones that are true where the window has
+    #: overruled it. A third pair for a third thing the server cannot know:
+    #: "The page size is the file's own" is a claim about what is on screen,
+    #: and on a phone `office.css`'s `--page-squeeze` overrides both the width
+    #: and the margins, so the sentence was measurably false there while
+    #: shipping unconditionally. It is not a scripted/un-scripted split -- a
+    #: dead script must still get the right one of the two -- so unlike
+    #: `flat_notes`/`paged_notes` these are swapped by a MEDIA QUERY in
+    #: `office.css`, at the same breakpoint that does the squeezing.
+    paper_notes: list[str] = field(default_factory=list)
+    squeezed_notes: list[str] = field(default_factory=list)
 
 
 # -- zip + XML plumbing --------------------------------------------------------
@@ -1527,10 +1727,20 @@ def _paragraph_runs(paragraph: ET.Element) -> list[Run]:
     a link is not clickable.
     """
     runs: list[Run] = []
+    budget = _MAX_PARAGRAPH_TEXT
     for node in paragraph.iter():
         name = _local(node, _DOCUMENT_NS)
         if name != "r":
             continue
+        if budget <= 0:
+            # The bound in FRONT of the work, `_take()`'s shape applied to a
+            # loop instead of to a generator: the remaining runs are never
+            # visited, so their text is never concatenated and never allocated.
+            # Marked with the same ellipsis `_clip()` uses, because a
+            # truncation a reader cannot see is the failure this module's
+            # notes policy exists to refuse.
+            runs.append(Run(text="…"))
+            break
         properties = node.find(f"{_DOCUMENT_NS}rPr")
         bold = properties is not None and properties.find(f"{_DOCUMENT_NS}b") is not None
         italic = properties is not None and properties.find(f"{_DOCUMENT_NS}i") is not None
@@ -1562,7 +1772,9 @@ def _paragraph_runs(paragraph: ET.Element) -> list[Run]:
             elif child_name == "tab":
                 text += "\t"
         if text:
-            runs.append(Run(text=_clip(text), bold=bold, italic=italic))
+            clipped = _clip(text)
+            budget -= len(clipped)
+            runs.append(Run(text=clipped, bold=bold, italic=italic))
     return runs
 
 
@@ -1623,6 +1835,89 @@ def _list_level(numbering: ET.Element | None) -> int:
         return 0
     raw = level.get(f"{_DOCUMENT_NS}val") or ""
     return min(int(raw), _MAX_LIST_DEPTH) if _LIST_LEVEL_RE.fullmatch(raw) else 0
+
+
+def _twips(element: ET.Element, name: str, *, signed: bool = False) -> int | None:
+    """One twips attribute, refused by SHAPE and then by range. `None` = unusable.
+
+    The regex is in front of `int()` for the reason `_ROW_REF_RE` and
+    `_HEADING_STYLE_RE` are: a bare `int()` is not a bound. A negative margin
+    is Word saying "the header sits inside the body area"; there is no header
+    on this paper, so it is a margin of nothing -- but only on the axis whose
+    schema type is signed, because a negative page WIDTH is not a page.
+    """
+    raw = element.get(f"{_DOCUMENT_NS}{name}")
+    if raw is None or not _TWIPS_RE.fullmatch(raw):
+        return None
+    value = int(raw)
+    if value < 0:
+        return 0 if signed else None
+    return value
+
+
+def _px(twips: int) -> int:
+    """Twips -> CSS px at 96dpi. Exactly /15, rounded half up."""
+    return (twips + _TWIPS_PER_PX // 2) // _TWIPS_PER_PX
+
+
+def _margin_steps(twips: int) -> int | None:
+    """A margin in twips -> quarter inches, or `None` outside what CSS has."""
+    steps = (twips + _MARGIN_STEP_TWIPS // 2) // _MARGIN_STEP_TWIPS
+    return steps if _MIN_MARGIN_STEPS <= steps <= _MAX_MARGIN_STEPS else None
+
+
+def _page_setup(section: ET.Element) -> PageSetup | None:
+    """`<w:sectPr>` -> a `PageSetup`, or `None` for this preview's own sheet.
+
+    **Reject, never clamp.** A clamped margin is a third number that is
+    neither the file's nor the preview's, and there is no note that can
+    describe it truthfully. Anything this preview has no paper for falls back
+    whole -- and `_read_document()` says which of the two the reader is
+    looking at, because a fallback that is not reported makes the note a lie
+    in exactly the case that matters.
+    """
+    size = section.find(f"{_DOCUMENT_NS}pgSz")
+    margins = section.find(f"{_DOCUMENT_NS}pgMar")
+    if size is None or margins is None:
+        return None
+    width, height = _twips(size, "w"), _twips(size, "h")
+    if width is None or height is None:
+        return None
+    if not (_MIN_PAGE_TWIPS <= width <= _MAX_PAGE_TWIPS and _MIN_PAGE_TWIPS <= height <= _MAX_PAGE_TWIPS):
+        return None
+    paper = next(
+        (
+            name
+            for name, (paper_width, paper_height) in _PAPERS.items()
+            if abs(paper_width - width) <= _PAPER_TOLERANCE_TWIPS
+            and abs(paper_height - height) <= _PAPER_TOLERANCE_TWIPS
+        ),
+        None,
+    )
+    if paper is None:
+        return None
+    top = _twips(margins, "top", signed=True)
+    bottom = _twips(margins, "bottom", signed=True)
+    left, right = _twips(margins, "left"), _twips(margins, "right")
+    if top is None or bottom is None or left is None or right is None:
+        return None
+    top_steps, bottom_steps = _margin_steps(top), _margin_steps(bottom)
+    left_steps, right_steps = _margin_steps(left), _margin_steps(right)
+    # One class carries one number, so a page whose two vertical margins are
+    # different after rounding is a page this preview cannot draw -- and
+    # picking one of them would invent the third number the paragraph above
+    # refuses. Mirror margins and binding gutters land here, and are reported.
+    if top_steps is None or top_steps != bottom_steps or left_steps is None or left_steps != right_steps:
+        return None
+    paper_width, paper_height = (_px(dimension) for dimension in _PAPERS[paper])
+    # THE PAIR CHECK, on the quantized pixels, because those are the numbers
+    # the stylesheet lays out with and a paginator divides by.
+    if (
+        paper_width - 2 * left_steps * _MARGIN_STEP_PX < _MIN_MEASURE_PX
+        or paper_height - 2 * top_steps * _MARGIN_STEP_PX < _MIN_MEASURE_PX
+    ):
+        return None
+    return PageSetup(paper=paper, margin_v=top_steps, margin_h=left_steps)
 
 
 def _paragraph_block(paragraph: ET.Element) -> Block | None:
@@ -1722,10 +2017,81 @@ def _table_block(table: ET.Element) -> Block | None:
     return Block(kind="table", rows=rows) if rows else None
 
 
-def _document_blocks(handle) -> tuple[list[Block], bool]:
+def _close_table(table: ET.Element, pending: list[tuple[ET.Element, Block]], blocks: list[Block]) -> None:
+    """Reconciles the paragraphs held over a closing `<w:tbl>`, then appends it.
+
+    End events arrive innermost-first, so every paragraph INSIDE a table is
+    reported before the table that owns it. `pending` holds them; the ones this
+    table does not own are real body paragraphs that closed while it was open
+    and belong in front of it.
+    """
+    inside = {id(paragraph) for paragraph in table.iter(f"{_DOCUMENT_NS}p")}
+    blocks.extend(block for paragraph, block in pending if id(paragraph) not in inside)
+    block = _table_block(table)
+    if block is not None:
+        blocks.append(block)
+
+
+@dataclass(frozen=True)
+class _Walk:
+    """What one pass over `word/document.xml` learned. Five fields, not four:
+    `varies` used to be computed by `_read_document()` from `sections > 1`,
+    which is a count and not an observation -- see `_MAX_SECTIONS_COMPARED`.
+    Indexable so `_document_blocks(...)[0]` still means the blocks."""
+
+    blocks: list[Block]
+    stopped_early: bool
+    page: PageSetup | None
+    sections: int
+    varies: bool
+
+    def __getitem__(self, index: int):
+        return (self.blocks, self.stopped_early, self.page, self.sections, self.varies)[index]
+
+
+class _Sections:
+    """The document's LIVE sections, as the walk meets them.
+
+    A class rather than four locals because the rule it enforces is not "count
+    `<w:sectPr>` elements": `offer()` takes an OWNER -- a `<w:body>` or a
+    `<w:pPr>`, the only two elements a section may hang from -- and asks it for
+    its own child. A `<w:sectPr>` buried in a `<w:sectPrChange>`, which is the
+    setup the author REPLACED, is a `<w:sectPr>` that no owner will offer, and
+    `find()` looks at direct children only, which is exactly the containment
+    this rule is about.
+
+    State, not a pass over the tree, because the walk never holds the tree.
+    """
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.page: PageSetup | None = None
+        self.varies = False
+        self._compared = 0
+
+    def offer(self, owner: ET.Element) -> None:
+        section = owner.find(f"{_DOCUMENT_NS}sectPr")
+        if section is None:
+            return
+        self.count += 1
+        if self.count == 1:
+            # A first section this preview cannot draw must not be silently
+            # replaced by the second one's paper, so the guard is the count
+            # and not `self.page is None`.
+            self.page = _page_setup(section)
+        elif not self.varies and self._compared < _MAX_SECTIONS_COMPARED:
+            # OBSERVED, never counted -- see `_MAX_SECTIONS_COMPARED`.
+            self._compared += 1
+            self.varies = _page_setup(section) != self.page
+
+    def walk(self, blocks: list[Block], *, stopped_early: bool) -> _Walk:
+        return _Walk(blocks, stopped_early, self.page, self.count, self.varies)
+
+
+def _document_blocks(handle) -> _Walk:
     """Walks `word/document.xml` into blocks, stopping at the first cap it hits.
 
-    Returns `(blocks, stopped_early)`. Two things are load-bearing here:
+    Five things are load-bearing here, and the last three are the page setup:
 
     - **It stops FEEDING the parser**, not just collecting. A 400,000-paragraph
       `.docx` compresses to 79,933 bytes; parsing it whole and applying the cap
@@ -1736,10 +2102,44 @@ def _document_blocks(handle) -> tuple[list[Block], bool]:
       they are held and reconciled when the table closes. Remembering that in
       module state instead would be shared across concurrent readers, since
       this route runs on FastAPI's threadpool.
+    - **The cap is tested after EVERY element, not once per 64 KiB chunk.**
+      That is not tidiness: with the test at the end of a chunk, a document
+      that hits `_MAX_BLOCKS` mid-chunk went on draining the rest of that
+      chunk, so whether it reached the body-level `<w:sectPr>` at the end of
+      the part depended on where a read boundary happened to fall. Measured:
+      two 450-paragraph A4 documents, both truncated to 400 blocks, gave
+      `office-pg-a4 ...` at 17,225 bytes of `word/document.xml` and `""` at
+      332,225 -- a cap deciding a paper size, keyed on how well the file
+      happened to compress. Per-element, the rule is the one stated below and
+      nothing else.
+    - **A `<w:sectPr>` is a section only where a section may legally live:
+      as a child of `<w:body>` or of a `<w:pPr>`.** This is a rule about the
+      OWNER, not about the element, and it has to be, because `<w:sectPr>`
+      nests: `<w:sectPrChange>` -- what Word writes with Track Changes on --
+      legally contains a whole `<w:sectPr>` holding the setup the author
+      REPLACED. End events arrive innermost-first, so a walk that took the
+      first `<w:sectPr>` it drained took the REVOKED one: measured, a document
+      whose live setup is A4 landscape with a `<w:sectPrChange>` carrying the
+      old Letter setup rendered `office-pg-letter office-pmv-4 office-pmh-4`
+      -- the wrong paper, the wrong measure and therefore a wrong page count,
+      under a note saying "The page size is the file's own". Reading the
+      owner's own `find()` instead cannot see a revision copy at all, at the
+      cost of one `find()` per `<w:pPr>` -- 5.6 ms over 28,000 of them, on a
+      256.1 ms parse. `_Sections` is where that rule lives.
+    - **The FIRST live section wins.** Word stores every section's setup but
+      the last on that section's last paragraph, and the last one as the final
+      child of `<w:body>`, so first-wins is section 1's own -- and, unlike
+      last-wins, it does not change when the walk stops early. The cost is
+      stated rather than hidden: the body-level `<w:sectPr>` of a
+      single-section document is the LAST child of `<w:body>`, so a document
+      truncated before the parser reaches that element falls back to this
+      preview's sheet. It already carries "only the beginning is shown", and
+      `_read_document()` puts the geometry note beside it.
     """
     blocks: list[Block] = []
     pending: list[tuple[ET.Element, Block]] = []
     consumed = 0
+    sections = _Sections()
     with handle:
         part = _XmlPart()
         while True:
@@ -1755,17 +2155,18 @@ def _document_blocks(handle) -> tuple[list[Block], bool]:
                     if block is not None:
                         pending.append((element, block))
                 elif name == "tbl":
-                    inside = {id(paragraph) for paragraph in element.iter(f"{_DOCUMENT_NS}p")}
-                    blocks.extend(block for paragraph, block in pending if id(paragraph) not in inside)
+                    _close_table(element, pending, blocks)
                     pending = []
-                    table = _table_block(element)
-                    if table is not None:
-                        blocks.append(table)
-            if len(blocks) + len(pending) >= _MAX_BLOCKS or consumed > _MEMBER_BYTE_LIMIT:
+                elif name in _SECTION_OWNERS:
+                    sections.offer(element)
+                if len(blocks) + len(pending) >= _MAX_BLOCKS:
+                    blocks.extend(block for _paragraph, block in pending)
+                    return sections.walk(blocks, stopped_early=True)
+            if consumed > _MEMBER_BYTE_LIMIT:
                 blocks.extend(block for _paragraph, block in pending)
-                return blocks, True
+                return sections.walk(blocks, stopped_early=True)
     blocks.extend(block for _paragraph, block in pending)
-    return blocks, False
+    return sections.walk(blocks, stopped_early=False)
 
 
 def _list_tree(items: list[Block]) -> list[Item]:
@@ -1884,45 +2285,78 @@ def _outline(blocks: list[Block]) -> tuple[list[OutlineEntry], bool]:
     return entries, len(headings) > _MAX_OUTLINE_ROWS
 
 
-def _read_document(archive: zipfile.ZipFile) -> Preview:
-    if "word/document.xml" not in archive.namelist():
-        raise OfficePreviewError("This does not look like a Word document.")
-    try:
-        handle = archive.open("word/document.xml")
-    except (KeyError, zipfile.BadZipFile, OSError, RuntimeError) as exc:
-        raise OfficePreviewError("This file could not be read -- it may be corrupt.") from exc
-    blocks, over_budget = _document_blocks(handle)
-    del blocks[_MAX_BLOCKS:]
-    if not blocks:
-        raise _no_content_error(archive, "word/media/", "No readable text could be found in this document.")
-    blocks = _with_anchors(_group_lists(blocks))
-    outline, outline_clipped = _outline(blocks)
+@dataclass(frozen=True)
+class _Notes:
+    """One document's caveats, in the five groups the fragment reveals
+    separately: `notes` is true in every state, `flat`/`paged` are swapped by
+    `office_preview.js` when it lays pages out, and `paper`/`squeezed` are
+    swapped by a media query in `office.css` when the window overrules the
+    file's page size. See `Preview` for why each split exists."""
+
+    notes: list[str]
+    flat: list[str]
+    paged: list[str]
+    paper: list[str]
+    squeezed: list[str]
+
+
+def _document_notes(archive: zipfile.ZipFile, blocks: list[Block], walk: _Walk, outline_clipped: bool) -> _Notes:
+    """The caveats this document's preview carries, in the five groups the
+    fragment can reveal separately. Split out of `_read_document()` so the
+    branch per caveat lives beside the caveat and not inside the reader."""
+    # The page setup IS in the file, unlike where its pages break, and this
+    # module now reads it -- bounded, then quantized to paper `office.css` has
+    # a rule for, so what reaches the fragment is a class name and never a
+    # number (see `_PAPERS`). Which sentence a reader gets is not decoration:
+    # a fallback that is not reported makes the note a lie in exactly the case
+    # where it matters, and the fallback is the common path by construction.
+    #
+    # THREE STATES, not two, and the third is why this is not one `notes` row.
+    # "The page size is the file's own" is a claim about what is ON SCREEN,
+    # and the paper is only at its own size while the window lets it be: under
+    # `office.css`'s phone breakpoint `--page-squeeze` overrides the width AND
+    # both margins, and this sentence shipped unconditionally through it
+    # (measured: a 390px viewport, a 390px-wide sheet with 22.4px padding,
+    # under "The page size is the file's own"). So where the geometry WAS
+    # read, the claim ships as a pair that `office.css` swaps at that same
+    # breakpoint; where it was not, the sheet is this preview's own at every
+    # width and one unconditional sentence is the whole truth.
+    paper_notes: list[str] = []
+    squeezed_notes: list[str] = []
     notes = [
-        # The paper this renders on is Google Docs' PAGELESS mode, and this is
-        # the sentence that keeps it from reading as a claim about pagination.
-        # A `.docx` does not store where its pages break -- Word computes that
-        # from the font metrics, the paper size and the printer -- so drawing
-        # a boundary anywhere would be inventing a fact. An explicit
-        # `<w:br w:type="page">` IS in the file, and is deliberately not drawn
-        # either: a 40-page document with one explicit break would show one
-        # rule and read as "two pages", which is a worse lie than none.
-        "Pages are not shown: a Word file does not record where its pages break.",
-        # `<w:sectPr><w:pgSz>`/`<w:pgMar>` ARE in the file -- unlike a page
-        # break -- and are deliberately not read. Reading them would put a
-        # number the file declares straight into layout, which is the one line
-        # this module exists not to cross (`docs/SPEC.md` D5: `w:ind`,
-        # `w:spacing`, `w:jc` are refused for exactly that reason), and it
-        # would have to arrive as a `style=` attribute or a CSS variable built
-        # from file content -- the first attribute value in this fragment not
-        # minted by this server, which is the closed set clause (1) of the
-        # document invariant enumerates. So the sheet is a fixed US-Letter
-        # portrait page, and this sentence is what stops that being read as a
-        # claim about the file: the vault's own report declares 1.25in side
-        # margins and renders here with 1in.
-        "The page size and margins are this preview's own; the file's own page setup is not read.",
+        # The other half of what a `<w:br w:type="page">` means. Its line break
+        # is text the file contains and is kept (`_paragraph_runs`); its
+        # BOUNDARY is not drawn, because honouring it would need `office.py`
+        # to emit it as a block of its own and the pages either side of it
+        # would then be two different kinds of boundary -- one the file
+        # guarantees, one this preview computed -- drawn identically. That is
+        # a fact still missing, so it is a note and not a silence.
+        "A page break the author inserted ends its line, but is not drawn as a page boundary.",
         "Colours, fonts, sizes and alignment are not shown.",
         "Hyperlinks show their text; the link target is deliberately not rendered.",
     ]
+    #: True only where no boundary is drawn -- which is what the fragment SHOWS
+    #: until `office_preview.js` has laid the pages out, and forever if it
+    #: never runs. Shipped visible for the same reason the sheet panes are.
+    flat_notes = ["Pages are not shown here: this is one continuous sheet."]
+    #: True only once boundaries exist. Shipped `hidden`; the script reveals
+    #: these and removes the one above at the moment it actually paginates.
+    paged_notes = [
+        "These are this preview's pages, laid out in your browser: the file records its page setup, "
+        "not where its text falls onto each page, so a boundary here may fall elsewhere in Word.",
+    ]
+    if walk.varies:
+        # An OBSERVED difference, never a count. `sections > 1` was the test
+        # here for one round, and it states something the counter cannot see:
+        # a continuous section break -- the ordinary way a `.docx` changes
+        # column count mid-page -- copies the page setup verbatim, so every
+        # such file was told its page setup changes when it does not.
+        notes.append("This file changes its page setup part-way through; every page below uses the first one.")
+    elif walk.sections > 1:
+        # What the counter alone does support, and it is worth saying: the
+        # reader is looking at ONE paper for a document that declares several
+        # sections, whether or not any of them disagreed.
+        notes.append("This file is divided into several sections; every page below uses the first one's page setup.")
     if any(block.kind == "list" for block in blocks):
         # The marker a list item gets here is this preview's, not the file's.
         # Word keeps start values, restarts and formats (`i`, `①`, `1.1`) in
@@ -1934,11 +2368,49 @@ def _read_document(archive: zipfile.ZipFile) -> Preview:
         notes.append("List markers are this preview's own; the file's own numbering is not read.")
     if outline_clipped:
         notes.append(f"The outline lists the first {_MAX_OUTLINE_ROWS} headings only.")
-    if over_budget:
+    # Last of the notes about the document, and in the same place whichever of
+    # the three states applies, so the geometry claim does not move around the
+    # list depending on whether it could be read.
+    if walk.page is not None:
+        paper_notes.append("The page size is the file's own; its margins are shown to the nearest quarter inch.")
+        squeezed_notes.append(
+            "This window is too narrow for the file's own page size, so this page is shown at the window's width."
+        )
+    else:
+        notes.append("The page size and margins are this preview's own; the file's own page setup could not be shown.")
+    if walk.stopped_early:
         notes.insert(0, f"This document is longer than {_MAX_BLOCKS} paragraphs; only the beginning is shown.")
     if (media := _media_note(archive, "word/media/")) is not None:
         notes.insert(0, media)
-    return Preview(kind="document", blocks=blocks, outline=outline, notes=notes)
+    return _Notes(notes, flat_notes, paged_notes, paper_notes, squeezed_notes)
+
+
+def _read_document(archive: zipfile.ZipFile) -> Preview:
+    if "word/document.xml" not in archive.namelist():
+        raise OfficePreviewError("This does not look like a Word document.")
+    try:
+        handle = archive.open("word/document.xml")
+    except (KeyError, zipfile.BadZipFile, OSError, RuntimeError) as exc:
+        raise OfficePreviewError("This file could not be read -- it may be corrupt.") from exc
+    walk = _document_blocks(handle)
+    blocks, page = walk.blocks, walk.page
+    del blocks[_MAX_BLOCKS:]
+    if not blocks:
+        raise _no_content_error(archive, "word/media/", "No readable text could be found in this document.")
+    blocks = _with_anchors(_group_lists(blocks))
+    outline, outline_clipped = _outline(blocks)
+    caveats = _document_notes(archive, blocks, walk, outline_clipped)
+    return Preview(
+        kind="document",
+        blocks=blocks,
+        outline=outline,
+        notes=caveats.notes,
+        page_class=page.css_class if page is not None else "",
+        flat_notes=caveats.flat,
+        paged_notes=caveats.paged,
+        paper_notes=caveats.paper,
+        squeezed_notes=caveats.squeezed,
+    )
 
 
 # -- entry point ---------------------------------------------------------------

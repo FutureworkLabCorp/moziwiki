@@ -232,20 +232,26 @@ table.office-grid .office-cur-head { color: var(--accent); background: var(--bg)
   .office-grid-scroll { max-height: calc(100dvh - 17rem); }
   table.office-grid td, table.office-grid th { width: 7rem; }
 }
-/* THE WORD DOCUMENT: Google Docs' PAGELESS mode.
+/* THE WORD DOCUMENT: paper, and then pages ON that paper.
    -----------------------------------------------------------------------
-   That is the real Docs mode, not a euphemism -- paper, margins, a measure,
-   a heading gallery and an outline pane, and deliberately NO page
-   boundaries, because in pageless mode Docs does not draw them either. It
-   is also the only version of "make it like Google Docs" a `.docx` can
-   honestly support: the file does not record where its pages break, so a
-   boundary drawn anywhere would be invented. `office.py` says so in
-   `Preview.notes` rather than leaving the white sheet to imply otherwise.
+   Two states, and the FIRST one is what the server sends. Continuous is
+   Google Docs' PAGELESS mode -- paper, margins, a measure, a heading gallery
+   and an outline pane, and no page boundaries. `office_preview.js` measures
+   that sheet and cuts it into `.office-sheet` elements, which is the paged
+   mode; nothing in the fragment carries a boundary, so a dead script, a
+   thrown exception or a document over the paginator's page ceiling all land
+   back on this same continuous sheet with its notes intact.
 
-   All of this is CSS. Nothing below reads a value from the file: the only
-   file-derived thing any of these selectors matches on is a heading level
-   1..6 (`office-h{N}`, a six-element set) and a nesting depth that decided
-   how many `<ul>` elements the macro opened.
+   The boundary a page gets here is THIS PREVIEW's, and the label on every
+   sheet says so in the same phrase as the number ("Preview page 3 of 12"),
+   because a note at the bottom of a 12-page scroll is not read by someone who
+   scrolled to page 5. What the file really does record is its page SETUP, and
+   that is read -- bounded and quantized into the class set above.
+
+   Nothing below reads a value from the file. The file-derived things these
+   selectors match on are a heading level 1..6 (`office-h{N}`, a six-element
+   set), a nesting depth that decided how many `<ul>` elements the macro
+   opened, and a paper/margin class drawn from the closed set above.
 
    The MEASURE is the whole point. Measured on a long-prose fixture at a
    1440px viewport, the previous flat rendering ran to 923px per line -- 114
@@ -262,8 +268,50 @@ table.office-grid .office-cur-head { color: var(--accent); background: var(--bg)
    the paper survives forced-colors mode where the fill and the shadow do
    not. Tokens are scoped to `.office-doc` rather than `:root` because they
    exist for exactly one surface. */
-.office-doc { --paper: #FFFFFF; --desk: #E8EAED; --page-pad: 6rem; }
+.office-doc { --paper: #FFFFFF; --desk: #E8EAED; }
 @media (prefers-color-scheme: dark) { .office-doc { --paper: #17171A; --desk: #0A0A0A; } }
+
+/* -- THE PAPER'S GEOMETRY, AS A CLOSED SET OF CLASSES ----------------------
+   Every number below is written by hand HERE. `office.py` reads the file's
+   `<w:sectPr><w:pgSz>`/`<w:pgMar>`, bounds them, and then quantizes them to
+   one of these class names -- so what the file's numbers decide is WHICH of
+   these rules applies, never what any of them says. Nothing in this block can
+   be reached by a value out of an attachment, which is what keeps
+   `_DOCUMENT_ATTRIBUTE_SHAPES` an enumeration of shapes rather than a promise
+   about a range, and it is why the geometry is NOT a `style="--page-w: ..."`
+   attribute: autoescape closes the HTML container completely and does nothing
+   at all inside a CSS one, so a value there is guarded only by a bound in
+   Python with nothing under it.
+
+   The defaults are this preview's own sheet and are the geometry that shipped
+   before any of this: US Letter portrait, 1in margins. A document whose page
+   setup could not be read gets exactly them, because the fallback lives in
+   these declarations rather than in a branch in the macro -- the macro emits
+   the classes or it does not, and there is no second copy of "the default
+   page" in Python to keep in sync.
+
+   `rem` and not `px`, so the paper scales with the reader's own font size the
+   way `51rem`/`6rem` did: 16px to the rem, so 816px is 51rem and one
+   quarter-inch margin step (24px) is 1.5rem. */
+.office-doc { --page-w: 51rem; --page-h: 66rem; --page-mv: 6rem; --page-mh: 6rem; }
+.office-pg-letter      { --page-w: 51rem;      --page-h: 66rem; }
+.office-pg-letter-land { --page-w: 66rem;      --page-h: 51rem; }
+.office-pg-legal       { --page-w: 51rem;      --page-h: 84rem; }
+.office-pg-legal-land  { --page-w: 84rem;      --page-h: 51rem; }
+.office-pg-a4          { --page-w: 49.625rem;  --page-h: 70.1875rem; }
+.office-pg-a4-land     { --page-w: 70.1875rem; --page-h: 49.625rem; }
+.office-pg-a5          { --page-w: 34.9375rem; --page-h: 49.625rem; }
+.office-pg-a5-land     { --page-w: 49.625rem;  --page-h: 34.9375rem; }
+.office-pg-b5          { --page-w: 43rem;      --page-h: 60.6875rem; }
+.office-pg-b5-land     { --page-w: 60.6875rem; --page-h: 43rem; }
+.office-pmv-1 { --page-mv: 1.5rem; } .office-pmv-2 { --page-mv: 3rem; }
+.office-pmv-3 { --page-mv: 4.5rem; } .office-pmv-4 { --page-mv: 6rem; }
+.office-pmv-5 { --page-mv: 7.5rem; } .office-pmv-6 { --page-mv: 9rem; }
+.office-pmv-7 { --page-mv: 10.5rem; } .office-pmv-8 { --page-mv: 12rem; }
+.office-pmh-1 { --page-mh: 1.5rem; } .office-pmh-2 { --page-mh: 3rem; }
+.office-pmh-3 { --page-mh: 4.5rem; } .office-pmh-4 { --page-mh: 6rem; }
+.office-pmh-5 { --page-mh: 7.5rem; } .office-pmh-6 { --page-mh: 9rem; }
+.office-pmh-7 { --page-mh: 10.5rem; } .office-pmh-8 { --page-mh: 12rem; }
 .office-doc { display: grid; gap: 1rem; align-items: start; }
 /* The outline is a COLUMN only when there is one -- `office.py` emits none
    for a document with fewer than two headings, and a bare two-column rule
@@ -277,10 +325,30 @@ table.office-grid .office-cur-head { color: var(--accent); background: var(--bg)
 @media (min-width: 62rem) {
   .office-doc:has(.office-outline) { grid-template-columns: 15rem minmax(0, 1fr); }
   dialog.office-preview-dialog:has(.office-doc) { width: min(96vw, 76rem); }
+  /* WIDE PAPER NEEDS A WIDER DIALOG: the paper is a fixed width, so a dialog
+     narrower than it hands the reader a desk to scroll sideways rather than a
+     whole page. (This comment used to say a too-narrow dialog was a document
+     that never got pages. That was true while `.office-page` was a
+     `max-width`: the measured sheet stopped being the paper and `paginate()`
+     refused. It is no longer -- above the phone breakpoint the sheet is
+     always the paper, so the pages are laid out at every dialog width and
+     only the sideways scroll varies.) 76rem holds portrait Letter (816px)
+     beside the 15rem outline; legal landscape is 1344px and needs 102rem.
+     Listed rather than derived because the paper classes are a closed set --
+     and only the four papers WIDER than portrait Letter are here, since the
+     rest already fit. */
+  dialog.office-preview-dialog:has(.office-pg-letter-land),
+  dialog.office-preview-dialog:has(.office-pg-a4-land),
+  dialog.office-preview-dialog:has(.office-pg-b5-land),
+  dialog.office-preview-dialog:has(.office-pg-legal-land) { width: min(96vw, 104rem); }
 }
-/* A desk with a white gutter round it is not a desk. */
+/* A desk with a white gutter round it is not a desk.
+   `overflow-x: auto` on the desk is what lets the paper below be a FIXED
+   width in both states: a dialog narrower than the paper scrolls the desk,
+   which is what every paged viewer does, instead of re-flowing the document
+   onto narrower paper. */
 .office-preview-body:has(.office-doc) { padding: 0; }
-.office-desk { background: var(--desk); padding: 1.5rem; min-width: 0; }
+.office-desk { background: var(--desk); padding: 1.5rem; min-width: 0; overflow-x: auto; }
 /* `overflow-wrap` is on the PAPER, restated rather than inherited. It was
    arriving from `wiki.css`'s `article { overflow-wrap: anywhere }` -- which
    reaches this element only because the macro happened to pick the `article`
@@ -291,7 +359,25 @@ table.office-grid .office-cur-head { color: var(--accent); background: var(--bg)
    below: where a global rule is load-bearing for this fragment, this file
    says so itself instead of depending on a tag name. */
 .office-page {
-  max-width: 51rem; margin: 0 auto; padding: var(--page-pad);
+  /* A FIXED width, and the same fixed width the paged sheet takes. It was a
+     `max-width` for one round, which meant the continuous sheet quietly
+     shrank with the dialog: measured on the vault report, a 1000x900 viewport
+     drew 654px of "816px paper" under a note reading "The page size is the
+     file's own", and `paginate()` -- which refuses unless the sheet it
+     measured is the paper it was about to lay out on -- then refused across a
+     whole band of window widths, so widening the window from 980 to 1000px
+     LOST the pages. Fixed here, the desk scrolls instead and the sentence is
+     true at every width above the phone rule. */
+  width: var(--page-w); max-width: none; margin: 0 auto;
+  /* `--page-squeeze` is UNSET at every width but the phone one below, so the
+     two `var()` fallbacks are the file's own margins everywhere a page can be
+     drawn. On a phone it is set and overrides both -- an 816px sheet on a
+     390px screen is a line of text you scroll sideways to read -- which is
+     also what stops the paginator running there, since the sheet it would
+     measure is no longer the paper. That state has a note of its own
+     (`.office-note-squeezed` below): where the paper is not the file's, the
+     sentence saying it is must not be the one on screen. */
+  padding: var(--page-squeeze, var(--page-mv)) var(--page-squeeze, var(--page-mh));
   background: var(--paper); color: var(--ink); overflow-wrap: anywhere;
   border: 1px solid var(--rule); box-shadow: 0 1px 3px rgba(0,0,0,0.10), 0 8px 24px rgba(0,0,0,0.06);
 }
@@ -302,7 +388,28 @@ table.office-grid .office-cur-head { color: var(--accent); background: var(--bg)
    top of the document outline, and without the class a Word `Heading 4`
    would render at `h6`'s size -- a footnote -- purely because of that shift.
    Levels 5 and 6 share the `h6` tag and only the class tells them apart. */
-.office-page > * { max-width: 100%; }
+/* Scoped to the CONTINUOUS sheet, and that scope is load-bearing rather than
+   tidy. In the paged state the `.office-sheet` elements ARE the direct
+   children of `.office-page`, so an unscoped `.office-page > *` gave every
+   sheet `max-width: 100%` and defeated its own `width: var(--page-w)` from
+   the cascade: measured on the vault report, narrowing to 700px re-flowed the
+   paper to 594px and ran five sheets past their own bottom edge by up to
+   246px -- text through its own "Preview page 4 of 9" label and over the top
+   of the next sheet, which is the "spilling onto the desk" outcome
+   `.office-sheet-tall`'s comment calls the dishonest failure. The blocks
+   inside a sheet still need the rule, hence the last selector.
+
+   `:not(.office-sheet)` is the SECOND half and it is not redundant with the
+   `:not(.office-paged)` above it. `paperBox()` measures the paper by putting
+   a real `.office-sheet` inside the CONTINUOUS article, so in that state the
+   exemption has to be by element as well as by state -- a clamped probe
+   measures a paper that does not exist, and `paginate()` then compares the
+   article against it and refuses. That is what made pagination a
+   NON-MONOTONIC function of window width: measured on the vault report,
+   620-920px continuous, 940-980px paged, 1000-1160px continuous again, so
+   widening the window from 980 to 1000 LOST the pages. */
+.office-doc:not(.office-paged) .office-page > :not(.office-sheet),
+.office-sheet-flow > * { max-width: 100%; }
 .office-page p.office-p { margin: 0 0 0.85em; line-height: 1.75; white-space: pre-wrap; }
 .office-page .office-h { margin: 1.9em 0 0.55em; line-height: 1.3; font-weight: 600; }
 .office-page > .office-h:first-child { margin-top: 0; }
@@ -380,13 +487,116 @@ table.office-grid .office-cur-head { color: var(--accent); background: var(--bg)
    leave 198px of text. The shadow goes with them -- a sheet that touches
    both edges is not floating on anything. */
 @media (max-width: 40rem) {
-  .office-doc { --page-pad: 1.4rem; }
+  .office-doc { --page-squeeze: 1.4rem; }
   .office-desk { padding: 0; background: var(--paper); }
-  .office-page { border: none; box-shadow: none; }
+  .office-page { width: auto; max-width: 100%; border: none; box-shadow: none; }
+  /* The note that goes with the squeeze is at the foot of this file, beside
+     the other note rules and AFTER them, because a default of `display: none`
+     written up here would be overridden by them. */
 }
+
+/* -- PAGED: the same blocks, cut onto sheets --------------------------------
+   Everything here hangs off `.office-paged`, a class NOTHING but
+   `office_preview.js`'s `paginate()` sets, and `.office-sheet`, an element
+   nothing but that function creates. That is the whole of the degraded story:
+   with the script dead, dead-on-arrival or refusing (a document over the page
+   ceiling, a window narrow enough to squeeze the paper), not one rule in this
+   block matches and the reader gets the continuous sheet above -- which is
+   exactly what this feature shipped last round. A THROW PART-WAY THROUGH is
+   the same state and not a third one: `paginate()`'s write phase puts every
+   block back, deletes its sheets and drops this class before it re-raises,
+   because half a cut document under a note reading "this is one continuous
+   sheet" is worse than either state on its own.
+
+   The sheet is a FIXED width, not a `max-width`, and that is load-bearing
+   rather than tidy: with `max-width` the measure shrinks with the dialog, so
+   the same document paginates to a different number of pages at every window
+   size and a page can end up holding 154px of text. Pages are laid out once,
+   at the one width the paper actually is; a dialog narrowed afterwards
+   scrolls the desk instead of re-flowing the document, which is what every
+   paged viewer does. */
+.office-paged .office-page {
+  /* `min-width: max-content` so the column of sheets is never narrower than
+     the sheets in it: `align-items: center` on a flex container narrower than
+     its items centres them by overflowing BOTH edges, and the left one is
+     unreachable in a scroll container. */
+  max-width: none; width: auto; min-width: max-content; padding: 0; margin: 0;
+  background: none; border: none; box-shadow: none;
+  display: flex; flex-direction: column; align-items: center; gap: 1.25rem;
+}
+.office-sheet {
+  position: relative; flex: 0 0 auto;
+  width: var(--page-w); height: var(--page-h); padding: var(--page-mv) var(--page-mh);
+  background: var(--paper); color: var(--ink); overflow-wrap: anywhere;
+  border: 1px solid var(--rule); box-shadow: 0 1px 3px rgba(0,0,0,0.10), 0 8px 24px rgba(0,0,0,0.06);
+}
+/* A margin at a page break is discarded -- that is what CSS fragmentation
+   does to a real page, and without it every sheet after the first opened with
+   a paragraph's worth of blank paper that the packer had not budgeted for. */
+.office-sheet-flow > :first-child { margin-top: 0; }
+/* The label carries the qualifier IN THE SAME PHRASE as the number, at every
+   boundary, so the count cannot be read without it. */
+.office-sheet-num {
+  position: absolute; left: 0; right: 0; bottom: calc(var(--page-mv) / 3);
+  text-align: center; font-size: 0.72rem; color: var(--ink-dim); letter-spacing: 0.04em;
+  /* NOT part of the document's own text. Without this, a selection dragged
+     across a page boundary copies the label with it -- measured on the vault
+     report, `article.textContent` reads "...이어진다.Preview page 2 of 122-1문장
+     이..." with the label spliced between the last word of one sheet and the
+     first of the next, which is enough to corrupt a diff of paged text
+     against continuous text. Deliberately NOT `aria-hidden`: the qualifier is
+     precisely what a screen-reader user needs at a boundary. */
+  user-select: none; -webkit-user-select: none;
+}
+/* A single unit taller than a whole page -- one enormous table row, one
+   3,000px image-sized cell -- cannot be cut, so its sheet GROWS. Visibly
+   oversized paper is the honest failure; text spilling onto the desk, or
+   silently clipped, is not. */
+.office-sheet.office-sheet-tall { height: auto; min-height: var(--page-h); }
+/* A continuation of a block that was cut across a boundary. It is a real
+   second element, so find-in-page cannot match across the cut -- the honest
+   cost of splitting, and the reason the download button never moves. */
+.office-sheet-flow > [data-cont] { margin-top: 0; }
+
+/* PRINT: NOT DONE, and this is the measurement rather than an oversight.
+   `@page` plus `break-after: page` on the sheets looks nearly free once pages
+   exist, and it is UNREACHABLE here: the preview lives inside a `<dialog>`
+   opened with `showModal()`, so it is in the TOP LAYER, and Chromium does not
+   fragment top-layer content into the print flow at all. Measured on the vault
+   report -- `page.pdf()` returns the SAME 6 pages of the wiki page underneath
+   whether the dialog is open or closed, with the print rules computing exactly
+   as written (`max-height: none`, `break-after: page`, sheets 1,259px tall).
+   Moving that same DOM out of the dialog prints 7 pages for 9 sheets, so even
+   there it is not one-for-one without more work.
+   The fix is not CSS -- it is relocating the fragment out of the top layer on
+   `beforeprint` -- and that is real machinery for a button nobody has asked
+   for, next to a download button that hands over the actual `.docx`. Left
+   undone deliberately: do not re-add a print block without re-measuring, or it
+   is a screenful of rules that never match. */
 .office-preview-notes {
   margin: 1rem 0 0; padding: 0.6rem 0.6rem 0.6rem 1.8rem; border-top: 1px solid var(--rule);
   color: var(--ink-dim); font-size: 0.85rem;
+}
+/* `office_notes` ships the "this is one continuous sheet" row visible and the
+   "these are this preview's pages" rows `hidden`, and the paginator swaps them
+   only once it has actually laid pages out. `[hidden]` needs its own rule
+   whenever an author rule could set `display` on the same element -- the
+   `.office-tabs` lesson two screens up -- so it is stated here rather than
+   left to the UA sheet to win by luck. */
+.office-preview-notes li[hidden] { display: none; }
+/* THE PAPER/WINDOW PAIR, and the second reason this file has note rules at
+   all. `office.py` ships both sentences: the sheet is the file's own paper at
+   every width above the phone breakpoint, and the window's below it, where
+   `--page-squeeze` overrides the width and both margins. So the swap is a
+   MEDIA QUERY and not a script -- a reader whose script never runs is in one
+   of these two states just the same, and for one round they got "The page
+   size is the file's own" over a 390px sheet with 22.4px margins. Both rules
+   live here, after every other note rule, so the default cannot be undone by
+   a later one. */
+.office-note-squeezed { display: none; }
+@media (max-width: 40rem) {
+  .office-note-paper { display: none; }
+  .office-note-squeezed { display: list-item; }
 }
 .office-unavailable { display: block; margin: 0 0 0.4rem; }
 .office-unavailable-hint { margin: 0; color: var(--ink-dim); font-size: 0.9rem; }

@@ -11,13 +11,20 @@
     as that string and leaves as `&lt;script&gt;alert(1)&lt;/script&gt;`,
     because Jinja's autoescaping is on and nothing turns it off.
 
-    Every attribute VALUE in this fragment is an integer this server minted,
-    and that set is closed. On the spreadsheet path: `colspan`/`rowspan`,
+    Every attribute VALUE in this fragment is an integer this server minted or
+    a literal out of a frozen set in this server's own source, and that set is
+    closed. On the spreadsheet path: `colspan`/`rowspan`,
     `int`s computed by `_merge_map()`/`_apply_merges()`. On the document path:
     a heading level clamped to 1..6, as the suffix of an `office-h{N}` /
-    `office-lv{N}` class, and `Block.anchor` -- a block counter bounded by
-    `_MAX_BLOCKS` -- as the suffix of an `id`/`href`. Not one character of any
-    of them is copied out of the file. This sentence used to name only
+    `office-lv{N}` class, `Block.anchor` -- a block counter bounded by
+    `_MAX_BLOCKS` -- as the suffix of an `id`/`href`, and the paper's class
+    list, `office-pg-{paper} office-pmv-{N} office-pmh-{N}`, whose paper name
+    is a literal drawn from `office._PAPERS` and whose two margin steps are
+    integers 1..8. Not one character of any of them is copied out of the
+    file, and that last one is the reason the page geometry is a CLASS and not
+    a `style="--page-w: ..."`: autoescape closes the HTML container completely
+    and does nothing at all inside a CSS one, so a value there would rest on a
+    Python bound with nothing under it. This sentence used to name only
     `colspan`/`rowspan`; the document viewer added the other two and left it
     false, which is why the authority now lives in a test rather than here:
     `tests/test_office_preview.py`'s `_DOCUMENT_ATTRIBUTE_SHAPES` enumerates
