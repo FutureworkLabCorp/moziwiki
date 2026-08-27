@@ -68,8 +68,13 @@ table has no column letters, no sheet row numbers, and wants its text to wrap
 rather than be clipped to a uniform column width. */
 .office-scroll { overflow-x: auto; margin: 0 0 0.9rem; }
 table.office-table { display: table; width: auto; min-width: 100%; margin: 0; font-size: 0.9rem; }
+/* `--paper-rule`, not `--rule`: this table only ever renders INSIDE
+   `.office-page`/`.office-sheet`, which is light-locked (see THE DOCUMENT
+   SURFACE below), and the themed hairline drew a 14.89:1 near-black grid over
+   white paper in dark mode -- the one place a themed token still reached the
+   sheet after `--paper` stopped flipping. */
 table.office-table td {
-  border: 1px solid var(--rule); padding: 0.25em 0.5em; vertical-align: top; white-space: pre-wrap;
+  border: 1px solid var(--paper-rule); padding: 0.25em 0.5em; vertical-align: top; white-space: pre-wrap;
 }
 td.office-b { font-weight: 600; }
 td.office-n { text-align: right; font-variant-numeric: tabular-nums; }
@@ -80,6 +85,114 @@ td.office-n { text-align: right; font-variant-numeric: tabular-nums; }
    which titled every sheet. `display` is unset here, so the `hidden` property
    the script sets works without a rule of its own (unlike `.office-tabs`). */
 .office-sheet-name { margin: 0 0 0.4rem; font-size: 0.95rem; color: var(--ink-dim); }
+
+/* -- THE DOCUMENT SURFACE: LIGHT IN BOTH THEMES -----------------------------
+
+   This block lived at the foot of the Word section and argued the opposite.
+   It read "PAPER IS THE LIGHTER OF THE PAIR IN BOTH THEMES. A literally-white
+   sheet inside a dark dialog is a flashbang", and it shipped `--paper: #17171A`
+   under `prefers-color-scheme: dark`. That reasoning is set aside, on this
+   feature's own terms and by the same rule everything else here is decided by.
+
+   THIS PREVIEW RENDERS NONE OF THE FILE'S OWN COLOURS. Not a cell fill, not a
+   run's highlight, not a theme colour -- every background on screen is a
+   substitution this app chose. So the only question a substitution can be
+   judged by is the one `office.py` asks of every number it prints: is it
+   closer to what the file says, or further? A `.docx` page and an `.xlsx`
+   cell are WHITE. Substituting dark is a LARGER departure from the file than
+   substituting white, and for a preview whose whole job is "show me what this
+   file looks like", inverting the paper misrepresents it in the one way the
+   reader cannot check. Google Docs and Sheets settle it the same way: dark
+   chrome, light page.
+
+   The flashbang is a real complaint and it is answered by FRAMING, not by
+   inverting. LIGHT-LOCKED: the paper, the paged sheets, a Word table, the
+   grid's cells, its column-letter header row and its row-number gutter, and
+   every ink, rule and accent that lands on any of them. STILL THEMED, still
+   following `prefers-color-scheme`: the desk, the dialog and its header, the
+   Download button, the sheet tabs, the outline pane, the formula readout and
+   the notes. A reader in dark mode gets a dark window with a lit document in
+   it, rather than a lit window.
+
+   NOT DIMMED, and that is the same rule applied to itself. An off-white
+   dark-mode paper is more comfortable and is a third colour that is neither
+   the file's nor a theme's -- the objection `office.py` already makes to a
+   clamped margin, "a third number that is neither the file's nor the
+   preview's". White is what the file says, so white is what is drawn, and the
+   comfort is bought with the desk and the chrome around it instead.
+
+   The values are wiki.css's own LIGHT palette, pinned here as literals: a
+   `var(--ink)` on this surface is precisely the bug being fixed, since a token
+   that flips is what put #EDEDED on the sheet. Two of them are deliberately
+   NOT the obvious light token, and both were picked by measurement:
+
+     --paper-ink-dim is #5B6472 -- wiki.css's --diff-hunk-text -- and NOT
+     --ink-dim's #6B7280. The gutter's column letters and row numbers are TEXT
+     a reader reads, they sit on --paper-raised, and #6B7280 there is 4.434:1:
+     under WCAG AA's 4.5:1 floor, the identical --ink-dim-on---bg-raised
+     shortfall wiki.css already fixed for .diff-hunk and a.wikitag. Dark mode
+     got 7.06:1 there for free, so light-locking that pairing unchanged would
+     have shipped a light-mode shortfall to both themes.
+
+     --paper-accent ALIASES --accent-solid, not --accent. --accent's dark value
+     (#4982F3) is lightened to be legible AGAINST A DARK BACKGROUND and is
+     3.64:1 on white, so the selected cell's outline and its highlighted header
+     letter would have failed on this surface in dark mode only -- the same
+     trap wiki.css's own --accent-solid comment describes. --accent-solid is
+     the one token in that file guaranteed to be the same blue in both themes,
+     and 6.36:1 against white is the property it was chosen for.
+
+   Contrast, computed against the shipped hex values, and one set of numbers
+   for BOTH themes because the surface is one surface:
+     paper / ink            #FFFFFF / #171717   17.93:1  (a paragraph, a cell)
+     paper / ink-dim        #FFFFFF / #5B6472    5.98:1  (a dim heading, a page label)
+     paper-raised / ink-dim #F5F5F5 / #5B6472    5.49:1  (the column letters, the row numbers)
+     paper / accent         #FFFFFF / #0E53DD    6.36:1  (the selected cell, its
+                                                          column letter and its row number)
+     selection / ink        rgb(179,215,254) / #171717  12.01:1  (dragged text)
+   Paper-vs-desk is 1.21:1 light and 19.80:1 dark and is DECORATIVE in both --
+   no text sits on the desk, no information is carried by that fill, and the
+   sheet's edge is a real `1px solid var(--paper-rule)` border, so the paper
+   survives forced-colors mode where the fill and the shadow do not.
+   --paper-rule is 1.24:1 on the paper and 1.14:1 on the gutter: the same
+   decorative hairline --rule is everywhere else in this wiki, and now the same
+   one in both themes rather than 1.24:1 light / 1.33:1 dark.
+
+   A TOKEN SET IS NOT THE LOCK; THE LOCK IS EVERY COLOUR-BEARING PROPERTY.
+   The first build of this change had all six tokens above and still leaked,
+   twice over, in ways neither this comment nor any stylesheet-shaped test
+   could see:
+     - `border-right`/`border-bottom` on a grid cell neutralise two SIDES.
+       wiki.css's `th, td { border: 1px solid var(--rule) }` was still
+       supplying `border-top-color` and `border-left-color`, so dark mode drew
+       a 14.89:1 hairline along the top and left of every cell on white paper.
+       The rule is now the `border` shorthand; see it for the measurement.
+     - `color-scheme` is not a colour and decides two of them anyway. The
+       selection highlight the reader drags is the UA's, taken from the used
+       colour scheme, so the paper had a dark-mode highlight until
+       `.office-page`/`.office-sheet` were pinned to `light` -- 4.50:1 ink on
+       it, which is an AA failure on the one surface state a reader makes by
+       hand. The grid already had the declaration; the paper did not.
+   The guard that follows from that is
+   `test_no_global_rule_colours_anything_on_the_light_locked_surface`, and it
+   was rewritten in the same commit: it now resolves the winning declaration
+   for every colour LONGHAND on every element the fragment puts on this
+   surface, under both token environments, and fails when the two differ.
+   Shorthands are expanded from an exhaustive table and an unclassified
+   property name fails the test, because the version that pattern-matched
+   `color|background` in a declaration is precisely what let the two sides
+   above ship.
+
+   Scoped to the two preview wrappers rather than to `:root` because they exist
+   for exactly these two surfaces. `--desk` is scoped tighter still and is the
+   only one of these that still flips: a workbook has no desk. */
+.office-doc, .office-workbook {
+  --paper: #FFFFFF; --paper-raised: #F5F5F5;
+  --paper-ink: #171717; --paper-ink-dim: #5B6472;
+  --paper-rule: #E5E7EB; --paper-accent: var(--accent-solid);
+}
+.office-doc { --desk: #E8EAED; }
+@media (prefers-color-scheme: dark) { .office-doc { --desk: #0A0A0A; } }
 
 /* ---- the spreadsheet grid --------------------------------------------------
 
@@ -106,20 +219,42 @@ Four things here are load-bearing and three of them were wrong first:
    keeps its text and loses its rule the moment you scroll. Separate borders
    travel with the cell.
 3. EVERY CELL NEEDS AN OPAQUE BACKGROUND. A transparent cell lets the rows
-   underneath show through the frozen header while scrolling. `var(--bg)` on
-   the body cells and `var(--bg-raised)` on the gutter, both real tokens, so
-   this holds in dark mode with no second palette.
+   underneath show through the frozen header while scrolling. `var(--paper)`
+   on the body cells and `var(--paper-raised)` on the gutter -- the SHEET's
+   tokens, not the page's. This sentence used to name `var(--bg)`/
+   `var(--bg-raised)` and end "both real tokens, so this holds in dark mode
+   with no second palette"; the second palette is exactly what the surface
+   turned out to need, and it is the block above. The opacity requirement is
+   unchanged and is what makes the swap safe: every one of these tokens is a
+   solid hex.
 4. `table-layout: fixed` + a uniform column width + `text-overflow: ellipsis`.
    This is the spreadsheet trade: uniform row heights, and a long value cut
    off with an ellipsis instead of wrapping. It is also why a big grid lays
    out faster than the wrapping table it replaced -- fixed layout skips the
    auto-layout measuring pass. The readout bar office_preview.js builds is
    what keeps it honest, and `notes` says so. */
+/* The scrollport is the sheet's own edge, so it takes the sheet's tokens --
+   including `color-scheme: light`, which is not decoration: this element
+   scrolls in both axes, and left to `:root`'s `light dark` the browser paints
+   a dark scrollbar down the side of a white grid in dark mode. The desk, which
+   also scrolls, deliberately does NOT get this -- it is themed, and its
+   scrollbar should be too.
+   `color` is here as well, and it is the ROOT of the surface rather than a
+   decoration: `background` alone left this element, and the `table`/`thead`/
+   `tbody`/`tr`/`caption` chain under it, computing the themed `--ink`
+   (measured: rgb(23,23,23) light, rgb(237,237,237) dark). Every cell overrides
+   it, so nothing was visibly wrong -- but `currentColor` is the initial value
+   of every border, outline, caret, text-decoration and text-emphasis colour,
+   so all of those were themed on all five of those elements, and the next
+   element added inside the grid that is not a `td`/`th` would have inherited
+   #EDEDED onto white paper. Locking the root locks the whole chain at once. */
 .office-grid-scroll {
   overflow: auto; max-height: calc(85vh - 15rem); margin: 0 0 0.9rem;
-  border: 1px solid var(--rule); border-radius: 4px; background: var(--bg);
+  border: 1px solid var(--paper-rule); border-radius: 4px;
+  background: var(--paper); color: var(--paper-ink);
+  color-scheme: light;
 }
-.office-grid-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.office-grid-scroll:focus-visible { outline: 2px solid var(--paper-accent); outline-offset: -2px; }
 table.office-grid {
   --office-gutter: 3.4rem; --office-head: 1.8rem;
   /* `display: table` and `overflow: visible` UNDO the global `table` rule
@@ -144,10 +279,22 @@ table.office-grid {
   width: max-content; min-width: 100%;
   margin: 0; font-size: 0.85rem; line-height: 1.5;
 }
+/* THE `border` SHORTHAND, NOT `border-right`/`border-bottom`, and that is the
+   whole of a shipped bug. wiki.css's `th, td { border: 1px solid var(--rule) }`
+   is a bare tag rule that reaches every cell in this grid (see the enumeration
+   in `tests/test_office_preview.py`), and two longhands only neutralise two
+   sides: the top and left border-colors went on arriving from `--rule` and
+   drew a 14.89:1 near-black hairline on white paper in dark mode. Measured in
+   Chromium against the running container, before:
+     light  top rgb(229,231,235)  left rgb(229,231,235)  right/bottom same
+     dark   top rgb(39,39,42)     left rgb(39,39,42)     right/bottom rgb(229,231,235)
+   All four sides were already 1px solid in BOTH themes -- the widths came from
+   that same global rule -- so writing the shorthand here changes nothing about
+   what light mode draws and makes dark mode draw the same bytes. */
 table.office-grid td, table.office-grid th {
   box-sizing: border-box; width: 9rem; padding: 0.15em 0.45em;
-  border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule);
-  background: var(--bg); text-align: left; font-weight: inherit; vertical-align: top;
+  border: 1px solid var(--paper-rule);
+  background: var(--paper); color: var(--paper-ink); text-align: left; font-weight: inherit; vertical-align: top;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   /* Without these, arrow-navigating up or left parks the selected cell
      UNDERNEATH the frozen header or gutter -- it is scrolled into view and
@@ -157,12 +304,12 @@ table.office-grid td, table.office-grid th {
 }
 table.office-grid thead th, table.office-grid td.office-corner {
   position: sticky; top: 0; z-index: 2; height: var(--office-head);
-  background: var(--bg-raised); color: var(--ink-dim);
+  background: var(--paper-raised); color: var(--paper-ink-dim);
   text-align: center; font-size: 0.72rem; letter-spacing: 0.03em;
 }
 table.office-grid th.office-rownum, table.office-grid td.office-corner {
   position: sticky; left: 0; z-index: 1; width: var(--office-gutter);
-  background: var(--bg-raised); color: var(--ink-dim);
+  background: var(--paper-raised); color: var(--paper-ink-dim);
   text-align: right; font-size: 0.72rem; font-variant-numeric: tabular-nums;
 }
 /* The corner is frozen in both axes, so it has to sit above both. */
@@ -175,8 +322,22 @@ table.office-grid td.office-b { font-weight: 600; }
 table.office-grid td.office-n { text-align: right; font-variant-numeric: tabular-nums; }
 /* Selection is an OUTLINE, not a background: it composes with whatever a cell
    already has instead of replacing it. */
-table.office-grid td.office-cur { outline: 2px solid var(--accent); outline-offset: -2px; }
-table.office-grid .office-cur-head { color: var(--accent); background: var(--bg); }
+table.office-grid td.office-cur { outline: 2px solid var(--paper-accent); outline-offset: -2px; }
+/* BOTH axes, spelled with a tag, and the tag is what makes this rule work at
+   all. `office_preview.js` marks two cells for every selection -- the column
+   letter in `<thead>` and the row number in the gutter -- but this selector
+   was `table.office-grid .office-cur-head`, which is (0,2,1). That beats
+   `table.office-grid thead th` (0,1,3), so the COLUMN letter turned accent,
+   and it loses to `table.office-grid th.office-rownum` (0,2,2), so the ROW
+   number did not: measured, the letter came out rgb(14,83,221) on white and
+   the number stayed rgb(91,100,114) on #F5F5F5, in both schemes. Selecting a
+   cell therefore named its column and not its row, which is exactly half of
+   what the gutter exists for. Restated at the gutter's own specificity, the
+   same fix `td.office-b`/`td.office-n` needed just above and for the same
+   reason. --paper-accent on --paper is 6.36:1. */
+table.office-grid th.office-cur-head, table.office-grid td.office-cur-head {
+  color: var(--paper-accent); background: var(--paper);
+}
 
 /* The formula-bar readout. Built by office_preview.js with createElement and
    filled with textContent -- it is NOT in the fragment, so a reader whose
@@ -260,16 +421,18 @@ table.office-grid .office-cur-head { color: var(--accent); background: var(--bg)
    typography actually asks for. So `51rem`/`6rem` below are literal paper,
    not a number picked to look right.
 
-   PAPER IS THE LIGHTER OF THE PAIR IN BOTH THEMES. A literally-white sheet
-   inside a dark dialog is a flashbang. Contrast, computed: ink/paper is
-   17.9:1 light and 15.3:1 dark. Paper-vs-desk is 1.2:1 / 1.1:1 and is
-   DECORATIVE -- no text sits on the desk, no information is carried by that
-   fill, and the sheet's edge is a real `1px solid var(--rule)` border, so
-   the paper survives forced-colors mode where the fill and the shadow do
-   not. Tokens are scoped to `.office-doc` rather than `:root` because they
-   exist for exactly one surface. */
-.office-doc { --paper: #FFFFFF; --desk: #E8EAED; }
-@media (prefers-color-scheme: dark) { .office-doc { --paper: #17171A; --desk: #0A0A0A; } }
+   THE PAPER IS LIGHT IN BOTH THEMES and the desk under it is not; the tokens
+   and the whole argument are up at THE DOCUMENT SURFACE, above the grid,
+   because the spreadsheet is the same surface and shares them. This paragraph
+   used to hold both the tokens and the opposite argument -- "PAPER IS THE
+   LIGHTER OF THE PAIR IN BOTH THEMES", with `--paper: #17171A` under
+   `prefers-color-scheme: dark` -- and it is the one that was overturned. What
+   survives of it: the flashbang it was worried about is real, and it is
+   answered by keeping the desk, the dialog and everything else around the
+   sheet on `prefers-color-scheme` so the paper is framed rather than blasting.
+   What did not survive: the sheet's own fill, and the claim that ink/paper is
+   "17.9:1 light and 15.3:1 dark", which was two numbers because the surface
+   used to be two surfaces. It is 17.93:1, once. */
 
 /* -- THE PAPER'S GEOMETRY, AS A CLOSED SET OF CLASSES ----------------------
    Every number below is written by hand HERE. `office.py` reads the file's
@@ -378,8 +541,23 @@ table.office-grid .office-cur-head { color: var(--accent); background: var(--bg)
      (`.office-note-squeezed` below): where the paper is not the file's, the
      sentence saying it is must not be the one on screen. */
   padding: var(--page-squeeze, var(--page-mv)) var(--page-squeeze, var(--page-mh));
-  background: var(--paper); color: var(--ink); overflow-wrap: anywhere;
-  border: 1px solid var(--rule); box-shadow: 0 1px 3px rgba(0,0,0,0.10), 0 8px 24px rgba(0,0,0,0.06);
+  background: var(--paper); color: var(--paper-ink); overflow-wrap: anywhere;
+  border: 1px solid var(--paper-rule); box-shadow: 0 1px 3px rgba(0,0,0,0.10), 0 8px 24px rgba(0,0,0,0.06);
+  /* THE ONE SURFACE COLOUR NO DECLARATION IN THIS FILE CAN SET. Dragging a
+     selection across the paper paints a highlight the UA picks, and it picks
+     it from the used `color-scheme` -- which was `:root`'s `light dark`, so
+     the paper had a dark-mode highlight on it. Measured by screenshot pixel
+     (the `::selection` computed style cannot see the UA's own colour at all):
+     rgb(179,215,254) light, rgb(101,130,162) dark, and #171717 ink on that
+     dark one is 4.50:1 -- under AA's 4.5:1 by a rounding place, on the one
+     surface state a reader creates by hand. `light` here is the same
+     declaration `.office-grid-scroll` already carried for the same reason,
+     and the grid was the proof: its selection measured rgb(179,215,254) in
+     both schemes while the paper's did not. It also lights the scrollbar of
+     `.office-scroll`, the Word table's own scrollport, which is inside the
+     paper. The DESK still does not get it -- it is themed, so its scrollbar
+     should be. 12.01:1 in both themes now. */
+  color-scheme: light;
 }
 /* Document typography. `pre-wrap` is what makes a Word soft break inside a
    run render as the line break it is, with no element built from file
@@ -411,25 +589,35 @@ table.office-grid .office-cur-head { color: var(--accent); background: var(--bg)
 .office-doc:not(.office-paged) .office-page > :not(.office-sheet),
 .office-sheet-flow > * { max-width: 100%; }
 .office-page p.office-p { margin: 0 0 0.85em; line-height: 1.75; white-space: pre-wrap; }
-.office-page .office-h { margin: 1.9em 0 0.55em; line-height: 1.3; font-weight: 600; }
+/* `color` is RESTATED here and it is not redundant. An inherited value loses
+   to any rule that matches the element directly, whatever the specificity, and
+   `wiki.css` ships a bare `h1, h2, h3 { color: var(--ink) }`. The heading tags
+   are shifted down two, so a Word `Heading 1` is an `<h3>` and matched it: on
+   the light-locked paper that is #EDEDED on #FFFFFF -- 1.17:1, a heading that
+   is simply not there -- and it shipped in the first build of this change,
+   caught in a screenshot and not by any number this file states. Same family
+   as `table { display: block }` and `[hidden]` two screens up: where a global
+   rule reaches this fragment, this file says so itself. `.office-h5`/`-h6`
+   below are the same specificity and come after, so their dim ink still wins. */
+.office-page .office-h { margin: 1.9em 0 0.55em; line-height: 1.3; font-weight: 600; color: var(--paper-ink); }
 .office-page > .office-h:first-child { margin-top: 0; }
 .office-page .office-h1 { font-size: 1.55rem; }
 .office-page .office-h2 { font-size: 1.3rem; }
 .office-page .office-h3 { font-size: 1.12rem; }
 .office-page .office-h4 { font-size: 1rem; }
-.office-page .office-h5 { font-size: 0.95rem; color: var(--ink-dim); }
-.office-page .office-h6 { font-size: 0.9rem; color: var(--ink-dim); text-transform: uppercase; letter-spacing: 0.04em; }
+.office-page .office-h5 { font-size: 0.95rem; color: var(--paper-ink-dim); }
+.office-page .office-h6 { font-size: 0.9rem; color: var(--paper-ink-dim); text-transform: uppercase; letter-spacing: 0.04em; }
 .office-page .office-title {
   margin: 0 0 0.15em; font-size: 2rem; font-weight: 600; line-height: 1.25; letter-spacing: -0.01em;
 }
 .office-page .office-subtitle {
-  margin: 0 0 1.6em; padding-bottom: 0.9em; border-bottom: 1px solid var(--rule);
-  color: var(--ink-dim); font-size: 1.02rem; line-height: 1.5;
+  margin: 0 0 1.6em; padding-bottom: 0.9em; border-bottom: 1px solid var(--paper-rule);
+  color: var(--paper-ink-dim); font-size: 1.02rem; line-height: 1.5;
 }
 .office-page .office-title + .office-p, .office-page .office-title:only-of-type + * { margin-top: 0.4em; }
 .office-page .office-quote {
-  margin: 1.2em 0; padding: 0.1em 0 0.1em 1.1em; border-left: 3px solid var(--rule);
-  color: var(--ink-dim); font-style: italic; line-height: 1.7; white-space: pre-wrap;
+  margin: 1.2em 0; padding: 0.1em 0 0.1em 1.1em; border-left: 3px solid var(--paper-rule);
+  color: var(--paper-ink-dim); font-style: italic; line-height: 1.7; white-space: pre-wrap;
 }
 /* Real `<ul>`/`<li>`, so the depth a sighted reader gets from the indent is
    the depth a screen reader is told. The markers cycle by depth the way a
@@ -444,7 +632,7 @@ table.office-grid .office-cur-head { color: var(--accent); background: var(--bg)
 .office-page .office-list .office-list .office-list { list-style: square; }
 .office-page .office-list li { margin: 0 0 0.3em; line-height: 1.7; white-space: pre-wrap; }
 .office-page .office-list li.office-li-num { list-style-type: "\2013\00a0\00a0"; }
-.office-page .office-list li::marker { color: var(--ink-dim); }
+.office-page .office-list li::marker { color: var(--paper-ink-dim); }
 .office-page .office-scroll { margin: 1.2em 0; }
 
 /* The outline pane. Sticky beside the page on a wide viewport, a one-line
@@ -485,10 +673,26 @@ table.office-grid .office-cur-head { color: var(--accent); background: var(--bg)
 .office-doc > .office-preview-notes { grid-column: 1 / -1; margin: 0; padding: 0.75rem 1rem 0.9rem 2.2rem; border-top: 1px solid var(--rule); }
 /* On a phone the sheet fills the screen: 1in margins on a 390px viewport
    leave 198px of text. The shadow goes with them -- a sheet that touches
-   both edges is not floating on anything. */
+   both edges is not floating on anything.
+   `background: var(--paper)` on the desk is what makes this the ONE state
+   where the light-locked surface reaches the edge of the dialog: there is no
+   desk left to frame with, because the sheet is the whole body. That is the
+   honest reading of the squeeze rather than an oversight -- the sheet is
+   still the document and the header, the tab strip and the notes are still
+   themed, so a dark-mode reader gets a dark title bar over a lit page, which
+   is what a phone document viewer looks like. `--paper` and not `--bg` for
+   the same reason it is `--paper` on the sheet: a themed desk here would
+   draw a dark border down both sides of a white page.
+   And because the desk IS the surface here, it takes the surface's `color`
+   and `color-scheme` too, which it deliberately does not at any other width.
+   Half-locking it -- the fill light-locked, the ink and the scrollbar still
+   themed -- is the exact shape of the bug this whole block is about, and it
+   is not made safe by "nothing paints there today": `overflow-x: auto` is
+   still on this element, and `currentColor` is still the initial value of
+   every border and outline colour on it. */
 @media (max-width: 40rem) {
   .office-doc { --page-squeeze: 1.4rem; }
-  .office-desk { padding: 0; background: var(--paper); }
+  .office-desk { padding: 0; background: var(--paper); color: var(--paper-ink); color-scheme: light; }
   .office-page { width: auto; max-width: 100%; border: none; box-shadow: none; }
   /* The note that goes with the squeeze is at the foot of this file, beside
      the other note rules and AFTER them, because a default of `display: none`
@@ -527,8 +731,17 @@ table.office-grid .office-cur-head { color: var(--accent); background: var(--bg)
 .office-sheet {
   position: relative; flex: 0 0 auto;
   width: var(--page-w); height: var(--page-h); padding: var(--page-mv) var(--page-mh);
-  background: var(--paper); color: var(--ink); overflow-wrap: anywhere;
-  border: 1px solid var(--rule); box-shadow: 0 1px 3px rgba(0,0,0,0.10), 0 8px 24px rgba(0,0,0,0.06);
+  background: var(--paper); color: var(--paper-ink); overflow-wrap: anywhere;
+  border: 1px solid var(--paper-rule); box-shadow: 0 1px 3px rgba(0,0,0,0.10), 0 8px 24px rgba(0,0,0,0.06);
+  /* Restated, not inherited, and this is the one declaration in this block
+     where that matters. `.office-paged .office-page` above drops the paper's
+     own `background`/`border`/`box-shadow` because the sheets carry them --
+     but `color-scheme` INHERITS, so the paged sheet would have got `light`
+     from `.office-page` anyway. It is written here so the sheet does not
+     depend on which of two elements happens to be the paper: the selection
+     highlight is the reader's own, and it must be the same in the paged
+     state as in the continuous one. */
+  color-scheme: light;
 }
 /* A margin at a page break is discarded -- that is what CSS fragmentation
    does to a real page, and without it every sheet after the first opened with
@@ -538,7 +751,7 @@ table.office-grid .office-cur-head { color: var(--accent); background: var(--bg)
    boundary, so the count cannot be read without it. */
 .office-sheet-num {
   position: absolute; left: 0; right: 0; bottom: calc(var(--page-mv) / 3);
-  text-align: center; font-size: 0.72rem; color: var(--ink-dim); letter-spacing: 0.04em;
+  text-align: center; font-size: 0.72rem; color: var(--paper-ink-dim); letter-spacing: 0.04em;
   /* NOT part of the document's own text. Without this, a selection dragged
      across a page boundary copies the label with it -- measured on the vault
      report, `article.textContent` reads "...이어진다.Preview page 2 of 122-1문장

@@ -2798,6 +2798,77 @@ def test_form_control_borders_clear_wcag_non_text_contrast_in_both_themes():
         assert contrast >= 3.0, f"--control-border ({label}) is only {contrast:.2f}:1"
 
 
+def test_the_office_papers_light_locked_tokens_clear_wcag_contrast(client):
+    # The Office preview's document surface -- the Word paper, the paged
+    # sheets, and the spreadsheet's cells, column-letter header row and
+    # row-number gutter -- is LIGHT in both colour schemes (office.css, THE
+    # DOCUMENT SURFACE). Every other guard in this family reads
+    # `templating._CSS`, i.e. wiki.css, and none of them covers office.css at
+    # all: it is a second stylesheet that only ships on a page carrying an
+    # office embed, so a token there had no contrast guard of any kind.
+    #
+    # Being light-locked is what makes ONE computation cover both themes, and
+    # it is also what makes the guard necessary: before this, the surface
+    # inherited --ink/--bg/--rule/--accent and got dark mode's values for free.
+    # Two of these tokens are deliberately NOT the obvious light one, and both
+    # would fail if someone "simplified" them back:
+    #   --paper-ink-dim is --diff-hunk-text's #5B6472, not --ink-dim's
+    #     #6B7280. The gutter's column letters and row numbers are TEXT on
+    #     --paper-raised, where #6B7280 is 4.434:1 -- the identical
+    #     --ink-dim-on---bg-raised shortfall rounds 14/21 already fixed for
+    #     .diff-hunk and a.wikitag. Light-locking it unfixed would have taken
+    #     dark mode from 7.06:1 down to that same failure.
+    #   --paper-accent aliases --accent-solid, not --accent, and colours the
+    #     selected cell's outline and its highlighted column letter.
+    #     --accent's dark value (#4982F3) is 3.64:1 on white -- exactly the
+    #     "only ever showed up in dark mode" trap --accent-solid's own :root
+    #     comment describes, one surface further on.
+    # Computed from the shipped values, resolving the one alias against
+    # wiki.css rather than hardcoding a duplicate that could drift.
+    from wiki_api.templating import _CSS, _OFFICE_CSS
+
+    surface = _OFFICE_CSS.split(".office-doc, .office-workbook {", 1)[1].split("}", 1)[0]
+
+    def _token(name: str) -> str:
+        m = re.search(rf"{name}:\s*(#[0-9A-Fa-f]{{6}}|var\(--[a-z-]+\))", surface)
+        assert m, f"{name} is not declared on the surface wrappers"
+        value = m.group(1)
+        if value.startswith("var("):
+            alias = value[4:-1]
+            # The alias must be theme-stable, or "one number for both themes"
+            # is not true of it. --accent-solid is declared ONLY in :root.
+            light, dark = _CSS.split("@media (prefers-color-scheme: dark)", 1)
+            assert f"{alias}:" not in dark, f"{name} aliases {alias}, which has a dark value"
+            m = re.search(rf"{alias}:\s*(#[0-9A-Fa-f]{{6}})", light)
+            assert m, f"{alias} is not a hex in :root"
+            value = m.group(1)
+        return value
+
+    paper, raised = _token("--paper"), _token("--paper-raised")
+    ink, ink_dim = _token("--paper-ink"), _token("--paper-ink-dim")
+    accent = _token("--paper-accent")
+
+    for label, fg, bg, floor in (
+        # Body text on the sheet and in a cell.
+        ("--paper-ink on --paper", ink, paper, 4.5),
+        # A dim heading, a pull quote, the "Preview page N of M" label.
+        ("--paper-ink-dim on --paper", ink_dim, paper, 4.5),
+        # The column letters and the file's own row numbers: text, not chrome.
+        ("--paper-ink-dim on --paper-raised", ink_dim, raised, 4.5),
+        # The selected cell's highlighted column letter is text; its outline is
+        # non-text UI (1.4.11, 3:1) and clears the stricter floor anyway.
+        ("--paper-accent on --paper", accent, paper, 4.5),
+        ("--paper-accent on --paper-raised", accent, raised, 3.0),
+    ):
+        contrast = _wcag_contrast(fg, bg)
+        assert contrast >= floor, f"{label} is only {contrast:.2f}:1 (needs {floor}:1)"
+
+    # And the frame is still themed, or the paper is not framed by anything.
+    # --desk is the one surface token that still flips, and it must still be
+    # declared on both sides of the media query.
+    assert "--desk:" in _OFFICE_CSS.split("@media (prefers-color-scheme: dark)", 1)[1].split("}", 1)[0]
+
+
 def test_unresolved_wikilink_has_non_color_marker(client):
     # Regression test for a confirmed round-6 audit finding: an unresolved
     # ("red-link") wikilink used to be distinguished from a resolved one

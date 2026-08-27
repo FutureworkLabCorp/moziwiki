@@ -3304,3 +3304,298 @@ def test_a_page_without_an_office_attachment_does_not_ship_the_office_stylesheet
     assert ".office-preview-body" not in plain
     assert ".office-preview-body" in embed
     assert len(embed) - len(plain) > 20_000
+
+
+# -- the document surface: light in both themes --------------------------------
+#
+# The preview renders NONE of the file's own colours, so every background on
+# screen is this app's substitution and the only question a substitution can be
+# judged by is `office.py`'s own: closer to what the file says, or further? A
+# `.docx` page and an `.xlsx` cell are white, so the paper is white in BOTH
+# themes and the chrome around it is not. The three tests below are the three
+# ways that can silently stop being true.
+
+#: Every colour-bearing declaration on the light-locked surface, as
+#: `selector -> {property: token}`. The point is the TOKEN: a `var(--ink)` here
+#: is #171717 in light and #EDEDED in dark, and #EDEDED on white paper is
+#: 1.17:1 -- text that is simply not on the page. Enumerated rather than
+#: pattern-matched because the failure has no symptom in light mode at all, and
+#: this file's tests run in neither.
+_LIGHT_LOCKED = {
+    ".office-page {": {"background": "--paper", "color": "--paper-ink", "border": "--paper-rule"},
+    ".office-sheet {": {"background": "--paper", "color": "--paper-ink", "border": "--paper-rule"},
+    ".office-page .office-h {": {"color": "--paper-ink"},
+    ".office-page .office-h5 {": {"color": "--paper-ink-dim"},
+    ".office-page .office-h6 {": {"color": "--paper-ink-dim"},
+    ".office-page .office-subtitle {": {"color": "--paper-ink-dim", "border-bottom": "--paper-rule"},
+    ".office-page .office-quote {": {"color": "--paper-ink-dim", "border-left": "--paper-rule"},
+    ".office-page .office-list li::marker {": {"color": "--paper-ink-dim"},
+    ".office-sheet-num {": {"color": "--paper-ink-dim"},
+    "table.office-table td {": {"border": "--paper-rule"},
+    ".office-grid-scroll {": {"background": "--paper", "border": "--paper-rule"},
+    "table.office-grid td, table.office-grid th {": {
+        "background": "--paper",
+        "color": "--paper-ink",
+        "border-right": "--paper-rule",
+        "border-bottom": "--paper-rule",
+    },
+    "table.office-grid thead th, table.office-grid td.office-corner {": {
+        "background": "--paper-raised",
+        "color": "--paper-ink-dim",
+    },
+    "table.office-grid th.office-rownum, table.office-grid td.office-corner {": {
+        "background": "--paper-raised",
+        "color": "--paper-ink-dim",
+    },
+    "table.office-grid td.office-cur {": {"outline": "--paper-accent"},
+    "table.office-grid th.office-cur-head, table.office-grid td.office-cur-head {": {
+        "color": "--paper-accent",
+        "background": "--paper",
+    },
+}
+
+#: The other half, and it is half of the same claim: the paper is only "framed
+#: rather than blasting" if the frame still follows `prefers-color-scheme`.
+#: Light-locking one of these turns a dark dialog into a lit window.
+_STILL_THEMED = {
+    "dialog.office-preview-dialog {": {"background": "--bg", "color": "--ink"},
+    ".office-preview-head {": {"background": "--bg-raised"},
+    ".office-preview-download, .office-preview-close {": {"background": "--bg", "color": "--ink"},
+    ".office-readout {": {"background": "--bg-raised"},
+    ".office-readout-ref {": {"color": "--ink-dim"},
+    ".office-tab > input:checked + span {": {"background": "--bg-raised", "color": "--ink"},
+    ".office-outline-box > summary {": {"color": "--ink-dim"},
+    ".office-outline-list a {": {"color": "--ink-dim"},
+    ".office-sheet-name {": {"color": "--ink-dim"},
+    ".office-preview-notes {": {"color": "--ink-dim", "border-top": "--rule"},
+}
+
+
+#: Which declarations can set a given property, longhand first and then every
+#: shorthand that subsumes it. Written out because the first version of the
+#: guard below matched the property name literally and therefore could not see
+#: `border: 1px solid var(--paper-rule)` when it asked about `border-right` --
+#: it passed a stylesheet whose cell borders were half themed and half not,
+#: which is the exact leak it had been written to catch. The reverse mistake is
+#: just as easy: demanding the longhand would reject a shorthand that is
+#: correct. So the guard asks what the CASCADE resolves to instead, and this
+#: table is what tells it which declarations are in that race.
+_SETS_PROPERTY = {
+    "background": ("background", "background-color"),
+    "color": ("color",),
+    "border": ("border", "border-color"),
+    "border-top": ("border-top", "border-top-color", "border", "border-color"),
+    "border-right": ("border-right", "border-right-color", "border", "border-color"),
+    "border-bottom": ("border-bottom", "border-bottom-color", "border", "border-color"),
+    "border-left": ("border-left", "border-left-color", "border", "border-color"),
+    "outline": ("outline", "outline-color"),
+}
+
+
+def _resolves_to(body: str, prop: str, token: str) -> bool:
+    """Does `prop` end up as `var(token)` once this rule's own cascade settles?
+
+    Takes the LAST declaration in the rule that sets `prop` -- by any spelling
+    `_SETS_PROPERTY` knows -- and asks whether that one names the token. Last
+    rather than any, because a later declaration overrides an earlier one, so
+    "some declaration mentions the right token" is satisfied by a stylesheet
+    that then overrides it with the wrong one.
+    """
+    spellings = _SETS_PROPERTY.get(prop, (prop,))
+    pattern = re.compile(
+        rf"(?:^|;)\s*(?P<prop>{'|'.join(re.escape(name) for name in spellings)})\s*:(?P<value>[^;]*)",
+        re.IGNORECASE,
+    )
+    winner = None
+    for match in pattern.finditer(body):
+        winner = match
+    return winner is not None and f"var({token})" in winner.group("value")
+
+
+def _rule_body(css: str, selector: str) -> str:
+    """The declarations of the TOP-LEVEL rule with this selector.
+
+    Anchored to the start of a line, which is not fussiness: `.office-page {`
+    is a substring of `.office-paged .office-page {` and of the indented
+    override inside the phone breakpoint, and grabbing either of those instead
+    asserts about a rule that only applies in one state.
+    """
+    anchor = "\n" + selector
+    assert css.count(anchor) == 1, f"{selector!r} opens {css.count(anchor)} top-level rules"
+    return css[css.index(anchor) + len(anchor) :].split("}", 1)[0]
+
+
+def test_the_document_surface_is_light_in_both_themes_and_its_frame_is_not(tmp_path):
+    r"""The paper does not flip and the chrome does, asserted as two lists.
+
+    This file used to say the opposite, in a comment headed "PAPER IS THE
+    LIGHTER OF THE PAIR IN BOTH THEMES", and shipped `--paper: #17171A` under
+    `prefers-color-scheme: dark`. The argument that overturned it is the one
+    `office.py` uses for every other substitution it makes: this preview draws
+    none of the file's own colours, the file's page and cell background is
+    white, and substituting dark is a LARGER departure from the file than
+    substituting white.
+
+    Light-locking `--paper` alone is not the change and that is why this test
+    is a token list rather than a hex check. The ink has to flip with the
+    paper: dark mode's `--ink` is #EDEDED, which on white paper is 1.17:1, and
+    every rule, border, marker and accent that lands on the sheet is the same
+    trap one element at a time.
+    """
+    office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
+
+    for selector, declarations in _LIGHT_LOCKED.items():
+        body = _rule_body(office_css, selector)
+        for prop, token in declarations.items():
+            assert _resolves_to(body, prop, token), (
+                f"{selector} {prop} does not resolve to var({token}): {' '.join(body.split())}"
+            )
+    for selector, declarations in _STILL_THEMED.items():
+        body = _rule_body(office_css, selector)
+        for prop, token in declarations.items():
+            assert _resolves_to(body, prop, token), (
+                f"{selector} {prop} no longer follows the theme: {' '.join(body.split())}"
+            )
+
+    # And no `@media (prefers-color-scheme: ...)` block may redefine a surface
+    # token. That is the mechanism the old rendering used, so it is the exact
+    # thing a revert would reach for.
+    for query, block in _media_blocks(office_css):
+        if "prefers-color-scheme" not in query:
+            continue
+        assert not re.search(r"--paper[a-z-]*\s*:", block), f"{query} redefines a paper token: {block.strip()}"
+        # `--desk` is the one that still flips, and it must: a themed desk is
+        # what frames the light paper instead of letting it blast.
+        assert "--desk:" in block, f"{query} no longer themes the desk: {block.strip()}"
+
+    # The whole set is declared once, on the two wrappers that have the surface.
+    tokens = _rule_body(office_css, ".office-doc, .office-workbook {")
+    for token in ("--paper", "--paper-raised", "--paper-ink", "--paper-ink-dim", "--paper-rule", "--paper-accent"):
+        assert f"{token}:" in tokens, f"{token} is not declared on the surface wrappers"
+    # --paper-accent aliases --accent-solid rather than --accent, and the
+    # guarantee it is aliased FOR is that wiki.css declares it once: --accent's
+    # own dark value is 3.64:1 on white, which fails on this surface in dark
+    # mode only.
+    assert "--paper-accent: var(--accent-solid)" in tokens
+    wiki_css = (_TEMPLATES / "wiki.css").read_text(encoding="utf-8")
+    light, dark = wiki_css.split("@media (prefers-color-scheme: dark)", 1)
+    assert re.search(r"--accent-solid:\s*#[0-9A-Fa-f]{6}", light)
+    assert "--accent-solid:" not in dark, "--accent-solid gained a dark value; --paper-accent has no fallback"
+
+
+class _OnTheSurface(HTMLParser):
+    """Every tag the fragment puts INSIDE the light-locked surface.
+
+    Scoped, and the scope is the whole point: `wiki.css` colours `a` by name
+    too, and this fragment has plenty of them -- in the outline pane, which is
+    chrome and is supposed to follow the theme. Only what is inside
+    `.office-page` (the Word sheet) or `table.office-grid` (the spreadsheet) is
+    on the surface this test is about.
+    """
+
+    _ROOTS = ("office-page", "office-grid")
+    #: Tags HTMLParser never hands back an end event for, so they cannot be
+    #: counted on the open-element stack.
+    _VOID = {"br", "hr", "img", "input", "col", "meta", "link"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.found: set[str] = set()
+        self._depth = 0
+        self._stack: list[bool] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._VOID:
+            if self._depth:
+                self.found.add(tag)
+            return
+        classes = dict(attrs).get("class", "") or ""
+        opens = any(root in classes.split() for root in self._ROOTS)
+        if self._depth:
+            self.found.add(tag)
+        self._stack.append(opens)
+        if opens:
+            self._depth += 1
+
+    def handle_endtag(self, tag):
+        if tag in self._VOID or not self._stack:
+            return
+        if self._stack.pop():
+            self._depth -= 1
+
+    @classmethod
+    def tags(cls, fragment: str) -> set[str]:
+        parser = cls()
+        parser.feed(fragment)
+        assert parser.found, "no surface found in the fragment; the roots moved"
+        return parser.found
+
+
+#: Bare element selectors in `wiki.css` that set a colour AND name a tag this
+#: fragment puts on the light-locked surface, each mapped to the `office.css`
+#: rule that has to neutralise it. An INHERITED value loses to any rule that
+#: matches the element directly, whatever the specificity, so `--paper-ink` on
+#: `.office-page` does nothing for a tag wiki.css colours by name.
+_GLOBAL_RULES_THAT_REACH_THE_PAPER = {
+    # The heading tags are shifted down two, so a Word `Heading 1` is an <h3>
+    # and matched `h1, h2, h3 { color: var(--ink) }`: #EDEDED on white paper,
+    # 1.17:1, a heading that is not there. It shipped, and a screenshot caught
+    # it rather than any number office.css states.
+    "h3": ".office-page .office-h {",
+    # `th { background: var(--bg-raised) }` reaches the grid's column-letter
+    # header row and its row-number gutter.
+    "th": "table.office-grid thead th, table.office-grid td.office-corner {",
+}
+
+
+def test_no_global_rule_colours_anything_on_the_light_locked_surface(tmp_path):
+    r"""The trap that only exists because `office.css` is a SECOND stylesheet.
+
+    `wiki.css` is inlined into every page, this fragment renders inside it, and
+    a bare element selector there beats the paper's inherited colour outright.
+    So the set of tags wiki.css colours by name, intersected with the set of
+    tags this fragment emits onto the paper, has to be enumerated and each one
+    neutralised -- and the test's real job is to FAIL when either set grows.
+
+    Same family as `table { display: block }` and `[hidden]`, both of which
+    this file already restates for the same reason; this is the colour one.
+    """
+    wiki_css = re.sub(r"/\*.*?\*/", "", (_TEMPLATES / "wiki.css").read_text(encoding="utf-8"), flags=re.S)
+    office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
+
+    coloured: set[str] = set()
+    for match in re.finditer(r"(?:^|\})\s*([^{}@]+)\{([^{}]*)\}", wiki_css, re.M):
+        if not re.search(r"(^|;|\s)(color|background)\s*:", match.group(2)):
+            continue
+        for part in match.group(1).split(","):
+            part = part.strip()
+            if re.fullmatch(r"[a-z][a-z0-9]*", part):
+                coloured.add(part)
+
+    # What the fragment actually puts on the paper and in the grid. Rendered,
+    # not guessed: the tag a heading level picks is computed in the macro.
+    document = office.preview(
+        _docx(
+            tmp_path / "surface.docx",
+            _paragraph("Title", style="Title")
+            + _paragraph("Subtitle", style="Subtitle")
+            + "".join(_paragraph(f"h{level}", style=f"Heading{level}") for level in range(1, 7))
+            + _paragraph("Quote", style="IntenseQuote")
+            + _list_item("bullet")
+            + _paragraph("body")
+            + "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+        )
+    )
+    workbook = office.preview(
+        _xlsx(tmp_path / "surface.xlsx", [("S", _rows('<row r="1"><c r="A1"><v>1</v></c></row>'))])
+    )
+    emitted = _OnTheSurface.tags(_fragment(document)) | _OnTheSurface.tags(_fragment(workbook))
+
+    reaching = coloured & emitted
+    assert reaching == set(_GLOBAL_RULES_THAT_REACH_THE_PAPER), (
+        f"wiki.css colours {sorted(reaching)} by tag name and this fragment emits them; "
+        f"enumerated: {sorted(_GLOBAL_RULES_THAT_REACH_THE_PAPER)}"
+    )
+    for tag, selector in _GLOBAL_RULES_THAT_REACH_THE_PAPER.items():
+        body = _rule_body(office_css, selector)
+        assert "var(--paper" in body, f"<{tag}> is coloured by wiki.css and {selector} does not restate a paper token"
