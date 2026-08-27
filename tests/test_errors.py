@@ -487,3 +487,50 @@ def test_composition_twin_error_says_move_when_that_is_what_was_attempted() -> N
     caller looking at the wrong request."""
     assert str(CompositionTwinError("a.md", "b.md", operation="move")).startswith("Cannot move to 'a.md'")
     assert str(CompositionTwinError("a.md", "b.md")).startswith("Cannot create 'a.md'")
+
+
+def test_the_unhandled_500_is_the_same_representation_on_head_as_on_get() -> None:
+    """Regression test for a confirmed round-49 audit finding, and the pair of
+    claims it broke.
+
+    `HeadAsGetMiddleware`'s class docstring states its contract as RFC 7231
+    §4.3.2: a HEAD response keeps the SAME headers a GET would have had, only
+    the body is omitted. Its own `except Exception` fallback broke that -- it
+    sent a `PlainTextResponse("Internal Server Error", 500)` it built itself,
+    so a HEAD carried `text/plain; charset=utf-8` / `content-length: 21` where
+    the same GET carried `application/json` / 34. And this module's own
+    comment on `_handle_unmapped_exception` claims that registering a handler
+    for `Exception` buys "this app's usual `{"detail": ...}` JSON instead of
+    `ServerErrorMiddleware`'s bare `text/plain` fallback" -- which for a HEAD
+    request bought nothing at all, because Starlette installs that handler on
+    `ServerErrorMiddleware`, ABOVE the middleware, using its own un-wrapped
+    `send`.
+
+    Wired exactly the way `main.py` wires it (`add_middleware` then
+    `register_exception_handlers`), because the whole finding is about which
+    of those two ends up above the other."""
+    from wiki_api.routing import HeadAsGetMiddleware
+
+    app = FastAPI()
+    app.add_middleware(HeadAsGetMiddleware)
+    register_exception_handlers(app)
+
+    @app.get("/boom")
+    def boom() -> dict:
+        # Stands in for the concrete trigger errors.py already documents:
+        # assets.py's FileResponse TOCTOU RuntimeError on an asset deleted
+        # between the stat and the send.
+        raise RuntimeError("an asset vanished mid-response")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        get = client.get("/boom")
+        head = client.head("/boom")
+
+    assert get.status_code == 500
+    assert get.json() == {"detail": "Internal server error"}
+
+    assert head.status_code == 500
+    # The body is the only thing HEAD may drop.
+    assert head.content == b""
+    assert head.headers["content-type"] == get.headers["content-type"]
+    assert head.headers["content-length"] == get.headers["content-length"]

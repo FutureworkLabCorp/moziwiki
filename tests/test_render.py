@@ -1990,6 +1990,18 @@ def test_a_block_embed_does_not_swallow_the_block_that_abuts_its_paragraph():
         "GFM table": "| a | b |\n|---|---|\n| 1 | 2 |\nThe referenced paragraph. ^blk\n",
         "thematic break": "before text\n\n***\nThe referenced paragraph. ^blk\n",
         "closed fence": "```\ncode\n```\nThe referenced paragraph. ^blk\n",
+        # A CommonMark §4.6 type-1..5 raw HTML block is a fifth -- round
+        # 49. It opens and closes on its own line, so mistune ends the
+        # paragraph before it and starts a fresh one after; the docstring's
+        # four-shape list read as the complete set of abutting blocks and
+        # was not. The comment case is the one a reader notices: the host
+        # page showed the escaped text of a note the source page's author
+        # wrote to HIDE something.
+        "HTML comment": "para one\n<!-- hidden note -->\nThe referenced paragraph. ^blk\n",
+        "declaration": "para one\n<!DOCTYPE html>\nThe referenced paragraph. ^blk\n",
+        "pre block": "para one\n<pre>y</pre>\nThe referenced paragraph. ^blk\n",
+        "CDATA section": "para one\n<![CDATA[ x ]]>\nThe referenced paragraph. ^blk\n",
+        "processing instruction": "para one\n<?php x ?>\nThe referenced paragraph. ^blk\n",
     }
     for name, body in abutting.items():
         assert _extract_block(body, "blk") == "The referenced paragraph.", name

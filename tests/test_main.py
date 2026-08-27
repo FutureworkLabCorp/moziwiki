@@ -233,6 +233,136 @@ def test_naming_allowed_hosts_does_not_reject_every_request_that_carries_an_orig
         _local_storage.cache_clear()
 
 
+def test_health_does_not_do_its_file_read_on_the_event_loop(tmp_path: Path, monkeypatch) -> None:
+    """Regression test for a confirmed round-49 audit finding: `health()` was
+    declared `async def` while calling `read_snapshot_status()`, which is
+    blocking filesystem I/O (`Path.read_text`). FastAPI hands a sync route to
+    the threadpool and runs a coroutine route ON the event loop, so `/health`
+    was the one route in this app that paid for a slow `WIKI_ROOT` with the
+    whole loop rather than with one request -- and it is precisely the route a
+    load balancer or uptime monitor hits on a timer, against a deployment
+    shape (a Dropbox/FUSE/network root) that `storage/local.py`,
+    `StorageAccessError` and `config.py` all treat as ordinary.
+
+    Asserted as the observable property, not just as `def` vs `async def`: an
+    unrelated request issued while the probe's read is stalled must not wait
+    for it. Fails (it does not hang) if the route goes back to `async def` --
+    the unrelated request then returns only after the full stall.
+    """
+    import asyncio
+    import inspect
+    import time
+
+    import httpx2
+
+    from wiki_api import main as wiki_main
+    from wiki_api import templating
+    from wiki_api.config import Settings, get_settings
+    from wiki_api.dependencies import _local_storage
+
+    root = tmp_path / "wiki"
+    root.mkdir()
+    (root / "a.md").write_text("hello\n", encoding="utf-8")
+    settings = Settings(root=root, history_dirname=".srcs")
+
+    _local_storage.cache_clear()
+    wiki_main.app.dependency_overrides[get_settings] = lambda: settings
+    # `base.html`'s snapshot banner calls get_settings() directly (it is a
+    # Jinja global, so it cannot use Depends) -- same reason conftest's
+    # `client` fixture patches this too.
+    monkeypatch.setattr(templating, "get_settings", lambda: settings)
+
+    stall = 1.0
+    real_read = wiki_main.read_snapshot_status
+
+    def stalled_read(*args: object, **kwargs: object) -> object:
+        """Stands in for a network/FUSE root that hangs on one read."""
+        time.sleep(stall)
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(wiki_main, "read_snapshot_status", stalled_read)
+
+    async def race() -> float:
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=wiki_main.app),
+            base_url="http://wiki.test",
+        ) as http:
+            started = time.perf_counter()
+
+            async def probe() -> int:
+                return (await http.get("/health")).status_code
+
+            async def unrelated() -> tuple[int, float]:
+                # Well inside the stall, so it is issued while the probe's
+                # read is still in flight.
+                await asyncio.sleep(stall / 4)
+                status = (await http.get("/pages")).status_code
+                return status, time.perf_counter() - started
+
+            health_status, (pages_status, elapsed) = await asyncio.gather(probe(), unrelated())
+            assert health_status == 200
+            assert pages_status == 200
+            return elapsed
+
+    try:
+        elapsed = asyncio.run(race())
+    finally:
+        wiki_main.app.dependency_overrides.clear()
+        _local_storage.cache_clear()
+
+    assert elapsed < stall / 2, (
+        f"an unrelated request waited {elapsed:.2f}s for /health's stalled {stall:.2f}s read -- "
+        "the event loop was blocked"
+    )
+    assert not inspect.iscoroutinefunction(wiki_main.health), (
+        "/health does blocking file I/O; as `async def` it runs on the event loop"
+    )
+
+
+def test_the_page_view_bounds_transclusion_fan_out(client, tmp_path: Path) -> None:
+    """Regression test for a confirmed HIGH round-49 audit finding: the page
+    view called `render.embed_context(...)` with no `max_expansions`, so
+    transclusion had no BREADTH bound at all on the one reader-facing route.
+    `MAX_EMBED_DEPTH` bounds depth and the cycle stack rules out repetition,
+    but A embeds B n times, B embeds C n times, C embeds D n times is n**3
+    distinct expansions with no key ever repeating -- measured through this
+    same fixture at n=32, a four-file vault of 678 bytes answered 200 with a
+    1.5 MB body after 5.8 s of CPU, and it is cubic, in the single process
+    that serves every page of the wiki. The orphan scan has passed
+    `_MAX_ORPHAN_EMBED_EXPANSIONS` since round 46; this path passed nothing.
+
+    Fails rather than hangs without the fix: n=16 is 4,368 expansions, which
+    the unbounded version answers 200 to in well under a second -- the
+    assertion below is on the status code, not on a clock.
+
+    The ceiling is pinned as an ABSOLUTE number, not as one derived from the
+    constant it pins, and both sides of it are exercised: a page just under it
+    must still render whole."""
+    from wiki_api.routers import views
+
+    assert views._MAX_VIEW_EMBED_EXPANSIONS == 1000
+
+    root = tmp_path / "wiki"
+    root.mkdir(parents=True, exist_ok=True)
+
+    # 16 + 16**2 + 16**3 = 4,368 expansions out of 342 bytes of markdown.
+    for name, target in (("A", "B"), ("B", "C"), ("C", "D")):
+        (root / f"{name}.md").write_text(f"![[{target}]]\n" * 16, encoding="utf-8")
+    (root / "D.md").write_text("leaf\n", encoding="utf-8")
+
+    refused = client.get("/wiki/A.md")
+    assert refused.status_code == 422, "an unbounded fan-out must be refused, not rendered"
+    assert "1000" in refused.text
+
+    # Just under the ceiling, flat: 999 expansions of one small note, which is
+    # a legitimate (if large) index page and must still render.
+    (root / "Leaf.md").write_text("leaf text\n", encoding="utf-8")
+    (root / "Index.md").write_text("![[Leaf]]\n" * 999, encoding="utf-8")
+    allowed = client.get("/wiki/Index.md")
+    assert allowed.status_code == 200
+    assert allowed.text.count("leaf text") >= 999
+
+
 def test_no_endpoint_accepts_an_upload(client) -> None:
     """SPEC section 4.10 D11, which had nothing enforcing it.
 
@@ -452,6 +582,64 @@ def test_every_http_route_is_named_in_the_readme(client) -> None:
     # the routers, `missing` would be empty for the wrong reason.
     found = set(paths(client.app.routes))
     assert {"/wiki/{path:path}", "/tags/{tag:path}", "/pages/{path:path}"} <= found, sorted(found)
+
+
+def test_every_file_under_templates_is_named_in_the_readme() -> None:
+    """The same guard as above, one directory over, for the other surface
+    README documents TWICE.
+
+    `office.css` shipped in 009e970 with AGENTS.md and docs/SPEC.md updated
+    and README's 아키텍처 tree left behind -- the identical miss that lost
+    `/ambiguous-targets` above, and worse in one respect: a route can be
+    found by browsing the app, while a 58 KB stylesheet inlined into a page
+    only when `needs_office` is set can be found by reading that tree or not
+    at all.
+
+    The two halves of `wiki_api/templates/` are documented differently, so
+    they are asserted differently:
+
+    * the SCREENS are covered by a PROPERTY -- "Jinja2 템플릿 -- 화면당 1개 +
+      base.html/_macros.html" -- and a property does not rot when a screen is
+      added, so nothing here asks the tree to name them one at a time. A
+      screen is a template that extends `base.html`; that is the definition
+      that sentence is making, spelled out so the rest of this guard can
+      subtract it.
+    * everything else has no property to stand on. The inlined ASSETS -- the
+      stylesheets and the scripts, which are not templates at all -- must be
+      in the TREE, because the tree is where a reader goes looking for a
+      file. The non-screen TEMPLATES (a partial, an include, the preview
+      fragment) must at least be named somewhere in README; `katex_head.html`
+      is named where the CDN exception is argued, which is the right place
+      for it, and demanding the tree as well would be asking prose to repeat
+      itself.
+    """
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    tree = readme.split("## 아키텍처 한눈에", 1)[1].split("```")[1]
+    assert "wiki_api/" in tree and "templates/" in tree, tree[:200]
+
+    templates = root / "wiki_api" / "templates"
+    files = sorted(path for path in templates.rglob("*") if path.is_file())
+    text = {path: path.read_text(encoding="utf-8") for path in files}
+
+    assets = [path for path in files if path.suffix != ".html"]
+    screens = [path for path in files if text[path].startswith('{% extends "base.html" %}')]
+    partials = [path for path in files if path.suffix == ".html" and path not in screens]
+
+    assert [path.name for path in assets if path.name not in tree] == [], (
+        f"inlined but absent from README's 아키텍처 tree: {[path.name for path in assets if path.name not in tree]}"
+    )
+    assert [path.name for path in partials if path.name not in readme] == [], (
+        f"a template that is not a screen and is nowhere in README: "
+        f"{[path.name for path in partials if path.name not in readme]}"
+    )
+
+    # The walk and the three-way split both need a guard, for the same reason
+    # the route walk above does: a moved directory or a changed `extends`
+    # spelling would empty every list here and read as coverage.
+    assert {"wiki.css", "office.css", "office_preview.js"} <= {path.name for path in assets}
+    assert {"view_page.html", "search.html"} <= {path.name for path in screens}
+    assert {"base.html", "_macros.html", "katex_head.html", "office_preview.html"} <= {path.name for path in partials}
 
 
 def test_the_image_pins_one_worker_rather_than_inheriting_web_concurrency() -> None:

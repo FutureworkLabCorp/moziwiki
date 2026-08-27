@@ -4,29 +4,66 @@ that fall out of the same on-the-fly philosophy: a tag index, a
 recent-changes page, a search screen, and a link-graph view.
 
 Jinja2 templates (wiki_api/templates/, see wiki_api/templating.py for why a
-template engine is worth the one dependency here) and no JS framework. The
-inline JavaScript this app ships IS the set of `.js` files under
-templates/js/ -- each a real file, read at import by templating.py and
-inlined verbatim by whichever template needs it. Stated as that property
-rather than as a count: this sentence used to say "two places" while there
-were four, because the number rots every time a script is added and the
-property does not (AGENTS.md makes the same move for templating.py's
-`Markup` calls). Two of them carry reasoning worth knowing from here: the
-edit page's Save button, which just `fetch()`s the existing
+template engine is worth the one dependency here) and no JS framework.
+Every SCRIPT FILE this app ships is a `.js` file under templates/js/ --
+each a real file, read at import by templating.py and inlined verbatim by
+whichever template needs it. Stated as that property rather than as a
+count: this sentence used to say "two places" while there were four,
+because the number rots every time a script is added and the property does
+not (AGENTS.md makes the same move for templating.py's `Markup` calls).
+
+"Script file", not "the inline JavaScript this app ships IS the set of
+`.js` files under templates/js/", which is what this sentence claimed until
+round 49 and was never true. Four templates also write JavaScript
+LITERALLY, and none of it is a file here: graph.html's own `<script>`
+declaring `GRAPH_DATA` from `json_for_script`, edit_page.html's two `const`
+declarations wrapped around `EDIT_SAVE_JS` (its own comment says as much,
+calling `json_for_script` "the single audited definition both inline
+scripts share") plus its Save button's `onclick=`, view_page.html's
+`DOMContentLoaded` wrapper around `MERMAID_JS`, and katex_head.html's
+`onload=`. So an auditor who read the old sentence as "reviewing
+templates/js/ covers this app's client-side surface" was reading past all
+four, and two of them are HTML ATTRIBUTES, where the escaping rules are not
+a `<script>` body's. That is a false claim about the enumeration and not an
+open hole: no HTML sink lives in any of them today (checked directly --
+`innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`srcdoc`
+appear nowhere in templates/*.html), and every value interpolated into one
+goes through `json_for_script`. Prose, not a second enumerated set, because
+nothing walks the templates for a literal `<script>` body yet; the guard
+below cannot see them and neither can AGENTS.md's
+`test_every_html_sink_in_the_page_scripts_is_declared`, which walks
+templates/js/*.js.
+
+Two of the script files carry reasoning worth knowing from here: the
+edit page's Save button (edit_save.js), which just `fetch()`s the existing
 `PUT /pages/{path}` JSON API rather than duplicating write_page's logic
 behind a second, form-POST code path (see `edit_page_view`); and the graph
-page, which drives a vendored Cytoscape.js (`wiki_api/static/vendor/`, see
-that directory's README) rather than the hand-rolled SVG force layout this
+page (graph.js), which drives a vendored Cytoscape.js
+(`wiki_api/static/vendor/`, see that directory's README) rather than the
+hand-rolled SVG force layout this
 used to be — the interactive feature set (zoom/pan, local/N-hop graph, tag
 nodes, search-filter, orphan toggle, force sliders) isn't worth
 hand-rolling, but the "no persisted index, compute on the fly" philosophy
 (docs/SPEC.md §4) still applies to the *data* (storage.get_link_graph) —
-only the rendering gained a dependency, not the data model. Others do not,
-and naming a few of them is not a claim to have named them all (round 47
-replaced a count here and round 48 found "the other two" had rotted the same
-way, past office_preview.js): sidebar.js ships on EVERY screen here that
-renders a sidebar (base.html), mermaid_init.js on any page view whose content
-needs it, and office_preview.js — the largest of them, and the only script
+only the rendering gained a dependency, not the data model. The other three
+do not, and this paragraph names all five -- an enumeration again, and safe
+as one only because something checks it now. Naming a few of them was
+explicitly not a claim to have named them all for as long as nothing did:
+the prose here had rotted twice, round 47 replacing a count with the property
+above and round 48 finding the sentence beside it ("the other two") rotted
+the same way, past office_preview.js. The guard is
+tests/test_wiki_views.py::test_the_views_docstring_names_every_inline_script_this_app_ships
+-- it fails if a script is added, removed or renamed without this list
+following it, and pins the property itself as well: each of those files is
+read into a `templating.env` global and inlined by a template, and no global
+carries a script from anywhere else. That is the only direction it checks --
+it reads the `.js` directory, this docstring and `templating.env.globals`,
+and never opens a template looking for a `<script>` body -- which is exactly
+why the four literal snippets above are named in prose here instead.
+
+sidebar.js ships on EVERY screen here that renders a sidebar (base.html),
+mermaid_init.js on any page view whose content needs it, and
+office_preview.js — the largest of them, and the only script
 here that assigns `innerHTML` (AGENTS.md's
 `test_every_html_sink_in_the_page_scripts_is_declared` is that boundary's
 guard) — on any page view carrying an Office embed (`needs_office`, in
@@ -88,6 +125,49 @@ from wiki_api.storage.local import LocalFileStorage
 from wiki_api.templating import error_response, html_response
 
 router = APIRouter(include_in_schema=False)
+
+#: How many `![[Note]]` embeds ONE page view will expand before it refuses to
+#: render the page at all. `render.MAX_EMBED_DEPTH` bounds DEPTH and
+#: `_EmbedContext.stack` rules out a cycle; neither bounds BREADTH, and that
+#: gap was reader-facing until round 49 -- `storage/local.py` has passed
+#: `_MAX_ORPHAN_EMBED_EXPANSIONS` on the orphan-scan render since round 46,
+#: and this route, the most-hit one in the app, passed nothing.
+#:
+#: The shape is a fan-out, not a cycle, so nothing already here could see it:
+#: A embeds B n times, B embeds C n times, C embeds D n times is n**3 distinct
+#: expansions with no key ever repeating. Measured through the real app on a
+#: four-file vault of 678 BYTES with n=32: 5.8 s of CPU and a 1.5 MB response,
+#: 200 OK, nothing logged. It is cubic in n, so n=64 is eight times that, and
+#: anyone who can put four sub-300-byte files in the vault (`PUT /pages`, an
+#: MCP write tool, or Obsidian/Dropbox dropping them in -- all of which this
+#: app treats as the normal way content arrives) can aim it at the one process
+#: that serves every page (AGENTS.md: "One worker, one process, per
+#: WIKI_ROOT").
+#:
+#: 1000 rather than the orphan scan's 200: that budget is spent on EVERY page
+#: of the vault in one request, and `storage/local.py`'s own comment already
+#: flags 200 as possibly cramped for a legitimate MOC page transcluding many
+#: DISTINCT notes -- which is exactly the page a reader opens here. Measured
+#: with this ceiling in place: the n=32 shape above answers 422 in 0.17 s
+#: instead of 200 in 5.8 s, and n=64 costs the same 0.17 s.
+#:
+#: It bounds the COUNT, not the bytes, and that is the honest limit of it:
+#: 1000 expansions of an 18,320-byte note is a 0.94 s, 18.6 MB response
+#: (measured), still a 200. The orphan scan pairs its count with
+#: `_MAX_ORPHAN_EMBED_BYTES`; this path has no byte budget, and a single
+#: enormous page has never had one here either.
+#:
+#: An absolute number, pinned as one (not derived from the constant) by
+#: tests/test_main.py::test_the_page_view_bounds_transclusion_fan_out.
+#:
+#: `render.py` still describes THIS caller as the unbounded one, in three
+#: places written when it was: `embed_context`'s "Omit it for ordinary page
+#: rendering", `_EmbedContext`'s "None means unbounded, which is what ordinary
+#: page rendering uses", and `_embed_source_body`'s "Only a caller that set a
+#: cap can reach this, and the page view sets none". All three were true until
+#: this round and this line is the counterexample; correcting them is a
+#: render.py change, not one this file can make.
+_MAX_VIEW_EMBED_EXPANSIONS = 1000
 
 
 def _diff_pieces(diff_text: str) -> list[dict]:
@@ -914,11 +994,29 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
         content_html = render.render_page_html(
             body_md,
             known_paths,
-            embed=render.embed_context(_embed_source(storage)),
+            embed=render.embed_context(_embed_source(storage), _MAX_VIEW_EMBED_EXPANSIONS),
             alias_index=storage.alias_index(),
             asset_paths=_asset_paths(storage),
         )
         backlinks = storage.get_backlinks(path)
+    except render.EmbedExpansionsExhausted:
+        # An error page, not a partial render -- the same choice
+        # `_embed_source_body` makes when it RAISES rather than rendering a
+        # notice, one layer up. A notice per un-expanded embed would need the
+        # renderer to keep going, which is the cost this cap exists to refuse;
+        # and a page silently missing every embed past the cap is the "reads
+        # as success, is not" shape that comment rejects. 422, matching this
+        # route's own PageEncodingError branch above: the request is fine, the
+        # page's content is what cannot be processed. The reader is told the
+        # number, because the only person who can fix it is whoever wrote the
+        # transclusions.
+        return error_response(
+            422,
+            f"This page expands more than {_MAX_VIEW_EMBED_EXPANSIONS} transclusions "
+            "(`![[...]]` embeds, counted through every level of nesting) and was not rendered. "
+            "Reduce the number of embeds, or the number of embeds on the pages it embeds.",
+            sidebar=_sidebar_model(storage, path),
+        )
     except (StorageMisconfiguredError, StorageAccessError) as exc:
         # StorageAccessError added in round 19: list_page_paths() (called
         # both directly above and transitively via get_backlinks()) can
@@ -957,8 +1055,16 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
         # everything view_page.html puts inside `{% if needs_office %}`: a
         # `<dialog>`, office_preview.js, and -- since office.css moved out of
         # wiki.css, see that file's own header -- a stylesheet BIGGER than
-        # the script. Measured today, 97,568 bytes of block for 52,482 of
-        # CSS, 44,620 of JS and 466 of markup. This comment read "a
+        # the script. The BYTES are deliberately not restated here any more.
+        # They were, and the copy went stale inside the round that measured
+        # it: this line read "97,568 bytes of block for 52,482 of CSS,
+        # 44,620 of JS and 466 of markup" while `wc -c` on
+        # templates/js/office_preview.js reported 48,425 (2026-08-27). The
+        # same three numbers were written into view_page.html's comment on
+        # the block itself, and a number kept in two files is re-measured in
+        # one. They live in that one now -- beside the assets that are
+        # actually inlined, with `wc -c` named there as the way to check
+        # them. Before any of that, this comment read "a
         # `<dialog>` and ~3 KB of inline script", which was true when the
         # script was 4 KB and the CSS was still global, and it was the
         # premise of the argument it then made: that the gate is kept even
@@ -966,8 +1072,10 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
         # uses" stops being a property anyone can rely on the first time it
         # is applied selectively. That argument never needed the number and
         # still stands; what rots is the size, so what has to stay true here
-        # is the ENUMERATION -- the stylesheet is the largest item under
-        # this flag and was the item the sentence omitted. Detected by the
+        # is the ENUMERATION and its ORDER -- the stylesheet is the largest
+        # item under this flag and was the item the sentence omitted, and
+        # neither of those facts needs re-measuring to stay written down.
+        # Detected by the
         # exact opening tag render.py's Office branch emits (a shared
         # constant, not a repeated literal -- see MERMAID_BLOCK_MARKER's
         # comment, including why page content cannot forge it).

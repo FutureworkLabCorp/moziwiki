@@ -3699,11 +3699,15 @@ class LocalFileStorage(WikiStorage):
         tick. Same shape as `alias_index()`'s deferred build (SPEC section 8).
 
         Matching is byte-equality of the orphan's HEAD content against a live
-        page's current content, which is deliberately strict: a rename plus an
-        edit does not match, and is reported as a delete plus (silently) a new
-        page. That is the safe direction -- claiming a rename that did not
-        happen would tell someone to move a history onto a page that has its
-        own.
+        page's current content *as SimpleRCS would store it* (`_for_simple_rcs`,
+        the same transform as `write_page()`'s no-op guard -- HEAD comes back
+        from `checkout()` already LF-canonical and newline-terminated, and a
+        `.md` file on disk is neither). That is deliberately strict about the
+        one thing it is meant to be strict about: a rename plus an edit does not
+        match, and is reported as a delete plus (silently) a new page. That is
+        the safe direction -- claiming a rename that did not happen would tell
+        someone to move a history onto a page that has its own. It is not strict
+        about SimpleRCS's own EOL policy, which is not something the user did.
 
         Two further refusals, both because a wrong `"renamed"` is worse than an
         honest `"unclear"`:
@@ -3780,7 +3784,22 @@ class LocalFileStorage(WikiStorage):
             if content is None:
                 unscanned.append(rel_path)
                 continue
-            by_digest.setdefault(_content_digest(content), []).append(rel_path)
+            # Through `_for_simple_rcs()`, like every other comparison in this
+            # module that puts a live file next to stored history (`write_page`'s
+            # no-op guard, `_capture_out_of_band_content`'s drift test). The
+            # other side of this comparison is `checkout()` output, so it always
+            # carries SimpleRCS's own commit-time trailing newline; a `.md` file
+            # on disk need not. Digesting the live text RAW made a page whose
+            # file has no trailing newline -- the ordinary shape for a note
+            # Obsidian saved, and out-of-band files are first class here -- fail
+            # to match its own history after a rename, so the report said
+            # `deleted` for a page sitting right there under a new name. That is
+            # SimpleRCS's EOL policy, not an edit the user made, and the
+            # strictness this report wants is about edits. (The `_without_cr`
+            # half is belt and braces here: `read_text()` already folds `\r\n`
+            # on the way in. It is applied anyway so that this side and the
+            # commit side stay ONE transform rather than two that agree today.)
+            by_digest.setdefault(_content_digest(_for_simple_rcs(content)), []).append(rel_path)
 
         changes: list[ExternalChange] = []
         for rel_path, head in orphans:

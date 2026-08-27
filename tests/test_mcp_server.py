@@ -472,6 +472,49 @@ def test_search_wiki_does_not_call_an_exactly_full_result_set_truncated(wiki: Pa
     assert result["truncated"] is False
 
 
+def test_search_wiki_pays_for_the_extra_hit_in_pages_read_not_in_one_page_read(wiki: Path):
+    """Pins the COST of the `limit + 1` above, corrected in round 49.
+
+    The comment beside it used to say "`search()` stops scanning as soon as
+    it has enough, so asking for one extra costs one extra page read at
+    most". `WikiStorage.search` breaks on `len(hits) >= limit` -- at the Nth
+    MATCH, not after N reads -- so asking for one more hit that does not
+    exist reads the whole rest of the vault. Asserted rather than described,
+    because a cost sentence nothing measures is the kind that rotted here.
+
+    Both halves are asserted: the extra read really is the whole vault, and
+    the HTTP-shaped call at the same limit really does stop at the third
+    match -- otherwise "confirmed" could mean the counting hook was broken."""
+    from wiki_api.storage.local import LocalFileStorage  # noqa: PLC0415
+
+    for i in range(30):
+        run(create_page(path=f"page{i:02d}.md", content="needle\n" if i < 3 else "filler\n", author="m"))
+
+    reads: list[str] = []
+    real_read_page = LocalFileStorage.read_page
+
+    def counting_read_page(self, *args, **kwargs):
+        reads.append(args[0] if args else kwargs["path"])
+        return real_read_page(self, *args, **kwargs)
+
+    storage = mcp_storage()
+    try:
+        LocalFileStorage.read_page = counting_read_page
+        reads.clear()
+        result = run(search_wiki(query="needle", limit=3))
+        via_tool = len(reads)
+        reads.clear()
+        storage.search("needle", limit=3)
+        via_http_shape = len(reads)
+    finally:
+        LocalFileStorage.read_page = real_read_page
+
+    assert len(result["hits"]) == 3
+    assert result["truncated"] is False
+    assert via_http_shape == 3, "search() stops at the 3rd MATCH"
+    assert via_tool == 30, "the +1 hit that does not exist costs the whole rest of the vault"
+
+
 @pytest.mark.parametrize("limit", [0, -1, -20])
 def test_search_wiki_rejects_a_non_positive_limit(wiki: Path, limit: int):
     """A non-positive limit is silently MEANINGFUL to the storage call

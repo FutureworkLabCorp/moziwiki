@@ -530,8 +530,12 @@ table.office-grid th.office-cur-head, table.office-grid td.office-cur-head {
      `max-width`: the measured sheet stopped being the paper and `paginate()`
      refused. It is no longer -- above the phone breakpoint the sheet is
      always the paper, so the pages are laid out at every dialog width and
-     only the sideways scroll varies.) 76rem holds portrait Letter (816px)
-     beside the 15rem outline; legal landscape is 1344px and needs 102rem.
+     only the sideways scroll varies.) The budget is paper + the desk's two
+     1.5rem paddings + the 15rem outline + the grid's 1rem gap + the dialog's
+     two 1px borders: 76rem holds portrait Letter (816px -> 1122px needed,
+     1216px given); legal landscape is 1344px and needs 1650px, i.e.
+     103.125rem. That last figure read 102rem for a round, 18px short --
+     measured, a 102rem dialog still scrolls the desk by exactly 18px.
      Listed rather than derived because the paper classes are a closed set --
      and only the four papers WIDER than portrait Letter are here, since the
      rest already fit. */
@@ -551,7 +555,11 @@ table.office-grid th.office-cur-head, table.office-grid td.office-cur-head {
    arriving from `wiki.css`'s `article { overflow-wrap: anywhere }` -- which
    reaches this element only because the macro happened to pick the `article`
    tag, and which now lives in a different stylesheet from the element it was
-   saving. The measure is 624px, so a 120-character URL in a Word paragraph is
+   saving. The measure is 622px -- 816 minus the two 96px margins minus the
+   sheet's own 1px borders, which `box-sizing: border-box` puts inside the
+   width, the same 2px trap `paperBox()`'s comment records for the height, and
+   the figure THE WORD DOCUMENT header above already states. It read 624px
+   here for a round. So a 120-character URL in a Word paragraph is
    ~960px and would spill past the sheet's visible `1px solid var(--rule)`
    edge onto the desk. Same reasoning as `table.office-table { display: table }`
    below: where a global rule is load-bearing for this fragment, this file
@@ -728,13 +736,32 @@ table.office-grid th.office-cur-head, table.office-grid td.office-cur-head {
    themed -- is the exact shape of the bug this whole block is about, and it
    is not made safe by "nothing paints there today": `overflow-x: auto` is
    still on this element, and `currentColor` is still the initial value of
-   every border and outline colour on it. */
+   every border and outline colour on it.
+
+   AND IT IS SCOPED `:not(.office-paged)` FOR THE SAME REASON THE NOTE PAIR
+   IS -- see the paper/window pair at the foot of this file, which spells the
+   state out. Everything above is an argument about the SQUEEZED sheet, and in
+   the paged state there is no squeeze: `paginate()` runs once, on load, so a
+   dialog paginated wide and then narrowed keeps `.office-sheet` elements that
+   are exactly the file's own paper. Unscoped, this rule was false on every
+   clause at that width -- measured at a 390px viewport with two Letter
+   sheets, the desk's own `clientWidth` 390 against its `scrollWidth` 816 says
+   the desk is still there and is still the scroller, the 816px sheet touches
+   neither edge and keeps its own border and shadow, and `.office-paged
+   .office-page` sets `background: none`, so the 1.25rem `gap` between two
+   sheets -- the only FILL that marks a page boundary -- was 20px of desk
+   painted `var(--paper)`: white paper on a white desk, separated by a
+   `--paper-rule` hairline at 1.24:1, in both themes and in place of the
+   19.80:1 the same boundary had one pixel of window wider. */
 @media (max-width: 40rem) {
-  .office-desk { padding: 0; background: var(--paper); color: var(--paper-ink); color-scheme: light; }
+  .office-doc:not(.office-paged) .office-desk { padding: 0; background: var(--paper); color: var(--paper-ink); color-scheme: light; }
   .office-page:not(.office-pg-a5) { --page-squeeze: 1.4rem; width: auto; max-width: 100%; border: none; box-shadow: none; }
   /* That selector is (0,2,0) -- the `:not()` counts -- which is the same
      specificity as `.office-paged .office-page` below, where it used to be
-     strictly lower. Every property it sets is set there too, so the PAGED
+     strictly lower. Every property it sets is set there too -- except
+     `--page-squeeze`, which `.office-paged .office-page` neutralises rather
+     than overrides, by setting `padding: 0` on the one declaration that reads
+     it (`.office-sheet` never reads it at all) -- so the PAGED
      state still wins, but now by ORDER: this block has to stay above that
      one. A test asserts it, because "the sheets keep the file's paper at
      every window width" is the whole of the paged geometry.
@@ -752,7 +779,8 @@ table.office-grid th.office-cur-head, table.office-grid td.office-cur-head {
    LISTED rather than derived for the same reason the wide-dialog rule above
    lists four papers by name: the class set is closed and CSS cannot compare a
    paper's width against the viewport.
-   The desk rule above is deliberately NOT excepted: in that band an A5 page is
+   The desk rule above is deliberately not excepted FOR A5 (it is scoped
+   `:not(.office-paged)`, which is a different exception): in that band an A5 page is
    its own size on a full-bleed white desk, which is the one state where the
    paragraph above ("the sheet is the whole body") is approximate rather than
    exact. Nothing on screen claims otherwise -- the note pair follows the

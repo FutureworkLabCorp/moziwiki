@@ -2,6 +2,8 @@
 
 47차는 24개 유닛을 훑어 원시 발견 145건을 냈다. 전부 검증했고, 살아남은 것은 전부 고쳤다. **미해결은 없다.**
 
+> **[48차 정정] "고쳤다"는 그 시점의 상태다.** 48차가 이 라운드의 수정들을 감사 대상으로 다시 훑어 **다섯 건이 그대로 남지 않았음**을 찾아냈다(커밋 `1b4c2c3` 본문에 열거). 그중 이 보고서가 처방을 글로 적어 둔 두 건 — `_extract_block`의 블록 경계, `.srcs` walk 가지치기 — 은 해당 항목 밑에 `[48차 정정]`으로 달았다. **이 보고서를 지금 코드의 사양으로 읽지 말 것**: 여기 적힌 처방과 코드가 어긋나면 코드와 그 옆 주석이 나중이다.
+
 | 원시 발견 145건의 처리 | 건수 |
 |---|---|
 | **수정 완료** | **133** |
@@ -84,6 +86,7 @@
 
 - **실패:** `chmod 0300 $ROOT/.srcs` 상태에서 직접 재현했다. `check_usable()`는 통과하고 `read_page('Doc.md')`도 `'hello\n'`을 정상 반환하는데, `list_page_paths` · `list_asset_paths` · `list_history_paths`가 **셋 다** `StorageAccessError`를 낸다(`permission/OS error scanning the wiki tree at '.../.srcs'`). errors.py가 500으로 매핑하므로 `/pages`, `/recent-changes`, `/graph`, backlinks, `/orphan-assets`, `/check-links`, 그리고 모든 HTML 화면의 사이드바가 함께 죽는다. 덤으로 `list_asset_paths()`의 docstring(local.py:2615-2621)이 명시한 보장 — "`list_page_paths()`와 달리 히스토리 트리가 멀쩡할 것을 요구하지 않는다" — 이 정면으로 깨진다.
 - **수정:** walk 루프에서 `dir_path == self.root`일 때 `dirnames`에서 `self.history_dirname`을 제자리 제거한다. 기존 `history_dirname in segments` 필터는 방어용으로 남긴다.
+- **[48차 정정] 이 수정은 한 디렉터리 모자랐다.** 루트의 `.srcs` 하나만 쳐내면 `<root>/.obsidian`(모든 옵시디언 볼트에 있다 — 이 프로젝트의 전제다), `<root>/.git`, 중첩된 `<root>/notes/.srcs`에서 같은 500이 그대로 남는다. 이 저장소가 서비스하는 볼트에 그 셋이 루트에 나란히 있다. 지금 구현은 깊이와 무관하게 `history_dirname`과 모든 점-이름을 쳐낸다(`wiki_api/storage/local.py:4190`, 근거는 4176-4189). 좁히지 말 것.
 
 #### `wiki_api/snapshot_status.py:116` — UTF-8이 아닌 상태 파일 하나가 `GET /health`를 500으로 만든다
 **medium · correctness.** docstring 109줄은 `Never raises.`인데, 117줄 `raw = path.read_text(encoding="utf-8")`를 감싸는 것은 `except FileNotFoundError`와 `except OSError` 둘뿐이다. `UnicodeDecodeError`는 `ValueError`의 하위라 둘 다 잡지 못하고, 아래쪽 `except ValueError`는 `json.loads`만 감싼다.
@@ -114,6 +117,7 @@
 
 - **실패:** 실행해 확인했다. 본문 `# T\n\nFirst line of the paragraph\nsecond line of the same paragraph. ^blk\n`은 `<p id="blk">First line of the paragraph\nsecond line of the same paragraph.</p>`로 렌더되는데, `_extract_block(body,'blk')`는 `'second line of the same paragraph.'`만 돌려준다. `![[Target#^blk]]`는 첫 줄이 통째로 사라진 채, 아무 통지도 없이 전사된다. 기존 핀 `tests/test_render.py:1698`은 한 줄짜리 문단을 쓴다.
 - **수정:** 빈 줄로 나뉜 블록 단위로 묶어 마커가 있는 블록 전체를 반환하고 `^id` 마커만 떼어낸다. 기존 NFC 비교는 유지.
+- **[48차 정정] 이 수정은 그대로 남지 않았다.** "빈 줄로 나뉜 블록"이 틀린 경계였다 — ATX 제목, setext 제목, GFM 표, 구분선은 빈 줄 없이 문단에 붙으므로 그 규칙은 `^id`가 없는 블록까지 함께 전사했다(setext 제목이면 원본 페이지의 `<h1>`까지). 지금 구현의 경계는 `markup.block_start_at()`이고 마커는 펜스를 가린 사본에서 찾는다(`wiki_api/render.py:1494-1502`, 1531). 되돌리지 말 것.
 
 #### `wiki_api/render.py:1402` — 블록 id 정규식이 결합문자 범위를 빠뜨렸다
 **medium · correctness.** `re.search(r"(?:^|\s)\^([^\W_][\w-]*)[ \t]*$", line)` 인데, blockref.py:117의 `_BLOCK_ID_RE`는 `[^\W_][\w` + `COMBINING_MARK_CHAR_CLASS_RANGES` + `-]*`이다. 같은 문법의 사본 두 개가 서로 다르다.

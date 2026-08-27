@@ -2708,6 +2708,26 @@ def test_a_list_fence_masks_only_when_it_is_properly_closed():
     assert [link.target for link in extract_wikilinks(ended)] == ["Target"]
     assert _rendered_link_targets(ended, ["Target.md"]) == ["/wiki/Target.md"]
 
+    # "Unmasked" is what this test's own name claims, and neither body
+    # above could see the shape that broke it -- round 49. A list-opened
+    # fence is invisible to `_FENCE_OPEN_RE`'s `^ {0,3}` anchor, so the
+    # line scanner walked into the block's BODY and read the first
+    # fence-shaped line in it (ordinary two-space list indentation is well
+    # inside that anchor) as a fresh TOP-LEVEL opener. Nothing closed it,
+    # and every remaining line of the page was blanked: three real links
+    # and two real tags gone from the graph, backlinks, `/tags/<tag>` and
+    # `move_page()`'s rewrite, on exactly the page this masking exists for
+    # -- one documenting this wiki's own fence syntax.
+    for name, over in {
+        "tilde body line": "Notes:\n\n- ```\n  ~~~\n\n## Later\n\nSee [[Target]] #tone\n",
+        "backtick body line": "Notes:\n\n- ~~~\n  ```\n\n## Later\n\nSee [[Target]] #tone\n",
+        "column-0 line lazily continuing it": "- ```\n  ~~~\n<pre>y</pre>\n  ~~~\n## Later [[Target]] #tone\n",
+        "an explicit closer at column 0": "- ```\n5. item\nSee [[Target]] #tone\n```\n",
+    }.items():
+        assert _rendered_link_targets(over, ["Target.md"]) == ["/wiki/Target.md"], name
+        assert [link.target for link in extract_wikilinks(over)] == ["Target"], name
+        assert extract_tags(over) == {"tone"}, name
+
 
 def test_leaving_a_blockquote_ends_its_fence():
     """A fence opened inside `>` ends when the quote does, so the
@@ -3937,3 +3957,157 @@ def test_a_link_inside_an_opaque_inline_html_token_is_not_a_link():
     # unclosed `<!--` forms no token at all.
     assert [link.target for link in extract_wikilinks("x [[A<!-- -->B]] y\n")] == ["A<!-- -->B"]
     assert [link.target for link in extract_wikilinks("x <!-- unclosed [[Kappa]]\n")] == ["Kappa"]
+
+
+#: Non-`>` lines that END an open blockquote in mistune, and lines that do
+#: NOT. `BlockParser.extract_block_quote()` is the authority: its `break_sc`
+#: is `blank_line | thematic_break | fenced_code | list | block_html`, and
+#: everything else is a lazy continuation that keeps the quote open. The
+#: chunk splitter's two blockquote flags answer exactly this question, and
+#: rounds 47, 48 and 49 each found the same mismatch again -- so the shapes
+#: live in one table rather than one test per round, and the next one goes
+#: here.
+_LINES_THAT_CLOSE_AN_OPEN_BLOCKQUOTE = (
+    "",  # blank line
+    "***",  # thematic break
+    "- item",  # list
+    "5. item",  # list, start value != 1 -- round 49
+    "1. item",  # list, start value 1
+    "<!-- c -->",  # block_html, CommonMark type 2 -- round 49
+    "<!DOCTYPE html>",  # block_html, type 4 -- round 49
+    "<![CDATA[ z ]]>",  # block_html, type 5 -- round 49
+    "<?php p ?>",  # block_html, type 3 -- round 49
+    '<div class="x">',  # block_html, type 6
+)
+_LINES_THAT_LEAVE_AN_OPEN_BLOCKQUOTE_OPEN = (
+    "## H2",  # an ATX heading is not in the break set -- round 49
+    "para",  # an ordinary lazy continuation -- round 47
+    ">",  # a bare marker closes the PARAGRAPH, not the quote -- round 48
+    "<span>x</span>",  # an inline tag is not a block at all
+    "<pre>y</pre>",  # type 1 is in `PRE_TAGS`, NOT in `BLOCK_HTML` -- round 49
+    "$$E=mc^2$$",  # block math is a plugin rule, absent from the break set -- round 49
+)
+
+
+@pytest.mark.parametrize("interrupter", _LINES_THAT_CLOSE_AN_OPEN_BLOCKQUOTE)
+def test_a_line_that_closes_the_quote_makes_the_next_callout_marker_a_real_callout(interrupter):
+    """When the quote really is closed, the `> [!type] Title` line after it
+    opens a FRESH callout -- and `callout.py` escapes a title verbatim, so
+    the link and tag written in one are inert and must not be extracted."""
+    content = f"> quote\n{interrupter}\n> [!note] Title [[Delta]] #tfive\n"
+    assert _rendered_link_targets(content, ["Delta.md"]) == [], interrupter
+    assert extract_wikilinks(content) == [], interrupter
+    assert extract_tags(content) == set(), interrupter
+
+
+@pytest.mark.parametrize("interrupter", _LINES_THAT_LEAVE_AN_OPEN_BLOCKQUOTE_OPEN)
+def test_a_line_that_leaves_the_quote_open_leaves_the_next_marker_ordinary_prose(interrupter):
+    """The quote is still open at the same depth, so the `> [!type] Title`
+    line is not a fresh callout: mistune renders it as paragraph text with
+    the `[!type]` literal and its link and tag LIVE.
+
+    Zeroing the splitter's blockquote depth there excluded that whole line
+    from every chunk as an inert callout title, deleting a real link and a
+    real tag from `PageRead.links`, `get_backlinks()`, the graph and
+    `/tags/<tag>` -- the direction this module's masking rules exist to
+    avoid.
+    """
+    content = f"> quote\n{interrupter}\n> [!note] Title [[Delta]] #tfive\n"
+    assert _rendered_link_targets(content, ["Delta.md"]) == ["/wiki/Delta.md"], interrupter
+    assert [link.target for link in extract_wikilinks(content)] == ["Delta"], interrupter
+    assert extract_tags(content) == {"tfive"}, interrupter
+
+
+def test_a_raw_html_block_the_renderer_ends_also_ends_the_scan():
+    """A CommonMark §4.6 type-1..5 HTML block ends at an explicit closing
+    marker, and the next line starts a fresh block.
+
+    Round 48 made mistune's four opaque INLINE-HTML tokens opaque to these
+    extractors too, and four of that pattern's alternatives (and the
+    open-tag alternative's quoted attribute value) match ACROSS newlines.
+    Nothing gave the chunk splitter a boundary at the block the renderer
+    really ends, so one token spanned a paragraph break mistune really
+    makes and every wikilink and tag inside it was BLANKED -- the deletion
+    direction, reached through the mask added to fix the opposite problem.
+    """
+    for name, body in {
+        "declaration": "Note <!-- x\n<!DOCTYPE html>\n[[Real Page]] #realtag -->\n",
+        "CDATA section": "Note <!-- x\n<![CDATA[ z ]]>\n[[Real Page]] #realtag -->\n",
+        "pre block": "Note <!-- x\n<pre>y</pre>\n[[Real Page]] #realtag -->\n",
+        "processing instruction": "Note <?php x\n<!DOCTYPE html>\n[[Real Page]] #realtag ?>\n",
+        "unbalanced attribute quote": 'See <b class="x\n<!DOCTYPE html>\n[[Real Page]] #realtag y">\n',
+        "comment between two stray backticks": "text ` here [[Real Page]] #realtag\n<!-- c -->\nmore ` text\n",
+    }.items():
+        assert _rendered_link_targets(body, ["Real Page.md"]) == ["/wiki/Real%20Page.md"], name
+        assert [link.target for link in extract_wikilinks(body)] == ["Real Page"], name
+        assert extract_tags(body) == {"realtag"}, name
+
+    # The other half: what is INSIDE such a block is raw HTML at any
+    # length, so nothing in one is a link or a tag.
+    for inside in (
+        "<pre>\n[[Kappa]] #alpha\n</pre>\n",
+        "<!--\n[[Kappa]] #alpha\n-->\n",
+        "<!DOCTYPE [[Kappa]] #alpha>\n",
+    ):
+        assert _rendered_link_targets(inside, ["Kappa.md"]) == [], inside
+        assert extract_wikilinks(inside) == [], inside
+        assert extract_tags(inside) == set(), inside
+
+
+def test_a_block_math_span_written_on_one_line_is_a_block_boundary():
+    """mistune's `BLOCK_MATH_PATTERN` has two alternatives and this module
+    modelled only the multi-line one.
+
+    The single-line form interrupts an open paragraph just the same, so a
+    `$$` written in the prose above -- a price, say -- paired with the
+    BLOCK's opening `$$` and `_MATH_RE` consumed everything between as
+    opaque math, deleting a live wikilink and a live tag.
+    """
+    content = "cost is $$100 per #seat and [[Real Page]]\n$$E=mc^2$$\n"
+    assert _rendered_link_targets(content, ["Real Page.md"]) == ["/wiki/Real%20Page.md"]
+    assert [link.target for link in extract_wikilinks(content)] == ["Real Page"]
+    assert extract_tags(content) == {"seat"}
+
+    # Its own content is opaque math, exactly like the multi-line form's.
+    opaque = "$$[[Kappa]] #alpha$$\n"
+    assert _rendered_link_targets(opaque, ["Kappa.md"]) == []
+    assert extract_wikilinks(opaque) == []
+    assert extract_tags(opaque) == set()
+
+
+def test_an_unreferenced_footnote_definition_renders_nothing_and_yields_nothing():
+    """Both footnote passes rest on "the definition's own text is not gone:
+    it is rendered in the page's `<section class="footnotes">`". That holds
+    only for a definition some inline `[^key]` REFERENCES.
+
+    mistune emits that section from `state.env["footnotes"]`, which only
+    the inline `footnote_ref` rule appends to, so an unreferenced
+    definition is stashed, spliced out of its paragraph and never rendered.
+    The extractors reported its link and its tag anyway -- an edge in
+    `/graph`, a backlink, and a `/tags/<tag>` entry for a page that renders
+    literally nothing.
+    """
+    from wiki_api.render import render_page_html  # noqa: PLC0415
+
+    orphan = "[^1]: note [[Kappa]] #kt\n"
+    assert render_page_html(orphan, ["Kappa.md"]) == ""
+    assert extract_wikilinks(orphan) == []
+    assert extract_tags(orphan) == set()
+
+    # Referenced, and it renders -- the case round 47 added both passes for.
+    referenced = "ref[^1]\n\n[^1]: note [[Kappa]] #kt\n"
+    assert [link.target for link in extract_wikilinks(referenced)] == ["Kappa"]
+    assert extract_tags(referenced) == {"kt"}
+
+    # `_REF_FOOTNOTE_RE` is a LINE SHAPE and over-matches on purpose, so
+    # "renders nothing" is only concluded for a definition mistune's own
+    # block rule can claim. Inside a list item, a quote or a callout body
+    # the same line is ordinary text and its link really is live.
+    for name, body in {
+        "list item": "1. item\n[^1]: def [[Kappa]] #kt\n",
+        "blockquote": "> quote\n[^1]: def [[Kappa]] #kt\n",
+        "callout body": "> [!note] T\n[^1]: def [[Kappa]] #kt\n",
+    }.items():
+        assert _rendered_link_targets(body, ["Kappa.md"]) == ["/wiki/Kappa.md"], name
+        assert [link.target for link in extract_wikilinks(body)] == ["Kappa"], name
+        assert extract_tags(body) == {"kt"}, name

@@ -1280,6 +1280,38 @@ def test_openapi_documents_if_match_and_if_none_match_request_headers(client):
     assert delete_params["if-match"].get("description")
 
 
+def test_openapi_only_points_if_match_at_methods_that_actually_return_an_etag(client):
+    """Regression test for a confirmed low-severity round-49 audit finding:
+    PUT /pages/{path}'s published `If-Match` description said the tag was
+    "returned by a prior GET/PUT/DELETE on the same path". DELETE returns a
+    bare 204 with NO headers at all (deliberately -- see `delete_page`), and
+    its own `responses=` block correctly declares no ETag, so the same
+    document told a client to fetch a value from the one method that emits
+    none, and contradicted itself doing it. Same defect round 47 fixed for
+    `/versions/{version}`'s ETag description one route over.
+
+    Asserted against what the routes really emit, not against the wording:
+    every method the description names must be one that actually sets the
+    header."""
+    client.put("/pages/doc.md", json={"content": "v1\n"})
+    emitting = {
+        "GET": client.get("/pages/doc.md").headers.get("etag"),
+        "PUT": client.put("/pages/doc.md", json={"content": "v2\n"}, headers={"If-Match": "*"}).headers.get("etag"),
+        "DELETE": client.delete("/pages/doc.md", headers={"If-Match": "*"}).headers.get("etag"),
+    }
+    assert emitting["GET"] and emitting["PUT"], emitting
+    assert emitting["DELETE"] is None, "DELETE returns 204 with no headers -- see delete_page"
+
+    schema = client.app.openapi()
+    put_params = {p["name"]: p for p in schema["paths"]["/pages/{path}"]["put"]["parameters"]}
+    description = put_params["if-match"]["description"]
+    named = [method for method in emitting if method in description]
+    assert named, description
+    assert all(emitting[method] is not None for method in named), (
+        f"the published If-Match description names {named}, but DELETE sets no ETag: {description}"
+    )
+
+
 def test_openapi_422_schema_correct_for_recent_changes_too(client):
     """Regression test for a confirmed minor round-24 audit finding:
     routers/wiki.py's APIRouter never got the same `responses={422:
@@ -1454,6 +1486,67 @@ def test_delete_if_match_repeated_as_separate_header_lines_matches_any_listed_ta
     resp = client.delete("/pages/baz.md", headers=[("If-Match", '"0.9"'), ("If-Match", '"1.0"')])
     assert resp.status_code == 204
     assert client.get("/pages/baz.md").status_code == 404
+
+
+def test_preview_documents_its_error_bodies_as_json_because_that_is_what_it_sends(client):
+    """Regression test for a confirmed round-49 audit finding: `GET
+    /assets/{path}/preview` carries `response_class=HTMLResponse` (right for
+    the 200, which really is an HTML fragment), and FastAPI applies a route's
+    response-class media type to EVERY response it builds from a `model` --
+    so the 404 and the router-level 422 published `ErrorDetail` under a
+    `text/html` content key while the handler answers `application/json`. A
+    client generated from that spec has no JSON decoder registered for the
+    status it actually receives, which is the same class of gap `ErrorDetail`
+    exists to close (see its docstring in schemas.py).
+
+    Checks the spec against the RUNTIME response rather than against a
+    hard-coded media type, and checks the 200 too, so "fixed" cannot mean the
+    fragment stopped being documented as HTML."""
+    live = client.get("/assets/attachments/nope.xlsx/preview")
+    assert live.status_code == 404
+    assert live.headers["content-type"].split(";")[0] == "application/json"
+    assert isinstance(live.json()["detail"], str)
+
+    schema = client.app.openapi()
+    responses = schema["paths"]["/assets/{path}/preview"]["get"]["responses"]
+    assert set(responses["200"]["content"]) == {"text/html"}
+    for status in ("404", "422"):
+        assert set(responses[status]["content"]) == {"application/json"}, responses[status]
+        ref = responses[status]["content"]["application/json"]["schema"]["$ref"]
+        assert ref.rsplit("/", 1)[-1] in schema["components"]["schemas"], ref
+
+
+def test_asset_if_none_match_repeated_as_separate_header_lines_still_matches_all_tags(client, tmp_path):
+    """Regression test for a confirmed low-severity round-49 audit finding,
+    and the third member of the family above: `routers/assets.py`'s
+    conditional GET read its precondition with `request.headers.get(...)`,
+    so it saw only the FIRST `If-None-Match` line -- the exact gap
+    `_join_repeated_header` closed for `/pages` in round 33, left open on
+    the read side. Lives beside its `/pages` siblings deliberately: the two
+    routers implement this comparison separately (see
+    `_if_none_match_matches`'s own docstring for why), so the guard that
+    stops one from drifting past the other has to name both.
+
+    Milder than the write-side version -- a missed 304, not a bypassed
+    precondition -- but `/assets` sends `Cache-Control: no-cache`, so every
+    reuse revalidates and the miss is paid on every request.
+
+    Both spellings are asserted, so "fixed" cannot mean the one-line form
+    quietly stopped working."""
+    (tmp_path / "wiki" / "attachments").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "attachments" / "diagram.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 40)
+
+    etag = client.get("/assets/attachments/diagram.png").headers["etag"]
+
+    one_line = client.get("/assets/attachments/diagram.png", headers={"If-None-Match": f'"stale", {etag}'})
+    assert one_line.status_code == 304
+
+    two_lines = client.get(
+        "/assets/attachments/diagram.png",
+        headers=[("If-None-Match", '"stale"'), ("If-None-Match", etag)],
+    )
+    assert two_lines.status_code == 304
+    assert two_lines.content == b""
 
 
 def test_put_with_unchanged_content_returns_200_and_the_same_etag(client):

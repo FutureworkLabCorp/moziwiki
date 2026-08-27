@@ -28,9 +28,10 @@ from html import unescape
 from urllib.parse import unquote, urljoin, urlsplit
 
 import yaml
-from mistune.block_parser import BLOCK_TAGS, PRE_TAGS
+from mistune.block_parser import BLOCK_TAGS, PRE_TAGS, BlockParser
 from mistune.inline_parser import INLINE_HTML
-from mistune.plugins.math import INLINE_MATH_PATTERN
+from mistune.plugins.math import BLOCK_MATH_PATTERN, INLINE_MATH_PATTERN
+from mistune.util import unikey
 
 logger = logging.getLogger(__name__)
 
@@ -155,12 +156,22 @@ _MATH_RE = re.compile(INLINE_MATH_PATTERN)
 #: `<!DOCTYPE [[A]]>` and `<![CDATA[ [[A]] ]]>` all render as literal text
 #: and all reported a link.
 #:
-#: One case is deliberately left as a phantom: a line that STARTS with
-#: `<!--` is a CommonMark §4.6 type-2 HTML BLOCK, so the whole of the line
-#: carrying its `-->` is raw HTML too, and `<!-- x --> [[A]]` renders that
-#: trailing link literally as well. Recognizing the block's tail would mean
-#: masking past a closer this inline pattern stops at, which is the
-#: direction that DELETES a real link; the phantom is the safe half.
+#: A line that STARTS with `<!--` is a CommonMark §4.6 type-2 HTML BLOCK,
+#: so the whole of the line carrying its `-->` is raw HTML too, and
+#: `<!-- x --> [[A]]` renders that trailing link literally as well. This
+#: comment said that case was "deliberately left as a phantom", on the
+#: ground that "recognizing the block's tail would mean masking past a
+#: closer this inline pattern stops at, which is the direction that DELETES
+#: a real link" -- round 49 measured the opposite, and the block's tail is
+#: recognized now (`_RAW_HTML_BLOCK_KINDS`). Four of these alternatives
+#: match ACROSS newlines, and the open-tag alternative's `"[^"]*?"` admits
+#: one too, while `_split_into_scan_chunks()` had no boundary at a raw-HTML
+#: block AT ALL. So a token opened in one paragraph ran past a block
+#: boundary the renderer really makes and blanked everything to a closer
+#: three blocks later: `"Note <!-- x\n<!DOCTYPE html>\n"
+#: "[[Real Page]] #realtag -->\n"` renders three paragraphs, the last
+#: carrying a live wikilink and a live tag, and both extractors returned
+#: nothing. The DELETION was the state without the boundary, not with it.
 _INLINE_HTML_RE = re.compile(INLINE_HTML)
 
 # Combines `_WIKILINK_RE`/`_COMMENT_RE`/`_MATH_RE`/`_INLINE_HTML_RE` into
@@ -522,6 +533,29 @@ def _is_table_delimiter_row(line: str) -> bool:
 # column-0 `$$` line appears.
 _MATH_BLOCK_OPEN_RE = re.compile(r"^ {0,3}\$\$[ \t]*$")
 _MATH_BLOCK_CLOSE_RE = re.compile(r"^\$\$[ \t]*$")
+
+# mistune's OWN `BLOCK_MATH_PATTERN`, imported rather than hand-copied for
+# the same reason `INLINE_MATH_PATTERN`/`INLINE_HTML` above are -- found
+# auditing this in round 49. That pattern has TWO alternatives and the two
+# hand-written line shapes above model only the SECOND one (the multi-line
+# `$$` ... `$$` block). The FIRST is a whole block on ONE line
+# (`^ {0,3}\$\$...\$\$[ \t]*(?:\n|$)`), and it interrupts an open paragraph
+# exactly like the multi-line form does -- so `_split_into_scan_chunks()`
+# had no boundary where mistune really ends the paragraph, and `_MATH_RE`'s
+# display alternative then paired an ordinary `$$` in the paragraph ABOVE
+# with this block's own opening `$$` and consumed everything between as
+# opaque math: measured on `"cost is $$100 per #seat and [[Real Page]]\n"
+# "$$E=mc^2$$\n"`, the renderer draws a live tag and a live wikilink on the
+# first line and both extractors returned nothing -- the DELETION direction
+# this module's masking rules exist to avoid.
+#
+# Matched with `.match(line)` against ONE line and then distinguished by
+# `group("math_text_single")`: the second alternative requires an embedded
+# `\n`, so it can never match within a single line, which is what makes
+# using the whole two-alternative constant here equivalent to slicing the
+# first alternative out of it -- and slicing is exactly the drift importing
+# it is meant to prevent.
+_BLOCK_MATH_RE = re.compile(BLOCK_MATH_PATTERN)
 
 # Finds the REAL (column-0-only) closing delimiter of a multi-line `$$`
 # BLOCK math span from an arbitrary position within it -- mirrors
@@ -977,6 +1011,9 @@ def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -
     has_closer_at_or_after = [False] * (len(lines) + 1)
     for _i in range(len(lines) - 1, -1, -1):
         has_closer_at_or_after[_i] = bool(_MATH_BLOCK_CLOSE_RE.match(lines[_i])) or has_closer_at_or_after[_i + 1]
+    # Also precomputed ONCE, and for the same O(n)-not-O(n^2) reason -- see
+    # `_raw_html_block_lines()` for the round-49 finding it closes.
+    raw_html_lines = _raw_html_block_lines(lines)
     for line_index, line in enumerate(lines):
         line_start = pos
         line_end = pos + len(line)
@@ -1080,6 +1117,72 @@ def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -
             if chunk_start < line_start:
                 chunks.append((chunk_start, line_start))
             chunk_start = line_start
+
+        # A CommonMark §4.6 type-1..5 raw HTML block, closer and all --
+        # round 49, see `_RAW_HTML_BLOCK_KINDS`/`_raw_html_block_lines()`
+        # for the two failures this closes. Excluded from every chunk
+        # exactly like a thematic break: its content is raw HTML, never
+        # inline markdown, so no `[[Link]]`/`#tag` inside one is ever real.
+        # The flags reset to "no quote open" because that is what mistune
+        # does -- measured on `"> quote\n<!-- c -->\n> [!note] ... \n"`,
+        # where the quote really is closed and the third line really is a
+        # fresh callout with an escaped, inert title.
+        #
+        # UNLIKE `is_html_block_open` (which feeds the flag reset only,
+        # deliberately -- see its own comment below), this DOES break the
+        # chunk. Round 48's measurement that a boundary makes things worse
+        # was about the type-6 block it was scoped to, whose end mistune
+        # decides by a blank line and cuts short inside a list or a quote:
+        # `_mask_code()` blanks a whole chunk that STARTS with a
+        # `_HTML_BLOCK_OPEN_RE` opener, so a boundary there lost rendered
+        # tags. These kinds end at an explicit closing marker instead, the
+        # excluded span stops exactly there, and `_mask_code()` never sees
+        # a chunk starting with one at all.
+        #
+        # The flags reset only for the kinds mistune's own blockquote break
+        # set contains -- see `_BLOCK_HTML_RE`. A `<pre>`/`<script>`/
+        # `<style>`/`<textarea>` block is NOT one of them: the quote stays
+        # open across it, and zeroing the depth there made the callout
+        # branch above swallow a `> [!type] Title` line whose link and tag
+        # the renderer draws live.
+        #
+        # `_excluding_would_strand_an_html_opener()` is the one shape both
+        # of these new branches must NOT take -- see there.
+        # `_raw_html_block_lines()` has already asked it, once, for the
+        # whole block.
+        closes_a_quote = raw_html_lines.get(line_index)
+        if closes_a_quote is not None:
+            if chunk_start < line_start:
+                chunks.append((chunk_start, line_start))
+            chunk_start = min(line_end + 1, len(text))
+            if closes_a_quote:
+                prev_was_blockquote = False
+                prev_blockquote_depth = 0
+            continue
+
+        # A whole `$$...$$` block on ONE line -- round 49, see
+        # `_BLOCK_MATH_RE`'s own (module-level) comment. Self-contained
+        # opaque math, so it is excluded from every chunk exactly like a
+        # thematic break, which is also what puts the boundary mistune
+        # really has between it and the paragraph it interrupts.
+        #
+        # The blockquote flags are deliberately left ALONE, unlike the
+        # thematic break's branch: block math is a PLUGIN rule and so is
+        # absent from `extract_block_quote()`'s break set (see
+        # `_BLOCK_HTML_RE`), which means a `$$...$$` line lazily continues
+        # an open quote and renders INSIDE it. Zeroing the depth here made
+        # the next `> [!type] Title` line look like a fresh callout and
+        # deleted the live link and tag mistune really draws on it.
+        single_line_math = _BLOCK_MATH_RE.match(line)
+        if (
+            single_line_math is not None
+            and single_line_math.group("math_text_single") is not None
+            and not _excluding_would_strand_an_html_opener(lines, line_index)
+        ):
+            if chunk_start < line_start:
+                chunks.append((chunk_start, line_start))
+            chunk_start = min(line_end + 1, len(text))
+            continue
 
         # Setext-heading-underline / thematic-break handling -- round 42,
         # see `_SETEXT_UNDERLINE_RE`/`_THEMATIC_BREAK_RE`'s own (module-
@@ -1365,7 +1468,43 @@ def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -
         # `callout_depth` alone, not a conditional -- it's already exactly
         # 0 whenever `is_blockquote` is False (`is_blockquote` IS
         # `callout_depth > 0`, computed together just above).
-        if is_blockquote or starts_new_block or is_html_block_open:
+        #
+        # `list_match is not None`, not `is_list_start`, and `and not
+        # (is_heading and not is_blockquote)` -- found auditing this in
+        # round 49, and they are the third and fourth instance of the ONE
+        # bug this pair of flags keeps having: the reset condition is a
+        # list of lines that START A BLOCK, and what these two flags
+        # actually have to answer is which lines CLOSE AN OPEN
+        # BLOCKQUOTE in mistune. The two are not the same set, in both
+        # directions.
+        #
+        # A top-level ATX heading starts a block and does NOT close the
+        # quote: mistune parses `"> quote\n## H2\n"` as a heading INSIDE
+        # the still-open blockquote, so a following `> [!type] Title` line
+        # is ordinary paragraph text at the SAME depth with its
+        # `[[link]]`/`#tag` LIVE. Zeroing the depth made the callout branch
+        # above exclude that whole line from every chunk as an inert,
+        # never-inline-parsed title (measured on
+        # `"> quote\n## H2\n> [!note] Title [[Delta]] #tfive\n"`: the
+        # renderer emits both anchors, the extractors returned nothing) --
+        # the same DELETION the round-47 lazy-continuation fix and the
+        # round-48 bare-`>` fix were each made for.
+        #
+        # An ordered list marker whose start value is not `1` is the mirror
+        # image: `is_list_start` deliberately refuses it after an open
+        # paragraph (`_list_marker_interrupts_a_paragraph()`, round 38),
+        # but mistune closes the QUOTE at it anyway -- `"> quote\n5. item\n"`
+        # really does emit `<ol start="5">` and end the blockquote. Leaving
+        # the depth at 1 kept the callout branch from firing on the next
+        # `> [!note] Title` line, so a title mistune escapes verbatim
+        # reported a link and a tag no reader can click -- the phantom
+        # direction, the milder half of the same mismatch. The marker still
+        # does not force a chunk boundary (`starts_new_block` is unchanged):
+        # that restriction is about interrupting a PARAGRAPH, which is a
+        # different question from closing a quote.
+        if (is_blockquote or starts_new_block or is_html_block_open or list_match is not None) and not (
+            is_heading and not is_blockquote
+        ):
             prev_was_blockquote = is_blockquote
             prev_blockquote_depth = callout_depth
         if starts_new_block:
@@ -1441,14 +1580,19 @@ def block_start_at(text: str, offset: int) -> int:
     back to the nearest blank line and then stepped over a LEADING run of
     ATX headings, on the stated ground that a heading is "the one block
     that routinely abuts a paragraph with no blank line between them" --
-    measured, at least four do, and each one was transcluded along with the
+    measured, at least five do, and each one was transcluded along with the
     paragraph that carries the `^block-id`: an interrupting ATX heading, a
-    setext heading, a GFM table, and a thematic break. blockref.py hangs the
-    id on ONE `<p>`, so everything else in that fragment carries no id at
-    all, and with a setext title the host document also inherited the source
-    page's `<h1>`. The block signals this splitter already computes are the
-    same ones that question needs, so asking it is what stops the two
-    drifting rather than a fifth line shape hand-copied into render.py.
+    setext heading, a GFM table, a thematic break, and (round 49) a
+    CommonMark §4.6 type-1..5 raw HTML block, which opens and closes on its
+    own line. That fifth one is the reason this list is an "at least":
+    round 48 wrote it as four and the set was already bigger. blockref.py
+    hangs the id on ONE `<p>`, so everything else in that fragment carries
+    no id at all, and with a setext title the host document also inherited
+    the source page's `<h1>`. The block signals this splitter already
+    computes are the same ones that question needs, so asking it is what
+    stops the two drifting rather than a line shape hand-copied into
+    render.py -- which is also why the fifth shape needed no change there
+    at all.
     """
     for start, end in _split_into_scan_chunks(text):
         if start <= offset < end:
@@ -1522,6 +1666,13 @@ _REF_FOOTNOTE_RE = re.compile(
     re.MULTILINE,
 )
 
+#: An INLINE footnote REFERENCE (`[^1]`), mirroring mistune's own
+#: `INLINE_FOOTNOTE` exactly, the same way `_REF_FOOTNOTE_RE` above mirrors
+#: `REF_FOOTNOTE` and for the same reason -- round 49. It shares
+#: `_FOOTNOTE_LABEL` with it, so the two can only ever agree about what a
+#: key is.
+_INLINE_FOOTNOTE_RE = re.compile(r"\[\^(?P<footnote_key>" + _FOOTNOTE_LABEL + r")\]")
+
 
 #: A fenced code block's OPENING line, after any blockquote markers have
 #: been stripped: 3+ backticks or tildes indented at most 3 spaces.
@@ -1550,12 +1701,30 @@ _FENCE_OPEN_RE = re.compile(r"^ {0,3}(?:(?P<btick>`{3,})[^`\n]*|(?P<tilde>~{3,})
 #: traded this phantom for the strictly worse DROP -- masking real links
 #: that follow. Requiring an explicit closer, and an indented body, keeps
 #: the failure on the safe side: an unclosed or dedented list fence simply
-#: goes unmasked, exactly as it did before this pattern existed.
+#: goes unmasked. This sentence ended "exactly as it did before this
+#: pattern existed", which was the part that was wrong -- the line scanner
+#: does not simply ignore a block this pattern declines, it walks into its
+#: BODY. `_LIST_FENCE_OPEN_RE` below is what makes the promise true.
 _LIST_FENCE_RE = re.compile(
     r"(?m)^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+(?P<fence>`{3,}|~{3,})[^\n]*"
     r"(?:\n(?:[ \t][^\n]*)?)*?"
     r"\n[ \t]{1,9}(?P=fence)`*~*[ \t]*$",
 )
+
+#: Just the OPENING line of `_LIST_FENCE_RE`'s shape, closer not required
+#: -- round 49. `mask_fenced_blocks()`'s line scanner needs to RECOGNIZE
+#: such an opener even in the case `_LIST_FENCE_RE` declines to mask, or it
+#: walks straight into the block's own BODY and reads the first body line
+#: that looks like a fence opener as a fresh TOP-LEVEL one: ordinary
+#: two-space list-item indentation is well within `_FENCE_OPEN_RE`'s
+#: `^ {0,3}` allowance. Nothing then closes that phantom fence, so every
+#: remaining line of the page was blanked -- measured on
+#: `"Notes:\n\n- ```\n  ~~~\n\n## Later\n\nSee [[Alpha]] #tone\n"`, which
+#: renders a live wikilink and a live tag and whose extractors returned
+#: nothing at all. That is the DELETION direction, and `_LIST_FENCE_RE`'s
+#: own docstring above promises the opposite ("an unclosed or dedented list
+#: fence simply goes unmasked"); this is what makes that sentence true.
+_LIST_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+(?P<fence>`{3,}|~{3,})")
 
 #: A fenced code block's CLOSING line: the same character, at least as long
 #: as the opener, and nothing else on the line, indented at most three
@@ -1617,6 +1786,16 @@ def mask_fenced_blocks(text: str) -> str:
     fence_char: str | None = None
     fence_len = 0
     fence_depth = 0
+    # The blockquote depth of an UNMASKED list-opened fence whose body we
+    # are still walking through, or `None` -- round 49, see
+    # `_LIST_FENCE_OPEN_RE`. Everything from such an opener to the end of
+    # its indented body is left alone, which is exactly what
+    # `_LIST_FENCE_RE`'s docstring already promised; the state exists only
+    # so the scanner does not mistake a body line for a top-level opener
+    # and blank the rest of the document.
+    list_fence_depth: int | None = None
+    list_fence_run = ""
+    list_fence_blank = False
     for line in text.split("\n"):
         depth, rest = _blockquote_nesting_depth_and_rest(line)
         prefix = line[: len(line) - len(rest)]
@@ -1639,6 +1818,45 @@ def mask_fenced_blocks(text: str) -> str:
                 if closer is not None and closer.group("fence")[0] == fence_char and len(closer["fence"]) >= fence_len:
                     fence_char = None
                 continue
+        if list_fence_depth is not None:
+            closer = _FENCE_CLOSE_RE.match(rest) if depth == list_fence_depth else None
+            if (
+                closer is not None
+                and closer["fence"][0] == list_fence_run[0]
+                and len(closer["fence"]) >= len(list_fence_run)
+            ):
+                # An explicit closer of the SAME run ends the suppression,
+                # and this one line is blanked even though the block it
+                # closes is not: leaving both delimiter runs visible lets
+                # `_mask_code_spans()` pair them and blank everything
+                # between, which is the very deletion this suppression
+                # exists to prevent (measured on `"- ```\n"
+                # "5. item [[Zeta]] #tf\nprose [[Alpha]] #ta\n```\n"`).
+                list_fence_depth = None
+                out.append(prefix + " " * len(rest))
+                continue
+            # Where a list-opened fence ENDS follows no one simple rule --
+            # `_LIST_FENCE_RE`'s docstring is where that is recorded, and it
+            # is why that pattern demands an explicit closer instead of
+            # modelling it. This suppression does not need the rule, only a
+            # bound that cannot end EARLY: a column-0 line lazily CONTINUES
+            # such a fence (measured: `"- ```\n  ~~~\n<pre>y</pre>\n  ~~~\n"
+            # "## Head [[Delta]] #td\n"` renders that heading's link and tag
+            # live), so only a BLANK line followed by a dedent ends it here
+            # -- the one shape that ends it in every model. Ending late
+            # only leaves a later fence unmasked, which is the phantom
+            # direction; ending early is what blanks the rest of the page.
+            if depth != list_fence_depth or (list_fence_blank and rest[:1] not in {"", " ", "\t"}):
+                list_fence_depth = None
+            else:
+                list_fence_blank = list_fence_blank or not rest.strip()
+                out.append(line)
+                continue
+        list_fence_open = _LIST_FENCE_OPEN_RE.match(rest)
+        if list_fence_open is not None:
+            list_fence_depth, list_fence_run, list_fence_blank = depth, list_fence_open["fence"], False
+            out.append(line)
+            continue
         m = _FENCE_OPEN_RE.match(rest)
         if m is None:
             out.append(line)
@@ -1820,6 +2038,150 @@ _HTML_BLOCK_OPEN_RE = re.compile(
     r"^ {0,3}</?(?:" + "|".join(sorted(BLOCK_TAGS + PRE_TAGS)) + r")(?:[ \t/>]|$)",
     re.IGNORECASE,
 )
+
+#: The CommonMark §4.6 HTML block kinds mistune ends at an explicit CLOSING
+#: MARKER rather than at a blank line -- types 1 (`<pre>`/`<script>`/
+#: `<style>`/`<textarea>`), 2 (`<!--`), 3 (`<?`), 4 (`<!X`) and 5
+#: (`<![CDATA[`) -- as `(opener, closer)` pairs. Round 49.
+#:
+#: `_HTML_BLOCK_OPEN_RE` above cannot stand in for these. It is built from
+#: `BLOCK_TAGS`/`PRE_TAGS`, so it never sees `<!--`, `<?`, `<!X` or
+#: `<![CDATA[` at all, and for the PRE_TAGS it does see it says only "a
+#: block opens here", which is all round 48's flag reset needed. Where the
+#: block ENDS is the part this module was missing, and both halves of the
+#: scan needed it:
+#:
+#: - the chunk splitter had no boundary at one, so `_INLINE_HTML_RE`'s
+#:   four cross-line alternatives (and `_CODE_SPAN_RE`, and `_COMMENT_RE`)
+#:   paired ACROSS a paragraph break mistune really makes, blanking real
+#:   rendered links and tags -- measured on `"Note <!-- x\n"
+#:   "<!DOCTYPE html>\n[[Real Page]] #realtag -->\n"`, which renders three
+#:   paragraphs, the last one carrying a live wikilink and a live tag,
+#:   while both extractors returned nothing;
+#: - and `is_html_block_open` was False on such a line, so an open
+#:   blockquote's depth was not reset and the next `> [!type]` line was
+#:   scanned as prose even though mistune had closed the quote and rendered
+#:   a real callout with an escaped, inert title -- the phantom direction.
+#:
+#: Mirrors `BlockParser.parse_raw_html`/`_parse_html_to_end` exactly: the
+#: block runs to the END OF THE LINE carrying the closing marker, the
+#: search for that marker starts after the opener, and the type-1 closer is
+#: the opener's own tag name LOWERCASED (mistune builds `"</" + tag + ">"`
+#: and looks for it with a case-sensitive `str.find`, so `<PRE>x</PRE>`
+#: genuinely does not close). A block with NO closer runs to end of
+#: document in mistune; `_raw_html_block_lines()` deliberately leaves that
+#: one alone -- see there.
+_RAW_HTML_BLOCK_KINDS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^ {0,3}<!--"), "-->"),
+    (re.compile(r"^ {0,3}<\?"), "?>"),
+    (re.compile(r"^ {0,3}<!\[CDATA\["), "]]>"),
+    (re.compile(r"^ {0,3}<![A-Z]"), ">"),
+    *((re.compile(r"^ {0,3}<" + tag + r"(?![A-Za-z0-9-])", re.IGNORECASE), "</" + tag + ">") for tag in PRE_TAGS),
+)
+
+#: mistune's OWN `BlockParser.BLOCK_HTML`, imported rather than hand-copied
+#: for the same reason every other pattern constant in this module is.
+#: `extract_block_quote()` is the authority on which non-`>` line ENDS an
+#: open blockquote, and its `break_sc` is exactly
+#: `blank_line | thematic_break | fenced_code | list | block_html` -- so
+#: `BLOCK_HTML`, and not `_HTML_BLOCK_OPEN_RE` above, is what answers that
+#: question for a raw-HTML line. The two are NOT the same set: `BLOCK_TAGS`
+#: are in both, but `PRE_TAGS` are in `_HTML_BLOCK_OPEN_RE` and NOT in
+#: `BLOCK_HTML`, so `"> quote\n<pre>y</pre>\n> [!note] Title ...\n"` keeps
+#: the quote open and renders that third line as ordinary paragraph text
+#: with its link and tag LIVE -- measured, and the extractors returned
+#: nothing at all for it.
+_BLOCK_HTML_RE = re.compile(BlockParser.BLOCK_HTML, re.MULTILINE)
+
+
+def _excluding_would_strand_an_html_opener(lines: list[str], line_index: int) -> bool:
+    """Whether excluding `lines[line_index]` from every chunk would leave a
+    `_HTML_BLOCK_OPEN_RE` opener as the FIRST line of the next chunk --
+    round 49, the one boundary the two new excluded-line branches in
+    `_split_into_scan_chunks()` must not create.
+
+    `_mask_code()` blanks a whole chunk that STARTS with such an opener,
+    and round 48 measured that this is wrong inside a list or a quote,
+    where mistune ends the type-6 block early instead of at the next blank
+    line. A line that was previously mid-chunk is harmless there; promoting
+    it to a chunk START is what makes the blanking bite. Measured on
+    `"1. item [[Eta]] #tg\\n$$E=mc^2$$\\n</div>\\n5. item [[Zeta]] #tf\\n"`,
+    where the list is still open, mistune renders all four links and tags
+    live, and the new `$$` boundary put `</div>` at the head of a chunk
+    that then swallowed `[[Zeta]]` and `#tf`.
+
+    Declining the boundary just leaves those lines exactly as they were
+    before round 49 -- a narrower gap, in this module's usual direction.
+    """
+    return line_index + 1 < len(lines) and _HTML_BLOCK_OPEN_RE.match(lines[line_index + 1]) is not None
+
+
+def _raw_html_block_lines(lines: list[str]) -> dict[int, bool]:
+    """Every line covered by a CLOSED `_RAW_HTML_BLOCK_KINDS` block, mapped
+    to whether that block's opener also CLOSES an open blockquote
+    (`_BLOCK_HTML_RE`, mistune's own break set). Round 49.
+
+    An UNCLOSED one is deliberately not reported, even though mistune runs
+    it to end of document: this set is used to EXCLUDE lines from every
+    scan chunk, and excluding the rest of the document on the strength of a
+    stray `<!--` is the deletion direction this module's masking rules
+    exist to avoid. Requiring the closer keeps the residual failure on the
+    phantom side, the same trade `_LIST_FENCE_RE` already makes for a
+    fence opened on a list-item marker line.
+
+    Only the FIRST kind whose opener matches is tried, mirroring
+    `parse_raw_html`'s own if-chain, and the scan then resumes on the line
+    after the block. The `no_closer_from` memo is what keeps this linear:
+    without it, a document of N `<!--` lines with no `-->` anywhere would
+    scan to end of document from each one in turn -- the O(n^2) shape
+    round 38 and round 41 each had to fix once already in this module.
+    """
+    covered: dict[int, bool] = {}
+    no_closer_from: dict[int, int] = {}
+    count = len(lines)
+    index = 0
+    while index < count:
+        for kind, (opener, closer) in enumerate(_RAW_HTML_BLOCK_KINDS):
+            match = opener.match(lines[index])
+            if match is None:
+                continue
+            if no_closer_from.get(kind, count) <= index:
+                break
+            end = index
+            found = lines[index].find(closer, match.end())
+            while found == -1 and end + 1 < count:
+                end += 1
+                found = lines[end].find(closer)
+            if found == -1:
+                no_closer_from[kind] = index
+                break
+            # A MULTI-LINE block is only believed where it can be a
+            # top-level one: the document's start, after a blank line, or
+            # straight after another such block. Inside a list item or a
+            # quote mistune ends a raw-HTML block early, and there a
+            # multi-line span swallows lines the renderer still parses as
+            # markdown -- measured on `"- item [[Theta]] #th\n<pre>\n"
+            # "5. item [[Zeta]] #tf\n<pre>y</pre>\n"`, whose three links and
+            # tags are all live. A block that opens and closes on ONE line
+            # cannot swallow anything, so it needs no such context: its own
+            # text is raw HTML in every reading, which is exactly why
+            # `_INLINE_HTML_RE` already treats the same four kinds as
+            # opaque.
+            top_level = index == 0 or not lines[index - 1].strip() or (index - 1) in covered
+            # The stranding check is asked ONCE, of the whole block, about
+            # the line after its CLOSER -- see
+            # `_excluding_would_strand_an_html_opener()`. Asked per line it
+            # would split a block in half at its own closing tag (`</pre>`
+            # is an `_HTML_BLOCK_OPEN_RE` match too), leaving the block's
+            # interior as a chunk of its own that no longer starts with an
+            # opener and so is scanned as prose.
+            if (end == index or top_level) and not _excluding_would_strand_an_html_opener(lines, end):
+                closes_a_quote = _BLOCK_HTML_RE.match(lines[index]) is not None
+                covered.update(dict.fromkeys(range(index, end + 1), closes_a_quote))
+            index = end
+            break
+        index += 1
+    return covered
 
 
 def _blank_text(text: str) -> str:
@@ -2017,6 +2379,13 @@ def _mask_code(text: str, chunks: list[tuple[int, int]] | None = None) -> str:
     the opening tag, which is what makes this safe: chunk boundaries are
     already at least as fine as the blank line that ends a CommonMark
     type-6 HTML block, so the worst this can do is mask too LITTLE.
+
+    That last claim depends on which lines get to START a chunk, and round
+    49 measured it failing when a NEW boundary promotes an opener that was
+    previously mid-chunk: inside a still-open list mistune ends the type-6
+    block early, and blanking the whole chunk then deleted a live link and
+    tag. `_excluding_would_strand_an_html_opener()` is what keeps the
+    sentence above true rather than weakening this branch.
     """
     # Line endings first, before any pattern here reads a line shape --
     # see `_crlf_canonical()` for the round-47 finding this closes. Free
@@ -2351,6 +2720,97 @@ def _footnote_definition_spans(text: str) -> list[tuple[int, int]]:
     return [m.span() for m in _REF_FOOTNOTE_RE.finditer(text)]
 
 
+def _footnote_definition_is_standalone(text: str, start: int, previous_end: int) -> bool:
+    """Whether the definition at `start` is one mistune's `ref_footnote`
+    BLOCK rule really claims -- round 49, the guard on
+    `_footnote_definitions_that_render()` below.
+
+    `_REF_FOOTNOTE_RE` over-matches on purpose: it is a line shape, and
+    `_mask_footnote_definitions()` only ever has to be at least as wide as
+    the real rule because `_scan_footnote_definitions()` scans the same
+    region straight back in. That cancellation is what makes the
+    over-match harmless -- and it is exactly what a filter on the second
+    pass would break, because mistune's rule is registered on the
+    DOCUMENT's block parser and is not among a blockquote's or a list
+    item's own rules. Measured, all three of `"1. item [[Eta]]\\n[^1]: def
+    [[Iota]]\\n"`, `"> quote\\n[^1]: def [[Iota]]\\n"` and `"> [!note] T\\n
+    [^1]: def [[Iota]]\\n"` render `Iota` as a live wikilink, because the
+    line is ordinary continuation text inside the item, the quote or the
+    callout body.
+
+    So the "renders nothing" conclusion is only drawn for a definition at
+    COLUMN 0 that opens its own block: the document's start, a blank line,
+    or the definition immediately before it. Everything else keeps the
+    round-47 behaviour -- a phantom at worst, never a dropped link.
+    """
+    if text[start : start + 1] != "[":
+        # A `footnote_lead` of one to four spaces. mistune's own rule
+        # tolerates it, but so does a list item's content indent, and there
+        # the line is not a definition at all.
+        return False
+    if start in {0, previous_end}:
+        return True
+    # `str.endswith(..., 0, start)`, not `text[:start].endswith(...)`: the
+    # slice copies the whole prefix, which is O(n) per definition and turns
+    # `test_extract_tags_does_not_quadratically_blow_up_on_many_footnotes`
+    # red.
+    return text.endswith("\n\n", 0, start) or (start == 1 and text[0] == "\n")
+
+
+def _footnote_definitions_that_render(text: str, scanned: str) -> list[tuple[int, int]]:
+    """The subset of `_footnote_definition_spans(text)` the page actually
+    RENDERS -- round 49.
+
+    Both footnote passes in this module rest on the same premise, stated in
+    `_scan_footnote_definitions()`'s own docstring: "the definition's own
+    text is not gone: it is a separate block, re-parsed and rendered in the
+    page's `<section class="footnotes">`". That is true only of a
+    definition some inline `[^key]` REFERENCES. mistune's footnotes plugin
+    emits the section from `state.env["footnotes"]`, which only
+    `parse_inline_footnote` ever appends to (and only for a key that has a
+    definition) -- so an UNREFERENCED definition is stashed in
+    `ref_footnotes`, spliced out of its paragraph, and never rendered at
+    all. Measured: `render_page_html("[^1]: note [[Kappa]] #kt\\n", [])` is
+    the EMPTY STRING, while both extractors reported the link and the tag,
+    putting an edge in `/graph`, a backlink on `Kappa` and an entry in
+    `/tags/kt` for a page that renders literally nothing.
+
+    `scanned` must be `_mask_code(_mask_footnote_definitions(text), chunks)`
+    -- the SAME copy `_scan_real_content()`'s main pass scans. A reference
+    is an INLINE match, so `` `[^1]` `` in backticks is not one, and the
+    definitions have to be blanked or a definition's own leading `[^1]:`
+    marker passes as a reference to itself. Both call sites hand over that
+    one shape on purpose: `extract_tags()`'s side used to pass its plain
+    `_mask_code(body)` copy, where a definition body containing a fence
+    opener (`  ~~~`) blanks the rest of the document, so the two passes
+    disagreed about whether a reference existed and one of them DELETED a
+    tag the footnotes section really renders.
+
+    Keys go through mistune's own `unikey`, which is what both
+    `parse_ref_footnote` and `parse_inline_footnote` compare with. Duplicate
+    definitions of one key follow that plugin too: the FIRST wins
+    (`if key not in ref`), so a later copy renders nowhere.
+    """
+    if "[^" not in text:
+        return []
+    referenced = {
+        unikey(m.group("footnote_key")) for m in _INLINE_FOOTNOTE_RE.finditer(_mask_footnote_definitions(scanned))
+    }
+    rendered: list[tuple[int, int]] = []
+    seen: set[str] = set()
+    previous_end = -1
+    for m in _REF_FOOTNOTE_RE.finditer(text):
+        start, end = m.span()
+        key = unikey(m.group("footnote_key"))
+        duplicate = key in seen
+        seen.add(key)
+        standalone = _footnote_definition_is_standalone(text, start, previous_end)
+        previous_end = end
+        if not standalone or (key in referenced and not duplicate):
+            rendered.append((start, end))
+    return rendered
+
+
 def _mask_hidden_content_in_footnote_definitions(body_scanned: str, body: str) -> str:
     """Blanks, inside each footnote DEFINITION of `body_scanned`, whatever
     a scan of that definition's own text says is not real content -- its
@@ -2402,7 +2862,14 @@ def _mask_hidden_content_in_footnote_definitions(body_scanned: str, body: str) -
     spans = _footnote_definition_spans(body)
     if not spans:
         return body_scanned
+    # ALL definitions, then the ones that RENDER -- round 49. The link pass
+    # can simply skip an unreferenced definition; this one cannot, because
+    # its job is the opposite: `extract_tags()`'s sweep reads the copy that
+    # still HAS the definition's text, so an unreferenced one has to be
+    # blanked WHOLESALE here or `/tags/kt` lists a page whose only content
+    # renders as nothing at all.
     chunks = _split_into_scan_chunks(body)
+    rendered = set(_footnote_definitions_that_render(body, _mask_code(_mask_footnote_definitions(body), chunks)))
     out: list[str] = []
     prev = 0
     # A MERGE-JOIN over the two ascending, non-overlapping lists, the same
@@ -2414,6 +2881,10 @@ def _mask_hidden_content_in_footnote_definitions(body_scanned: str, body: str) -
     for start, end in spans:
         out.append(body_scanned[prev:start])
         cursor = start
+        if (start, end) not in rendered:
+            out.append(_blank_text(body_scanned[start:end]))
+            prev = end
+            continue
         # A chunk can straddle two definitions, so only advance past the
         # ones that end at or before this span begins.
         while next_chunk < len(chunks) and chunks[next_chunk][1] <= start:
@@ -2578,7 +3049,11 @@ def _scan_real_content(text: str) -> list[tuple]:
     masked_text = _mask_code(_mask_footnote_definitions(text), chunks)
     for start, end in chunks:
         items.extend(_scan_range(masked_text, start, end))
-    spans = _footnote_definition_spans(text)
+    # `_footnote_definitions_that_render`, not every definition -- round 49,
+    # see there: an UNREFERENCED definition renders nowhere on the page, so
+    # scanning it fabricates the phantom link this second pass exists to
+    # stop fabricating everywhere else.
+    spans = _footnote_definitions_that_render(text, masked_text)
     if not spans:
         return items
     items.extend(_scan_footnote_definitions(text, chunks, spans))
@@ -2613,10 +3088,16 @@ def _scan_footnote_definitions(text: str, chunks: list[tuple[int, int]], spans: 
     main pass is scanning and mistune splices the definition line out of it
     (round 44, see there). But the definition's own text is not gone: it is
     a separate block, re-parsed and rendered in the page's
-    `<section class="footnotes">`, so `[^1]: note [[Kappa]]` draws a live
-    `<a class="wikilink">` while `extract_wikilinks()` returned nothing --
-    the link missing from backlinks, the graph, and `move_page`'s rewrite,
-    with no red link anywhere to notice. `extract_tags()` had the same gap
+    `<section class="footnotes">`, so `ref[^1]` ... `[^1]: note [[Kappa]]`
+    draws a live `<a class="wikilink">` while `extract_wikilinks()`
+    returned nothing -- the link missing from backlinks, the graph, and
+    `move_page`'s rewrite, with no red link anywhere to notice. The
+    `ref[^1]` half of that sentence was missing until round 49, and it is
+    the whole of the premise: an UNREFERENCED definition renders NOTHING,
+    so this pass reported a link and a tag for a page whose entire output
+    is the empty string. `spans` is filtered by
+    `_footnote_definitions_that_render()` now, which is where that
+    lives. `extract_tags()` had the same gap
     and closed it from the other side (round 47's
     `_mask_hidden_content_in_footnote_definitions()`, which scans exactly
     these spans), so the two extractors also disagreed with each other.

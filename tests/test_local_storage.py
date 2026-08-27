@@ -5886,6 +5886,46 @@ def test_a_rename_is_still_recognised_after_reconcile_has_captured_the_new_file(
     assert [(c.path, c.verdict, c.moved_to) for c in report.changes] == [("old.md", "renamed", "new.md")]
 
 
+@pytest.mark.parametrize(
+    ("body", "label"),
+    [
+        ("some unique body text", "no trailing newline"),
+        ("some unique body text\r\n", "CRLF"),
+    ],
+)
+def test_a_rename_matches_through_simple_rcs_own_eol_policy_not_raw_bytes(
+    storage: LocalFileStorage, body: str, label: str
+) -> None:
+    """The live bytes and HEAD differ by EOL alone, and that is not an edit.
+
+    `SimpleRCS.commit()` appends a trailing newline to any non-empty text and
+    its history is LF-canonical, so a `.md` file written straight into the vault
+    -- the ordinary shape for a note Obsidian saved, and out-of-band files are
+    first class here -- need not equal its own HEAD byte for byte. Comparing raw
+    made `external_changes()` answer `deleted` for a page sitting right there
+    under a new name. The strictness this report wants is about EDITS: it is
+    `_for_simple_rcs()` on both sides, the same transform `write_page()`'s
+    no-op guard uses, that keeps it about edits only.
+
+    The two cases are not symmetric and that is deliberate. The newline is the
+    one that was broken: it is added at COMMIT time and nothing takes it back
+    off. The CRLF case pins a property that already held for a second reason --
+    `read_text()` folds `\\r\\n` on the way in -- so it guards the day someone
+    reads these bytes without universal newlines.
+    """
+    storage.root.mkdir(parents=True, exist_ok=True)
+    (storage.root / "old.md").write_text(body, encoding="utf-8", newline="")
+    storage.reconcile()
+    assert (storage.root / "old.md").read_bytes() == body.encode("utf-8"), (
+        f"{label}: reconcile must leave the file's own bytes alone -- that is what makes this gap reachable"
+    )
+    (storage.root / "old.md").rename(storage.root / "new.md")
+
+    report = storage.external_changes()
+
+    assert [(c.path, c.verdict, c.moved_to) for c in report.changes] == [("old.md", "renamed", "new.md")]
+
+
 def test_a_page_with_a_life_of_its_own_is_not_claimed_as_a_rename_target(storage: LocalFileStorage) -> None:
     """Content equality with a page that has its own history is a coincidence,
     not evidence. Claiming it would tell someone to move a history onto a page

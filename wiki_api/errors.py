@@ -132,6 +132,32 @@ _PROBE_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 _BOGUS_PROBE_METHOD = "X-ROUND42-NOT-A-REAL-METHOD"
 
 
+def unmapped_exception_response() -> JSONResponse:
+    """The 500 this app answers with when nothing else maps the exception.
+
+    Module-level and PUBLIC, unlike every other handler in this file, because
+    it has a second caller: `routing.HeadAsGetMiddleware` builds this same
+    response itself for a HEAD request -- found auditing this in round 49.
+    Starlette installs a handler registered for `Exception`/500 on
+    `ServerErrorMiddleware`, which sits ABOVE that middleware and uses its
+    own un-wrapped `send`, so `_handle_unmapped_exception`'s response never
+    reaches a HEAD client at all and the middleware has to produce the
+    fallback. Built here rather than spelled out a second time in
+    routing.py so the two cannot drift: the whole point of the middleware's
+    fallback is that a HEAD response carries the headers the same GET would
+    have had (RFC 7231 4.3.2), which a second, independently written body
+    would quietly stop being.
+
+    A fresh `JSONResponse` per call, not a shared instance -- a `Response` is
+    consumed by being called as an ASGI app and is not safe to reuse across
+    concurrent requests.
+
+    The exception's own message never appears in `detail`: see
+    `_handle_unmapped_exception`, which logs it instead.
+    """
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+
 def _route_matches_regardless_of_method(route: BaseRoute, probe_scope: dict) -> bool:
     """True if `route.matches()` returns `Match.FULL` for `probe_scope`
     EVEN WITH a deliberately bogus, never-real method substituted in --
@@ -528,7 +554,17 @@ def register_exception_handlers(app: FastAPI) -> None:
         # docstring, which has described the stack correctly all along.
         # What registering a handler here DOES buy is the response BODY:
         # this app's usual `{"detail": ...}` JSON instead of
-        # `ServerErrorMiddleware`'s bare `text/plain` fallback.
+        # `ServerErrorMiddleware`'s bare `text/plain` fallback -- on every
+        # method INCLUDING HEAD, and that qualifier is what round 49 had to
+        # add. The sentence was unqualified and, for a HEAD request, false:
+        # the fallback `HeadAsGetMiddleware` built for itself was a
+        # `PlainTextResponse`, so a HEAD carried `text/plain; charset=utf-8`
+        # and `content-length: 21` where the same GET carried
+        # `application/json` and 34 -- i.e. exactly the bare text/plain
+        # fallback this paragraph says registering a handler replaces. That
+        # middleware now sends THIS response instead, which is why
+        # `unmapped_exception_response()` at the top of this module is
+        # public and module-level rather than inlined here.
         #
         # The exception's own message is logged (for an operator to
         # actually diagnose), never put in the client-facing `detail` --
@@ -539,7 +575,7 @@ def register_exception_handlers(app: FastAPI) -> None:
         # (e.g. write_page()'s OSError handling) already treats as
         # unsafe to hand back to a client.
         logger.error("Unhandled %s for %s %s: %s", type(exc).__name__, request.method, request.url.path, exc)
-        return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+        return unmapped_exception_response()
 
     @app.exception_handler(PreconditionRequiredError)
     async def _handle_precondition_required(request: Request, exc: PreconditionRequiredError) -> JSONResponse:

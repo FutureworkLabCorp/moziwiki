@@ -2932,6 +2932,49 @@ def test_the_office_paper_note_pair_cannot_swap_in_the_paged_state():
         )
 
 
+def test_no_phone_rule_repaints_the_desk_in_the_paged_state():
+    # THE SAME INVARIANT AS THE TEST ABOVE, on the other half of the phone
+    # block: a rule whose premise is "the window squeezed the paper" has to
+    # say which state it is for, because in the paged state the window
+    # squeezes nothing. The note pair was the sentence half; this is the
+    # PAINT half, and it was the one still unscoped.
+    #
+    # `.office-desk`'s phone rule light-locks the desk -- `background:
+    # var(--paper)`, `color`, `color-scheme: light` -- on the stated ground
+    # that "there is no desk left to frame with, because the sheet is the
+    # whole body". True of the squeeze; false of the paged state, where
+    # `.office-sheet` never reads `--page-squeeze` and stays the file's own
+    # paper. Measured at a 390px viewport with two Letter sheets: the desk was
+    # `clientWidth` 390 against `scrollWidth` 816 -- still there, and still
+    # the scroller -- and `.office-paged .office-page { background: none }`
+    # means the 1.25rem `gap` between sheets is painted by the desk. So the
+    # only fill that marks a page boundary was 20px of white paper on a white
+    # desk with a `--paper-rule` hairline at 1.24:1, in both themes, where one
+    # pixel of window wider it was 19.80:1.
+    from wiki_api.templating import _OFFICE_CSS
+
+    css = re.sub(r"/\*.*?\*/", "", _OFFICE_CSS, flags=re.S)
+    paged_page = css.split("\n.office-paged .office-page {", 1)[1].split("}", 1)[0]
+    assert "background: none" in paged_page, (
+        "the paged page paints its own fill now; the gap between sheets is no longer the desk"
+    )
+    assert "gap:" in paged_page, "the sheets no longer have a gap between them; this guard's premise is gone"
+
+    repaints = [
+        (query, selector, body)
+        for query, selector, body in _office_css_rules(_OFFICE_CSS)
+        if ".office-desk" in selector
+        and "max-width" in query
+        and re.search(r"\b(background|color|color-scheme)\s*:", body)
+    ]
+    assert repaints, "nothing repaints the desk at a narrow window any more"
+    for query, selector, body in repaints:
+        assert ":not(.office-paged)" in selector, (
+            f"@media {query} {{ {selector} {{{body}}} }} repaints the desk in every state, "
+            "so a dialog paginated wide and then narrowed loses every page boundary"
+        )
+
+
 def test_no_office_paper_is_squeezed_in_a_window_that_is_wider_than_it_is():
     # THE SQUEEZE AND THE SENTENCE ARE ONE FACT, and one breakpoint served ten
     # papers. `office-pg-a5` is 34.9375rem of paper against a 40rem phone rule,
@@ -3241,6 +3284,60 @@ def test_graph_page_fallback_sections_can_be_hidden_as_a_whole_when_empty(client
     sync_fn_body = resp.text.split("function syncFallbackListVisibility()", 1)[1].split("\n  }\n", 1)[0]
     assert "graph-fallback-section" in sync_fn_body
     assert "section.hidden = " in sync_fn_body
+
+
+# -- the inline scripts, and the docstring that says which ones there are ------
+
+
+def test_the_views_docstring_names_every_inline_script_this_app_ships():
+    """`views.py`'s module docstring has now rotted twice about this, in two
+    different ways, which is why it is a test's business and not prose's.
+
+    Round 47 found it saying the inline JavaScript lived in "two places"
+    while there were four, and replaced the COUNT with a property: the inline
+    JavaScript this app ships IS the set of `.js` files under
+    `templates/js/`. Round 48 then found the sentence beside the property had
+    rotted the same way -- "the other two", written when there were two left
+    to name and read past `office_preview.js` once there were three. A
+    property is only as good as the prose around it stays true.
+
+    So both halves are pinned here, and the enumeration is allowed to BE an
+    enumeration again because this fails when it drifts:
+
+    * every file in that directory is named in the docstring, and the
+      docstring names nothing that is not in it;
+    * every file in that directory is really shipped -- read into a
+      `templating.env` global and interpolated by a template -- and no
+      global carries a script from anywhere else. That is the property
+      itself, and without it a `.js` file could sit in that directory
+      documented and dead, or a sixth script could be inlined from outside it
+      with the docstring still passing the first check.
+    """
+    from wiki_api import templating
+    from wiki_api.routers import views
+
+    js_dir = templating.TEMPLATE_DIR / "js"
+    files = sorted(path.name for path in js_dir.glob("*.js"))
+    assert len(files) >= 5, files
+
+    # The scan reads lowercase snake-case filenames out of prose, which is
+    # what every file in this directory is named -- asserted, because a
+    # `Foo.js` would be invisible to it and the check would then pass by not
+    # looking. It is also what keeps the scan off "Cytoscape.js" in the
+    # sentence about the graph page: that is a library's name, and the
+    # vendored bundle it refers to is not one of these files.
+    assert [name for name in files if not re.fullmatch(r"[a-z0-9_]+\.js", name)] == []
+
+    named = set(re.findall(r"\b[a-z0-9_]+\.js\b", views.__doc__ or ""))
+    assert named == set(files), f"docstring names {sorted(named)}, the directory holds {files}"
+
+    scripts = {name: (js_dir / name).read_text(encoding="utf-8") for name in files}
+    exposed = {name: value for name, value in templating.env.globals.items() if name.endswith("_JS")}
+    assert sorted(exposed.values()) == sorted(scripts.values()), sorted(exposed)
+
+    templates = "\n".join(path.read_text(encoding="utf-8") for path in templating.TEMPLATE_DIR.glob("*.html"))
+    unused = [name for name in exposed if "{{ " + name + " }}" not in templates]
+    assert unused == [], f"read at import and inlined by nothing: {unused}"
 
 
 # -- mermaid: the same per-page asset gate KaTeX has, for a much bigger bundle --

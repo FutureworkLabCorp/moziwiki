@@ -14,7 +14,10 @@
     Every attribute VALUE in this fragment is an integer this server minted or
     a literal out of a frozen set in this server's own source, and that set is
     closed. On the spreadsheet path: `colspan`/`rowspan`,
-    `int`s computed by `_merge_map()`/`_apply_merges()`. On the document path:
+    `int`s computed by `_merge_map()`/`_apply_merges()`, and the sheet tab's
+    `value`, which is `loop.index0` and not the sheet's name -- see
+    `_macros.html`'s `office_sheets`, which argues that one where it is
+    written. On the document path:
     a heading level clamped to 1..6, as the suffix of an `office-h{N}` /
     `office-lv{N}` class, `Block.anchor` -- a block counter bounded by
     `_MAX_BLOCKS` -- as the suffix of an `id`/`href`, and the paper's class
@@ -26,9 +29,14 @@
     and does nothing at all inside a CSS one, so a value there would rest on a
     Python bound with nothing under it. This sentence used to name only
     `colspan`/`rowspan`; the document viewer added the other two and left it
-    false, which is why the authority now lives in a test rather than here:
+    false, and the tab strip's `value` was missing from the spreadsheet half
+    for the same reason -- which is why the authority is a test rather than
+    this paragraph, ONE PER PATH and neither of them covering the other:
     `tests/test_office_preview.py`'s `_DOCUMENT_ATTRIBUTE_SHAPES` enumerates
-    the set and fails if a shape is added.
+    the document set and fails if a shape is added, and the same file's
+    `test_no_attribute_in_the_grid_is_built_from_the_file` enumerates the
+    spreadsheet set -- `value` included, asserted `.isdigit()` -- and fails
+    on a new attribute in the grid fragment.
 
     That is why this feature adds no `Markup(...)` and no third `{{ x|safe }}`:
     the alternative shape -- a library that returns an HTML string for a

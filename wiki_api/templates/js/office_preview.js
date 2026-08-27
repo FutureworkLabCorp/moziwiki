@@ -109,8 +109,9 @@
   //     HTML table anchoring algorithm instead, lazily, once per sheet.
   function buildIndex(table) {
     // `carry[c]` is how many further rows column `c` is still occupied by a
-    // `rowspan` from above. Set to the full span and decremented at the end of
-    // each row, so a cell with `rowspan="3"` blocks the next two rows.
+    // `rowspan` from above. Raised to the full span and decremented at the end
+    // of each row, so a cell with `rowspan="3"` blocks the next two rows. It
+    // only ever GROWS -- see the `Math.max` below.
     var carry = [];
     var rows = table.tBodies[0] ? table.tBodies[0].rows : [];
     var index = { cells: new Map(), rows: [] };
@@ -123,7 +124,19 @@
         var cell = cells[i];
         var across = cell.colSpan || 1;
         var down = cell.rowSpan || 1;
-        if (down > 1) for (var k = 0; k < across; k++) carry[column + k] = down;
+        // `Math.max`, not `=`, and for the same reason `office.py`'s
+        // `_apply_merges()` takes a max: a span's `colspan` reaches over
+        // columns a TALLER span from an earlier row is still occupying (its
+        // own anchor column cannot be one -- the `while` above skips those --
+        // but the columns to its right can), and assigning there frees that
+        // column early. Measured in Chromium on `C1:C5` then `A2:D3`: this
+        // line cut `carry[3]` from 4 to 2, column C came free two rows early,
+        // and the readout named the cell the file calls **D4** `C4` (and
+        // `E4` `D4`, and both again on row 5) -- under the fragment's own
+        // note that the column letters are the sheet's own addresses. The
+        // server had already got this right, so the bar was disagreeing with
+        // the grid it sits above.
+        if (down > 1) for (var k = 0; k < across; k++) carry[column + k] = Math.max(carry[column + k] || 0, down);
         if (cell.tagName === "TD") {
           // Minus one: the row-number `<th>` occupies grid column 0, and the
           // sheet's own column A is the one after it.

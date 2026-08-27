@@ -572,12 +572,22 @@ def write_page(
     author: Annotated[str, Depends(get_author)],
     if_match: Annotated[
         list[str] | None,
+        # "as returned by a prior GET/PUT/DELETE" until round 49, and DELETE
+        # was the wrong third: `delete_page` below returns a bare
+        # `Response(status_code=204)` with NO headers at all (its own comment
+        # explains why), and its `responses=` block correctly declares no ETag
+        # -- so this sentence, which ships verbatim in `app.openapi()`, told a
+        # client to go and get a value from the one method that emits none.
+        # Doubly unhelpful: after a successful DELETE the page is gone, so the
+        # next write to that path is a CREATE, which wants If-None-Match
+        # rather than this header. Same defect round 47 fixed one route over
+        # -- see `_VERSION_ETAG_RESPONSE_HEADER` above.
         Header(
             description=(
                 "RFC 7232 optimistic-concurrency precondition for UPDATING an existing page: "
                 'either "*" (the page must currently exist, any version) or a quoted entity-tag '
                 'matching this page\'s current `ETag` response header (e.g. `"1.1"`, as returned '
-                "by a prior GET/PUT/DELETE on the same path) -- rejected with 412 "
+                "by a prior GET or PUT on the same path) -- rejected with 412 "
                 "(`ConflictErrorDetail`) if the page's real current version doesn't match, "
                 "protecting against silently overwriting a concurrent edit you never saw. Per "
                 "RFC 7230 §3.2.2, this may be repeated as several `If-Match:` header lines "

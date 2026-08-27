@@ -1495,11 +1495,16 @@ def _extract_block(body: str, block_id: str) -> str | None:
     line -- found auditing this in round 48, when this sentence said the block
     was "delimited by blank lines" and the walk back stepped over only a
     LEADING run of ATX headings. Both halves were wrong in the same direction:
-    an interrupting ATX heading, a setext heading, a GFM table and a thematic
-    break all abut a paragraph with no blank line between them, and each was
-    transcluded along with it -- carrying blocks that hold no `^id` at all
-    into the host document, and with a setext title the source page's own
-    `<h1>` besides, the same shape views.py:370 was fixed for in round 47.
+    an interrupting ATX heading, a setext heading, a GFM table, a thematic
+    break and (round 49) a CommonMark §4.6 type-1..5 raw HTML block -- a
+    `<!-- ... -->`, `<pre>...</pre>`, `<!DOCTYPE ...>`, `<?...?>` or
+    `<![CDATA[ ... ]]>` line -- all abut a paragraph with no blank line
+    between them, and each was transcluded along with it -- carrying blocks
+    that hold no `^id` at all into the host document, and with a setext title
+    the source page's own `<h1>` besides, the same shape views.py:370 was
+    fixed for in round 47. The list read as four for one round and was five;
+    it is asking `block_start_at()` rather than hand-copying a line shape
+    here that keeps the count from being this file's problem at all.
 
     Markers are looked for in a FENCE-MASKED copy and the text is emitted from
     the real one, the same split `_extract_section` uses above: a `^blk` inside

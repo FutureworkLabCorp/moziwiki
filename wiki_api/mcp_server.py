@@ -288,8 +288,29 @@ async def search_wiki(query: str, limit: int = 20) -> dict[str, Any]:
         # more" from "there are exactly this many" and so reports every
         # exactly-full result set as truncated. An agent reading that
         # goes looking for a page after the last one, and there isn't
-        # one. `search()` stops scanning as soon as it has enough, so
-        # asking for one extra costs one extra page read at most.
+        # one.
+        #
+        # This comment said "`search()` stops scanning as soon as it has
+        # enough, so asking for one extra costs one extra page read at
+        # most", and that is the part that was wrong -- corrected in round
+        # 49. `WikiStorage.search` breaks on `len(hits) >= limit`: it stops
+        # at the Nth MATCH, not after N READS. Raising the limit by one
+        # does not add one read, it makes the scan keep going until it
+        # finds one more match -- and when there is no further match, until
+        # it has read EVERY page in the wiki. Measured on a 300-page vault
+        # with 3 matching pages, all of them early in the listing:
+        # `search(limit=3)` reads 3 pages, `search(limit=4)` reads 300.
+        # The divergence is not exotic either; it is exactly the shape this
+        # `+ 1` exists for, a match count equal to the requested limit.
+        #
+        # Kept anyway, as a cost accepted with its eyes open: an agent told
+        # "truncated" when it is not goes looking for a page that does not
+        # exist, which costs a read per guess and ends in a duplicate page
+        # -- the thing this tool exists to prevent. `routers/wiki.py`'s
+        # `/search` does not ask for the extra one and so reads 3 where
+        # this reads 300 on that same vault; a person reading an
+        # exactly-full page of results in a browser can simply ask again,
+        # which is the difference this tool is paying for.
         hits = _storage().search(query, limit=checked + 1)
         truncated = len(hits) > checked
         return {

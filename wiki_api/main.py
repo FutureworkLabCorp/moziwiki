@@ -246,7 +246,7 @@ app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), na
 
 
 @app.get("/health", tags=["meta"])
-async def health(settings: Annotated[Settings, Depends(get_settings)]) -> dict[str, str]:
+def health(settings: Annotated[Settings, Depends(get_settings)]) -> dict[str, str]:
     """Liveness, plus whatever the vault snapshot tool last reported.
 
     The snapshot report NEVER changes the status code. Health is about whether
@@ -254,6 +254,26 @@ async def health(settings: Annotated[Settings, Depends(get_settings)]) -> dict[s
     behind would take a working wiki out of a load balancer to report a problem
     that has nothing to do with serving -- the same reasoning that keeps a
     failed startup reconcile from blocking startup.
+
+    A plain `def`, NOT `async def` -- found auditing this in round 49, and it
+    is the same rule `routers/pages.py` states for every route that touches
+    storage (see `storage/base.py`'s module docstring): FastAPI runs a sync
+    route in the threadpool and an `async def` one ON THE EVENT LOOP, and
+    `read_snapshot_status()` below is blocking filesystem I/O
+    (`Path.read_text`). As a coroutine this was the ONE route in the app that
+    paid for that read with the whole loop, and `_reconcile_on_startup` above
+    already wraps the same class of call in `run_in_threadpool` for the same
+    reason. The deployment that makes it bite is the one this repo documents
+    everywhere else (`storage/local.py`, `StorageAccessError`, `config.py`): a
+    Dropbox/FUSE/network `WIKI_ROOT` that stalls on a read. Measured against
+    the real app with a 2.0 s stall in that read: a `GET /pages` issued 0.25 s
+    after the probe did not begin until 2.03 s, i.e. the liveness endpoint a
+    load balancer hits on a timer froze every other request in the single
+    worker. As a plain `def` the same measurement puts that `GET /pages` back
+    at 0.25 s -- it never waits on the probe at all. The same file is read on
+    every HTML page render too (`templating.snapshot_banner()`, a Jinja global
+    `base.html` calls once per render), and those routes were always sync, so
+    that read has only ever cost the one request.
     """
     snapshot = read_snapshot_status(settings.root, stale_after_hours=settings.snapshot_stale_after_hours)
     body = {"status": "ok", "snapshot": snapshot.state, "snapshot_detail": snapshot.headline}

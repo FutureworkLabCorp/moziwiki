@@ -62,6 +62,13 @@ from wiki_api.templating import html_response
 # in round 23) -- see ErrorDetail's own docstring (schemas.py).
 router = APIRouter(tags=["assets"], responses={422: {"model": ErrorDetail}})
 
+# The `{"model": ErrorDetail}` entry above, spelled out as a literal
+# `application/json` content block. Only the `/preview` route needs it -- see
+# the comment on that route for why a `model` key cannot be used there.
+_JSON_ERROR_RESPONSE = {
+    "content": {"application/json": {"schema": {"$ref": f"#/components/schemas/{ErrorDetail.__name__}"}}},
+}
+
 # Reuses EMBEDDABLE_EXTENSIONS rather than a second, independently maintained
 # list: that's the exact set `![[embed]]` syntax already promises to render,
 # so this route's allowlist cannot silently drift from what the renderer
@@ -211,7 +218,26 @@ def _resolved_office_path(path: str, storage: WikiStorage):
     # fetched by the dialog in `view_page.html` and inserted into it, so a
     # full document would nest one inside another.
     response_class=HTMLResponse,
-    responses={404: {"model": ErrorDetail}},
+    # Both error entries hand-write `content` and carry NO `model` key --
+    # found auditing this in round 49. FastAPI applies a route's
+    # `response_class.media_type` to EVERY response it builds a schema for
+    # from a `model`, not just the 200 (`fastapi/openapi/utils.py`:
+    # `media_type = route_response_media_type or "application/json"`), so on
+    # the one route in this app whose response class is not JSON, the
+    # perfectly correct `{"model": ErrorDetail}` published `ErrorDetail`
+    # under a `text/html` content key for 404 and for the router-level 422.
+    # The bodies really sent are `HTTPException` -> `errors.
+    # _handle_http_exception` -> `JSONResponse`, i.e. `application/json`, so
+    # the shipped contract and the shipped response disagreed on the media
+    # type -- exactly the codegen-breaking gap `ErrorDetail`'s own docstring
+    # (schemas.py) says it exists to close, on the newest of the three
+    # routers it names. The sibling `GET /assets/{path:path}` is unaffected:
+    # `FileResponse.media_type` is None, so its errors already fall back to
+    # `application/json`. Dropping `model` is what keeps the `text/html`
+    # entry from being added alongside; the `$ref` is built from the class so
+    # it cannot be typo'd, and `test_preview_documents_its_error_bodies_as_
+    # json_because_that_is_what_it_sends` fails if it ever dangles.
+    responses={404: _JSON_ERROR_RESPONSE, 422: _JSON_ERROR_RESPONSE},
 )
 def preview_asset(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
     """The readable contents of one `.xlsx`/`.docx`, as an HTML fragment.
@@ -430,9 +456,30 @@ def get_asset(path: str, request: Request, storage: Annotated[WikiStorage, Depen
     # changes the ETag too here, but the general RFC precedence rule
     # still applies regardless of whether THIS specific ETag algorithm
     # happens to move in lockstep with mtime or not).
-    if_none_match = request.headers.get("if-none-match")
-    if if_none_match is not None:
-        is_not_modified = _if_none_match_matches(if_none_match, response.headers["etag"])
+    #
+    # `getlist`, NOT `get` -- found auditing this in round 49, and it is the
+    # same gap `routers/pages.py`'s `_join_repeated_header` closed on the
+    # write side in round 33. Starlette's `Headers.get()` walks the raw list
+    # and returns the FIRST matching line, so the semantically identical
+    # `1#entity-tag` list spelled as several `If-None-Match:` header LINES
+    # (explicitly legal, RFC 7230 3.2.2: combining them is identical to one
+    # comma-joined header, and any client library that appends rather than
+    # joins produces it) lost every tag after the first. Measured against the
+    # real app: `"stale", <current>` on one line answered 304, the same two
+    # tags on two lines answered 200 and re-sent the whole file. Milder than
+    # the write side's version (a missed 304, not a bypassed precondition),
+    # but this route sends `Cache-Control: no-cache`, so every single reuse
+    # revalidates and the miss is paid on every request rather than once.
+    # Joined with "," here rather than calling pages.py's helper, for the
+    # same reason `_if_none_match_matches` above is a local implementation.
+    #
+    # If-Modified-Since below stays `get()`: it is a single HTTP-date, not a
+    # comma-separated list, so a second line of it is not a longer list --
+    # it is a malformed request, and RFC 7232 3.3 gives no rule for merging
+    # two of them.
+    if_none_match_lines = request.headers.getlist("if-none-match")
+    if if_none_match_lines:
+        is_not_modified = _if_none_match_matches(",".join(if_none_match_lines), response.headers["etag"])
     else:
         if_modified_since = request.headers.get("if-modified-since")
         is_not_modified = if_modified_since is not None and _if_modified_since_matches(

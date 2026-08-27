@@ -52,8 +52,9 @@ already being GET-capable, with zero additional routes or per-route
 configuration.
 """
 
-from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from wiki_api.errors import unmapped_exception_response
 
 
 class HeadAsGetMiddleware:
@@ -109,9 +110,7 @@ class HeadAsGetMiddleware:
     with no response ever having started (tracked via `response_started`,
     the same "has `http.response.start` already gone out" signal
     `ServerErrorMiddleware`'s OWN `_send` wrapper uses for the identical
-    purpose -- see its source), this builds and sends the SAME fallback
-    `ServerErrorMiddleware.error_response()` itself would (a bare
-    `PlainTextResponse("Internal Server Error", 500)`) through
+    purpose -- see its source), this builds and sends the fallback through
     `strip_body`, THEN re-raises the original exception unchanged so it
     still propagates up to `ServerErrorMiddleware` for the ASGI server's
     own logging -- matching Starlette's own "we always continue to raise"
@@ -120,6 +119,32 @@ class HeadAsGetMiddleware:
     to send its own fallback, so it correctly sees a response already
     went out and sends nothing further -- no double-response, no ASGI
     protocol violation.
+
+    That fallback is `errors.unmapped_exception_response()` -- the very
+    response the app's own registered `Exception` handler returns -- and
+    NOT, as this paragraph said until round 49, "the SAME fallback
+    `ServerErrorMiddleware.error_response()` itself would". Two things were
+    wrong with that. `error_response()` is unreachable in this app at all:
+    Starlette only calls it in the `elif self.handler is None` branch
+    (`starlette/middleware/errors.py`), and
+    `errors.register_exception_handlers()` always installs a handler. And
+    copying it broke this class's OWN stated contract one paragraph up --
+    a HEAD response keeps the headers the same GET would have had. A bare
+    `PlainTextResponse("Internal Server Error", 500)` sets
+    `content-type: text/plain; charset=utf-8` and `content-length: 21`,
+    where the same request as a GET comes back `application/json` and 34
+    (measured, both logging the same unhandled exception). The body was
+    correctly stripped; the headers were a different representation's, so a
+    cache or proxy that used the HEAD to learn the type and size of what a
+    GET would return was told the wrong type and a length 13 bytes short.
+    The path is reachable -- `errors.py`'s own catch-all comment cites
+    `assets.py`'s documented `FileResponse` TOCTOU `RuntimeError` (an asset
+    deleted between the stat and the send) as a concrete trigger.
+
+    Importing from `wiki_api.errors` is what keeps the two in step, and is
+    the one thing in this module that is about THIS app rather than about
+    FastAPI: a second, independently written 500 body here would drift, and
+    drifting is precisely the bug.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -154,8 +179,8 @@ class HeadAsGetMiddleware:
             # registered: a handler for `Exception`/500 is installed
             # ABOVE this middleware, not below it, so it never went
             # through `strip_body` in the first place -- send the
-            # identical fallback ourselves, correctly stripped, before
+            # identical response ourselves, correctly stripped, before
             # re-raising for the ASGI server's own logging.
             if not response_started:
-                await PlainTextResponse("Internal Server Error", status_code=500)(get_scope, receive, strip_body)
+                await unmapped_exception_response()(get_scope, receive, strip_body)
             raise
