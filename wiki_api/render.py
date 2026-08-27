@@ -56,6 +56,7 @@ from wiki_api.markup import (
     WIKILINK_TEXT_HEADING,
     AliasIndex,
     asset_candidates,
+    block_start_at,
     build_target_index,
     extend_past_combining_marks,
     mask_fenced_blocks,
@@ -1420,7 +1421,7 @@ def _extract_section(body: str, heading: str) -> str | None:
     with the `#fragment` `_heading_fragment()` builds for the same input.
     """
     want = slugify_heading(heading)
-    lines = body.splitlines()
+    lines = body.split("\n")
     # Headings are looked for in a FENCE-MASKED copy and emitted from the
     # real one -- found auditing this in round 47, the same masked/source
     # split `markup._mask_indented_code_blocks` uses. Both loops below
@@ -1429,9 +1430,26 @@ def _extract_section(body: str, heading: str) -> str | None:
     # early (silently dropping the rest) and, because the cut landed
     # between the opening fence and its closer, the transcluded fragment
     # carried an UNCLOSED fence into the host document, where it swallowed
-    # everything after the embed. `mask_fenced_blocks` is length- and
-    # line-preserving, so indices stay aligned with `lines`.
-    scan_lines = mask_fenced_blocks(body).splitlines()
+    # everything after the embed.
+    #
+    # `split("\n")`, NOT `splitlines()` -- found auditing this in round 48,
+    # where this comment said `mask_fenced_blocks` is "length- and
+    # line-preserving, so indices stay aligned with `lines`". It preserves
+    # character OFFSETS (that is all markup.py asks of it: "the masked copy
+    # is indexed by offsets computed against the real text"), not
+    # `splitlines()`' LINE COUNT -- `splitlines()` also breaks on \x0b \x0c
+    # \x1c \x1d \x1e \x85 U+2028 U+2029, and blanking a fenced line turns
+    # any of those into a space, deleting a break from the masked copy
+    # alone. `len(scan_lines) < len(lines)` followed and `scan_lines[i]`
+    # below raised IndexError -- measured, a fenced block holding one
+    # U+2028 made every `![[Note#B]]` of that file's LAST section answer
+    # HTTP 500 for every reader. `\r` is not a route (`Path.read_text` and
+    # `LocalFileStorage._without_cr` both fold it) and `schemas.py` rejects
+    # the rest on `PUT /pages`, but the vault is edited out of band by
+    # design. `split("\n")` also matches the renderer this has to agree
+    # with: mistune normalizes to `\n` and splits on nothing else, and
+    # `mask_fenced_blocks` itself is written on `text.split("\n")`.
+    scan_lines = mask_fenced_blocks(body).split("\n")
     start = level = None
     for i, scan_line in enumerate(scan_lines):
         m = re.match(r"^(#{1,6})\s+(.+?)\s*$", scan_line)
@@ -1460,11 +1478,6 @@ def _extract_section(body: str, heading: str) -> str | None:
 #: answered "No such block" for a block that plainly exists.
 _BLOCK_MARKER_RE = re.compile(BLOCK_ID_MARKER + r"[ \t]*$")
 
-#: An ATX heading line -- the one block that routinely abuts a paragraph with
-#: no blank line between them, and so the one `_extract_block`'s walk back to
-#: the start of the marker's block has to step over rather than swallow.
-_ATX_HEADING_LINE_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
-
 
 def _extract_block(body: str, block_id: str) -> str | None:
     """The single block carrying a trailing `^block-id` marker -- what
@@ -1475,9 +1488,18 @@ def _extract_block(body: str, block_id: str) -> str | None:
     a marker ending a hard-wrapped paragraph names every line of it, and
     `[[Note#^id]]` highlights all of them; returning only the last line
     transcluded a sentence fragment, with no notice, as if it were the whole
-    referenced block. The block is delimited by blank lines (docs/SPEC.md
-    §5.3.2's Tier 3 note pins the unit as a paragraph, "범위는 문단만"), and
-    only the `^id` marker itself is stripped.
+    referenced block. docs/SPEC.md §5.3.2's Tier 3 note pins the unit as a
+    paragraph ("범위는 문단만"), and only the `^id` marker itself is stripped.
+
+    Where that block BEGINS is `markup.block_start_at()`'s answer, not a blank
+    line -- found auditing this in round 48, when this sentence said the block
+    was "delimited by blank lines" and the walk back stepped over only a
+    LEADING run of ATX headings. Both halves were wrong in the same direction:
+    an interrupting ATX heading, a setext heading, a GFM table and a thematic
+    break all abut a paragraph with no blank line between them, and each was
+    transcluded along with it -- carrying blocks that hold no `^id` at all
+    into the host document, and with a setext title the source page's own
+    `<h1>` besides, the same shape views.py:370 was fixed for in round 47.
 
     Markers are looked for in a FENCE-MASKED copy and the text is emitted from
     the real one, the same split `_extract_section` uses above: a `^blk` inside
@@ -1490,18 +1512,23 @@ def _extract_block(body: str, block_id: str) -> str | None:
     a link typed in another are the same id to a reader.
     """
     want = unicodedata.normalize("NFC", block_id)
-    lines = body.splitlines()
-    scan_lines = mask_fenced_blocks(body).splitlines()
-    for i, scan_line in enumerate(scan_lines):
+    # `split("\n")`, not `splitlines()`, for the reason `_extract_section`
+    # records above -- and here the marker's own OFFSET is what is carried
+    # forward, so the two views cannot shear apart at all.
+    masked = mask_fenced_blocks(body)
+    offset = 0
+    for scan_line in masked.split("\n"):
+        line_start = offset
+        offset += len(scan_line) + 1
         m = _BLOCK_MARKER_RE.search(scan_line)
         if m is None or unicodedata.normalize("NFC", m.group(1)) != want:
             continue
-        start = i
-        while start > 0 and scan_lines[start - 1].strip():
-            start -= 1
-        while start < i and _ATX_HEADING_LINE_RE.match(scan_lines[start]):
-            start += 1
-        return "\n".join([*lines[start:i], lines[i][: m.start()]]).rstrip()
+        # Block boundaries are read off the MASKED copy, which is what makes
+        # a closed fence sitting directly above the paragraph a boundary too:
+        # its lines are spaces there, i.e. blank lines to the splitter. The
+        # text is still sliced out of the real `body`, which the mask is
+        # offset-for-offset aligned with.
+        return body[block_start_at(masked, line_start) : line_start + m.start()].rstrip()
     return None
 
 

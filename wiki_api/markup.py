@@ -29,6 +29,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 import yaml
 from mistune.block_parser import BLOCK_TAGS, PRE_TAGS
+from mistune.inline_parser import INLINE_HTML
 from mistune.plugins.math import INLINE_MATH_PATTERN
 
 logger = logging.getLogger(__name__)
@@ -133,9 +134,39 @@ _COMMENT_RE = re.compile(r"%%(?s:.*?)%%")
 # this raw-text extractor needs.
 _MATH_RE = re.compile(INLINE_MATH_PATTERN)
 
-# Combines `_WIKILINK_RE`/`_COMMENT_RE`/`_MATH_RE` into ONE alternation,
-# scanned via a SINGLE `finditer()` pass in `_scan_real_content()` below --
-# NOT independent `.search(text, pos)` calls per loop iteration, which an
+#: mistune's OWN inline-HTML pattern, imported rather than hand-copied for
+#: the same reason `INLINE_MATH_PATTERN` and `BLOCK_TAGS`/`PRE_TAGS` above
+#: are -- found auditing this in round 48. Every alternative in it is a
+#: token mistune's inline scanner consumes WHOLE: an HTML comment, a
+#: processing instruction, a declaration, a CDATA section, and an open/close
+#: tag. Inline markdown is never parsed inside one, and this app builds its
+#: renderer with `escape=True`, so `<!-- [[Kappa]] #alpha -->` prints as
+#: literal escaped text with no `<a>` of any kind -- while these extractors
+#: read live wikilink and tag syntax straight out of it and fed
+#: `check_links`/`/graph`/`/tags/<tag>` a link and a tag no reader can find
+#: anywhere on the page. Commenting a link out with `<!-- -->` is the
+#: standard mechanism in GitHub-Wiki-sourced markdown, which is where ~110
+#: of this vault's pages came from (`%%...%%` is Obsidian-only).
+#:
+#: An OPEN/CLOSE TAG is only the tag itself -- `<b>[[A]]</b>` really does
+#: render a live link between them, and blanking `<b>` and `</b>` leaves it
+#: exactly where it was. The four opaque kinds are what carried the
+#: phantoms: measured, `<b class="[[A]]">`, `<?php [[A]] ?>`,
+#: `<!DOCTYPE [[A]]>` and `<![CDATA[ [[A]] ]]>` all render as literal text
+#: and all reported a link.
+#:
+#: One case is deliberately left as a phantom: a line that STARTS with
+#: `<!--` is a CommonMark §4.6 type-2 HTML BLOCK, so the whole of the line
+#: carrying its `-->` is raw HTML too, and `<!-- x --> [[A]]` renders that
+#: trailing link literally as well. Recognizing the block's tail would mean
+#: masking past a closer this inline pattern stops at, which is the
+#: direction that DELETES a real link; the phantom is the safe half.
+_INLINE_HTML_RE = re.compile(INLINE_HTML)
+
+# Combines `_WIKILINK_RE`/`_COMMENT_RE`/`_MATH_RE`/`_INLINE_HTML_RE` into
+# ONE alternation, scanned via a SINGLE `finditer()` pass in
+# `_scan_real_content()` below -- NOT independent `.search(text, pos)`
+# calls per loop iteration, which an
 # earlier version of this fix used and which reintroduced exactly the
 # class of O(n^2) blowup round 13 already fixed elsewhere in this module
 # (see `_WIKILINK_RE`'s own comment): for adversarial content containing
@@ -153,14 +184,20 @@ _MATH_RE = re.compile(INLINE_MATH_PATTERN)
 # just slow this one function down" -- both `extract_wikilinks()`/
 # `extract_tags()` are reachable from `get_backlinks()`/`get_link_graph()`,
 # which re-scan every page's raw content on every request. Group names are
-# unique across all three halves (`_COMMENT_RE` defines none; `_MATH_RE`'s
-# own `display_math_text`/`backtick_math_marker`/`backtick_math_text`/
-# `math_text` don't collide with `_WIKILINK_RE`'s `embed`/`target`/
-# `heading`/`display`), so `_WIKILINK_RE`'s own named groups still work
-# unmodified on a match from this combined pattern -- `m.group("target")`
-# is `None` whenever the COMMENT or MATH alternative matched instead,
-# which is exactly how `_scan_range()` below distinguishes all three.
-_SCAN_RE = re.compile(_WIKILINK_RE.pattern + "|" + _COMMENT_RE.pattern + "|" + _MATH_RE.pattern)
+# unique across all four halves (`_COMMENT_RE` and `_INLINE_HTML_RE` define
+# none -- every group in mistune's own inline-HTML pattern is `(?:...)`;
+# `_MATH_RE`'s own `display_math_text`/`backtick_math_marker`/
+# `backtick_math_text`/`math_text` don't collide with `_WIKILINK_RE`'s
+# `embed`/`target`/`heading`/`display`), so `_WIKILINK_RE`'s own named
+# groups still work unmodified on a match from this combined pattern --
+# `m.group("target")` is `None` whenever the COMMENT, MATH or INLINE-HTML
+# alternative matched instead, which is exactly how `_scan_range()` below
+# distinguishes them. The comment and inline-HTML halves share one branch
+# there on purpose: both mean the same thing to this scanner, an opaque
+# span with no live wikilink or tag possible inside it.
+_SCAN_RE = re.compile(
+    _WIKILINK_RE.pattern + "|" + _COMMENT_RE.pattern + "|" + _MATH_RE.pattern + "|" + _INLINE_HTML_RE.pattern,
+)
 
 
 # Approximate "does this line start a NEW CommonMark block" signals -- used
@@ -994,11 +1031,29 @@ def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -
             # worth scanning, and resets `prev_was_blockquote` so the
             # NEXT `>` line (if any) starts a fresh chunk too, rather than
             # being treated as continuing whatever paragraph came before.
+            #
+            # `prev_blockquote_depth` is NOT reset to 0 here, unlike the
+            # genuine blank line above -- found auditing this in round 48,
+            # and round 47's comment further down asserted the opposite
+            # ("bare `>` lines ... genuinely close the quote"), which is
+            # what this branch's own docstring already contradicts: a bare
+            # `>` closes the PARAGRAPH, the quote itself stays OPEN at this
+            # line's own depth. Zeroing it made the very next
+            # `> [!type] Title` line look like a fresh callout one level
+            # deeper than nothing, so the callout branch below excluded its
+            # whole marker+title line from every chunk as an inert,
+            # never-inline-parsed title -- while mistune, still inside the
+            # same open quote, renders it as an ordinary paragraph with the
+            # `[!type]` literal and its `[[link]]`/`#tag` LIVE (measured on
+            # `">\n> [!note] Title [[Real Page]] #realtag\n"`: the renderer
+            # emits both anchors, the extractors returned nothing at all).
+            # Keeping the depth leaves a DEEPER marker (`>\n> > [!note]`,
+            # a genuinely new nested block) recognized exactly as before.
             if chunk_start < line_start:
                 chunks.append((chunk_start, line_start))
             chunk_start = min(line_end + 1, len(text))
             prev_was_blockquote = False
-            prev_blockquote_depth = 0
+            prev_blockquote_depth, _rest = _blockquote_nesting_depth_and_rest(line)
             continue
 
         if table_open:
@@ -1249,6 +1304,37 @@ def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -
         # a repeated `>` line still starts a fresh chunk when its OWN
         # content (after the marker) opens a nested blockquote/list/
         # heading, even though the previous line was also a `>` line.
+        # `is_html_block_open` -- found auditing this in round 48. A
+        # CommonMark §4.6 type-6 raw HTML opener (`<div>`, `<table>`,
+        # `<pre>`, ... -- `_HTML_BLOCK_OPEN_RE`, whose tag list comes from
+        # mistune's own `BLOCK_TAGS`/`PRE_TAGS`) INTERRUPTS an open
+        # paragraph, so it is NOT the lazy continuation round 47's guard
+        # below assumed every non-blank, non-`>`, non-block-start line to
+        # be: the quote's paragraph really does end there. Round 47 stopped
+        # resetting the two flags on such a line, so the `>` line AFTER an
+        # opener no longer force-started a fresh chunk and one chunk then
+        # spanned a boundary the renderer really has -- measured on
+        # `"> t ` k\n> q #a1 [[Real Page]]\n<div>\n> t ` k\n"`, the
+        # backticks paired across it and `_mask_code_spans()` blanked a
+        # link and a tag the page renders live. That is the deletion
+        # direction this module's masking rules exist to avoid, not the
+        # phantom one.
+        #
+        # It feeds the flag reset ONLY, deliberately not `starts_new_block`.
+        # Making the opener start a chunk of its own is what CommonMark
+        # says, and it is measurably WORSE here: `_mask_code()` blanks a
+        # whole chunk that STARTS with an opener, and that branch's own
+        # "chunk boundaries are at least as fine as the blank line that
+        # ends a type-6 block, so the worst this can do is mask too LITTLE"
+        # argument does not hold inside a list or a quote, where mistune
+        # ends the HTML block early. Tried: seven new shapes lost a
+        # rendered tag outright, e.g. `"1. one\n</div>\n5. five\n#tg1\n"`,
+        # whose `#tg1` mistune renders as a live tag in the next list item.
+        # So the two cases this does not reach stay as they were, both of
+        # them older than round 47 and neither a regression: a top-level
+        # `"p [[Real Page]]\n<div>\np"` (no quote flag to reset) and
+        # `"> q\n> <div>\n> p"` (the opener nested at the same depth).
+        is_html_block_open = bool(_HTML_BLOCK_OPEN_RE.match(callout_rest))
         starts_new_block = (
             is_heading
             or is_list_start
@@ -1269,13 +1355,17 @@ def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -
         # `PageRead.links`, `get_backlinks()` and the graph. Leaving the
         # flags alone also stops the same line force-starting a fresh
         # chunk, which matches the one merged paragraph mistune produces.
-        # Blank lines and bare `>` lines still reset both (above): those
-        # genuinely close the quote, a lazy continuation does not.
+        # A blank line still resets both (above): it genuinely closes the
+        # quote, a lazy continuation does not. A bare `>` line resets only
+        # `prev_was_blockquote` and KEEPS the depth -- this sentence said
+        # it reset both, on the ground that it too "genuinely closes the
+        # quote", and round 48 measured that it does not: see that
+        # branch's own comment for the link and tag the claim cost.
         #
         # `callout_depth` alone, not a conditional -- it's already exactly
         # 0 whenever `is_blockquote` is False (`is_blockquote` IS
         # `callout_depth > 0`, computed together just above).
-        if is_blockquote or starts_new_block:
+        if is_blockquote or starts_new_block or is_html_block_open:
             prev_was_blockquote = is_blockquote
             prev_blockquote_depth = callout_depth
         if starts_new_block:
@@ -1337,6 +1427,35 @@ def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -
     if chunk_start < len(text):
         chunks.append((chunk_start, len(text)))
     return chunks
+
+
+def block_start_at(text: str, offset: int) -> int:
+    """Where the approximate CommonMark BLOCK containing `offset` begins,
+    or `offset` itself when no block contains it (a blank line, a thematic
+    break, a callout's own marker+title line -- every line
+    `_split_into_scan_chunks()` deliberately excludes from every chunk).
+
+    Public (no leading underscore) as of round 48, for the same reason
+    `mask_fenced_blocks()` above is: `render._extract_block()` has to agree
+    with this module about where a block begins, and it did not. It walked
+    back to the nearest blank line and then stepped over a LEADING run of
+    ATX headings, on the stated ground that a heading is "the one block
+    that routinely abuts a paragraph with no blank line between them" --
+    measured, at least four do, and each one was transcluded along with the
+    paragraph that carries the `^block-id`: an interrupting ATX heading, a
+    setext heading, a GFM table, and a thematic break. blockref.py hangs the
+    id on ONE `<p>`, so everything else in that fragment carries no id at
+    all, and with a setext title the host document also inherited the source
+    page's `<h1>`. The block signals this splitter already computes are the
+    same ones that question needs, so asking it is what stops the two
+    drifting rather than a fifth line shape hand-copied into render.py.
+    """
+    for start, end in _split_into_scan_chunks(text):
+        if start <= offset < end:
+            return start
+        if start > offset:
+            break
+    return offset
 
 
 # Mirrors mistune's own `mistune.plugins.footnotes.REF_FOOTNOTE`/
@@ -2262,28 +2381,62 @@ def _mask_hidden_content_in_footnote_definitions(body_scanned: str, body: str) -
     `_scan_real_content()` itself derives them from -- while the scanning
     and the blanking happen on `body_scanned`, so both passes agree about
     which regions are definitions.
+
+    Each span is INTERSECTED with `_split_into_scan_chunks(body)`, not
+    scanned whole -- found auditing this in round 48, and it is the detail
+    the round-47 twin `_scan_footnote_definitions()` already documents as
+    load-bearing while this one did without. A definition's own span can
+    contain a blank line (`_REF_FOOTNOTE_RE`'s continuation part allows
+    `\\n+`) and mistune block-parses that text, so a `%%` or a `[[` can no
+    more pair across a blank line inside a definition than anywhere else --
+    but `_COMMENT_RE` is DOTALL and `_WIKILINK_RE`'s classes admit `\\n`, so
+    an unbounded scan of the span invented a span the renderer never forms
+    and then blanked everything inside it. Where the link pass's error
+    direction is a phantom, this one's is a DELETION: measured on
+    `"ref[^1]\\n\\n[^1]: note %%draft\\n\\n revisit #realtag later%% done\\n"`,
+    the renderer draws a live `<a class="wikitag">` in the footnotes
+    section and `extract_tags()` returned nothing at all. The two round-47
+    passes disagreed with each other about the same span -- `_scan_range`
+    over the same region, one of them chunk-bounded and one not.
     """
     spans = _footnote_definition_spans(body)
     if not spans:
         return body_scanned
+    chunks = _split_into_scan_chunks(body)
     out: list[str] = []
     prev = 0
+    # A MERGE-JOIN over the two ascending, non-overlapping lists, the same
+    # shape (and for the same reason) as `_scan_footnote_definitions()`'s:
+    # the nested form is quadratic on the document
+    # `test_extract_tags_does_not_quadratically_blow_up_on_many_footnotes`
+    # exists to catch.
+    next_chunk = 0
     for start, end in spans:
         out.append(body_scanned[prev:start])
         cursor = start
-        for item in _scan_range(body_scanned, start, end):
-            # Only a "text" item is real, scannable content; everything
-            # else in the span is either a consumed comment/math span (no
-            # item at all, so it shows up as a GAP between items) or a
-            # wikilink match, whose interior is link syntax rather than
-            # tag-bearing prose -- exactly what the main pass excludes
-            # from `extract_tags()`'s sweep everywhere else.
-            if item[0] != "text":
+        # A chunk can straddle two definitions, so only advance past the
+        # ones that end at or before this span begins.
+        while next_chunk < len(chunks) and chunks[next_chunk][1] <= start:
+            next_chunk += 1
+        index = next_chunk
+        while index < len(chunks) and chunks[index][0] < end:
+            lo, hi = max(start, chunks[index][0]), min(end, chunks[index][1])
+            index += 1
+            if lo >= hi:
                 continue
-            _kind, item_start, item_end = item
-            out.append(_blank_text(body_scanned[cursor:item_start]))
-            out.append(body_scanned[item_start:item_end])
-            cursor = item_end
+            for item in _scan_range(body_scanned, lo, hi):
+                # Only a "text" item is real, scannable content; everything
+                # else in the span is either a consumed comment/math span
+                # (no item at all, so it shows up as a GAP between items)
+                # or a wikilink match, whose interior is link syntax rather
+                # than tag-bearing prose -- exactly what the main pass
+                # excludes from `extract_tags()`'s sweep everywhere else.
+                if item[0] != "text":
+                    continue
+                _kind, item_start, item_end = item
+                out.append(_blank_text(body_scanned[cursor:item_start]))
+                out.append(body_scanned[item_start:item_end])
+                cursor = item_end
         out.append(_blank_text(body_scanned[cursor:end]))
         prev = end
     out.append(body_scanned[prev:])
@@ -2572,12 +2725,15 @@ def _scan_range(text: str, pos: int, endpos: int) -> list[tuple]:
         while m.start() - preceding_backslashes - 1 >= 0 and text[m.start() - preceding_backslashes - 1] == "\\":
             preceding_backslashes += 1
         escaped = preceding_backslashes % 2 == 1
-        # Which of the three `_SCAN_RE` alternatives matched, by which of
+        # Which of the four `_SCAN_RE` alternatives matched, by which of
         # their (mutually exclusive, uniquely-named) groups is non-`None`
         # -- `_MATH_RE`'s three inline forms (plain `$...$`, backtick-
         # quoted `` $`...`$ ``, and `$$...$$`) share this one dispatch
         # branch since all three mean the identical thing here: an opaque
-        # math span with no live wikilink/tag possible inside it.
+        # math span with no live wikilink/tag possible inside it. A
+        # `%%comment%%` and an `_INLINE_HTML_RE` token (round 48) share the
+        # LAST branch below for the same reason -- neither defines a group,
+        # and both are spans mistune consumes whole.
         is_math = (
             m.group("display_math_text") is not None
             or m.group("backtick_math_marker") is not None
@@ -2617,12 +2773,13 @@ def _scan_range(text: str, pos: int, endpos: int) -> list[tuple]:
             items.append(("text", m.start(), m.start() + 1))
             items.extend(_scan_range(text, m.start() + 1, m.end()))
         else:
-            # The comment's own opening "%%" is escaped -- it never
-            # actually forms. The one escaped "%" renders as a literal
-            # character; recurse into the rest of this match's own span
-            # (starting right after it) for whatever REAL content --
-            # typically a live wikilink -- mistune's own scanner would
-            # resume finding there, the same as at any other text position.
+            # The comment's own opening "%%" (or an inline-HTML token's own
+            # opening "<") is escaped -- it never actually forms. The one
+            # escaped character renders as a literal; recurse into the rest
+            # of this match's own span (starting right after it) for
+            # whatever REAL content -- typically a live wikilink --
+            # mistune's own scanner would resume finding there, the same as
+            # at any other text position.
             items.append(("text", m.start(), m.start() + 1))
             items.extend(_scan_range(text, m.start() + 1, m.end()))
         # `effective_end`, not `m.end()` -- see this match's own
@@ -2942,6 +3099,55 @@ def is_asset_embed(link: WikiLink) -> bool:
     return link.is_embed and link.target.lower().endswith(EMBEDDABLE_EXTENSIONS)
 
 
+def _embed_marker_is_live(body: str, m: re.Match[str]) -> bool:
+    """True if the `!` in front of this `_WIKILINK_RE` match is a real
+    embed marker rather than an escaped literal.
+
+    Factored out of `extract_wikilinks()` in round 48 so that
+    `retarget_wikilinks()` can ask the same question of the same scan --
+    it is the `is_embed` half of `is_asset_embed()`, and a second copy of
+    the parity rule below is exactly how the two would drift apart.
+    """
+    embed_start = m.start("embed")
+    # A `!` preceded by an ODD number of backslashes (`\![[Target]]`,
+    # `\\\![[Target]]`, ...) is an escaped literal, not a live embed
+    # marker -- mistune's own built-in `escape` inline rule consumes
+    # backslash-escape pairs two characters at a time, left to right,
+    # BEFORE render.py's wikilink/wikiembed rules ever see any of it
+    # (see render.py's `_WIKILINK_PATTERN` comment for the full
+    # mechanism): each `\\` pair collapses to one literal rendered
+    # backslash, and only a single, UNPAIRED trailing backslash
+    # actually escapes the `!` that follows it -- so backslash COUNT
+    # PARITY is what determines whether the eventual `!` is escaped,
+    # not merely whether the one character immediately before it
+    # happens to be a backslash. An EVEN number of backslashes (found
+    # auditing this in round 23, after round 20 only handled the
+    # single-backslash case and its own docstring explicitly scoped
+    # down to "this one, single-character case rather than fully
+    # solving" it) pairs up completely, leaving `!` fully unescaped --
+    # a REAL, rendered embed -- but the round-20 version of this check
+    # only ever looked at the ONE character directly before `!`, saw
+    # a backslash, and wrongly concluded `is_embed=False` regardless
+    # of how many backslashes actually preceded it. This raw-text
+    # regex has no actual awareness of mistune's escape processing
+    # (it's a "best-effort" extractor over raw text, per
+    # `extract_wikilinks()`'s own docstring) -- counting consecutive backslashes
+    # here is enough to correctly mirror mistune's own pairing
+    # behavior without reimplementing its inline parser. Counted
+    # against `body` (the ORIGINAL, un-mutated text `_scan_real_content()`
+    # itself scans, per its own docstring), not a comment-stripped
+    # copy -- found auditing this in round 28: stripping first could
+    # bring a backslash and `!` artificially "adjacent" that were
+    # never adjacent in the real source (e.g. `\%%c%%![[Target]]`),
+    # flipping this parity check's result versus what mistune's own
+    # escape rule -- which only ever looks at the RAW source, not a
+    # post-hoc-edited copy of it -- actually produces.
+    preceding_backslashes = 0
+    while embed_start - preceding_backslashes - 1 >= 0 and body[embed_start - preceding_backslashes - 1] == "\\":
+        preceding_backslashes += 1
+    return embed_start != -1 and preceding_backslashes % 2 == 0
+
+
 def extract_wikilinks(content: str) -> list[WikiLink]:
     """Best-effort `[[...]]` / `![[...]]` extraction from raw markdown text.
 
@@ -2993,44 +3199,7 @@ def extract_wikilinks(content: str) -> list[WikiLink]:
         if item[0] != "link":
             continue
         m = item[1]
-        embed_start = m.start("embed")
-        # A `!` preceded by an ODD number of backslashes (`\![[Target]]`,
-        # `\\\![[Target]]`, ...) is an escaped literal, not a live embed
-        # marker -- mistune's own built-in `escape` inline rule consumes
-        # backslash-escape pairs two characters at a time, left to right,
-        # BEFORE render.py's wikilink/wikiembed rules ever see any of it
-        # (see render.py's `_WIKILINK_PATTERN` comment for the full
-        # mechanism): each `\\` pair collapses to one literal rendered
-        # backslash, and only a single, UNPAIRED trailing backslash
-        # actually escapes the `!` that follows it -- so backslash COUNT
-        # PARITY is what determines whether the eventual `!` is escaped,
-        # not merely whether the one character immediately before it
-        # happens to be a backslash. An EVEN number of backslashes (found
-        # auditing this in round 23, after round 20 only handled the
-        # single-backslash case and its own docstring explicitly scoped
-        # down to "this one, single-character case rather than fully
-        # solving" it) pairs up completely, leaving `!` fully unescaped --
-        # a REAL, rendered embed -- but the round-20 version of this check
-        # only ever looked at the ONE character directly before `!`, saw
-        # a backslash, and wrongly concluded `is_embed=False` regardless
-        # of how many backslashes actually preceded it. This raw-text
-        # regex has no actual awareness of mistune's escape processing
-        # (it's a "best-effort" extractor over raw text, per this
-        # function's own docstring) -- counting consecutive backslashes
-        # here is enough to correctly mirror mistune's own pairing
-        # behavior without reimplementing its inline parser. Counted
-        # against `body` (the ORIGINAL, un-mutated text `_scan_real_content()`
-        # itself scans, per its own docstring), not a comment-stripped
-        # copy -- found auditing this in round 28: stripping first could
-        # bring a backslash and `!` artificially "adjacent" that were
-        # never adjacent in the real source (e.g. `\%%c%%![[Target]]`),
-        # flipping this parity check's result versus what mistune's own
-        # escape rule -- which only ever looks at the RAW source, not a
-        # post-hoc-edited copy of it -- actually produces.
-        preceding_backslashes = 0
-        while embed_start - preceding_backslashes - 1 >= 0 and body[embed_start - preceding_backslashes - 1] == "\\":
-            preceding_backslashes += 1
-        is_embed = embed_start != -1 and preceding_backslashes % 2 == 0
+        is_embed = _embed_marker_is_live(body, m)
         target = m.group("target").strip(_STRIP_CHARS)
         if not target:
             # A whitespace-only target (e.g. `[[   ]]`) -- found auditing
@@ -3981,6 +4150,23 @@ def retarget_wikilinks(
         raw = m.group("target")
         target = raw.strip(_STRIP_CHARS)
         if not target or resolve_target_path(target, path_index) != old_path:
+            continue
+        if is_asset_embed(WikiLink(target=target, heading=None, display=None, is_embed=_embed_marker_is_live(body, m))):
+            # An `![[file.ext]]` attachment embed is not a link to a page,
+            # and this was the one consumer of the scan that did not say so
+            # -- found auditing this in round 48. `get_backlinks()`,
+            # `get_link_graph()` and `unresolved_links()` all skip it with
+            # the same `is_asset_embed()` call; here `resolve_target_path()`
+            # appends `.md` to the embed's target, so an embed of
+            # `report.xlsx` resolved to the page `report.xlsx.md` whenever
+            # such a page existed -- the shape `get_backlinks()`'s own
+            # comment names -- and moving that page rewrote the live
+            # attachment embed to `![[Report notes]]`, which transcludes the
+            # moved page's whole body where the reader had a download and a
+            # preview, and orphans the attachment. The renderer settles who
+            # is right: `render._asset_embed_element` dispatches on the
+            # EXTENSION first, so `![[report.xlsx]]` is unambiguously an
+            # attachment on screen no matter what page shares its name.
             continue
         # Whitespace inside the brackets is the author's; only the name
         # between it is this function's business -- and it is sliced out of

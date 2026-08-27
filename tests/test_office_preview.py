@@ -224,6 +224,18 @@ def test_an_attachment_name_full_of_markup_is_escaped_in_the_page(client, tmp_pa
     assert "<img src=x onerror=alert(1)>" not in page
 
 
+#: Every spelling of an unescaped-HTML sink a `templates/js/*.js` file could
+#: use. `=` and not `==`/`===`: a comparison against `innerHTML` is a READ.
+#: Shared by the guard below and by the table that tests the pattern itself,
+#: because a regex that matches nothing passes `found == declared` in silence.
+_HTML_SINKS = re.compile(
+    r"\.(innerHTML|outerHTML|srcdoc)\s*(?:\+=|=(?!=))"
+    r"|\[\s*[\"'](innerHTML|outerHTML|srcdoc)[\"']\s*\]\s*(?:\+=|=(?!=))"
+    r"|\.(insertAdjacentHTML)\s*\("
+    r"|(document\.writeln|document\.write)\s*\("
+)
+
+
 def test_every_html_sink_in_the_page_scripts_is_declared():
     """The JS half of the trust boundary `test_every_markup_call_is_a_declared_
     trust_boundary` enforces for Python.
@@ -238,9 +250,25 @@ def test_every_html_sink_in_the_page_scripts_is_declared():
     An allowlist of ONE line, keyed on the file and the sink, and requiring a
     `// XSS` comment in the same file: a second sink -- or the same one moved
     somewhere with no argument attached -- fails here.
+
+    **Every spelling of a sink, not one spelling of every sink.** The first
+    pattern named four sinks in one alternation and required a following `=`
+    for all of them, which meant it could see exactly two of the forms anybody
+    writes:
+
+    * `insertAdjacentHTML` matched only as `x.insertAdjacentHTML = ...`, an
+      assignment nobody writes; the real call form matched nothing at all;
+    * `el.innerHTML += x` -- the commonest form of the sink this test is named
+      for -- puts a `+` where the pattern wants an `=`;
+    * `el["innerHTML"] = x` is the same property under bracket notation;
+    * `document.writeln(` was not named beside `document.write(`.
+
+    Each of those also escaped the `// XSS` requirement, because that check
+    only fires for a file already in `found`. So a new script that wrote
+    fetched HTML into the page through `insertAdjacentHTML` passed this guard
+    in silence -- the exact hole it exists to close, one method name over.
     """
     scripts = Path(__file__).resolve().parent.parent / "wiki_api" / "templates" / "js"
-    sinks = re.compile(r"\.(innerHTML|outerHTML|insertAdjacentHTML|srcdoc)\s*=|document\.write\(|\.srcdoc\s*=")
     declared = {("office_preview.js", "innerHTML")}
 
     found = set()
@@ -249,12 +277,38 @@ def test_every_html_sink_in_the_page_scripts_is_declared():
         # Comments are where the argument lives, so a comment naming the sink
         # is not itself a use of it.
         code = re.sub(r"//[^\n]*", "", text)
-        for match in sinks.finditer(code):
-            found.add((script.name, match.group(1) or "document.write"))
+        for match in _HTML_SINKS.finditer(code):
+            found.add((script.name, next(group for group in match.groups() if group)))
         if any(name == script.name for name, _sink in found) and "XSS" not in text:
             pytest.fail(f"{script.name} writes HTML into the DOM with no XSS argument in the file")
 
     assert found == declared, found
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "node.innerHTML = fetched;",
+        "node.innerHTML += fetched;",
+        'node["innerHTML"] = fetched;',
+        "node.outerHTML = fetched;",
+        'node.insertAdjacentHTML("beforeend", fetched);',
+        "document.write(fetched);",
+        "document.writeln(fetched);",
+        "frame.srcdoc = fetched;",
+    ],
+)
+def test_the_html_sink_pattern_sees_every_spelling_it_names(line):
+    """The guard above is a regex over source text, so the only thing that can
+    be tested about it is what it MATCHES -- and for four of these it matched
+    nothing at all.
+
+    Kept as a table rather than folded into the guard, because the guard's own
+    assertion is `found == declared` and a pattern that sees nothing passes it.
+    """
+    assert _HTML_SINKS.search(line), line
+    # And a READ of the same property is not a write.
+    assert not _HTML_SINKS.search("if (node.innerHTML === fetched) return;")
 
 
 # -- hostile input -------------------------------------------------------------
@@ -332,6 +386,78 @@ def test_a_dtd_in_a_utf16_part_is_refused_rather_than_read_straight_past(tmp_pat
         office.preview(source)
 
     assert "text encoding" in str(error.value)
+
+
+def test_a_utf16_part_with_no_bom_and_no_declaration_is_refused_too(tmp_path):
+    """The same guard, at the one spelling the signature table could not see.
+
+    `_NON_UTF8_SIGNATURES` caught BOM-less UTF-32 from the FIRST character
+    being `<` and BOM-less UTF-16 only from the first TWO being `<?` -- i.e.
+    only a document that opens with an XML declaration, which is optional in a
+    well-formed document. Expat auto-detects UTF-16 from the `<`+NUL pair
+    alone, so this file (no BOM, no declaration, straight into `<!DOCTYPE`)
+    matched no signature, carried no ASCII `encoding=` line, and spelled its
+    DTD tokens in bytes `_DTD_TOKENS` cannot see: all three of guard #2's
+    layers blind at once. Verified against the unfixed table by feeding the
+    same bytes to `ET.XMLPullParser` directly -- it parses, and `&hi;` comes
+    back expanded.
+    """
+    source = _docx(tmp_path / "utf16bare.docx", _paragraph("&hi;"))
+    _rewrite_member(
+        source,
+        "word/document.xml",
+        lambda xml: ('<!DOCTYPE w:document [<!ENTITY hi "EXPANDED-ENTITY-VALUE">]>' + xml).encode("utf-16-le"),
+    )
+
+    with pytest.raises(office.OfficePreviewError) as error:
+        office.preview(source)
+
+    assert "text encoding" in str(error.value)
+
+
+#: What reading a workbook's index parts may allocate. Stated against
+#: `_MEMBER_BYTE_LIMIT` and NOT against `_INDEX_BYTE_LIMIT`, which is the whole
+#: point: a ceiling written as a multiple of the bound under test moves when
+#: that bound moves and pins nothing. 1.5x the general member limit is the same
+#: number `_DOCUMENT_COST_CEILING` uses, and both halves of the fix clear it by
+#: a wide margin -- measured on the shape below: 97.8 MB with the part
+#: materialised whole under `_MEMBER_BYTE_LIMIT`, 23.4 MB streamed under the
+#: same limit, 4.08 MB streamed under `_INDEX_BYTE_LIMIT`.
+_INDEX_COST_CEILING = 3 * office._MEMBER_BYTE_LIMIT // 2
+
+
+def test_a_workbooks_index_parts_are_read_under_their_own_ceiling(tmp_path):
+    """The three parts no display budget reaches, bounded where they are read.
+
+    `_read_sheet()` streams and stops early; `xl/sharedStrings.xml`,
+    `xl/styles.xml` and `xl/workbook.xml` went through `_read_capped()`
+    straight into `_elements()` -- the whole ElementTree materialised -- before
+    a single cell budget was consulted. Measured on the unfixed module: a
+    13,565-byte workbook whose sheet holds ONE cell and whose shared table
+    decompresses to 4 MiB of `<si>` took `office.preview()` 0.953 s and a 97.8
+    MB allocation peak to render that cell.
+
+    Priced in allocated bytes rather than timed, for the reason clause (6) of
+    the document invariant is: a ceiling fails, a stopwatch flakes.
+    """
+    source = _xlsx(
+        tmp_path / "index.xlsx",
+        [("S", _rows('<row r="1"><c r="A1"><v>1</v></c></row>'))],
+        shared=["x"] * 300_000,
+    )
+
+    preview = None
+
+    def read():
+        nonlocal preview
+        preview = office.preview(source)
+
+    peak = _peak_bytes(read)
+
+    assert preview.sheets[0].rows[0].cells[0].text == "1"
+    assert peak <= _INDEX_COST_CEILING, f"{peak} bytes of heap out of a {source.stat().st_size}-byte file"
+    # And the cells that lost their string are not left to be read as data.
+    assert [note for note in preview.notes if "stores more text than a preview reads" in note], preview.notes
 
 
 def test_a_dtd_split_across_a_chunk_boundary_is_still_refused(tmp_path):
@@ -689,17 +815,24 @@ def test_a_document_that_is_only_a_picture_is_told_that_it_has_pictures(tmp_path
 def test_a_date_cell_is_shown_as_a_date_not_as_a_serial(tmp_path):
     """`46260` is not an approximation of `2026-08-26`, it is a different
     fact. Percent gets the same treatment for the same reason; currency
-    deliberately does not, and `notes` says so."""
+    deliberately does not, and `notes` says so.
+
+    The third cell is the plain number, and it is here because it used to come
+    out as `1.23457e+06`: `_plain_number()` formatted with a bare `%g`, whose
+    default precision is SIX significant digits, under its own comment saying
+    it rounded nothing and under a reader-facing note promising "full
+    precision"."""
     body = _rows(
         '<row r="1"><c r="A1" s="1"><v>46260</v></c>'
         '<c r="B1" s="2"><v>0.4237</v></c>'
-        '<c r="C1"><v>1234567.891</v></c></row>'
+        '<c r="C1"><v>1234567.891</v></c>'
+        '<c r="D1"><v>100000.25</v></c></row>'
     )
     source = _xlsx(tmp_path / "formats.xlsx", [("S", body)], styles=_STYLES)
 
     (row,) = office.preview(source).sheets[0].rows
 
-    assert [cell.text for cell in row.cells] == ["2026-08-26", "42.37%", "1.23457e+06"]
+    assert [cell.text for cell in row.cells] == ["2026-08-26", "42.37%", "1234567.891", "100000.25"]
     assert all(cell.numeric for cell in row.cells)
 
 
@@ -1430,15 +1563,36 @@ def test_a_truncation_note_names_the_sheet_it_is_about(tmp_path):
 #   1. every `<tr>` of every grid occupies exactly `sheet.columns + 1` slots,
 #      measured by running the HTML table anchoring algorithm over the REAL
 #      fragment (`_Slots`) rather than by trusting the dataclasses;
-#   2. `office.grid_cells(sheet)` is exactly the number of `<td>` that come
-#      out, so the budget and the payload are the same quantity;
+#   2. `office.grid_cells(sheet)` is exactly the number of grid SLOTS the
+#      fragment lays out, so the budget and the payload are the same quantity
+#      (the `<td>` count is that or fewer -- one element covers a merge);
 #   3. that quantity, workbook-wide, never exceeds `office._MAX_CELLS`;
 #   4. every row number in the gutter is an address a spreadsheet could hold,
-#      `1 <= n <= office._MAX_ROW_NUMBER`.
+#      `1 <= n <= office._MAX_ROW_NUMBER`;
+#   5. and the FRAGMENT ITSELF is bounded, in characters, because clauses
+#      (1)-(4) are all shape assertions about the grid and the grid is not the
+#      only quantity the file controls.
+#
+# Clause (2) says "slots", and it says it because that is what it asserts. It
+# read "exactly the number of `<td>` that come out" for a round, which is false
+# for any sheet with a merge -- `grid_cells()` is `rows x columns`, the grid's
+# AREA, and a `colspan`/`rowspan` covers several slots with one element.
+# `office.grid_cells()`' own docstring says the true relation ("this **or
+# fewer**") and the `<td>` assertion below is an inequality for the same
+# reason; the summary here was the only place that disagreed with both.
+#
+# Clause (5) is the grid's copy of clause (6) on the document half, and it
+# landed for the same reason: `_MAX_CELLS` is 24,000 grid cells and `_MAX_TEXT`
+# lets each of them carry 2,000 characters, so the product -- 48 MB -- was a
+# quantity nothing counted. Measured: one 2,000-character shared string
+# referenced by every cell rendered a 48,250,816-byte fragment with all four
+# shape clauses green and `notes` reporting the workbook shown whole. The
+# amplifier lives in `xl/sharedStrings.xml`, a different zip member from the
+# sheets, so `_MEMBER_BYTE_LIMIT` never sees the product either.
 #
 # `_HOSTILE_SHEETS` is where a new shape goes. Each entry is a workbook body
-# that broke, or could break, one of the four -- so the next reader who finds
-# a fifth adds a row there instead of a fifth test.
+# that broke, or could break, one of the five -- so the next reader who finds
+# a sixth adds a row there instead of a sixth test.
 
 
 def _ragged_sheet(rows: int) -> str:
@@ -1456,6 +1610,10 @@ def _ragged_sheet(rows: int) -> str:
 
 def _cells_of(*letters: str) -> str:
     return "".join(f'<c r="{letter}1" t="inlineStr"><is><t>{letter}1</t></is></c>' for letter in letters)
+
+
+def _cells_of_row(number: int, *letters: str) -> str:
+    return "".join(f'<c r="{letter}{number}" t="inlineStr"><is><t>{letter}{number}</t></is></c>' for letter in letters)
 
 
 #: `(name, [(sheet name, body)])`. Every one of these was rendered against the
@@ -1544,6 +1702,51 @@ _HOSTILE_SHEETS = {
             + '<mergeCells count="1"><mergeCell ref="A2:A4"/></mergeCells>',
         )
     ],
+    # A `<c r>` that goes BACKWARDS inside a row -- the column twin of "rows
+    # out of order", and it was undefended. `_read_row()` padded forward and
+    # then appended unconditionally, so `A1` landed at the next free slot
+    # instead of its own address and rendered under column header D.
+    "columns out of order": [
+        (
+            "S",
+            _rows(
+                '<row r="1"><c r="C1" t="inlineStr"><is><t>C1</t></is></c>'
+                '<c r="A1" t="inlineStr"><is><t>A1</t></is></c>'
+                '<c r="B1" t="inlineStr"><is><t>B1</t></is></c></row>'
+            ),
+        )
+    ],
+    # A short span whose colspan reaches over a column a TALLER span is still
+    # occupying. `_apply_merges()` ASSIGNED into `carry`, so `C1:C5`'s five
+    # rows were overwritten by `A2:D3`'s two and column C freed early: row 4
+    # emitted a `<td>` for a slot the browser still considers occupied, and
+    # slot width [5, 5, 5, 6, 5] broke clause (1).
+    "a short merge reaching over a tall one": [
+        (
+            "S",
+            _rows(*(f'<row r="{number}">{_cells_of_row(number, *"ABCDE")}</row>' for number in range(1, 6)))
+            + '<mergeCells count="2"><mergeCell ref="C1:C5"/><mergeCell ref="A2:D3"/></mergeCells>',
+        )
+    ],
+    # One 2,000-character shared string, referenced by every cell of a full
+    # grid. Every SHAPE clause is green -- the grid is exactly the grid the
+    # budget counted -- and the fragment was 48.2 MB.
+    "one long shared string in every cell": [
+        (
+            "S",
+            _rows(
+                *(
+                    f'<row r="{number}">'
+                    + "".join(
+                        f'<c r="{_column_name(index)}{number}" t="s"><v>0</v></c>'
+                        for index in range(office._MAX_COLUMNS)
+                    )
+                    + "</row>"
+                    for number in range(1, office._MAX_CELLS // office._MAX_COLUMNS + 1)
+                )
+            ),
+        )
+    ],
     # An empty `<row/>` still costs a `<tr>` with a gutter cell.
     "empty rows": [
         (
@@ -1558,8 +1761,55 @@ _HOSTILE_SHEETS = {
 }
 
 
+#: The shared-string tables the shapes above need. Keyed the same way, and a
+#: separate dict rather than a third element in each tuple because exactly one
+#: shape has one: the 48 MB amplifier is a `<c t="s">` pointing at a member the
+#: sheet body cannot contain.
+_HOSTILE_SHARED = {"one long shared string in every cell": ["W" * office._MAX_TEXT]}
+
+#: What the whole grid fragment may weigh, in characters -- clause (5). Derived
+#: from `office.py`'s own two bounds rather than picked: `_MAX_CELLS` slots of
+#: markup (a `<td class="office-n">…</td>` and its gutter share is well under
+#: 64 characters) plus `_MAX_GRID_TEXT` characters of text, doubled because
+#: escaping can grow a character into `&quot;`. The worst shape below measures
+#: 1.06 MB against this; the version with no text budget at all measured 48.25
+#: MB, so the margin is wide and this is not a performance assertion about
+#: this machine.
+_GRID_COST_CEILING = 64 * office._MAX_CELLS + 2 * office._MAX_GRID_TEXT
+
+
+def test_the_display_budgets_are_small_enough_to_be_budgets() -> None:
+    """The budgets are pinned in ABSOLUTE bytes, not only against each other.
+
+    `_GRID_COST_CEILING` above is derived from `_MAX_CELLS` and
+    `_MAX_GRID_TEXT`, which is right for the invariant it serves -- "the grid
+    the fragment emits is the grid the budget counted" is a statement about
+    the RELATIONSHIP between the output and the budget, and a derived ceiling
+    is how you say that.
+
+    It is also why that invariant cannot notice a budget being loosened:
+    raising `_MAX_GRID_TEXT` raises the ceiling with it. Verified in round 48
+    by multiplying it by 10,000 -- the whole file stayed green, including
+    every clause of the invariant. The finding that put `_MAX_GRID_TEXT`
+    there was an ABSOLUTE size (a 48,907-byte attachment rendering a
+    48,250,816-byte fragment), so an absolute ceiling is the half that was
+    missing.
+
+    The number is deliberately loose. This is not a performance budget; it is
+    a tripwire that makes loosening a display budget a decision somebody
+    writes down rather than a constant somebody edits. Today's worst case is
+    ~1.94 MB, so 8 MB leaves room to tune the constants for real reasons and
+    still reddens the suite for a change of the order that motivated them.
+    """
+    worst_case = _GRID_COST_CEILING + office._MAX_BLOCKS * office._MAX_TEXT
+    assert worst_case < 8_000_000, (
+        f"the display budgets now admit a {worst_case / 1e6:.1f} MB fragment from one attachment; "
+        "that is a deployment decision (one worker, one process per WIKI_ROOT), not a constant edit"
+    )
+
+
 def _assert_grid_invariant(preview) -> str:
-    """The four clauses above, against the REAL fragment. Returns it."""
+    """The five clauses above, against the REAL fragment. Returns it."""
     fragment = _fragment(preview)
     slots = _Slots()
     slots.feed(fragment)
@@ -1587,6 +1837,12 @@ def _assert_grid_invariant(preview) -> str:
     assert fragment.count("<td") <= emitted + len(grids)
     # (3) the workbook-wide budget, in that same unit.
     assert emitted <= office._MAX_CELLS, f"{emitted} cells is past the workbook budget"
+    # (5) THE FRAGMENT ITSELF, in characters. Clauses (1)-(4) are all about the
+    # GRID, and a grid of exactly `_MAX_CELLS` slots is 48 MB when each slot
+    # carries `_MAX_TEXT` characters -- which is a product neither of those two
+    # constants can see. `_MAX_GRID_TEXT` is the third budget, and this is the
+    # clause that would have caught its absence.
+    assert len(fragment) <= _GRID_COST_CEILING, f"{len(fragment)} characters of fragment"
     return fragment
 
 
@@ -1600,7 +1856,11 @@ def test_the_grid_the_fragment_emits_is_the_grid_the_budget_counted(tmp_path, sh
     design constraint is hostile input, so a shape that shears the grid or
     outspends the budget is a bug here whether or not Excel would write it.
     """
-    source = _xlsx(tmp_path / f"{shape.replace(' ', '-')}.xlsx", _HOSTILE_SHEETS[shape])
+    source = _xlsx(
+        tmp_path / f"{shape.replace(' ', '-')}.xlsx",
+        _HOSTILE_SHEETS[shape],
+        shared=_HOSTILE_SHARED.get(shape),
+    )
 
     _assert_grid_invariant(office.preview(source))
 
@@ -1634,6 +1894,123 @@ def test_rows_that_arrive_out_of_order_are_rendered_in_ascending_order(tmp_path)
     # and `B5` is where the file put it, in column B.
     assert [cell.text for cell in sheet.rows[1].cells] == ["B5"]
     _assert_grid_invariant(office.preview(source))
+
+
+def test_a_cell_reference_that_goes_backwards_still_lands_on_its_own_column(tmp_path):
+    """The column twin of the row sort above, and it was the undefended half.
+
+    `_read_row()` computed the real column off `<c r>` and then only ever
+    padded FORWARD before appending: for `<c r="C1"/><c r="A1"/>` the append
+    landed at `len(cells)`, so `A1`'s value rendered under column header **D**
+    and everything after it shifted right -- under the fragment's own note,
+    "Row numbers and column letters are the sheet's own addresses."
+
+    Not a shape Excel writes and exactly a shape a hostile file can, which is
+    the same argument `_HOSTILE_SHEETS['rows out of order']` already makes.
+    """
+    source = _xlsx(tmp_path / "backwards.xlsx", _HOSTILE_SHEETS["columns out of order"])
+
+    (sheet,) = office.preview(source).sheets
+
+    assert [cell.text for cell in sheet.rows[0].cells] == ["A1", "B1", "C1"]
+    _assert_grid_invariant(office.preview(source))
+
+
+def test_a_carried_rowspan_is_never_shortened_by_a_span_that_reaches_over_it(tmp_path):
+    """`carry[column + offset] = rowspan` ASSIGNED, so a shorter span freed a
+    column a taller one was still holding.
+
+    A span's own anchor column can never be carried -- the loop skips those --
+    but the columns its `colspan` reaches over can be: `C1:C5` then `A2:D3`
+    reset `carry[2]` from 5 to 2. Column C then came free two rows early, row 4
+    emitted a `<td>` for a slot the browser still considers occupied, and the
+    row was laid out one column past the sheet's own width (slot widths
+    [5, 5, 5, 6, 5] against a four-wide sheet). A carry only ever grows.
+    """
+    source = _xlsx(tmp_path / "carry.xlsx", _HOSTILE_SHEETS["a short merge reaching over a tall one"])
+
+    (sheet,) = office.preview(source).sheets
+
+    # Rows 4 and 5 are still under `C1:C5`, so neither of them emits a cell
+    # for column C: four cells across a five-column sheet. (Row 2 is the
+    # `A2:D3` span plus `E2`; row 3 is under both spans and holds only `E3`.)
+    assert [len(row.cells) for row in sheet.rows] == [5, 2, 1, 4, 4]
+    _assert_grid_invariant(office.preview(source))
+
+
+def test_a_rowspan_is_clamped_again_after_the_budget_deletes_the_rows_it_counted(tmp_path):
+    """The clamp ran over the full row list and the budget clip deleted rows 30
+    lines later, so a surviving row kept a `rowspan` measured against rows that
+    were then gone -- the bound applied after the value that depends on it,
+    which is this module's own named bug class.
+
+    The consequence is not the one `_apply_merges()`' docstring used to name:
+    browsers clip a `rowspan` to its row group, so nothing stretches. What is
+    lost is that the fragment stops describing the grid this function counted,
+    which is the whole of the invariant below.
+    """
+    # The one shape that reaches the clip: a sheet whose MERGES make it wider
+    # than the read loop's estimate. Every row holds ONE cell, so the read loop
+    # charges `len(rows) * 1` and takes all 1,000 of them; row 1's 40-column
+    # merge then makes the sheet 40 wide, and `_apply_merges()` clips it to
+    # `24000 // 40` = 600 rows -- with a `rowspan` on row 590 that was measured
+    # against rows 601-700, which are no longer in the table.
+    last = office._MAX_ROWS
+    body = _rows(
+        *(
+            f'<row r="{number}"><c r="A{number}" t="inlineStr"><is><t>r{number}</t></is></c></row>'
+            for number in range(1, last + 1)
+        )
+    ) + (
+        f'<mergeCells count="2"><mergeCell ref="A1:{_column_name(office._MAX_COLUMNS - 1)}1"/>'
+        '<mergeCell ref="A590:A700"/></mergeCells>'
+    )
+    source = _xlsx(tmp_path / "clamped.xlsx", [("S", body)])
+
+    (sheet,) = office.preview(source).sheets
+
+    assert len(sheet.rows) < last, "this fixture is only meaningful where the budget clip bites"
+    for position, row in enumerate(sheet.rows):
+        for cell in row.cells:
+            assert position + cell.rowspan <= len(sheet.rows), (
+                f"row {row.number} spans {cell.rowspan} rows out of {len(sheet.rows) - position} that are left"
+            )
+    _assert_grid_invariant(office.preview(source))
+
+
+def test_an_elapsed_duration_is_not_wrapped_onto_a_clock(tmp_path):
+    """`numFmtId` 45/46/47 and a bracketed `[h]` are ECMA-376's ELAPSED
+    formats, and they were lumped in with the four clock formats.
+
+    `strftime("%H:%M:%S")` throws the integer day part away, so 1.25 -- thirty
+    hours -- rendered as `06:00:00` where Excel shows `30:00:00`. That is not a
+    rougher version of the same number, it is a different one, which is the
+    distinction `_format_kinds()` uses to justify converting anything at all.
+    Custom codes hit the same path from the other side: `_FORMAT_LITERAL_RE`
+    strips `[...]` sections before the h/s test, so `[h]:mm:ss` written as a
+    `formatCode` also resolved to a clock time.
+    """
+    styles = (
+        f"<styleSheet {_SHEET_NS}>"
+        '<fonts count="1"><font/></fonts>'
+        '<numFmts count="1"><numFmt numFmtId="166" formatCode="[h]:mm:ss"/></numFmts>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0"/></cellStyleXfs>'
+        '<cellXfs count="3">'
+        '<xf numFmtId="46" fontId="0"/>'
+        '<xf numFmtId="166" fontId="0"/>'
+        '<xf numFmtId="18" fontId="0"/>'
+        "</cellXfs></styleSheet>"
+    )
+    body = _rows(
+        '<row r="1"><c r="A1" s="0"><v>1.25</v></c><c r="B1" s="1"><v>1.25</v></c><c r="C1" s="2"><v>1.25</v></c></row>'
+    )
+    source = _xlsx(tmp_path / "elapsed.xlsx", [("S", body)], styles=styles)
+
+    (row,) = office.preview(source).sheets[0].rows
+
+    # The built-in and the custom code are the same family; the third cell is
+    # a real clock format and stays one.
+    assert [cell.text for cell in row.cells] == ["30:00:00", "30:00:00", "06:00:00"]
 
 
 def test_a_row_number_is_an_address_this_sheet_could_have(tmp_path):
@@ -1770,9 +2147,15 @@ def test_a_sheet_name_is_clipped_like_every_other_string_from_the_file(tmp_path)
     caption outright. Not an injection (the names are text position and
     correctly escaped, which the attribute-allowlist test above pins); purely
     payload, and invisible payload at that.
+
+    The fixture is 40,000 characters a name rather than that original 900,001
+    because `xl/workbook.xml` is now read under `_INDEX_BYTE_LIMIT`, and 3.6 MB
+    of sheet names is cut before the FIRST `<sheet>` element closes -- that
+    file no longer previews at all, which pins nothing about clipping. 40,000
+    is still twenty times `_MAX_TEXT`, which is the property under test.
     """
     body = _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>x</t></is></c></row>')
-    source = _xlsx(tmp_path / "names.xlsx", [("N" * 900_001, body) for _ in range(office._MAX_SHEETS)])
+    source = _xlsx(tmp_path / "names.xlsx", [("N" * 40_000, body) for _ in range(office._MAX_SHEETS)])
 
     preview = office.preview(source)
 
@@ -1991,6 +2374,48 @@ _HOSTILE_DOCUMENTS = {
         + "</w:p></w:tc></w:tr></w:tbl>"
         + _paragraph("after the table")
     ),
+    # A table whose ROWS are capped and whose CELLS were not. The emitted grid
+    # is `rows x cells-in-row` and only the rows half was ever counted:
+    # `_MAX_TABLE_ROWS` bounds one, `<w:gridSpan>` is clamped for one cell, and
+    # `for cell in row:` had no ceiling at all -- 100 rows of 4,000 empty
+    # `<w:tc/>` is 400,000 `<td>` out of a 4,863-byte attachment, with `notes`
+    # reporting the document shown whole. An EMPTY cell is the point: it has no
+    # text, so `_MAX_TEXT`, `_MAX_PARAGRAPH_TEXT` and `_MAX_BLOCKS` are all
+    # blind to it, and every other fixture here holds at most one `<w:tc>`.
+    # 400 a row and not 4,000: this test also prices the READ, and 400,000
+    # `<w:tc/>` is 33 MB of ElementTree out of 3.2 MB of `word/document.xml` --
+    # a real cost, a different bug from this one, and one that would mask it.
+    "a table with more cells in a row than the grid has": (
+        "<w:tbl>" + ("<w:tr>" + "<w:tc/>" * 400 + "</w:tr>") * office._MAX_TABLE_ROWS + "</w:tbl>"
+    ),
+    # A text box, in the two shapes Word writes one. Each `<w:txbxContent>`
+    # holds a whole `<w:p>`, so `_document_blocks()` made a block of it AND
+    # `_paragraph_runs()`' `iter()` collected the same runs into the paragraph
+    # that contains it -- `before BOXTEXT after`, with the box's text also
+    # standing alone above it. The `<mc:AlternateContent>` shape doubles that
+    # again, since `<mc:Choice>` and `<mc:Fallback>` carry identical copies.
+    "text boxes in a paragraph": (
+        "<w:p><w:r><w:t>before </w:t></w:r><w:r><w:pict>"
+        '<v:textbox xmlns:v="urn:schemas-microsoft-com:vml"><w:txbxContent>'
+        "<w:p><w:r><w:t>PICTBOX</w:t></w:r></w:p></w:txbxContent></v:textbox></w:pict></w:r>"
+        "<w:r><w:t> after</w:t></w:r></w:p>"
+        + '<w:p><w:r><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+        "<mc:Choice><w:txbxContent><w:p><w:r><w:t>ALTBOX</w:t></w:r></w:p></w:txbxContent></mc:Choice>"
+        "<mc:Fallback><w:txbxContent><w:p><w:r><w:t>ALTBOX</w:t></w:r></w:p></w:txbxContent></mc:Fallback>"
+        "</mc:AlternateContent></w:r></w:p>"
+    ),
+    # A table inside a table cell. `_close_table()` filtered `pending` by
+    # paragraph ownership only, so the INNER table's close reported the OUTER
+    # cell's paragraphs as body paragraphs and hoisted them to the top level,
+    # where `_table_block(outer)` read the same `<w:p>` children again -- and
+    # the inner table rendered ABOVE the table it lives inside.
+    "a table nested in a table cell": (
+        "<w:tbl><w:tr><w:tc>"
+        "<w:p><w:r><w:t>OUTERCELL</w:t></w:r></w:p>"
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>INNER</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        "<w:p><w:r><w:t>AFTERINNER</w:t></w:r></w:p>"
+        "</w:tc></w:tr></w:tbl>"
+    ),
 }
 
 #: Every attribute the document fragment is allowed to emit, and what makes it
@@ -2157,6 +2582,16 @@ def _assert_document_invariant(preview) -> str:
     # that alternates depth 0 and depth 8 cannot multiply the element count by
     # its own claimed depth.
     assert page.count('<ul class="office-list"') <= page.count("<li") + 1
+    # (5b) A table's grid is bounded in BOTH directions. `office_cells` emits
+    # one `<td>` per `Cell`, so the payload is `rows x cells-in-row` and
+    # `_MAX_TABLE_ROWS` is only half of it -- the cells half had no ceiling at
+    # all, and an empty `<w:tc/>` carries no text for any other cap to see.
+    for block in preview.blocks:
+        if block.kind != "table":
+            continue
+        assert len(block.rows) <= office._MAX_TABLE_ROWS, f"{len(block.rows)} table rows"
+        for row in block.rows:
+            assert len(row) <= office._MAX_COLUMNS, f"{len(row)} cells in one table row"
 
     # (6) THE COST IS BOUNDED IN THE SAME UNIT AS THE OUTPUT. Clauses (1)-(5)
     # are all assertions about the fragment, and the eighth round of this
@@ -2193,10 +2628,19 @@ def test_the_document_the_fragment_emits_is_the_document_the_budget_counted(tmp_
 
 def test_every_real_vault_document_satisfies_the_document_invariant():
     """The synthetic shapes above are the hostile half; these are the files the
-    reader actually has. Skipped where the vault is not checked out."""
-    documents = sorted(Path("wiki_data/attachments").glob("*.docx"))
-    if not documents:
-        pytest.skip("no vault attachments in this checkout")
+    reader actually has.
+
+    Resolved from `__file__` and hard-failing on an empty corpus, which is what
+    its two siblings (`test_every_row_of_every_real_vault_sheet_occupies_the_
+    sheets_width`, `test_a_workbook_that_fits_the_budget_is_shown_whole`)
+    already do. It used to read `Path("wiki_data/attachments")` -- relative to
+    the process's working directory -- and `pytest.skip("no vault attachments
+    in this checkout")` when the glob came back empty, so running the suite
+    from anywhere but the repository root turned the guard off while reporting
+    a reason that is false: the vault IS checked out.
+    """
+    documents = sorted((Path(__file__).resolve().parent.parent / "wiki_data" / "attachments").glob("*.docx"))
+    assert documents, "the vault's own documents are the corpus; an empty one is a broken test, not a skip"
     for source in documents:
         _assert_document_invariant(office.preview(source))
 
@@ -2220,6 +2664,108 @@ def test_the_documents_own_title_is_not_rendered_as_body_text(tmp_path):
     fragment = _fragment(preview)
     assert '<p class="office-title">2026 상반기 보고서</p>' in fragment
     assert '<p class="office-subtitle">작성 2026-08-26</p>' in fragment
+
+
+def test_a_text_box_puts_its_text_on_the_page_exactly_once(tmp_path):
+    """Two independent mechanisms each emitted a text box's text again.
+
+    A text box is `<w:pict><v:textbox><w:txbxContent><w:p>`, and (a)
+    `_document_blocks()` drains EVERY element that closes, so the nested
+    `<w:p>` became a top-level block of its own -- ahead of the paragraph that
+    contains it -- while (b) `_paragraph_runs()` walked `paragraph.iter()` and
+    took every `w:r` at any depth, so the same runs were collected AGAIN into
+    the containing paragraph with no separator: `before BOXTEXT after`, a
+    sentence that is in no document. `<mc:AlternateContent>` doubles both
+    halves again, because `<mc:Choice>` and `<mc:Fallback>` carry identical
+    copies of the same `<w:txbxContent>`.
+
+    A nested paragraph is a paragraph, so (a) is the half that keeps it; (b)
+    stops descending, and the `<mc:Fallback>` copy is dropped where its own
+    container closes -- the same reconciliation a `<w:tbl>` does.
+    """
+    source = _docx(tmp_path / "textbox.docx", _HOSTILE_DOCUMENTS["text boxes in a paragraph"])
+
+    preview = office.preview(source)
+
+    text = [run.text for block in preview.blocks for run in block.runs]
+    assert text.count("PICTBOX") == 1
+    assert text.count("ALTBOX") == 1
+    assert "".join(text) == "PICTBOXbefore  afterALTBOX"
+
+
+def test_a_table_nested_in_a_cell_stays_in_the_cell_that_holds_it(tmp_path):
+    """`_close_table()` treated everything in `pending` the closing table does
+    not own as "real body paragraphs that closed while it was open".
+
+    That is true only for the OUTERMOST table. For a nested one the paragraphs
+    the INNER table does not own are the OUTER cell's, so they were hoisted to
+    the top level and then read AGAIN by `_table_block(outer)` -- the text
+    twice -- while the inner table block, appended first, rendered ABOVE the
+    table it lives inside and its own content was missing from the outer cell
+    (`_cell_pieces()` skipped the nested `<w:tbl>` outright).
+    """
+    source = _docx(tmp_path / "nested-table.docx", _HOSTILE_DOCUMENTS["a table nested in a table cell"])
+
+    preview = office.preview(source)
+
+    assert [block.kind for block in preview.blocks] == ["table"]
+    assert [[cell.text for cell in row] for row in preview.blocks[0].rows] == [["OUTERCELL\nINNER\nAFTERINNER"]]
+
+
+def test_a_word_table_row_cannot_hold_more_cells_than_the_grid_has(tmp_path):
+    """`_table_block()` bounded `len(rows)` and one `<w:gridSpan>` and left the
+    third quantity -- how many `<w:tc>` a row has -- with no ceiling at all.
+
+    `office_cells` emits one `<td>` per `Cell`, so the payload is `rows x
+    cells-in-row`: 100 rows of 4,000 empty `<w:tc/>` is 400,000 `<td>` out of a
+    4,863-byte attachment, with `notes` reporting the document shown whole. An
+    empty cell carries no text, so `_MAX_TEXT`/`_MAX_PARAGRAPH_TEXT` see
+    nothing and `_MAX_BLOCKS` counts the whole table as one block.
+    """
+    source = _docx(
+        tmp_path / "wide-table.docx", _HOSTILE_DOCUMENTS["a table with more cells in a row than the grid has"]
+    )
+
+    preview = office.preview(source)
+
+    (block,) = preview.blocks
+    assert [len(row) for row in block.rows] == [office._MAX_COLUMNS] * office._MAX_TABLE_ROWS
+    assert _fragment(preview).count("<td") == office._MAX_COLUMNS * office._MAX_TABLE_ROWS
+
+
+def test_a_document_of_exactly_the_block_cap_is_shown_whole_and_keeps_its_page(tmp_path):
+    """The cap fired on the element that brought the count TO `_MAX_BLOCKS`,
+    not past it, and both consequences are visible to a reader.
+
+    A document of exactly 400 paragraphs was told "This document is longer than
+    400 paragraphs; only the beginning is shown" -- neither half true -- and,
+    because the walk returned on its own last paragraph, it never drained the
+    body-level `<w:sectPr>` that is the next element along, so a page setup one
+    element away and fully readable came back as "The page size and margins are
+    this preview's own". The same off-by-one `Sheet.truncated` was split out to
+    fix on the spreadsheet half: the ARRIVAL of a block this reader will not
+    render is what makes the note true.
+    """
+    a4_land = _sect('w:w="16838" w:h="11906"', 'w:top="720" w:right="720" w:bottom="720" w:left="720"')
+    exact = _docx(
+        tmp_path / "exact.docx",
+        "".join(_paragraph(f"p{index}") for index in range(office._MAX_BLOCKS)) + a4_land,
+    )
+    over = _docx(
+        tmp_path / "over.docx",
+        "".join(_paragraph(f"p{index}") for index in range(office._MAX_BLOCKS + 1)) + a4_land,
+    )
+
+    exact_preview, over_preview = office.preview(exact), office.preview(over)
+
+    assert len(exact_preview.blocks) == office._MAX_BLOCKS
+    assert not [note for note in exact_preview.notes if "longer than" in note], exact_preview.notes
+    assert exact_preview.page_class == "office-pg-a4-land office-pmv-2 office-pmh-2"
+    # And the document that really is longer still says so -- and still loses
+    # the setup it never reached, which is the stated cost of first-wins.
+    assert len(over_preview.blocks) == office._MAX_BLOCKS
+    assert [note for note in over_preview.notes if "longer than" in note]
+    assert over_preview.page_class == ""
 
 
 def test_a_list_is_a_real_list_and_its_nesting_comes_from_ilvl(tmp_path):
@@ -2732,7 +3278,7 @@ def test_the_first_section_wins_and_a_block_cap_cannot_change_the_paper(tmp_path
     )
 
 
-@pytest.mark.parametrize("owner", ["body", "paragraph"])
+@pytest.mark.parametrize("owner", ["body", "paragraph", "paragraph properties"])
 def test_a_page_setup_the_author_revoked_is_not_the_paper_this_preview_draws(tmp_path, owner):
     r"""A `<w:sectPr>` cannot be recognised by its own tag, because it NESTS.
 
@@ -2748,23 +3294,34 @@ def test_a_page_setup_the_author_revoked_is_not_the_paper_this_preview_draws(tmp
     this whole design exists to refuse, arriving through a revision record.
 
     The rule is about the OWNER, not the element: a `<w:sectPr>` is a section
-    where a section may legally live, as a child of `<w:body>` or of a
-    `<w:pPr>`, and `find()` on the owner cannot see a revision copy at all.
-    Both owners are tested because they are two different code paths through
-    the same rule, and both are shapes Word really writes.
+    where a section may legally live, as a child of `<w:body>` or under a
+    paragraph's own `<w:pPr>`, and `find()` from the owner cannot see a
+    revision copy at all.
+
+    The third case is why the owner is the `<w:p>` and not the `<w:pPr>`.
+    Offering every element whose local name is `pPr` is the identical defeat
+    one level up: `<w:pPrChange>` is the paragraph-properties revision record
+    and legally contains a whole `<w:pPr>`, which no schema check here
+    distinguishes from a real one, so a `<w:sectPr>` placed inside it was
+    offered by a legitimate owner, drained first (innermost-first again) and
+    won -- `office-pg-letter office-pmv-4 office-pmh-4` for a live A4
+    landscape document, under "The page size is the file's own". Each of the
+    three is a shape Word really writes.
     """
     a4_land = ('w:w="16838" w:h="11906"', 'w:top="720" w:right="720" w:bottom="720" w:left="720"')
     live = _sect(*a4_land, revoked=_sect(_LETTER))
-    body = (
-        _paragraph("body") + live
-        if owner == "body"
+    revised = f"<w:pPrChange><w:pPr>{_sect(_LETTER)}</w:pPr></w:pPrChange>"
+    if owner == "body":
+        body = _paragraph("body") + live
+    elif owner == "paragraph":
         # Section 1's setup, where Word puts every section's but the last: on
         # that section's last paragraph. The document's own final section
         # declares the same geometry, so nothing here CHANGES the page setup
         # -- only the revision record claims a different one.
-        else f"<w:p><w:pPr>{live}</w:pPr></w:p>" + _paragraph("body") + _sect(*a4_land)
-    )
-    source = _docx(tmp_path / f"revoked-{owner}.docx", body)
+        body = f"<w:p><w:pPr>{live}</w:pPr></w:p>" + _paragraph("body") + _sect(*a4_land)
+    else:
+        body = f"<w:p><w:pPr>{revised}</w:pPr><w:r><w:t>body</w:t></w:r></w:p>" + _sect(*a4_land)
+    source = _docx(tmp_path / f"revoked-{owner.replace(' ', '-')}.docx", body)
 
     preview = office.preview(source)
 
@@ -2981,12 +3538,19 @@ def test_a_sheet_no_block_was_put_on_is_never_drawn_and_never_counted():
     pages any more, and a childless sheet is dropped before anything is
     labelled -- the same "prevent it, then also refuse to count it" shape the
     tall sweep already has for the opposite failure.
+
+    The first half asserts what the fix IS, not that one old spelling is
+    absent. `"while (cur > H)" not in packing` is satisfied by deleting the
+    clamp as well as by fixing it, so it could not tell the fixed code from
+    the unfixed -- and an unclamped counter still feeds `page + 1 > MAX_PAGES`,
+    so it can refuse pagination on a document well under the ceiling.
     """
     body = _paginate_body()
     split = body.index("var flows = [];")
     packing = body[body.index("for (i = 0; i < kids.length; i++)") : split]
     write = body[split:]
 
+    assert re.search(r"if \(cur > H\)\s*cur = H;", packing), "an overflowing block still runs the page counter on"
     assert "while (cur > H)" not in packing, "the counter still charges pages to a sheet that grew instead"
     assert "children.length" in write, "nothing checks whether a sheet was given anything to hold"
     assert write.index("children.length") < write.index("labelSheets("), "blank sheets are counted before being dropped"
@@ -3284,7 +3848,16 @@ def test_the_outline_reopens_when_the_viewport_stops_being_narrow():
     code = re.sub(r"//[^\n]*", "", script)
     body = code[code.index("function initDoc(") :]
 
-    assert 'addEventListener("change"' in code, "the collapse is still a one-shot write"
+    # On the MEDIA QUERY, not just anywhere. `addEventListener("change"` on
+    # its own is satisfied by `initGrid`'s sheet-tab radio group -- an
+    # unrelated feature that has been there since the grid landed -- so this
+    # assertion passed with the listener it exists for deleted. The name the
+    # `matchMedia()` result is bound to is what ties the two together.
+    query = re.search(r"var (\w+) = window\.matchMedia \? window\.matchMedia\(", code)
+    assert query, "no MediaQueryList at all; the collapse is a one-shot write again"
+    assert re.search(rf"{query.group(1)}\.addEventListener\(\s*\"change\"", code), (
+        "nothing listens to the media query; the collapse is still a one-shot write"
+    )
     assert code.count("matchMedia(") == 1, "one MediaQueryList, not one per preview opened"
     assert "matchMedia(" not in body[: body.index("\n  }")], "the listener must not be registered inside initDoc"
 
@@ -3331,13 +3904,29 @@ _LIGHT_LOCKED = {
     ".office-page .office-quote {": {"color": "--paper-ink-dim", "border-left": "--paper-rule"},
     ".office-page .office-list li::marker {": {"color": "--paper-ink-dim"},
     ".office-sheet-num {": {"color": "--paper-ink-dim"},
-    "table.office-table td {": {"border": "--paper-rule"},
+    # ALL FOUR SIDES, on both of the tables `wiki.css`'s `th, td { border: 1px
+    # solid var(--rule) }` reaches. Asking only about `border-right`/
+    # `border-bottom` is what shipped the first leak: `_SETS_PROPERTY` maps
+    # each of those to the `border` shorthand as well, so the pre-fix spelling
+    # `border-right: …; border-bottom: …` satisfied them exactly as the
+    # shorthand does -- while `border-top-color`/`border-left-color` went on
+    # arriving from `--rule` and drew a 14.89:1 hairline along the top and left
+    # of every cell on white paper in dark mode. Naming all four is what makes
+    # the two spellings tell each other apart.
+    "table.office-table td {": {
+        "border-top": "--paper-rule",
+        "border-right": "--paper-rule",
+        "border-bottom": "--paper-rule",
+        "border-left": "--paper-rule",
+    },
     ".office-grid-scroll {": {"background": "--paper", "border": "--paper-rule"},
     "table.office-grid td, table.office-grid th {": {
         "background": "--paper",
         "color": "--paper-ink",
+        "border-top": "--paper-rule",
         "border-right": "--paper-rule",
         "border-bottom": "--paper-rule",
+        "border-left": "--paper-rule",
     },
     "table.office-grid thead th, table.office-grid td.office-corner {": {
         "background": "--paper-raised",
@@ -3391,6 +3980,25 @@ _SETS_PROPERTY = {
     "outline": ("outline", "outline-color"),
 }
 
+#: The declaration names that can carry a COLOUR, derived from the table above
+#: so the two cannot drift. Used by
+#: `test_no_global_rule_colours_anything_on_the_light_locked_surface` to decide
+#: which `wiki.css` rules reach the paper: it grepped for `(color|background)`
+#: only, so `th, td { border: 1px solid var(--rule) }` -- the rule that
+#: produced the leak that test's own comment describes -- never put `td` in the
+#: set at all. Each name is matched with `\s*:` immediately after it, which is
+#: what keeps `border-collapse` (not a colour) out.
+_COLOUR_PROPERTIES = sorted({name for spellings in _SETS_PROPERTY.values() for name in spellings})
+
+#: The elements whose used `color-scheme` decides a colour NO declaration in
+#: `office.css` can set: the UA's own selection highlight, and the scrollbars
+#: of the two elements on this surface that scroll. Left to `:root`'s `light
+#: dark` the paper had a dark-mode highlight on it -- #171717 ink on
+#: rgb(101,130,162), 4.50:1, under AA on the one surface state a reader makes
+#: by hand. Asserted here because `_SETS_PROPERTY` has no entry for it and
+#: cannot: `color-scheme` is not a colour and has no token.
+_LIGHT_SCHEMED = (".office-page {", ".office-sheet {", ".office-grid-scroll {")
+
 
 def _resolves_to(body: str, prop: str, token: str) -> bool:
     """Does `prop` end up as `var(token)` once this rule's own cascade settles?
@@ -3400,7 +4008,17 @@ def _resolves_to(body: str, prop: str, token: str) -> bool:
     rather than any, because a later declaration overrides an earlier one, so
     "some declaration mentions the right token" is satisfied by a stylesheet
     that then overrides it with the wrong one.
+
+    Comments come out FIRST, and that is not tidiness. Each declaration is
+    anchored on `(?:^|;)`, so a declaration whose preceding non-whitespace
+    characters are `*/` was invisible to the scan -- and inter-declaration
+    `/* ... */` is the house style of `office.css` (`.office-page` has two of
+    them between its own declarations). The failure that produced is exactly
+    the one the paragraph above says this function prevents: an earlier
+    correct declaration wins the scan while the real cascade resolves to the
+    later, wrong one.
     """
+    body = re.sub(r"/\*.*?\*/", " ", body, flags=re.S)
     spellings = _SETS_PROPERTY.get(prop, (prop,))
     pattern = re.compile(
         rf"(?:^|;)\s*(?P<prop>{'|'.join(re.escape(name) for name in spellings)})\s*:(?P<value>[^;]*)",
@@ -3456,6 +4074,15 @@ def test_the_document_surface_is_light_in_both_themes_and_its_frame_is_not(tmp_p
             assert _resolves_to(body, prop, token), (
                 f"{selector} {prop} no longer follows the theme: {' '.join(body.split())}"
             )
+
+    # The one surface colour no declaration in this file can set, and it was
+    # asserted nowhere at all -- `grep -rn "color-scheme" tests/` found only
+    # `prefers-color-scheme` matches. See `_LIGHT_SCHEMED`.
+    for selector in _LIGHT_SCHEMED:
+        body = re.sub(r"/\*.*?\*/", " ", _rule_body(office_css, selector), flags=re.S)
+        assert re.search(r"(^|;)\s*color-scheme\s*:\s*light\s*(;|$)", body), (
+            f"{selector} does not pin its used colour scheme, so the UA picks the selection highlight"
+        )
 
     # And no `@media (prefers-color-scheme: ...)` block may redefine a surface
     # token. That is the mechanism the old rendering used, so it is the exact
@@ -3541,10 +4168,15 @@ _GLOBAL_RULES_THAT_REACH_THE_PAPER = {
     # and matched `h1, h2, h3 { color: var(--ink) }`: #EDEDED on white paper,
     # 1.17:1, a heading that is not there. It shipped, and a screenshot caught
     # it rather than any number office.css states.
-    "h3": ".office-page .office-h {",
+    "h3": (".office-page .office-h {",),
     # `th { background: var(--bg-raised) }` reaches the grid's column-letter
-    # header row and its row-number gutter.
-    "th": "table.office-grid thead th, table.office-grid td.office-corner {",
+    # header row and its row-number gutter, and `th, td { border: 1px solid
+    # var(--rule) }` reaches every cell of both tables on the surface.
+    "th": (
+        "table.office-grid td, table.office-grid th {",
+        "table.office-grid thead th, table.office-grid td.office-corner {",
+    ),
+    "td": ("table.office-table td {", "table.office-grid td, table.office-grid th {"),
 }
 
 
@@ -3563,9 +4195,15 @@ def test_no_global_rule_colours_anything_on_the_light_locked_surface(tmp_path):
     wiki_css = re.sub(r"/\*.*?\*/", "", (_TEMPLATES / "wiki.css").read_text(encoding="utf-8"), flags=re.S)
     office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
 
+    # Every property that can carry a COLOUR, not `color|background` alone:
+    # the second of the two leaks office.css names was `th, td { border: 1px
+    # solid var(--rule) }`, and a scan for those two words never put `td` in
+    # this set. `_COLOUR_PROPERTIES` is derived from `_SETS_PROPERTY`, so the
+    # guard and the shorthand table cannot drift apart.
+    colours = re.compile(rf"(^|;|\s)({'|'.join(_COLOUR_PROPERTIES)})\s*:")
     coloured: set[str] = set()
     for match in re.finditer(r"(?:^|\})\s*([^{}@]+)\{([^{}]*)\}", wiki_css, re.M):
-        if not re.search(r"(^|;|\s)(color|background)\s*:", match.group(2)):
+        if not colours.search(match.group(2)):
             continue
         for part in match.group(1).split(","):
             part = part.strip()
@@ -3596,6 +4234,9 @@ def test_no_global_rule_colours_anything_on_the_light_locked_surface(tmp_path):
         f"wiki.css colours {sorted(reaching)} by tag name and this fragment emits them; "
         f"enumerated: {sorted(_GLOBAL_RULES_THAT_REACH_THE_PAPER)}"
     )
-    for tag, selector in _GLOBAL_RULES_THAT_REACH_THE_PAPER.items():
-        body = _rule_body(office_css, selector)
-        assert "var(--paper" in body, f"<{tag}> is coloured by wiki.css and {selector} does not restate a paper token"
+    for tag, selectors in _GLOBAL_RULES_THAT_REACH_THE_PAPER.items():
+        for selector in selectors:
+            body = _rule_body(office_css, selector)
+            assert "var(--paper" in body, (
+                f"<{tag}> is coloured by wiki.css and {selector} does not restate a paper token"
+            )

@@ -63,10 +63,18 @@
 
    The Office attachment dialog, gated on `needs_office` for the same reason
    the two blocks above are gated: a page with no `![[report.xlsx]]` on it
-   must not carry the markup or the script. Measured, the gate saves 5,220
-   bytes of a 62,530-byte page -- against `needs_mermaid`'s 3,566,058 -- and
-   it is honoured anyway: the rule is that a page pays for what it uses, and a
-   gate applied only when the saving is large is a rule nobody can rely on.
+   must not carry the markup or the script. The rule is that a page pays for
+   what it uses, and a gate applied only when the saving is large is a rule
+   nobody can rely on -- which is why this one was honoured when it saved
+   5,220 bytes of a 62,530-byte page. THOSE NUMBERS ARE HISTORY NOW, and
+   leaving them in the present tense inverted the argument they were making:
+   measured again (2026-08-27, the same page pair the suite builds), the gate
+   saves 106,919 bytes of a 160,817-byte page -- 58,940 of office.css and
+   47,464 of office_preview.js, both of which have more than doubled since --
+   so the gated payload is about two thirds of the page and the largest
+   saving in this app that is not a vendored bundle. `needs_mermaid`'s
+   3,566,058 is still exact, and still the only bigger one. Re-measure with
+   `wc -c` on the two assets rather than trusting this paragraph.
    `tests/test_office_preview.py` pins both directions.
 
    The DOWNLOAD LINK is server-rendered here, inside the shell, not fetched
@@ -85,10 +93,12 @@
    construction"). -#}
 {% if needs_office %}
 {#- The office stylesheet rides the SAME gate as the script, and for the
-    same reason: it is 23 KB that only a page with an attachment embed on it
-    has anything to apply. It was in wiki.css -- which base.html inlines into
-    every page -- until the pageless-document rendering made that 17 KB of
-    dead weight on ~110 pages. See templates/office.css's own header. -#}
+    same reason: it is 58 KB (58,940 bytes on 2026-08-27, up from the 23 KB
+    this line named when the file was split out) that only a page with an
+    attachment embed on it has anything to apply. It was in wiki.css -- which
+    base.html inlines into every page -- until the pageless-document rendering
+    made that dead weight on ~110 pages. See templates/office.css's own
+    header. -#}
 <style>{{ OFFICE_CSS }}</style>
 <dialog id="office-preview" class="office-preview-dialog" aria-labelledby="office-preview-title">
 <form method="dialog" class="office-preview-head">

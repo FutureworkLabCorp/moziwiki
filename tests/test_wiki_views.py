@@ -2869,6 +2869,161 @@ def test_the_office_papers_light_locked_tokens_clear_wcag_contrast(client):
     assert "--desk:" in _OFFICE_CSS.split("@media (prefers-color-scheme: dark)", 1)[1].split("}", 1)[0]
 
 
+def _office_css_rules(css: str) -> list[tuple[str, str, str]]:
+    """`[(media query, selector, declarations)]` for every rule in a stylesheet.
+
+    Comments go first, or a comment sitting above a rule is captured as part
+    of its selector. One `@media` nesting level, which is all `office.css`
+    has; a rule outside any at-rule gets `""` for its query.
+    """
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    media = r"@media\s*([^{]+)\{((?:[^{}]|\{[^{}]*\})*)\}"
+    rules = [
+        (block.group(1).strip(), rule.group(1).strip(), rule.group(2))
+        for block in re.finditer(media, css)
+        for rule in re.finditer(r"([^{}]+)\{([^{}]*)\}", block.group(2))
+    ]
+    rules += [
+        ("", rule.group(1).strip(), rule.group(2))
+        for rule in re.finditer(r"([^{}]+)\{([^{}]*)\}", re.sub(media, "", css))
+    ]
+    return rules
+
+
+def test_the_office_paper_note_pair_cannot_swap_in_the_paged_state():
+    # `office.py` ships the geometry claim as a PAIR -- "The page size is the
+    # file's own" and "This window is too narrow ... so this page is shown at
+    # the window's width" -- and `office.css` swaps them with a media query
+    # rather than with a script, so a reader whose script never ran still gets
+    # the true one. The premise of that swap is that a narrow window really
+    # does squeeze the paper, and in the PAGED state it does not: `paginate()`
+    # runs once, `.office-paged .office-page` beats the phone rule, and
+    # `.office-sheet` never reads `--page-squeeze` at all. So a dialog
+    # paginated wide and then narrowed (a rotation, a resized window, a zoom)
+    # kept 9 sheets of the file's own 816px paper with its own 96px/120px
+    # margins while the note under them said the page was shown at the
+    # window's width -- the same contradiction the pair exists to prevent,
+    # from the other side. Every rule that performs the swap has to say which
+    # state it is for.
+    from wiki_api.templating import _OFFICE_CSS
+
+    css = re.sub(r"/\*.*?\*/", "", _OFFICE_CSS, flags=re.S)
+    sheet = css.split("\n.office-sheet {", 1)[1].split("}", 1)[0]
+    assert "--page-squeeze" not in sheet, "the paged sheet now reads the squeeze; this guard's premise is gone"
+    paged_page = css.split("\n.office-paged .office-page {", 1)[1].split("}", 1)[0]
+    assert "padding: 0" in paged_page, "the paged page no longer overrides the squeezed padding"
+    # And it wins over the phone squeeze by ORDER, not by specificity: naming
+    # the paper the squeeze may not touch made that selector (0,2,0), the same
+    # as `.office-paged .office-page`. Whichever is written second wins.
+    assert css.index("\n.office-paged .office-page {") > css.index(".office-page:not(.office-pg-"), (
+        "the phone squeeze is written below the paged rule it ties with, so a narrowed window re-flows the sheets"
+    )
+
+    swaps = [
+        (query, selector, body)
+        for query, selector, body in _office_css_rules(_OFFICE_CSS)
+        if (".office-note-paper" in selector and "display: none" in body)
+        or (".office-note-squeezed" in selector and "display: list-item" in body)
+    ]
+    assert swaps, "nothing swaps the paper/window pair any more"
+    for query, selector, body in swaps:
+        assert ":not(.office-paged)" in selector, (
+            f"@media {query} {{ {selector} {{{body}}} }} swaps the pair in every state"
+        )
+
+
+def test_no_office_paper_is_squeezed_in_a_window_that_is_wider_than_it_is():
+    # THE SQUEEZE AND THE SENTENCE ARE ONE FACT, and one breakpoint served ten
+    # papers. `office-pg-a5` is 34.9375rem of paper against a 40rem phone rule,
+    # so between 560px and 640px of window the squeeze drew an A5 page at the
+    # WINDOW's width -- up to 81px wider than the file's own page, with margins
+    # that are neither the file's nor this preview's -- under the note saying
+    # the window was too narrow for the file's page size. Both halves false,
+    # and one pixel wider the same file was right.
+    #
+    # Asserted as an equivalence rather than as "the two queries are the same
+    # string": for every paper and every interesting window width, this paper
+    # is squeezed exactly where the swapped-in sentence says it is, and it is
+    # only squeezed where the window really is no wider than the paper. Below
+    # the phone breakpoint the dialog is `100vw` and the desk has no padding,
+    # so the window width is the width the page has to fit in.
+    from wiki_api.templating import _OFFICE_CSS
+
+    css = re.sub(r"/\*.*?\*/", "", _OFFICE_CSS, flags=re.S)
+    papers = {
+        name: float(width)
+        for name, width in re.findall(r"\.office-pg-([a-z0-9-]+)\s*\{\s*--page-w:\s*([0-9.]+)rem", css)
+    }
+    assert len(papers) >= 10, papers
+    not_re = re.compile(r":not\(((?:[^()]|\([^()]*\))*)\)")
+
+    def reached(selector: str) -> set[str]:
+        """Which papers a selector can match -- `:not(...)` (and a `:has()`
+        inside one) is how a rule excludes the paper it must not squeeze."""
+        excluded = {
+            paper for group in not_re.findall(selector) for paper in re.findall(r"\.office-pg-([a-z0-9-]+)", group)
+        }
+        required = set(re.findall(r"\.office-pg-([a-z0-9-]+)", not_re.sub("", selector)))
+        return (required or set(papers)) - excluded
+
+    squeezes: list[tuple[float, set[str]]] = []
+    swaps: list[tuple[float, set[str]]] = []
+    for query, selector, body in _office_css_rules(_OFFICE_CSS):
+        squeezing = "--page-squeeze:" in body
+        swapping = ".office-note-paper" in selector and "display: none" in body
+        if not squeezing and not swapping:
+            continue
+        limit = re.search(r"max-width:\s*([0-9.]+)rem", query)
+        assert limit, f"{selector} squeezes or swaps outside a max-width query: @media {query}"
+        (squeezes if squeezing else swaps).append((float(limit.group(1)), reached(selector)))
+    assert squeezes and swaps
+
+    edges = {limit for limit, _ in squeezes} | {limit for limit, _ in swaps} | set(papers.values())
+    windows = sorted({edge + step for edge in edges for step in (-0.0625, 0.0, 0.0625)} | {max(edges) + 10})
+    for paper, width in papers.items():
+        for window in windows:
+            squeezed = any(window <= limit and paper in group for limit, group in squeezes)
+            swapped = any(window <= limit and paper in group for limit, group in swaps)
+            assert squeezed == swapped, (
+                f"at a {window}rem window an {paper} page is {'squeezed' if squeezed else 'its own size'} "
+                f"and the note says the opposite"
+            )
+            if squeezed:
+                assert width >= window, (
+                    f"{paper} is {width}rem of paper and is squeezed to a {window}rem window, "
+                    "under a note saying the window is too narrow for it"
+                )
+
+
+def test_the_pagination_refusal_names_a_recovery_the_script_actually_performs():
+    # `paginate()` refuses when the window has squeezed the sheet it would
+    # have measured, and says so -- a refusal nobody is told about leaves the
+    # reader looking at the old rendering with no way to know pages were
+    # available and declined. The sentence used to read "a wider window shows
+    # them", which is a promise this file does not keep: pagination is reached
+    # once per fragment load (`initDoc` -> `schedulePagination`), there is no
+    # `resize` listener, and the only MediaQueryList here is the outline's. So
+    # a refusal at 600px was still on screen, with zero sheets, after widening
+    # to 1500px -- by then sitting under the media-query note that had swapped
+    # back to "The page size is the file's own", two sentences in one list
+    # disagreeing about whether the window is wide enough.
+    #
+    # Either half may change, but not one without the other: if the crossing
+    # ever retries, this test says the sentence has to stop naming reopening.
+    from wiki_api.templating import _OFFICE_PREVIEW_JS
+
+    code = re.sub(r"//[^\n]*", "", _OFFICE_PREVIEW_JS)
+    retries = 'addEventListener("resize"' in code or code.count("matchMedia(") > 1
+    refusal = re.search(r'refuse\(root, "(Pages are not laid out[^"]*)"\)', code)
+    assert refusal, "the width refusal no longer says anything"
+    if not retries:
+        assert "reopen the preview" in refusal.group(1), refusal.group(1)
+        assert "wider window shows them" not in refusal.group(1), (
+            "the refusal promises a live recovery and nothing re-runs paginate()"
+        )
+    assert code.count("schedulePagination(") == 2, "pagination is reached from somewhere new; re-check the promise"
+
+
 def test_unresolved_wikilink_has_non_color_marker(client):
     # Regression test for a confirmed round-6 audit finding: an unresolved
     # ("red-link") wikilink used to be distinguished from a resolved one

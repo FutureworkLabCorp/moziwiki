@@ -7725,20 +7725,74 @@ def test_every_version_of_a_crlf_page_reconstructs_to_what_was_committed(
     assert storage.read_page("n.md").content == "a\nC\nc\n"
 
 
-def test_get_version_refuses_a_history_written_before_the_carriage_return_fold(
+@pytest.mark.parametrize(
+    ("pre_fold_bodies", "then_a_clean_save"),
+    [
+        (["a\r\nb\r\n", "a\r\nB\r\n"], False),
+        (["a\rb\nc\n", "a\rB\nc\n"], False),
+        (["a\rb\nc\n", "a\rB\nc\n"], True),
+    ],
+    ids=["crlf", "bare-cr", "bare-cr-then-a-clean-save"],
+)
+def test_a_history_written_before_the_carriage_return_fold_is_refused_whole(
     storage: LocalFileStorage,
+    pre_fold_bodies: list[str],
+    then_a_clean_save: bool,
 ) -> None:
     """A `.srcs` written before round 47 can still hold `\\r`, and nothing
     can recover the right bytes from such a chain -- the information is not
     in the file. What this must NOT do is keep answering 200 with another
-    version's content."""
+    version's content.
+
+    EVERY version, and `diff_versions()` too (round 48). Round 47 asked
+    `if "\\r" in content` of what `checkout()` handed back, which is exactly
+    what destroys the `\\r`: for the bare-CR shape -- the one `_without_cr`'s
+    docstring calls "the one that decides this" -- the guard fired only for
+    HEAD, the one version SimpleRCS reconstructs correctly, while 1.0 came
+    back as text that was never committed and 1.1 came back as 1.2's text,
+    both 200. The `bare-cr-then-a-clean-save` case is the one no test
+    downstream of `checkout()` can ever catch: with a post-fold commit on
+    top, no reconstruction and no HEAD holds a `\\r` at all, and every older
+    version is still silently wrong. `diff_versions()` was named as a victim
+    by `_without_cr`'s own docstring and guarded by nothing -- measured, it
+    reported line 1 changing from `a` to `a\\r` and said nothing about the
+    one line that really changed.
+    """
     storage.write_page("legacy.md", "a\n", author="a")
     rcs = SimpleRCS(str(storage._history_fs_path("legacy.md")))
-    rcs.commit("a\r\nb\r\n", author="a", log="pre-fold")
-    rcs.commit("a\r\nB\r\n", author="a", log="pre-fold")
+    for body in pre_fold_bodies:
+        rcs.commit(body, author="a", log="pre-fold")
+    rcs.stream.close()
+    if then_a_clean_save:
+        storage.write_page("legacy.md", "clean\n", author="a", message="saved after the upgrade")
 
+    # `>=`, not `==`: the clean save also captures the out-of-band `.md`
+    # content it finds on disk, which is a second commit.
+    versions = [entry.version for entry in storage.get_history("legacy.md")]
+    assert len(versions) >= len(pre_fold_bodies) + 1
+    for version in versions:
+        with pytest.raises(StorageCorruptionError):
+            storage.get_version("legacy.md", version)
     with pytest.raises(StorageCorruptionError):
-        storage.get_version("legacy.md", "1.1")
+        storage.diff_versions("legacy.md", versions[-1], versions[0])
+
+
+def test_a_carriage_return_in_a_commit_message_does_not_condemn_a_clean_history(
+    storage: LocalFileStorage,
+) -> None:
+    """Guard for the fix above: the refusal is about COMMITTED CONTENT, and
+    a `\\r` anywhere in the `.srcs` is not the same question.
+
+    `message` legitimately accepts one (`schemas._has_dangerous_control_
+    character()` allows `\\n`/`\\r`/`\\t`) and `rcs.commit(log=...)` stores it
+    unfolded, so a scan that just looked for a `\\r` byte would 500 every
+    version of a perfectly reconstructible page over its commit message."""
+    storage.write_page("m.md", "one\n", author="a", message="first line\r\nsecond line")
+    storage.write_page("m.md", "two\n", author="a", message="plain")
+
+    assert storage.get_version("m.md", "1.0").content == "one\n"
+    assert storage.get_version("m.md", "1.1").content == "two\n"
+    assert "one" in storage.diff_versions("m.md", "1.0", "1.1").diff
 
 
 def test_unresolved_links_collapses_two_unicode_compositions_of_one_missing_page(
@@ -7892,13 +7946,15 @@ def test_get_backlinks_charges_its_own_targets_alias_read_to_the_scan_budget(
     assert [(e.source, e.target) for e in storage.get_link_graph().edges] == [("normal.md", "Foo.md")]
 
 
-def test_page_and_asset_listings_survive_a_history_tree_that_cannot_be_listed(
+@pytest.mark.parametrize("victim", [".srcs", ".obsidian", ".git", "notes/.srcs"])
+def test_page_and_asset_listings_survive_a_dot_directory_that_cannot_be_listed(
     tmp_path: Path,
+    victim: str,
 ) -> None:
-    """The vault walk descended into `<root>/.srcs` and re-raised any scandir
-    error there, even though every entry it found was discarded afterwards.
+    """The vault walk descended into directories whose entries it discards
+    anyway and re-raised any scandir error there.
 
-    A `.srcs` that is writable and traversable but not readable (0300) is a
+    A directory that is writable and traversable but not readable (0300) is a
     mode `_check_dir_is_usable()` accepts, so `/health` is 200 and every
     single-page operation keeps working -- while GET /pages, the sidebar on
     every HTML page, /recent-changes, /graph, backlinks and /check-links all
@@ -7907,22 +7963,33 @@ def test_page_and_asset_listings_survive_a_history_tree_that_cannot_be_listed(
     cannot stop the attachment listing (the existing guard for that used a
     dangling `.srcs` symlink, the one flavour of "unusable" the walk happens
     to skip anyway).
+
+    Round 47 pruned exactly `<root>/.srcs`, so the identical failure stayed
+    open for every other name the discard rule covers -- `.obsidian`, which
+    every Obsidian vault has, `.git`, and a nested `<root>/notes/.srcs`. The
+    prune is the walk-side spelling of the discard rule; this parametrization
+    is what keeps the two the same rule (round 48).
     """
     root = tmp_path / "wiki"
     storage = LocalFileStorage(root=root)
     storage.write_page("Doc.md", "hello\n", author="a")
     (root / "pic.png").write_bytes(b"png")
+    victim_path = root / victim
+    if not victim_path.exists():
+        victim_path.mkdir(parents=True)
+        (victim_path / "junk").write_text("x")
 
-    (root / ".srcs").chmod(0o300)  # traversable and writable, not listable
+    victim_path.chmod(0o300)  # traversable and writable, not listable
     try:
         assert storage.read_page("Doc.md").content == "hello\n"
         assert storage.list_page_paths() == ["Doc.md"]
         assert storage.list_asset_paths() == ["pic.png"]
-        # The one listing that genuinely reads that tree still reports it.
-        with pytest.raises(StorageAccessError):
-            storage.list_history_paths()
+        if victim == ".srcs":
+            # The one listing that genuinely reads that tree still reports it.
+            with pytest.raises(StorageAccessError):
+                storage.list_history_paths()
     finally:
-        (root / ".srcs").chmod(0o700)  # restore for pytest's own tmp_path cleanup
+        victim_path.chmod(0o700)  # restore for pytest's own tmp_path cleanup
 
 
 # -- round 47, second pass ---------------------------------------------------
@@ -8001,6 +8068,34 @@ def test_recreating_a_soft_deleted_page_with_empty_content_is_recorded(
     assert [entry.message for entry in history] == ["fresh start", "[deleted]", ""]
     assert created.version == history[0].version
     assert storage.get_recent_changes()[0].message == "fresh start"
+
+
+@pytest.mark.parametrize("message", ["[deleted]", "[moved to Elsewhere.md]"])
+def test_a_commit_message_that_looks_like_a_tombstone_does_not_disable_the_no_op_guard(
+    storage: LocalFileStorage,
+    message: str,
+) -> None:
+    """Regression test for a confirmed round-48 audit finding: the guard
+    above keyed on the marker log ALONE, and that log field is the caller's
+    own `message` (`PageWriteRequest` validates its length and control
+    characters, nothing else).
+
+    So a page whose HEAD message happens to be `[deleted]` -- a string an
+    agent recording "removed a section" can simply type -- never took the
+    no-op branch again: every content-identical PUT committed a fresh
+    version whose diff against its parent is empty, unbounded in the number
+    of writes. That is the phantom-version pollution of
+    `get_recent_changes()` the no-op guard exists to prevent, arriving
+    through a user-controlled field. Both tombstones commit EMPTY content,
+    so requiring that half costs the recreate case nothing (the two tests
+    above pin it) and takes the marker's authority away everywhere else."""
+    first = storage.write_page("p.md", "hello\n", author="alice", message=message)
+
+    for _ in range(3):
+        again = storage.write_page("p.md", "hello\n", author="alice", message=message)
+        assert again.version == first.version
+
+    assert [(h.version, h.message) for h in storage.get_history("p.md")] == [(first.version, message)]
 
 
 def test_recreating_a_moved_away_page_with_empty_content_is_recorded(

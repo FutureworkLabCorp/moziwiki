@@ -188,9 +188,13 @@
     against the window's, and they are swapped by a MEDIA QUERY in
     `office.css` and not by script -- deliberately, because a reader whose
     script is dead still has to get the true one. "The page size is the file's
-    own" is a claim about what is on screen, and on a phone `--page-squeeze`
-    overrides the width and both margins; it shipped through that state
-    unconditionally for one round. Neither is `hidden`: `[hidden]` is what the
+    own" is a claim about what is on screen, and where the window is narrower
+    than the paper `--page-squeeze` overrides the width and both margins; it
+    shipped through that state unconditionally for one round. WHERE that is
+    true is `office.css`'s business, not this macro's: it is one query per
+    paper band (A5 is narrower than the phone breakpoint, so it has its own)
+    and never in the PAGED state, where the sheets keep the file's paper
+    whatever the window does. Neither is `hidden`: `[hidden]` is what the
     script toggles, and a rule that hides one of these has to be able to win
     at a breakpoint without a script running at all. -#}
 {% if preview.notes or preview.paper_notes or preview.squeezed_notes or preview.flat_notes or preview.paged_notes %}<ul class="office-preview-notes">{% for note in preview.notes %}<li>{{ note }}</li>{% endfor %}{% for note in preview.paper_notes %}<li class="office-note-paper">{{ note }}</li>{% endfor %}{% for note in preview.squeezed_notes %}<li class="office-note-squeezed">{{ note }}</li>{% endfor %}{% for note in preview.flat_notes %}<li class="office-note-flat">{{ note }}</li>{% endfor %}{% for note in preview.paged_notes %}<li class="office-note-paged" hidden>{{ note }}</li>{% endfor %}</ul>{% endif %}
@@ -199,7 +203,19 @@
 {% macro office_cells(rows) -%}
 {#- One `<tr>` per row, including EMPTY ones: a row whose every cell is
     covered by a `rowspan` from above renders as `<tr></tr>`, and it has to
-    exist or the span has no row to reach into and the table shears. -#}
+    exist or the span has no row to reach into and the table shears.
+
+    THAT IS A RULE ABOUT THIS MACRO, NOT A DESCRIPTION OF ITS INPUT, and this
+    comment read as the latter for a round. Since the spreadsheet moved to
+    `office_grid` this macro has exactly one caller -- `office_document`'s
+    `table` block -- fed by `_table_block()`, which builds every cell as
+    `Cell(text=..., colspan=...)` (so `rowspan` is always its default 1) and
+    appends a row only `if cells`. Word's own vertical merge, `<w:vMerge>`,
+    is not read anywhere in `wiki_api/`. So today no empty `<tr>` and no
+    `rowspan=` can come out of here at all: both stay because they are what
+    the shared shape costs, and because reading `<w:vMerge>` would land in
+    exactly this branch. `_DOCUMENT_ATTRIBUTE_SHAPES` already enumerates
+    `rowspan` on the document path for the same reason. -#}
 {% for row in rows %}<tr>{% for cell in row %}<td{% if cell.colspan > 1 %} colspan="{{ cell.colspan }}"{% endif %}{% if cell.rowspan > 1 %} rowspan="{{ cell.rowspan }}"{% endif %}{% if cell.bold or cell.numeric %} class="{% if cell.bold %}office-b{% endif %}{% if cell.bold and cell.numeric %} {% endif %}{% if cell.numeric %}office-n{% endif %}"{% endif %}>{{ cell.text }}</td>{% endfor %}</tr>{% endfor %}
 {%- endmacro %}
 
@@ -237,8 +253,11 @@
     everywhere -- every one of those is an integer this server counted, a
     heading level clamped to 1..6 or a block counter bounded by `_MAX_BLOCKS`,
     and not one character of any of them is copied out of the file -- but the
-    SET is no longer two integers, and `office_preview.html`'s header still
-    describes the two-integer version. `tests/test_office_preview.py`'s
+    SET is no longer two integers. `office_preview.html`'s header was
+    corrected in the same commit and names all four shapes; this sentence said
+    it "still describes the two-integer version", which was wrong the moment
+    it was written and left the two prose copies contradicting each other
+    about the same file. `tests/test_office_preview.py`'s
     `_DOCUMENT_ATTRIBUTE_SHAPES` is the enumerated, enforced copy of the real
     set; treat it as the one that cannot rot. -#}
 <div class="office-grid-scroll" tabindex="0" role="region" aria-label="Sheet grid">
@@ -259,8 +278,17 @@
     sheet inside its `<label>`, so the group is a native radiogroup: arrow
     keys move between sheets, a screen reader announces "3 of 4", and the
     checked state is the browser's, not a class this file has to keep in sync.
-    `value` is the loop index, not the sheet name -- office_preview.js reads it
-    to decide which pane to show.
+    `value` is the loop index, not the sheet name: a radio in a group needs a
+    value, and the file's own text must not be it. It is INERT here, and this
+    comment claimed for a round that `office_preview.js` reads it to decide
+    which pane to show -- the script never touches a radio's `value`. Both
+    places that pick a pane use DOM position (`show(radios.indexOf(this))` on
+    `change`, `show(checked ? radios.indexOf(checked) : 0)` at init), and the
+    radios are not inside the dialog's `<form method="dialog">`, so nothing
+    submits it either. The coupling between this macro and that script is
+    therefore ORDER: the radios and the panes are emitted from the same
+    `preview.sheets` loop, and anything that reorders or filters one has to do
+    the same to the other -- changing `value` would change nothing.
 
     **Every pane is VISIBLE in this markup, and every pane carries its own
     name**, and `office_preview.js` hides all but the first as it initialises

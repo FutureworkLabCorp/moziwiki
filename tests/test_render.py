@@ -1946,3 +1946,63 @@ def test_a_block_embed_does_not_reach_a_marker_inside_a_fenced_block():
 
     assert "No such block" in html, html
     assert "host text after" in html, html
+
+
+def test_a_transclusion_does_not_shear_on_a_line_break_splitlines_sees_and_the_renderer_does_not():
+    r"""`mask_fenced_blocks` preserves character OFFSETS, not `splitlines()`'
+    line count.
+
+    `splitlines()` also breaks on \x0b \x0c \x1c \x1d \x1e \x85 U+2028 U+2029,
+    and blanking a fenced line turns any of those into a space -- deleting a
+    break from the masked copy alone, so `scan_lines` ran SHORT of `lines`.
+    `_extract_section` indexed `scan_lines` by `lines` indices and raised
+    IndexError (an HTTP 500 for every reader of any page transcluding that
+    file's last section); `_extract_block` iterated the short list and
+    silently emitted the wrong source lines. mistune itself splits on `\n`
+    and nothing else, which is the split both now use.
+    """
+    from wiki_api.render import _extract_block, _extract_section  # noqa: PLC0415
+
+    for codepoint in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029):
+        fence = "```\nx" + chr(codepoint) + "y\n```\n"
+        section = "# A\n\n" + fence + "\nkeep\n\n# B\n\nafter B\n"
+        assert _extract_section(section, "B") == "# B\n\nafter B", hex(codepoint)
+
+        block = "# A\n\n" + fence + "\nThe referenced paragraph. ^blk\n"
+        assert _extract_block(block, "blk") == "The referenced paragraph.", hex(codepoint)
+
+
+def test_a_block_embed_does_not_swallow_the_block_that_abuts_its_paragraph():
+    """`_extract_block` walked back to the nearest BLANK LINE and then
+    stepped over only a leading run of ATX headings.
+
+    blockref.py hangs the id on one `<p>`, so anything else in the returned
+    fragment carries no `^id` at all -- and at least four blocks routinely
+    abut a paragraph with no blank line between them. With a setext title the
+    host document also inherited the source page's own `<h1>`, the same shape
+    views.py was fixed for in round 47.
+    """
+    from wiki_api.render import _extract_block, embed_context  # noqa: PLC0415
+
+    abutting = {
+        "interrupting ATX heading": "Some intro prose.\n# A Heading\nThe referenced paragraph. ^blk\n",
+        "setext heading": "Doc Title\n=========\nThe referenced paragraph. ^blk\n",
+        "GFM table": "| a | b |\n|---|---|\n| 1 | 2 |\nThe referenced paragraph. ^blk\n",
+        "thematic break": "before text\n\n***\nThe referenced paragraph. ^blk\n",
+        "closed fence": "```\ncode\n```\nThe referenced paragraph. ^blk\n",
+    }
+    for name, body in abutting.items():
+        assert _extract_block(body, "blk") == "The referenced paragraph.", name
+        pages = {"Target.md": body}
+        html = render_page_html("![[Target#^blk]]", list(pages), embed=embed_context(pages.get))
+        assert "The referenced paragraph." in html, name
+        assert "<h1" not in html, name
+        assert "<table>" not in html, name
+        assert "<hr" not in html, name
+
+    # The widening round 47 added is untouched: a hard-wrapped paragraph is
+    # still returned whole, and so is the quote or list item it lives in.
+    assert _extract_block("first line\nsecond line of the same one. ^blk\n", "blk") == (
+        "first line\nsecond line of the same one."
+    )
+    assert _extract_block("> quote\nThe referenced paragraph. ^blk\n", "blk") == ("> quote\nThe referenced paragraph.")

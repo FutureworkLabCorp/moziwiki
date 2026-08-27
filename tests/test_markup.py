@@ -3764,3 +3764,176 @@ def test_the_escaped_trigger_branches_in_the_scanner_still_run():
 
     math_case = "%%o [[q%%\\$ #livetag $\n"
     assert extract_tags(math_case) == {"livetag"}
+
+
+def test_an_html_block_opener_after_a_blockquote_is_not_a_lazy_continuation():
+    """A CommonMark §4.6 raw-HTML opener INTERRUPTS the quote's paragraph.
+
+    Round 47 stopped resetting the chunk splitter's blockquote flags on any
+    non-blank, non-`>`, non-block-start line, calling every one of them a
+    lazy continuation. An HTML-block opener is not one, so the `>` line
+    AFTER it no longer force-started a fresh chunk: one chunk then spanned a
+    boundary the renderer really has, the backticks either side of it paired
+    across it, and `_mask_code_spans()` blanked a link and a tag the page
+    renders live.
+    """
+    content = "> tail ` tick\n> quote #a1 [[Real Page]]\n<div>\n> tail ` tick\n"
+    assert _rendered_link_targets(content, ["Real Page.md"]) == ["/wiki/Real%20Page.md"]
+    assert [link.target for link in extract_wikilinks(content)] == ["Real Page"]
+    assert extract_tags(content) == {"a1"}
+
+    # `<span>` is INLINE -- markdown inside it really is parsed, and it must
+    # keep behaving like the ordinary lazy continuation round 47 fixed.
+    # `markup._HTML_BLOCK_OPEN_RE` gets its tag list from mistune's own
+    # `BLOCK_TAGS`/`PRE_TAGS`, which is what keeps that distinction honest.
+    inline = "> quote\n<span>x</span>\n> [!note] [[Real Page]] #a1\n"
+    assert _rendered_link_targets(inline, ["Real Page.md"]) == ["/wiki/Real%20Page.md"]
+    assert [link.target for link in extract_wikilinks(inline)] == ["Real Page"]
+    assert extract_tags(inline) == {"a1"}
+
+
+def test_a_bare_blockquote_line_closes_the_paragraph_not_the_quote():
+    """`>` alone is a blank line INSIDE the quote, so the next `> [!type]`
+    line is ordinary paragraph text, not a fresh callout.
+
+    The chunk splitter zeroed its blockquote DEPTH there, so that line
+    looked one level deeper than nothing and the callout branch excluded its
+    whole marker+title line from every chunk as an inert, never-inline-
+    parsed title -- while mistune, still inside the open quote, renders it
+    with the `[!note]` literal and its link and tag LIVE. Round 47's own
+    comment asserted the opposite ("bare `>` lines ... genuinely close the
+    quote"), which is why nobody had looked at it.
+    """
+    for content in (
+        ">\n> [!note] Title [[Theta]] #theta\n",
+        "> quote\n>\n> [!note] Later [[Theta]] #theta\n",
+        "> a\n>\n> b\n>\n> [!note] X [[Theta]] #theta\n",
+    ):
+        assert _rendered_link_targets(content, ["Theta.md"]) == ["/wiki/Theta.md"], content
+        assert [link.target for link in extract_wikilinks(content)] == ["Theta"], content
+        assert extract_tags(content) == {"theta"}, content
+
+    # A marker one level DEEPER than the still-open quote really does open a
+    # fresh callout, and its title stays inert -- keeping the depth rather
+    # than zeroing it is what tells the two apart.
+    deeper = "> quote\n>\n> > [!note] Deep [[Theta]] #theta\n"
+    assert _rendered_link_targets(deeper, ["Theta.md"]) == []
+    assert extract_wikilinks(deeper) == []
+    assert extract_tags(deeper) == set()
+
+    # Round 36's own reason for this branch is untouched: a bare `>` still
+    # ends the paragraph, so no span pairs across it.
+    assert extract_wikilinks("> [[Pa\n>\n> ge]] link\n") == []
+    assert extract_tags("> %%hidden\n>\n> #realtag%%\n") == {"realtag"}
+
+
+def test_a_tag_in_a_footnote_definitions_second_paragraph_survives_an_unclosed_span():
+    """The tag pass scanned a definition's whole span instead of
+    intersecting it with the chunks, and DELETED a rendered tag.
+
+    Its round-47 twin `_scan_footnote_definitions()` documents that
+    intersection as load-bearing and is pinned by
+    `test_extract_wikilinks_a_footnote_definition_link_cannot_cross_a_blank_line`.
+    Without it here, `_COMMENT_RE` (DOTALL) and `_WIKILINK_RE` (its classes
+    admit `\\n`) paired across a blank line inside the definition -- a span
+    mistune never forms -- and everything in the fabricated span was blanked.
+    """
+    from wiki_api.render import render_page_html
+
+    for content in (
+        "ref[^1]\n\n[^1]: note %%draft\n\n revisit #realtag later%% done\n",
+        "ref[^1]\n\n[^1]: note [[Some Page\n\n more #realtag text]] end\n",
+    ):
+        assert 'class="wikitag" href="/tags/realtag"' in render_page_html(content, []), content
+        assert extract_tags(content) == {"realtag"}, content
+
+    # A comment that really does close inside ONE paragraph of a definition
+    # still hides its tag -- the round-47 behaviour this must not undo.
+    hidden = "ref[^1]\n\n[^1]: note %% #hiddentag %% end\n"
+    assert 'class="wikitag"' not in render_page_html(hidden, [])
+    assert extract_tags(hidden) == set()
+
+
+def test_retarget_leaves_an_attachment_embed_alone():
+    """`![[report.xlsx]]` is not a link to a page, and `retarget_wikilinks()`
+    was the one consumer of the scan that did not say so.
+
+    `resolve_target_path()` appends `.md`, so the embed resolved to the page
+    `report.xlsx.md` whenever such a page existed -- the shape
+    `get_backlinks()`'s own `is_asset_embed` comment names -- and moving that
+    page rewrote the live attachment embed into a page transclusion, losing
+    the reader's download/preview and orphaning the attachment.
+    """
+    path_index = build_target_index(["report.xlsx.md", "Other.md"])
+    link_index = build_target_index(["archive/Report notes.md", "Other.md"])
+    content = "See [[report.xlsx.md]] and the file ![[report.xlsx]].\n"
+    rewritten, count = markup.retarget_wikilinks(
+        content,
+        old_path="report.xlsx.md",
+        new_path="archive/Report notes.md",
+        path_index=path_index,
+        link_index=link_index,
+    )
+    assert rewritten == "See [[Report notes.md]] and the file ![[report.xlsx]].\n"
+    assert count == 1
+
+    # A PAGE transclusion is still rewritten -- the exclusion is about the
+    # EXTENSION, exactly as `is_asset_embed()` and `render.py` both scope it.
+    page_index = build_target_index(["Old.md"])
+    assert markup.retarget_wikilinks(
+        "See ![[Old]] and [[Old]].\n",
+        old_path="Old.md",
+        new_path="New.md",
+        path_index=page_index,
+        link_index=build_target_index(["New.md"]),
+    ) == ("See ![[New]] and [[New]].\n", 2)
+
+    # An ESCAPED `!` is not an embed marker at all, so `[[report.xlsx]]`
+    # there really is a link to the page and still moves with it.
+    assert markup.retarget_wikilinks(
+        "x \\![[report.xlsx]] y\n",
+        old_path="report.xlsx.md",
+        new_path="N.md",
+        path_index=path_index,
+        link_index=build_target_index(["N.md"]),
+    ) == ("x \\![[N]] y\n", 1)
+
+
+def test_a_link_inside_an_opaque_inline_html_token_is_not_a_link():
+    """mistune consumes an HTML comment, a processing instruction, a
+    declaration and a CDATA section WHOLE, and this app renders with
+    `escape=True`, so nothing inside one is ever inline-parsed.
+
+    The extractors read live wikilink and tag syntax straight out of them
+    and fed `check_links`/`/graph`/`/tags/<tag>` a link and a tag no reader
+    can find anywhere on the page. Commenting a link out with `<!-- -->` is
+    the standard mechanism in the GitHub-Wiki-sourced half of this vault.
+    """
+    from wiki_api.render import render_page_html
+
+    for content in (
+        "<!-- #alpha [[Kappa]] -->\n",
+        "a <!-- #alpha [[Kappa]] --> b\n",
+        'x <b class="[[Kappa]] #alpha"> y\n',
+        "x <?php [[Kappa]] #alpha ?> y\n",
+        "x <!DOCTYPE [[Kappa]] #alpha> y\n",
+        "x <![CDATA[ [[Kappa]] #alpha ]]> y\n",
+    ):
+        html = render_page_html(content, ["Kappa.md"])
+        assert 'class="wikilink' not in html, content
+        assert 'class="wikitag"' not in html, content
+        assert extract_wikilinks(content) == [], content
+        assert extract_tags(content) == set(), content
+
+    # An OPEN/CLOSE TAG is only the tag: markdown between `<b>` and `</b>`
+    # really is parsed, and blanking the tags must not touch it.
+    live = "x <b>[[Kappa]] #alpha</b> y\n"
+    assert _rendered_link_targets(live, ["Kappa.md"]) == ["/wiki/Kappa.md"]
+    assert [link.target for link in extract_wikilinks(live)] == ["Kappa"]
+    assert extract_tags(live) == {"alpha"}
+
+    # Leftmost-trigger-wins still decides who owns an overlap, so a real
+    # link whose TARGET contains `<!-- -->` is not cut in half, and an
+    # unclosed `<!--` forms no token at all.
+    assert [link.target for link in extract_wikilinks("x [[A<!-- -->B]] y\n")] == ["A<!-- -->B"]
+    assert [link.target for link in extract_wikilinks("x <!-- unclosed [[Kappa]]\n")] == ["Kappa"]

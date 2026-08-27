@@ -261,13 +261,40 @@ def _is_tombstone_log(log: str) -> bool:
     recreate of a soft-deleted (or moved-away) page with blank content
     compares equal to a tombstone and looked like a no-op. It is not: the
     commit would change whether the page exists at all. Only the log field
-    can tell the two apart.
+    can tell the two apart -- but the log field ALONE must not decide it
+    either, because it is the caller's own `message`: `write_page()` asks
+    `_is_tombstone_head()` below for both halves (round 48).
 
     `external_changes()` draws the same distinction for its own reason (a
     page that left through the front door is not an external change), and
     shares this so the convention has one spelling rather than two.
     """
     return log == "[deleted]" or log.startswith("[moved to ")
+
+
+def _is_tombstone_head(log: str, content: str) -> bool:
+    """True if HEAD is a tombstone this storage itself wrote: BOTH halves of
+    the shape `delete_page()`/`move_page()` commit -- the marker log AND the
+    empty content.
+
+    Both halves, because the log field is the CALLER's `message`, which
+    `PageWriteRequest` accepts verbatim (it validates length and control
+    characters, nothing else) -- found auditing this in round 48. Keyed on
+    the marker alone, a page whose HEAD message happens to be the literal
+    `[deleted]` (a string an agent recording "removed a section" can simply
+    type) never took `write_page()`'s no-op branch again: measured, four
+    content-identical PUTs of `"hello\\n"` with `message="[deleted]"`
+    committed versions 1.1, 1.2, 1.3 and 1.4, each with an empty diff
+    against its parent, unbounded in the number of writes. That is exactly
+    the phantom-version pollution of `get_recent_changes()` the no-op guard
+    exists to prevent, reintroduced through a user-controlled field.
+
+    The content half is not user-controlled in the same way: a tombstone
+    commits `""`, so requiring it costs the guard nothing (a recreate of a
+    soft-deleted page still has an empty HEAD to compare against) and takes
+    the marker's authority away everywhere else.
+    """
+    return _is_tombstone_log(log) and not content
 
 
 def _content_digest(content: str) -> str:
@@ -815,7 +842,11 @@ def _without_cr(content: str) -> str:
     No exception is raised anywhere along the way, so none of
     `get_version()`'s three corruption guards and neither of its
     `except` branches ever fires -- a silent wrong answer, which this
-    module treats as strictly worse than a loud failure.
+    module treats as strictly worse than a loud failure. Both readers
+    now refuse such a chain outright instead, and BOTH of them, which is
+    round 48: see `_history_predates_the_carriage_return_fold()` for why
+    that question is asked of the FILE and not of the reconstruction the
+    corruption itself produces.
 
     So `\\r` is folded on the way INTO history, which makes this whole
     store LF-canonical rather than history alone: `write_page()` already
@@ -837,6 +868,65 @@ def _without_cr(content: str) -> str:
     longer a storage format.
     """
     return content.replace("\r\n", "\n").replace("\r", "\n")
+
+
+#: How much of a `.srcs` `_history_predates_the_carriage_return_fold()` reads
+#: at a time. The scan stops at the first `\r` it cannot account for, so this
+#: bounds MEMORY, not work -- and the work is already paid by the `rcs.log()`
+#: that hands that function its `entries`.
+_HISTORY_SCAN_CHUNK_BYTES = 1 << 20
+
+
+def _history_predates_the_carriage_return_fold(history_path: Path, entries: list[dict]) -> bool:
+    """True if this `.srcs` stores a `\\r` in any COMMITTED CONTENT -- i.e.
+    it was written before round 47's `_without_cr()` fold, and every version
+    it can reconstruct is untrustworthy (see that helper's docstring for the
+    measured failure).
+
+    Asked of the FILE, not of a reconstructed version, and that is the whole
+    point -- found auditing this in round 48. Round 47 asked
+    `if "\\r" in content` of what `checkout()` handed back, but the
+    reverse-delta reconstruction is exactly what DESTROYS the `\\r`:
+    `_apply_reverse_delta` re-splits the delta script with `splitlines()`,
+    which breaks on `\\r` and drops it. Measured on a pre-fold chain
+    (`commit("a\\rb\\nc\\n"); commit("a\\rB\\nc\\n")`), that test fired for
+    exactly one version -- HEAD, the one SimpleRCS stores verbatim and
+    reconstructs CORRECTLY -- while 1.0 came back as `'seed\\nc\\n'`, text
+    that was never committed, and 1.1 came back as 1.2's text, both 200. The
+    guard refused the only right answer and passed every wrong one. Worse,
+    a chain whose pre-fold commits are followed by a post-fold one has no
+    `\\r` in HEAD OR in any reconstruction at all (measured: 1.0 and 1.1 of
+    `["a\\rb\\nc\\n", "a\\rB\\nc\\n", "a\\nB\\nZ\\n"]` both come back as
+    `'a\\nB\\n'`), so nothing downstream of `checkout()` can see this shape.
+    The `\\r` is in the file the whole time: SimpleRCS stores HEAD's text
+    verbatim and `_generate_reverse_delta` keeps each payload line's
+    trailing `\\r`, and `codec.escape()` only doubles `@`, so a content `\\r`
+    survives into the bytes on disk 1:1.
+
+    Contamination is a property of the CHAIN, not of one version, so this is
+    asked once per call and refuses every version of that page -- the same
+    trade `_log_has_corrupted_entry()` already makes for its own signature.
+
+    A `\\r` in a block's METADATA is not this: `message` legitimately accepts
+    one (`schemas._has_dangerous_control_character()` allows `\\n`/`\\r`/`\\t`)
+    and `rcs.commit(log=...)` stores it unfolded, so a raw scan alone would
+    refuse a perfectly good history over a commit message. `entries` --
+    which the caller has already read, in full, for its own corruption
+    checks -- carries those fields back unescaped, so the CRs they explain
+    are subtracted and only an UNACCOUNTED-FOR one counts. (The real vault
+    at `wiki_data/` has zero `\\r` bytes across all 114 of its `.srcs`
+    files, so nothing there is near this boundary.)
+    """
+    accounted_for = sum(
+        (entry.get(field) or "").count("\r") for entry in entries for field in ("ver", "date", "author", "log")
+    )
+    stored = 0
+    with history_path.open("rb") as handle:
+        while chunk := handle.read(_HISTORY_SCAN_CHUNK_BYTES):
+            stored += chunk.count(b"\r")
+            if stored > accounted_for:
+                return True
+    return False
 
 
 def _for_simple_rcs(content: str) -> str:
@@ -4069,25 +4159,35 @@ class LocalFileStorage(WikiStorage):
         found_paths: list[Path] = []
         try:
             for dir_path, dirnames, filenames in self.root.walk(on_error=_reraise_scandir_error):
-                if dir_path == self.root and self.history_dirname in dirnames:
-                    # Pruned in place, so the walk never descends into the
-                    # reserved history tree -- found auditing this in round
-                    # 47. Every entry under it was already discarded further
-                    # down (`if self.history_dirname in segments: continue`),
-                    # so the descent only ever cost work -- but it also meant
-                    # `on_error` re-raised any scandir failure INSIDE `.srcs`
-                    # and failed the whole listing. A `.srcs` that is
-                    # writable and traversable but not readable (0300 -- a
-                    # mode `_check_dir_is_usable()` accepts, so `/health` is
-                    # 200 and every single-page read/write keeps working)
-                    # took out GET /pages, the sidebar on every HTML page,
-                    # /recent-changes, /graph, backlinks and /check-links
-                    # with a 500 naming a path the listing never wanted. It
-                    # also falsified `list_asset_paths()`'s own documented
-                    # promise that a broken history tree cannot stop the
-                    # attachment listing. `list_history_paths()` walks that
-                    # tree deliberately and still reports its failures.
-                    dirnames.remove(self.history_dirname)
+                # Pruned in place, so the walk never descends into a
+                # directory whose entries this method discards anyway --
+                # found auditing this in round 47, widened to the whole
+                # discard rule in round 48. The two `continue`s further
+                # down (`if self.history_dirname in segments` / `if any(
+                # segment.startswith("."))`) already threw away every path
+                # under either kind at any depth, so the descent only ever
+                # cost work -- but it also meant `on_error` re-raised any
+                # scandir failure INSIDE one and failed the whole listing.
+                # A directory that is writable and traversable but not
+                # readable (0300 -- a mode `_check_dir_is_usable()`
+                # accepts, so `/health` is 200 and every single-page
+                # read/write keeps working) took out GET /pages, the
+                # sidebar on every HTML page, /recent-changes, /graph,
+                # backlinks and /check-links with a 500 naming a path the
+                # listing never wanted. It also falsified
+                # `list_asset_paths()`'s own documented promise that a
+                # broken history tree cannot stop the attachment listing.
+                # Round 47 removed exactly one name at exactly one level
+                # (`<root>/.srcs`), which left the identical failure in
+                # place for `<root>/.obsidian` -- present in EVERY Obsidian
+                # vault, which is this project's whole premise -- for
+                # `<root>/.git`, and for a nested `<root>/notes/.srcs`; the
+                # real vault at `wiki_data/` has all three names side by
+                # side at its root. The prune is the walk-side spelling of
+                # the discard rule, so it has to be the SAME rule.
+                # `list_history_paths()` walks the history tree
+                # deliberately and still reports its failures.
+                dirnames[:] = [name for name in dirnames if name != self.history_dirname and not name.startswith(".")]
                 found_paths.extend(dir_path / filename for filename in filenames if matches(filename))
         except OSError as exc:
             failing_path = getattr(exc, "filename", None) or str(self.root)
@@ -4950,10 +5050,15 @@ class LocalFileStorage(WikiStorage):
                 # `get_recent_changes()` (the very feed this guard exists
                 # to keep readable) reported for a page that was now live.
                 #
-                # Gated on the tombstone marker, not on "no live file":
-                # a page whose `.md` was removed out of band still has a
-                # HEAD that accurately describes its content, so rewriting
-                # that exact content is a genuine no-op and must stay one.
+                # Gated on the tombstone SHAPE -- the marker log together
+                # with the empty content both tombstones commit (round 48;
+                # see `_is_tombstone_head`, and the measured unbounded
+                # phantom versions the marker alone let a caller-supplied
+                # `message="[deleted]"` produce) -- and not on "no live
+                # file": a page whose `.md` was removed out of band still
+                # has a HEAD that accurately describes its content, so
+                # rewriting that exact content is a genuine no-op and must
+                # stay one.
                 head_entry = rcs.log(limit=1)[0] if (existing or captured) else None
                 head_content = rcs.checkout() if head_entry is not None else None
                 # `_for_simple_rcs(content)`, not `_with_simple_rcs_eol(
@@ -4968,7 +5073,7 @@ class LocalFileStorage(WikiStorage):
                 if (
                     head_entry is not None
                     and head_content == _for_simple_rcs(content)
-                    and not _is_tombstone_log(head_entry.get("log") or "")
+                    and not _is_tombstone_head(head_entry.get("log") or "", head_content or "")
                 ):
                     # HEAD as just read, not the `current_version` computed
                     # further up: on the capture branch that value predates
@@ -5917,27 +6022,39 @@ class LocalFileStorage(WikiStorage):
                         f"version {version!r} is ambiguous (multiple history entries share this "
                         "version number) and cannot be safely read",
                     )
-                content = rcs.checkout(version)
-                if isinstance(content, bytes):
-                    content = content.decode("utf-8", errors="replace")
-                # A `\r` in a reconstructed version means this `.srcs`
-                # predates round 47's `_without_cr()` fold, and every
-                # non-HEAD version in it is untrustworthy -- see that
-                # helper's own docstring for the measured failure. Nothing
-                # can recover the right bytes from such a chain: the
+                # A `\r` in the STORED history means this `.srcs` predates
+                # round 47's `_without_cr()` fold, and every version in it
+                # is untrustworthy -- see `_without_cr`'s own docstring for
+                # the measured failure and
+                # `_history_predates_the_carriage_return_fold`'s for why
+                # the question has to be asked of the file rather than of
+                # `checkout()`'s answer (round 47 asked the reconstruction,
+                # which is exactly what destroys the `\r`, so the guard
+                # refused HEAD -- the one version SimpleRCS reconstructs
+                # correctly -- and passed every wrong one). Nothing can
+                # recover the right bytes from such a chain: the
                 # information is not in the file. What this DOES do is
                 # stop the silent part -- a 200 carrying another version's
                 # content -- and say so, which is the same trade every
-                # other corruption guard in this method makes. It cannot
+                # other corruption guard in this method makes. Asked
+                # BEFORE the checkout, so a contaminated chain is never
+                # walked: the bound goes in front of the work. It cannot
                 # fire on history written since the fold, because no
-                # committed content contains a `\r` any more, and a
-                # reverse delta drops CRs, it never invents them.
-                if "\r" in content:
+                # committed content contains a `\r` any more.
+                if _history_predates_the_carriage_return_fold(history_path, entries):
+                    logger.error(
+                        "get_version: history for %r contains carriage returns -- refusing to read "
+                        "any version, its delta chain cannot be reconstructed correctly",
+                        rel_path,
+                    )
                     raise StorageCorruptionError(
                         rel_path,
                         f"version {version} comes from a history containing carriage returns, "
                         "which this page's delta chain cannot reconstruct correctly",
                     )
+                content = rcs.checkout(version)
+                if isinstance(content, bytes):
+                    content = content.decode("utf-8", errors="replace")
                 meta = entries_by_version[version]
                 if not content.strip() and not (meta.get("author") or meta.get("date")):
                     # Defense against the same SimpleRCS HEAD-detection
@@ -6144,6 +6261,30 @@ class LocalFileStorage(WikiStorage):
                             rel_path,
                             f"version {version!r} appears corrupted and cannot be safely diffed",
                         )
+                # Same carriage-return refusal as get_version()'s own
+                # identical one above (see
+                # `_history_predates_the_carriage_return_fold`), and
+                # `_without_cr`'s docstring already named this method as
+                # the second victim -- "`diff_versions()` builds a diff
+                # neither committed version contains" -- while round 47
+                # guarded only the sibling. Measured on a pre-fold chain
+                # (1.0 `'a\rb\nc\n'`, 1.1 `'a\rB\nc\n'`), this returned a
+                # 200 whose diff reports line 1 changing from `a` to `a\r`
+                # and says nothing about `b` -> `B`, the only real
+                # difference. `rcs.diff()` reconstructs both endpoints
+                # through the same reverse-delta chain `checkout()` walks,
+                # so the contamination is the same and so is the trade.
+                if _history_predates_the_carriage_return_fold(history_path, entries):
+                    logger.error(
+                        "diff_versions: history for %r contains carriage returns -- refusing to "
+                        "diff any versions, its delta chain cannot be reconstructed correctly",
+                        rel_path,
+                    )
+                    raise StorageCorruptionError(
+                        rel_path,
+                        f"versions {version_a}/{version_b} come from a history containing carriage "
+                        "returns, which this page's delta chain cannot reconstruct correctly",
+                    )
                 # `_fix_missing_hunk_header_newline()` -- see that
                 # function's own docstring (round 34): `rcs.diff()`'s raw
                 # output glues each hunk header directly onto its own

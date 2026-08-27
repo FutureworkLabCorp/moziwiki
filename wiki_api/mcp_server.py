@@ -120,11 +120,18 @@ Markup conventions (this wiki, not generic Markdown):
   paragraph counts, but only in a LOOSE list (a blank line between items).
   In a TIGHT list (no blank line) the item has no paragraph to hang the id
   on, so there the marker renders as literal visible text.
-- In a GFM table cell, escape ANY pipe you mean as content -- a wikilink's
-  display pipe included (`[[Page.md#H\\|shown]]`). Unescaped, the table is not
-  recognised at all: the whole block renders as a paragraph of literal `|`
-  characters. So the symptom is a missing table, not a split cell -- do not
-  go looking at the header row.
+- In a GFM table cell, escape ANY pipe you mean as content. Unescaped, the
+  table is not recognised at all: the whole block renders as a paragraph of
+  literal `|` characters. So the symptom is a missing table, not a split cell
+  -- do not go looking at the header row. There is ONE pipe the backslash
+  does not fix, and it is a wikilink's display pipe in the TARGET position:
+  `[[Page.md#H\\|shown]]` is fine, because the backslash lands in the HEADING
+  and the heading is slugified away, but `[[Page.md\\|shown]]` keeps it in the
+  TARGET -- nothing strips it, so the link asks for `Page.md\\` and renders
+  red even though `Page.md` exists, while `check_links` and the graph gain a
+  phantom page and the real one loses the backlink. There is no spelling of
+  `[[Page.md|shown]]` that survives a table cell: drop the alias and write
+  `[[Page.md]]`.
 
 Attachments:
 
@@ -744,11 +751,25 @@ async def update_page(path: str, content: str, base_version: str, author: str, m
         # refuses. It stays legal on the HTTP API, where a caller sends
         # the header deliberately and owns the decision -- which is why
         # this belongs in the adapter and not in `write_page`.
-        if base_version.strip() == "*":
+        #
+        # Checked per COMMA PART, not on the whole string -- round 47 wrote
+        # this guard as `base_version.strip() == "*"` and round 48 found it
+        # one comma short. `If-Match` is RFC 7232 §3.1's `"*" / 1#entity-tag`
+        # LIST, and `_if_match_satisfied` (storage/local.py) implements it as
+        # written: it splits on `,` and any part that strips to `*` satisfies
+        # the precondition. So `"1.0,*"`, `"*,*"`, `"*,"` and `' *,"9.9"'`
+        # each cleared a whole-string check and then overwrote whatever the
+        # page said now (measured). A guard that parses its argument
+        # differently from the code it is guarding is not a guard; this one
+        # has to use the consumer's unit, which is the part and not the
+        # string. Blank segments need no filtering here (storage drops them
+        # as formatting artifacts) because a blank part is never `*`.
+        if any(part.strip() == "*" for part in base_version.split(",")):
             raise RuntimeError(
-                "base_version must be a real version from read_page, not '*'. "
-                "'*' would overwrite whatever the page says now, discarding any "
-                "edit made since your read. Re-read the page and use its version."
+                "base_version must be a real version from read_page, not '*' "
+                "(nor a list containing one, such as '1.0,*'). A '*' would "
+                "overwrite whatever the page says now, discarding any edit made "
+                "since your read. Re-read the page and use its version."
             )
         try:
             page = _storage().write_page(

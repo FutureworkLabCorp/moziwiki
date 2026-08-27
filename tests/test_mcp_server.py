@@ -1002,7 +1002,20 @@ def test_move_page_tool_honours_an_optional_base_version(wiki: Path):
 # -- round 47 ---------------------------------------------------------------
 
 
-def test_update_page_refuses_the_wildcard_base_version(wiki: Path):
+#: Every spelling of `If-Match`'s wildcard that `storage/local.py`'s
+#: `_if_match_satisfied` accepts. RFC 7232 §3.1's grammar is `"*" /
+#: 1#entity-tag` -- a comma LIST -- and storage honours it as written: it
+#: splits on `,` and any part that strips to `*` satisfies the precondition.
+#: Round 47's guard compared the WHOLE string, so every entry below the first
+#: cleared it and then clobbered a stale-read edit (round 48, measured). This
+#: is the parametrized list because the property is "no spelling the consumer
+#: reads as a wildcard gets through", not "the literal `*` is rejected"; a new
+#: spelling goes here rather than into a second test.
+_WILDCARD_BASE_VERSIONS = ["*", " * ", "*,*", "1.0,*", "*,", ',"9.9", *', '\t*,"9.9"']
+
+
+@pytest.mark.parametrize("wildcard", _WILDCARD_BASE_VERSIONS)
+def test_update_page_refuses_the_wildcard_base_version(wiki: Path, wildcard: str):
     """`base_version` goes straight to `if_match`, and RFC 7232 §3.1 makes
     `If-Match: *` match ANY current representation -- so `"*"` was a plain
     last-write-wins overwrite, reachable from the one surface AGENTS.md
@@ -1013,15 +1026,69 @@ def test_update_page_refuses_the_wildcard_base_version(wiki: Path):
     that and reaches for a wildcard is doing the ordinary thing; the surface
     has to be what refuses. It stays legal on the HTTP API, where a caller
     sends the header deliberately.
+
+    Parametrized over `_WILDCARD_BASE_VERSIONS` since round 48: the guard has
+    to parse its argument the way the code it guards does. `If-Match` is a
+    comma list, so `"1.0,*"` is a wildcard to storage while a whole-string
+    comparison sees an ordinary version -- the page below is at 1.1, and the
+    write lands on top of it with no conflict reported.
     """
     run(create_page(path="Alpha.md", content="alice's work\n", author="alice"))
+    run(update_page(path="Alpha.md", content="alice's second edit\n", base_version="1.0", author="alice"))
 
     with pytest.raises(RuntimeError, match=r"base_version"):
-        run(update_page(path="Alpha.md", content="clobbered\n", base_version="*", author="bob"))
+        run(update_page(path="Alpha.md", content="clobbered\n", base_version=wildcard, author="bob"))
 
-    assert run(read_page(path="Alpha.md"))["content"] == "alice's work\n"
+    assert run(read_page(path="Alpha.md"))["content"] == "alice's second edit\n"
 
     # ...and a real version still works, so this did not just break updates.
     base = run(read_page(path="Alpha.md"))["version"]
     run(update_page(path="Alpha.md", content="bob's edit\n", base_version=base, author="bob"))
     assert run(read_page(path="Alpha.md"))["content"] == "bob's edit\n"
+
+
+# -- round 48 ---------------------------------------------------------------
+
+
+def test_the_table_pipe_rule_the_instructions_deploy_is_the_one_the_renderer_implements():
+    """INSTRUCTIONS is the DEPLOYED copy of this wiki's markup rules, so a
+    rule that is wrong there is wrong in every agent's context window.
+
+    Round 47's version said to escape ANY content pipe in a table cell, "a
+    wikilink's display pipe included", and gave `[[Page.md#H\\|shown]]` as the
+    example. That example works for a reason that does not generalise: the
+    backslash lands in the HEADING group, which `slugify_heading()` drops. In
+    the far commoner target-position alias the backslash lands in the TARGET,
+    nothing unescapes it, and the link asks for `Page.md\\` -- a red link even
+    though `Page.md` exists, plus a phantom node in `/graph` and `check_links`
+    and a missing backlink on the real page. There is no spelling of
+    `[[Page.md|shown]]` that survives a table cell, which is why the rule now
+    says to drop the alias.
+
+    Pinned against the real renderer rather than by reading the prose, so the
+    instruction cannot drift from the behaviour it describes.
+    """
+    from wiki_api.markup import extract_wikilinks  # noqa: PLC0415
+    from wiki_api.mcp_server import INSTRUCTIONS  # noqa: PLC0415
+    from wiki_api.render import render_page_html  # noqa: PLC0415
+
+    def cell(link: str) -> str:
+        return render_page_html(f"| a | b |\n|---|---|\n| {link} | y |\n", ["Page.md"])
+
+    # The two spellings INSTRUCTIONS names as correct.
+    heading_form = cell(r"[[Page.md#H\|shown]]")
+    assert "<table" in heading_form
+    assert '<a class="wikilink" href="/wiki/Page.md#h">shown</a>' in heading_form
+
+    no_alias = cell("[[Page.md]]")
+    assert "<table" in no_alias
+    assert 'href="/wiki/Page.md"' in no_alias and "wikilink-new" not in no_alias
+
+    # ...and the one it now warns about, which is why it stopped recommending it.
+    broken = cell(r"[[Page.md\|shown]]")
+    assert "wikilink-new" in broken, "the escaped target-position pipe is a red link"
+    assert "Page.md%5C.md" in broken, "the backslash stayed in the target"
+    assert [link.target for link in extract_wikilinks(r"| [[Page.md\|shown]] |")] == ["Page.md\\"]
+
+    assert "drop the alias" in INSTRUCTIONS
+    assert "display pipe included" not in INSTRUCTIONS

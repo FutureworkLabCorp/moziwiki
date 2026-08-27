@@ -21,10 +21,16 @@ used to be — the interactive feature set (zoom/pan, local/N-hop graph, tag
 nodes, search-filter, orphan toggle, force sliders) isn't worth
 hand-rolling, but the "no persisted index, compute on the fly" philosophy
 (docs/SPEC.md §4) still applies to the *data* (storage.get_link_graph) —
-only the rendering gained a dependency, not the data model. The other two
-are quieter but not smaller: sidebar.js ships on EVERY screen here that
-renders a sidebar (base.html), and mermaid_init.js on any page view whose
-content needs it — so "which inline scripts does a given response carry" is
+only the rendering gained a dependency, not the data model. Others do not,
+and naming a few of them is not a claim to have named them all (round 47
+replaced a count here and round 48 found "the other two" had rotted the same
+way, past office_preview.js): sidebar.js ships on EVERY screen here that
+renders a sidebar (base.html), mermaid_init.js on any page view whose content
+needs it, and office_preview.js — the largest of them, and the only script
+here that assigns `innerHTML` (AGENTS.md's
+`test_every_html_sink_in_the_page_scripts_is_declared` is that boundary's
+guard) — on any page view carrying an Office embed (`needs_office`, in
+`view_page` below). So "which inline scripts does a given response carry" is
 answered by the templates, not by this list.
 
 Everything in this module now returns DATA to a template rather than
@@ -947,11 +953,21 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
         # a repeated literal -- see MERMAID_BLOCK_MARKER's comment for why,
         # and for why page content cannot forge it).
         needs_mermaid=render.MERMAID_BLOCK_MARKER in content_html,
-        # Third gate, same shape as the two above, and deliberately NOT
-        # skipped because the saving is small. What it gates is a `<dialog>`
-        # and ~3 KB of inline script rather than a 3.5 MB bundle -- but "a
-        # page pays only for what it uses" stops being a property anyone can
-        # rely on the first time it is applied selectively. Detected by the
+        # Third gate, same shape as the two above. What it gates is
+        # everything view_page.html puts inside `{% if needs_office %}`: a
+        # `<dialog>`, office_preview.js, and -- since office.css moved out of
+        # wiki.css, see that file's own header -- a stylesheet BIGGER than
+        # the script. Measured today, 97,568 bytes of block for 52,482 of
+        # CSS, 44,620 of JS and 466 of markup. This comment read "a
+        # `<dialog>` and ~3 KB of inline script", which was true when the
+        # script was 4 KB and the CSS was still global, and it was the
+        # premise of the argument it then made: that the gate is kept even
+        # though the saving is small, because "a page pays only for what it
+        # uses" stops being a property anyone can rely on the first time it
+        # is applied selectively. That argument never needed the number and
+        # still stands; what rots is the size, so what has to stay true here
+        # is the ENUMERATION -- the stylesheet is the largest item under
+        # this flag and was the item the sentence omitted. Detected by the
         # exact opening tag render.py's Office branch emits (a shared
         # constant, not a repeated literal -- see MERMAID_BLOCK_MARKER's
         # comment, including why page content cannot forge it).

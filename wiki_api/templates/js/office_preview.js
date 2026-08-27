@@ -305,8 +305,13 @@
   //     scroll container, so a 100-row table runs off the bottom of its page
   //     onto the desk; and it, too, has nothing to label.
   //   * Appending block-by-block and asking the browser after each one is
-  //     exact and costs one forced layout per block (578 of them at the block
-  //     cap) for the identical page assignment this gets in three.
+  //     exact and costs one forced layout per block -- at most 400 of them,
+  //     `office.py`'s `_MAX_BLOCKS`, which is applied with `del
+  //     blocks[_MAX_BLOCKS:]` before `_group_lists()` can only reduce the
+  //     count, and this article gets exactly one top-level child per block --
+  //     for the identical page assignment this gets in three. (That number
+  //     read 578 for one round, which is not a count this fragment can
+  //     reach.)
   //
   // So: ONE read phase in which nothing writes to the DOM -- a single layout
   // serves all of it -- which decides both the page assignment and every cut
@@ -531,9 +536,18 @@
 
   // The cuts are performed from the LAST one backwards, so every recorded
   // (container, offset) is still valid when it is used. A tail is a shallow
-  // clone with the `id` stripped -- a duplicated heading id would make an
-  // outline row ambiguous -- and `data-cont` set, which is this file's own
-  // attribute and nothing the file chose. Note that `extractContents()` across
+  // clone with `data-cont` set, which is this file's own attribute and nothing
+  // the file chose, and with the `id` stripped -- which today strips nothing.
+  // That is worth stating rather than leaving as an implied guarantee: this
+  // function is only ever handed a `kind: "text"` unit, `unitsOf` returns that
+  // kind only for `<p>`/`<blockquote>`, and the ONE element the document
+  // fragment gives an `id` is a heading (`h3`..`h6`, `id="office-hN"`), which
+  // `unitsOf` answers `null` for and which is therefore moved whole, never
+  // cut. So the duplicate-id ambiguity the outline lookup would suffer from
+  // (`root.querySelector("[id='...']")` matching a tail) is not reachable
+  // through here; the call stays as the shape a future cuttable, id-bearing
+  // element would need, and `cutItems`/`cutRows` would need it too -- they
+  // strip nothing. Note that `extractContents()` across
   // a partially-selected `<strong>` clones that ancestor into the tail, so the
   // paginated DOM is no longer a pure function of the server's fragment.
   function cutText(node, cuts) {
@@ -598,10 +612,24 @@
     var flatWidth = article.clientWidth - parseFloat(flat.paddingLeft) - parseFloat(flat.paddingRight);
     if (Math.abs(flatWidth - paper.width) > 1) {
       // The SIZE half of this state is said by the fragment itself
-      // (`.office-note-squeezed`, swapped in by the same breakpoint that does
-      // the squeezing), because a reader whose script never ran is in it too.
+      // (`.office-note-squeezed`, swapped in by the same query that does the
+      // squeezing), because a reader whose script never ran is in it too.
       // What is left for this sentence is the half only this function knows.
-      refuse(root, "Pages are not laid out at this window width; a wider window shows them.");
+      //
+      // IT NAMES REOPENING, NOT WIDENING, because reopening is the recovery
+      // this file actually implements. Pagination is reached once per fragment
+      // load (`initDoc` -> `schedulePagination`) and there is no `resize`
+      // listener; the one MediaQueryList here is the outline's. So the earlier
+      // wording -- "a wider window shows them" -- promised a live recovery
+      // that does not happen: measured, a refusal at 600px was still there,
+      // with zero sheets, after widening to 1500px, sitting under the
+      // media-query note that had by then swapped back to "The page size is
+      // the file's own". Closing the dialog clears the panel and the next open
+      // refetches the fragment, so the sentence below is a true instruction.
+      // Making the crossing retry instead is the other fix, and it is a real
+      // one: it needs a module-scope listener (the shape `syncOutline` uses),
+      // and it has to take this note back off before it re-runs.
+      refuse(root, "Pages are not laid out at this window width; reopen the preview in a wider window to see them.");
       return;
     }
     var H = paper.height;
@@ -670,7 +698,6 @@
         var edges = info.edges;
         var bottom = tops[i] - cur + H;
         var cuts = [];
-        var startAt = 0;
         var ok = true;
         var startPage = page;
         var u;
@@ -683,9 +710,20 @@
         }
         for (u = 1; u < info.n; u++) {
           if (edges[u + 1] <= bottom + 0.5) continue;
-          // One unit taller than a whole page. It cannot be cut, so it stays
-          // whole and its sheet grows -- see the tall sweep below.
-          if (u === startAt) continue;
+          // A UNIT TALLER THAN A WHOLE PAGE needs no case here, and the guard
+          // that used to sit on this line could not have been it: it read
+          // `if (u === startAt) continue;` over a `startAt` that began at 0
+          // and was only ever assigned the current `u` AFTER this test, after
+          // which `u` increments -- so `startAt < u` held at every test and
+          // the branch was unreachable (proved by that invariant, and by
+          // brute force over 300,000 random edge/bottom configurations,
+          // monotonic and not). Both it and the variable it read are gone,
+          // because a comment claiming this case is handled here is how the
+          // next reader loses the cut that really handles it. What keeps such a
+          // unit whole is the ORDINARY cut: this iteration cuts before it,
+          // `bottom` becomes `edges[u] + H`, and because the unit alone
+          // exceeds `H` the next iteration cuts after it -- one unit, one
+          // page -- and the tall sweep below grows that sheet to fit it.
           var cut = { at: u };
           if (info.kind === "text") {
             info.flat = info.flat || flattenText(node);
@@ -699,7 +737,6 @@
             info.lastOffset = caret.global;
           }
           cuts.push(cut);
-          startAt = u;
           bottom = edges[u] + H;
         }
         // ORPHAN CONTROL for a split block, the same rule as for a heading and

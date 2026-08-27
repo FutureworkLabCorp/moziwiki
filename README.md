@@ -164,7 +164,9 @@ wiki_api/
   templating.py                     # Jinja2 환경 + 필터/전역 (autoescape=on, StrictUndefined)
   templates/                         # Jinja2 템플릿 — 화면당 1개 + base.html/_macros.html
     search.html                       # 검색 화면 (/search-page) — JSON은 /search
-    wiki.css                          # 전체 스타일시트 (base.html이 <style>로 인라인)
+    wiki.css                          # 전역 스타일시트 — base.html이 모든 페이지에 <style>로 인라인
+    office.css                        # 오피스 미리보기 전용 시트 — wiki.css에 없는 유일한 시트,
+                                      #  view_page.html이 {% if needs_office %} 게이트에서만 인라인
     office_preview.html               # /assets/{path}/preview 응답 — 페이지가 아니라 조각(fragment)
     js/edit_save.js, js/graph.js,      # 인라인 <script> 본문 — 보간 없는 순수 JS
       js/mermaid_init.js, js/sidebar.js,
