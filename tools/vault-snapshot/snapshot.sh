@@ -162,6 +162,15 @@ except Exception:
 err = os.environ.get("SNAP_ERROR") or None
 prev_fail = prev.get("consecutive_failures")
 prev_fail = prev_fail if isinstance(prev_fail, int) and prev_fail >= 0 else 0
+# The restore proof needs two things the fields above cannot say. `last_verified`
+# records the last SUCCESS and must keep doing so, but `verify_due()` read it as
+# "when did we last look" -- so a FAILING proof stayed due forever and re-ran a
+# full clone plus a whole-vault byte comparison on every tick. These two carry
+# "when did we last look" and "how many looks in a row failed" instead.
+verified = os.environ.get("SNAP_VERIFIED")
+verify_err = os.environ.get("SNAP_VERIFY_ERROR")
+prev_vfail = prev.get("consecutive_verify_failures")
+prev_vfail = prev_vfail if isinstance(prev_vfail, int) and prev_vfail >= 0 else 0
 out = {
     "schema": 1,
     "vault": os.environ.get("SNAP_VAULT") or None,
@@ -173,9 +182,14 @@ out = {
     "commit": os.environ.get("SNAP_COMMIT") or prev.get("commit"),
     "last_push": (now if os.environ.get("SNAP_PUSHED") == "yes"
                   else prev.get("last_push")),
-    "last_verified": os.environ.get("SNAP_VERIFIED") or prev.get("last_verified"),
-    "last_verify_error": (os.environ.get("SNAP_VERIFY_ERROR") or None
-                          if os.environ.get("SNAP_VERIFIED") or os.environ.get("SNAP_VERIFY_ERROR")
+    "last_verified": verified or prev.get("last_verified"),
+    "last_verify_attempt": (now if (verified or verify_err)
+                            else prev.get("last_verify_attempt")),
+    "consecutive_verify_failures": (0 if verified
+                                    else prev_vfail + 1 if verify_err
+                                    else prev_vfail),
+    "last_verify_error": (verify_err or None
+                          if verified or verify_err
                           else prev.get("last_verify_error")),
 }
 tmp = path + ".tmp"
@@ -187,7 +201,18 @@ os.replace(tmp, path)
 }
 
 on_exit() {
-    [ -n "$HELD_LOCK" ] && [ -n "$LOCK_DIR" ] && rm -rf "$LOCK_DIR"
+    # Only a lock this run still OWNS. The stale-lock breaker below can
+    # legitimately take the lock away from a run that is STILL ALIVE -- the age
+    # gate fires on mtime and is consulted precisely when `kill -0` said the pid
+    # is alive -- and an unconditional `rm -rf` here then deleted the NEWER
+    # run's lock on the way out, leaving the following tick free to start a
+    # third concurrent run. The pid file is the token: whoever wrote it last
+    # holds the lock, and a run that has been broken out of finds someone else's
+    # pid there and leaves it alone.
+    if [ -n "$HELD_LOCK" ] && [ -n "$LOCK_DIR" ] &&
+        [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || echo "")" = "$$" ]; then
+        rm -rf "$LOCK_DIR"
+    fi
     write_status
 }
 trap on_exit EXIT
@@ -208,7 +233,51 @@ if ! vault_owns_repo; then
     if owner=$(git_v rev-parse --show-toplevel 2>/dev/null) && [ -n "$owner" ]; then
         die "$VAULT_ROOT is not its own git repo -- it sits inside $owner. Refusing to commit: this would snapshot THAT repository. Run ./init-vault-repo.sh"
     fi
+    # git's own stderr, not /dev/null. `rev-parse` fails for two very different
+    # reasons and only one of them is "not initialised yet". The other is git
+    # REFUSING a repository it can see perfectly well -- `detected dubious
+    # ownership in repository at '<vault>'`, which is what the README's Linux
+    # migration produces (`sudo chown -R 10001:10001 wiki_data` for the
+    # container, timer running as the deploy user) and which prints its own
+    # one-line fix. Answering that with "not a git repo (run
+    # ./init-vault-repo.sh)" is worse than unhelpful: that string is what lands
+    # in `last_error` and on the wiki's banner, and FOLLOWING it re-inits with
+    # the DEFAULT `GIT_DIR`, which MOVES the snapshot repository out from under
+    # every path the operator recorded (measured: `git clone
+    # /srv/snapshot-repo.git` afterwards -> `repository does not exist`).
+    #
+    # The two are told apart structurally, not by matching git's wording: a
+    # `.git` that EXISTS while `rev-parse` still fails is a repository being
+    # refused, never an uninitialised vault.
+    _why=$(git_v rev-parse --show-toplevel 2>&1 >/dev/null | tr '\n\t' '  ' | tr -s ' ')
+    if [ -e "$VAULT_ROOT/.git" ]; then
+        die "git will not open the repository at $VAULT_ROOT${_why:+ -- $_why}"
+    fi
     die "not a git repo: $VAULT_ROOT (run ./init-vault-repo.sh)"
+fi
+
+# `--separate-git-dir` leaves the vault holding a `.git` FILE whose `gitdir:`
+# line is the ONLY tie between worktree and repository -- `git init` writes no
+# `core.worktree` to go with it. So `cp -R wiki_data wiki_data.test` produces a
+# SECOND vault pointing at the FIRST one's repository, and `vault_owns_repo`
+# above passes for it: `--show-toplevel` is wherever the `.git` file was found,
+# which is the copy. Measured -- the copy committed onto the original's branch,
+# the original's next tick committed a full revert of that, restoring any commit
+# yielded whichever vault ran last, and `lock_key` below (a cksum of the shared
+# git dir) came out IDENTICAL for the two, so the per-vault lock silently became
+# a shared one. Both README ("복사하면 끊긴다") and SPEC §9.5 said copying breaks
+# the pointer. It does not; nothing breaks, which is the problem.
+#
+# One stamp in the repository closes both. Written on first sight, so an
+# existing vault adopts it silently; a vault that legitimately MOVED is a
+# one-line fix the error names.
+_real_vault=$(cd -- "$VAULT_ROOT" && pwd -P)
+_stamped=$(git_v config --local --get vaultsnapshot.vault 2>/dev/null || echo "")
+if [ -z "$_stamped" ]; then
+    git_v config --local vaultsnapshot.vault "$_real_vault" ||
+        die "could not record the vault path in the snapshot repository"
+elif [ "$_stamped" != "$_real_vault" ]; then
+    die "this snapshot repository belongs to $_stamped, not $_real_vault -- a COPIED vault shares the original's repository and the two revert each other every tick. If the vault moved: git -C $VAULT_ROOT config vaultsnapshot.vault $_real_vault -- if this is a copy: ./init-vault-repo.sh $VAULT_ROOT <its-own-git-dir>"
 fi
 
 # --- one run at a time, PER VAULT --------------------------------------------
@@ -241,8 +310,21 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     fi
     if [ -n "$stale_reason" ]; then
         log "breaking stale lock: $stale_reason"
-        rm -rf "$LOCK_DIR"
-        mkdir "$LOCK_DIR" 2>/dev/null || { SKIP_STATUS=yes; exit 0; }
+        rm -rf "$LOCK_DIR" 2>/dev/null
+        # Seeing wreckage is not the same as clearing it. `rm -rf` fails
+        # whenever the lock directory belongs to another uid in a sticky
+        # `/tmp` -- a `sudo ./snapshot.sh` killed by hand (the README's own
+        # recovery step) leaves a root-owned one behind, and the lock path is
+        # a world-writable name any local user can derive and `mkdir` once.
+        # This used to `exit 0` with SKIP_STATUS, i.e. no log line of its own
+        # and NO STATUS FILE AT ALL: on a fresh install the wiki then reports
+        # `absent` / "No vault snapshot configured." with no banner (SPEC
+        # §9.6), so an installed, permanently wedged tool read exactly like a
+        # tool nobody installed -- quieter than the wedge this whole block
+        # exists to prevent. Measured: three consecutive ticks, identical, the
+        # only trace `rm`'s own EPERM on stderr.
+        mkdir "$LOCK_DIR" 2>/dev/null ||
+            die "could not break the stale lock at $LOCK_DIR ($stale_reason) -- remove it by hand; backups are STOPPED until then"
     else
         log "another snapshot is running -- skipping this tick"
         SKIP_STATUS=yes
@@ -254,8 +336,28 @@ HELD_LOCK=yes
 
 # The eol guard is the one rule whose absence CORRUPTS rather than annoys. A
 # vault missing it snapshots fine for months; the damage only appears when
-# someone restores, and then every page compares unequal to its history and
-# takes an `(external edit)` version nobody made -- the restore forges history.
+# someone restores.
+#
+# WHAT the damage is changed in round 47 and this said the old thing until
+# round 51. The story here used to be "every page compares unequal to its
+# history and takes an `(external edit)` version nobody made". That is now
+# impossible: `_without_cr()` folds CRLF and bare CR to LF and BOTH sides of
+# every live-vs-HEAD comparison go through `_for_simple_rcs()`, so the drift
+# test is CR-insensitive by design. Measured, on the real storage layer: an
+# LF page whose restore rewrote it to CRLF (and the reverse) gives
+# `captured=[]`, one version, no forgery, while the control -- a changed WORD
+# -- captures `(external edit)` as it always did.
+#
+# What an EOL-rewriting restore actually does is drop CR bytes silently, and
+# for a `.srcs` written BEFORE that fold those CR bytes are the signal
+# `_history_predates_the_carriage_return_fold()` reads to REFUSE a delta chain
+# it cannot reconstruct. Measured: a pre-fold history answered
+# `StorageCorruptionError` for 1.0 and 1.1 before the rewrite and, with its two
+# CRs turned into LFs, answered 200 for both -- serving 1.1's text as 1.0.
+# A refusal turned into a silent wrong answer is still the worst outcome this
+# tool has, which is why the rule keeps its place; the mechanism is simply not
+# the one that was written here.
+#
 # It cannot be shipped by the project repo (WIKI_ROOT is gitignored there), so
 # a hand-made vault can plausibly lack it. Check on every run, not at setup.
 # Both trees are probed. A hand-written `*.md -text` looks right and leaves the
@@ -263,8 +365,9 @@ HELD_LOCK=yes
 for probe in "probe.md" ".srcs/probe.md.srcs"; do
     if [ "$(git_v check-attr text -- "$probe" 2>/dev/null)" != "$probe: text: unset" ]; then
         log "WARNING: '* -text' does not cover $probe in $VAULT_ROOT/.gitattributes --"
-        log "         restores from this repo may rewrite line endings and forge"
-        log "         (external edit) versions. Fix: ./init-vault-repo.sh"
+        log "         a restore from this repo may rewrite line endings, which drops CR"
+        log "         bytes silently; a pre-round-47 .srcs then reads as sound when it is"
+        log "         not, and serves another version's text. Fix: ./init-vault-repo.sh"
     fi
 done
 
@@ -283,9 +386,21 @@ done
 # record) is precisely the state that snapshot froze. curl's exit code tells them
 # apart: 22 is "the server answered, with an error status". Its own message names
 # the status, so stderr goes to a file instead of /dev/null.
+#
+# There is a THIRD case, and it is not about the server at all: curl missing
+# from PATH exits 127, which left `$summary` at its initial value -- a positive
+# claim that $WIKI_URL did not respond -- and committed that sentence on every
+# tick while the wiki was up and serving. Reconcile never runs in that state, so
+# out-of-band edits never reach history, which is exactly what the
+# reconcile-first ordering exists to prevent, and `git -C wiki_data log` blames
+# the wiki for it. `python_bin` gets a three-candidate search and an explicit
+# no-python branch; curl gets this one.
 _curl_err=$(mktemp "${TMPDIR:-/tmp}/vault-reconcile.XXXXXX") || _curl_err=/dev/null
 summary="reconcile: skipped (no response from $WIKI_URL)"
-if response=$(curl -fsS --max-time 120 -X POST "$WIKI_URL/reconcile" 2>"$_curl_err"); then
+if ! command -v curl >/dev/null 2>&1; then
+    summary="reconcile: SKIPPED (curl is not on PATH) -- out-of-band edits are NOT in history"
+    log "$summary"
+elif response=$(curl -fsS --max-time 120 -X POST "$WIKI_URL/reconcile" 2>"$_curl_err"); then
     if [ -n "$python_bin" ]; then
         parsed=$(printf '%s' "$response" | "$python_bin" -c '
 import json, sys
@@ -383,6 +498,27 @@ if ! add_error=$(git_v add -A 2>&1); then
         add_error=$(git_v add -A 2>&1) || die "git add failed after clearing the stale lock: $add_error"
     fi
 fi
+# `git add -A` EXITS 0 on a directory it cannot open. It prints `warning: could
+# not open directory 'attachments/': Permission denied` and stages everything
+# else, and that warning was captured into `$add_error` and -- because the
+# command SUCCEEDED -- never printed, never logged, never recorded. Nothing
+# downstream can see the hole: `diff --cached --quiet` says nothing changed,
+# `kb_of()` under-reports for the same reason, and BOTH of `run_verify`'s
+# enumerations are blind (the byte comparison walks the CLONE by construction,
+# and `ls-files --others --ignored` cannot open the directory either). Measured
+# on a vault with a root-owned `attachments/`: `restore verified: 4 files
+# byte-identical and nothing in the vault outside them`, `consecutive_failures`
+# 0, banner ok, and an irreplaceable file in no snapshot anywhere.
+#
+# So a SUCCESSFUL add that still had something to say is a PARTIAL add, and a
+# partial backup is a failed backup: it is recorded as the run's error, which is
+# the only channel the wiki's banner reads. The commit below still happens --
+# backing up what IS readable is strictly better than backing up nothing.
+if [ -n "$add_error" ]; then
+    add_error=$(printf '%s' "$add_error" | head -n1)
+    log "WARNING: git add did not stage everything -- $add_error"
+    STATUS_ERROR="git add did not stage everything -- $add_error"
+fi
 if git_v diff --cached --quiet; then
     status_commit=$(git_v rev-parse --short HEAD 2>/dev/null || echo "")
     log "nothing changed since the last snapshot"
@@ -442,11 +578,16 @@ fi
 # the exact shape section 9.6 exists to rule out.
 #
 # One case this cannot make loud: `du` on a tree it can only PARTLY read
-# returns a small number, not an error, so it under-reports instead of failing
-# (measured). That needs a vault the timer's user cannot fully read, which is
-# the ownership mismatch the README's migration checklist covers -- and there
-# git refuses first, several steps above this one, so this is the second
-# symptom rather than the first.
+# under-reports instead of failing -- GNU coreutils 9.1 prints a small number
+# AND exits 1, `kb_of` discards the status, and BSD du behaves the same way, so
+# the number arrives looking ordinary either way. That needs a vault the
+# timer's user cannot fully read. This comment used to accept that on the
+# ground that "git refuses first, several steps above this one"; git does NOT
+# refuse -- dubious-ownership refusal is about the worktree ROOT, never a
+# subdirectory, and `git add -A` warns and exits 0 on an unreadable subtree.
+# The step that now speaks first is the `$add_error` check in step 3, which
+# turns that warning into the run's error, so this really is the second symptom
+# rather than the first.
 kb_of() {
     # `-sk` (not `-h`) so the number is comparable and safe to do arithmetic on;
     # BSD and GNU du agree on it. A non-numeric result counts as no result.
@@ -506,21 +647,43 @@ fi
 # Runs inside the lock, and its failure does NOT fail the snapshot -- the
 # snapshot did happen, and conflating the two would hide a good backup behind a
 # bad verification.
+# How many consecutive FAILED restore proofs are retried on the very next tick
+# before the ordinary schedule takes over again. Retrying a TRANSIENT failure
+# promptly is clearly wanted; a PERMANENT one must not get the same treatment
+# forever. It did: a failed proof left `last_verified` untouched, `verify_due()`
+# read only that field, so the proof stayed due and re-ran a full `git clone`
+# plus a byte-for-byte read of every tracked file on both sides every 15
+# minutes, indefinitely -- while the log line asserted `(every 7d)` on each of
+# the 96 daily runs. The states that reach it are documented as permanent (a
+# pre-existing `.gitignore` hiding `attachments/`, README's own case, which
+# `tests/test_vault_snapshot.py` pins), so the cap is what makes the log line
+# true again.
+VERIFY_RETRIES=3
+
+# Exit 0 = due on schedule, 2 = due as a retry after a failure, 1 = not due.
 verify_due() {
-    SNAP_FILE=$STATUS_FILE SNAP_DAYS=$VERIFY_EVERY_DAYS "$python_bin" -c '
+    SNAP_FILE=$STATUS_FILE SNAP_DAYS=$VERIFY_EVERY_DAYS SNAP_RETRIES=$VERIFY_RETRIES "$python_bin" -c '
 import datetime, json, os, sys
 try:
     with open(os.environ["SNAP_FILE"], encoding="utf-8") as fh:
-        stamp = json.load(fh)["last_verified"]
-    when = datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(
-        tzinfo=datetime.timezone.utc)
+        prev = json.load(fh)
+    fails = prev.get("consecutive_verify_failures")
+    fails = fails if isinstance(fails, int) and fails >= 0 else 0
+    if 0 < fails <= int(os.environ["SNAP_RETRIES"]):
+        sys.exit(2)  # the last attempt failed and the allowance is not spent
+    # The clock is the last time we LOOKED, not the last time we succeeded:
+    # reading `last_verified` alone is what made a permanent failure due on
+    # every tick forever.
+    stamps = [s for s in (prev.get("last_verified"), prev.get("last_verify_attempt")) if s]
+    when = max(datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=datetime.timezone.utc) for s in stamps)
     # Inside the try on purpose: the shell already rejects a non-numeric
     # interval above, so this is unreachable -- but if it ever were reached,
     # failing toward "verify now" is visible in the log, while failing toward
     # "not due" is the silence that made this a bug in the first place.
     every = int(os.environ["SNAP_DAYS"])
 except Exception:
-    sys.exit(0)  # never verified, record unreadable, or a bad interval -- verify now
+    sys.exit(0)  # never looked, record unreadable, or a bad interval -- verify now
 age = datetime.datetime.now(datetime.timezone.utc) - when
 sys.exit(0 if age.days >= every else 1)
 ' 2>/dev/null
@@ -637,15 +800,23 @@ else:
 
 if [ -z "$python_bin" ] || [ "$VERIFY_EVERY_DAYS" = "0" ]; then
     :
-elif verify_due; then
-    log "verifying that this backup restores (every ${VERIFY_EVERY_DAYS}d)"
-    if verify_msg=$(run_verify 2>&1); then
-        status_verified=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-        status_verify_error=""
-        log "restore verified: $verify_msg"
-    else
-        status_verified=""
-        status_verify_error=$verify_msg
-        log "WARNING: RESTORE VERIFICATION FAILED -- $verify_msg"
+else
+    verify_due
+    _due=$?
+    if [ "$_due" != 1 ]; then
+        if [ "$_due" = 2 ]; then
+            log "verifying that this backup restores (retrying: the last attempt failed -- after $VERIFY_RETRIES retries it waits ${VERIFY_EVERY_DAYS}d again)"
+        else
+            log "verifying that this backup restores (every ${VERIFY_EVERY_DAYS}d)"
+        fi
+        if verify_msg=$(run_verify 2>&1); then
+            status_verified=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+            status_verify_error=""
+            log "restore verified: $verify_msg"
+        else
+            status_verified=""
+            status_verify_error=$verify_msg
+            log "WARNING: RESTORE VERIFICATION FAILED -- $verify_msg"
+        fi
     fi
 fi

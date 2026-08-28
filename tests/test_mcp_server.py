@@ -1323,3 +1323,249 @@ def test_the_table_pipe_rule_the_instructions_deploy_is_the_one_the_renderer_imp
 
     assert "drop the alias" in INSTRUCTIONS
     assert "display pipe included" not in INSTRUCTIONS
+
+
+# -- round 51 ---------------------------------------------------------------
+
+
+#: The character classes `dependencies.get_author()` refuses in
+#: `X-Wiki-Author` and that reached `rcs.commit(author=...)` unchecked
+#: through every MCP write tool until round 51. One list, driven against all
+#: three write tools below, because the property is "this surface applies the
+#: author rules the HTTP one does", not "ESC is rejected".
+#:
+#: U+202E is the one with a named consequence: `config._BIDI_CONTROL_CODEPOINTS`
+#: documents it as CVE-2021-42574 "Trojan Source" text spoofing that
+#: `html.escape()` does not neutralise, and it reached the rendered
+#: `/wiki/{path}` and `/recent-changes` HTML verbatim.
+_REFUSED_AUTHORS = [
+    "alice‮dm.exe",  # bidi override -- spoofs the displayed name
+    "a\x1b[31mred",  # ESC -- ANSI escape, durable in .srcs history
+    "a\x00b",  # NUL
+    "a\nnot-a-name",  # an author name is a single line
+    "a\x85b",  # Unicode NEL
+]
+
+
+@pytest.mark.parametrize("author", _REFUSED_AUTHORS)
+def test_create_page_refuses_an_author_the_http_surface_refuses(wiki: Path, author: str):
+    """Regression test for a confirmed round-51 audit finding: every rule
+    this app states about an author name lived on the HTTP path only.
+
+    `dependencies.get_author()` caps `X-Wiki-Author` at 200 characters and
+    rejects everything `config._has_control_character()` flags; storage
+    deliberately validates only `path`; so nothing between the model and
+    `rcs.commit(author=...)` checked anything at all. The guarded surface
+    was the one with no authentication, and the token-gated one was the
+    unguarded one -- confirmed by writing all five values below through
+    `create_page` and reading them back out of `get_recent_changes`.
+    """
+    with pytest.raises(RuntimeError, match=r"author must not contain control characters"):
+        run(create_page(path="Spoof.md", content="body\n", author=author))
+    # ...and nothing was written: the check runs before the storage call.
+    assert run(list_pages())["paths"] == []
+
+
+@pytest.mark.parametrize("author", _REFUSED_AUTHORS)
+def test_update_page_refuses_an_author_the_http_surface_refuses(wiki: Path, author: str):
+    run(create_page(path="Spoof.md", content="v1\n", author="alice"))
+    with pytest.raises(RuntimeError, match=r"author must not contain control characters"):
+        run(update_page(path="Spoof.md", content="v2\n", base_version="1.0", author=author))
+    assert run(read_page(path="Spoof.md"))["content"] == "v1\n"
+
+
+@pytest.mark.parametrize("author", _REFUSED_AUTHORS)
+def test_move_page_refuses_an_author_the_http_surface_refuses(wiki: Path, author: str):
+    run(create_page(path="Old.md", content="v1\n", author="alice"))
+    with pytest.raises(RuntimeError, match=r"author must not contain control characters"):
+        run(move_page(path="Old.md", new_path="New.md", author=author))
+    assert run(list_pages())["paths"] == ["Old.md"]
+
+
+def test_the_author_cap_is_the_same_two_hundred_characters_on_both_write_surfaces(wiki: Path, client):
+    """Pins the cap as an ABSOLUTE number on both surfaces, and drives each
+    one at the boundary rather than reading its constant back.
+
+    200 characters, exactly. `dependencies.get_author()` spells it as a
+    literal in its own body and `mcp_server._MAX_AUTHOR_CHARS` restates it,
+    so there is nothing to import and no shared symbol to make them agree
+    -- this test is what does. Before round 51 the MCP side had no cap at
+    all: a 100,000-character author committed permanently into `.srcs`
+    history, which has no amend operation.
+    """
+    assert len("a" * 200) == 200
+
+    # MCP: 200 accepted, 201 refused.
+    run(create_page(path="At.md", content="x\n", author="a" * 200))
+    with pytest.raises(RuntimeError, match=r"author must be at most 200 characters \(got 201\)"):
+        run(create_page(path="Over.md", content="x\n", author="a" * 201))
+    assert run(list_pages())["paths"] == ["At.md"]
+
+    # HTTP: the same two values, the same verdicts.
+    assert (
+        client.put("/pages/http-at.md", json={"content": "x"}, headers={"X-Wiki-Author": "a" * 200}).status_code == 201
+    )
+    over = client.put("/pages/http-over.md", json={"content": "x"}, headers={"X-Wiki-Author": "a" * 201})
+    assert over.status_code == 422
+    assert over.json()["detail"] == "X-Wiki-Author header must be at most 200 characters"
+
+
+@pytest.mark.parametrize("value", ["before\x1b[2Jafter", "safe‮txt.exe", "a\x00b"])
+def test_create_page_refuses_content_and_message_control_characters(wiki: Path, value: str):
+    """The narrow check `schemas.PageWriteRequest` applies to the same two
+    fields over HTTP -- `\\n`/`\\r`/`\\t` stay legal, everything else in the
+    control range does not. Both fields went through this surface unchecked
+    until round 51."""
+    with pytest.raises(RuntimeError, match=r"content must not contain control characters"):
+        run(create_page(path="C.md", content=value, author="alice"))
+    with pytest.raises(RuntimeError, match=r"message must not contain control characters"):
+        run(create_page(path="M.md", content="body\n", author="alice", message=value))
+    assert run(list_pages())["paths"] == []
+
+
+def test_ordinary_multiline_content_and_messages_still_write(wiki: Path):
+    """The other half of the check above: the narrow predicate, not the wide
+    one. A markdown body with CRLF and a tab, and a two-line commit message,
+    are ordinary content and must still write.
+
+    The CRLF comes back as `\\n` -- storage normalizes line endings on the
+    way in, which is a separate, long-standing behaviour and not this
+    check refusing anything."""
+    run(
+        create_page(
+            path="Fine.md",
+            content="# Title\r\n\n- one\n\tindented\n",
+            author="alice",
+            message="line one\nline two\n",
+        )
+    )
+    assert run(read_page(path="Fine.md"))["content"] == "# Title\n\n- one\n\tindented\n"
+    assert run(get_recent_changes(limit=1))["changes"][0]["message"] == "line one\nline two\n"
+
+
+def test_the_message_cap_is_the_same_two_thousand_utf8_bytes_on_both_write_surfaces(wiki: Path, client):
+    """Pins the message cap as an ABSOLUTE number -- 2,000 UTF-8 BYTES, not
+    code points -- and drives both surfaces at the boundary.
+
+    Bytes rather than characters is the round-31 fix `schemas._MAX_MESSAGE_BYTES`
+    documents, so the Korean case is the one that shows the unit: 667 Korean
+    characters are 2,001 bytes and must be refused even though 667 is far
+    under 2,000. Before round 51 the MCP side had no cap at all.
+    """
+    assert len(("m" * 2000).encode("utf-8")) == 2000
+    assert len(("가" * 667).encode("utf-8")) == 2001
+
+    run(create_page(path="At.md", content="x\n", author="alice", message="m" * 2000))
+    with pytest.raises(RuntimeError, match=r"message is too large \(2001 UTF-8 bytes\) -- the cap is 2000 bytes"):
+        run(create_page(path="Over.md", content="x\n", author="alice", message="m" * 2001))
+    with pytest.raises(RuntimeError, match=r"message is too large \(2001 UTF-8 bytes\) -- the cap is 2000 bytes"):
+        run(create_page(path="OverKo.md", content="x\n", author="alice", message="가" * 667))
+    assert run(list_pages())["paths"] == ["At.md"]
+
+    assert client.put("/pages/http-at.md", json={"content": "x", "message": "m" * 2000}).status_code == 201
+    over = client.put("/pages/http-over.md", json={"content": "x", "message": "가" * 667})
+    assert over.status_code == 422
+    assert "the cap is 2000 bytes" in over.text
+
+
+def test_list_pages_prefix_is_a_string_prefix_and_the_docstring_says_so(wiki: Path):
+    """Regression test for a confirmed round-51 audit finding: the docstring
+    an agent reads as this tool's schema description said "under `prefix`"
+    -- which names a folder -- while the body is a bare `str.startswith`.
+
+    Round 47 read that as imprecise-but-not-false because `prefix='notes/'`
+    does give folder semantics; round 51's point is that nothing told the
+    caller the slash was what made the difference, and this docstring is
+    the only statement of these semantics anywhere in the app. Both halves
+    are asserted here: the behaviour, and that the text describes it.
+    """
+    for path in ("notes/a.md", "notes/b.md", "notes-archive/old.md", "notebook.md", "other/c.md"):
+        run(create_page(path=path, content="x\n", author="alice"))
+
+    # A sibling folder and a sibling FILE both match the slash-less prefix.
+    assert run(list_pages(prefix="notes"))["paths"] == ["notes-archive/old.md", "notes/a.md", "notes/b.md"]
+    assert run(list_pages(prefix="note"))["count"] == 4
+    # ...and the trailing slash is what means the folder.
+    assert run(list_pages(prefix="notes/"))["paths"] == ["notes/a.md", "notes/b.md"]
+
+    doc = list_pages.__doc__ or ""
+    assert "under `prefix`" not in doc, "the docstring promises folder containment the code does not implement"
+    assert "STARTS WITH" in doc
+    assert 'prefix="notes/"' in doc, "the docstring has to say the trailing slash is what means a folder"
+
+
+@pytest.mark.parametrize("token", ["비밀번호", "café-token", "Müller2024", "naïve"])
+def test_a_non_ascii_token_authenticates_with_the_bytes_clients_actually_send(token: str):
+    """Regression test for a confirmed round-51 audit finding: the gate
+    decoded the wire value `latin-1` and compared it against the configured
+    token re-encoded as UTF-8.
+
+    For a token whose codepoints are all above U+00FF -- a Korean
+    passphrase, the ordinary case for this deployment -- that comparison
+    was UNSATISFIABLE: `latin-1` decoding cannot produce U+BE44, so no
+    bytes any client could send would ever match. `WIKI_MCP_TOKEN=비밀번호`
+    mounted the endpoint, passed startup validation, served `/health` 200
+    and then 401'd the correct token forever.
+
+    The header is built from raw bytes rather than handed to the client as
+    a `str` deliberately: httpx2 -- what the official `mcp` client uses --
+    raises `UnicodeEncodeError` rather than send a non-ASCII header value,
+    so a `str` here would test the client library, not this gate.
+    """
+    gate = TestClient(BearerTokenMiddleware(_ok_app, token))
+    wire = b"Bearer " + token.encode("utf-8")
+    resp = gate.post("/", json={}, headers={b"Authorization": wire})
+    assert resp.status_code == 200, "the configured token cannot authenticate"
+    assert resp.text == "reached"
+
+    assert gate.post("/", json={}, headers={b"Authorization": b"Bearer wrong"}).status_code == 401
+
+
+def test_an_ascii_token_is_unaffected_by_the_encoding_fix(gated: TestClient):
+    """`openssl rand -hex 32`, which the README recommends, is byte-identical
+    under either encoding -- the fix above must not have moved it."""
+    assert gated.post("/", json={}, headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 200
+    assert gated.post("/", json={}, headers={"Authorization": "Bearer nope"}).status_code == 401
+
+
+def test_the_gate_reads_the_first_authorization_header_like_the_rest_of_the_app(gated: TestClient):
+    """Regression test for a confirmed round-51 audit finding:
+    `dict(scope["headers"])` collapses a repeated field to its LAST
+    occurrence, so the one gate in front of the write surface resolved
+    `Authorization` differently from Starlette's `Headers.get` -- what the
+    mounted SDK app and every FastAPI route in this process use -- which
+    returns the FIRST.
+
+    Measured before the fix: valid-then-invalid was a 401 and the same two
+    lines reversed a 200. Both orders now answer on the first line, so an
+    appended second one cannot flip the verdict by where it lands.
+    """
+    good, bad = f"Bearer {TOKEN}", "Bearer nope"
+
+    def two(first: str, second: str) -> int:
+        # Raw ASGI, because httpx collapses repeated headers before sending.
+        recorded: list[int] = []
+
+        async def call() -> None:
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": "/",
+                "headers": [(b"authorization", first.encode()), (b"authorization", second.encode())],
+            }
+
+            async def receive() -> dict:
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message: dict) -> None:
+                if message["type"] == "http.response.start":
+                    recorded.append(message["status"])
+
+            await BearerTokenMiddleware(_ok_app, TOKEN)(scope, receive, send)
+
+        run(call())
+        return recorded[0]
+
+    assert two(good, bad) == 200, "a second, appended header must not revoke the first"
+    assert two(bad, good) == 401, "the gate must not accept a credential the app behind it would not read"
+    assert two("", good) == 401

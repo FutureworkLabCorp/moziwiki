@@ -42,7 +42,7 @@ process, per `WIKI_ROOT`"), on a GET with no authentication, over a file that
 arrived by Dropbox/Obsidian/Finder without passing through this app. Three
 guards, each with a test:
 
-1. **Nothing is ever `read()` whole, and nothing is ever *expanded* whole
+1. **No MEMBER is ever `read()` whole, and no member is ever *expanded* whole
    either.** `_read_capped()` decompresses at most `_INDEX_BYTE_LIMIT` bytes
    of a workbook index part (the only parts it is asked for, and the ones no
    display budget reaches), every streaming reader stops at
@@ -63,7 +63,23 @@ guards, each with a test:
    holding one `<mergeCell ref="A1:XFD1048576"/>` used to drive this process
    past 2.4 GB of RSS and run for minutes (measured on this branch, before
    `_merge_map()` was bounded by the display window instead of by the
-   declared range).
+   declared range). **This paragraph said "nothing", not "no member", for
+   several rounds, and the container's own index is the exception**:
+   `zipfile.ZipFile(path)` reads the whole central directory into one bytes
+   object and expands it into one `ZipInfo` per record before any limit in
+   this module exists, and nothing here bounds the record count. That is an
+   ACCEPTED risk rather than an unnoticed one, because it is the one shape in
+   this file whose cost is linear in the attachment rather than exploding out
+   of it: measured on this machine, a `.docx` whose central directory holds
+   nothing but empty-named records costs 0.049 s / +7.7 MB RSS at 20,002
+   records (0.94 MB on disk), 0.247 s / +32.1 MB at 100,002 (4.70 MB),
+   1.059 s / +89.5 MB at 300,002 (14.10 MB) and 1.898 s / +208.1 MB at
+   600,002 (28.20 MB) -- about 7x the attachment, where the bombs this file
+   DOES refuse were 138 MB out of 9,109 bytes. The same 14 MB carried as one
+   ordinary member is 0.000 s and +0.0 MB. No guard is added for it because
+   the only cheap one would be a pre-check on the end-of-central-directory
+   entry count, and that field is 16 bits: the shapes worth refusing all
+   saturate it, so the check would refuse nothing it is written for.
 2. **No DTD, and no encoding but UTF-8.** `_XmlPart.feed()` scans for the two
    tokens that open a DTD and refuses outright, so XXE and billion-laughs are
    rejected before expat sees them rather than relying on libexpat's
@@ -89,6 +105,7 @@ guards, each with a test:
 from __future__ import annotations
 
 import logging
+import lzma
 import math
 import re
 
@@ -126,15 +143,68 @@ _DOCUMENT_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 #: Only the local name `Fallback` is read, and only to drop it.
 _MC_NS = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 _PACKAGE_REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+
+#: The wrappers ECMA-376 allows AROUND a table row or a table cell --
+#: `EG_ContentRowContent` and `EG_ContentCellContent` both hold `w:sdt` and
+#: `w:customXml` beside the `w:tr`/`w:tc` themselves, and a `w:sdt` carries its
+#: content one level further down in `w:sdtContent`.
+#:
+#: `<w:sdt>` is the content control every Word form and template writes, which
+#: `_cell_pieces()` already says in as many words one level down -- it handles
+#: a `<w:p>` wrapped in one INSIDE a `<w:tc>`. The row and cell levels went
+#: unhandled: a wrapped `<w:tc>` was skipped inside a row that rendered, so
+#: every cell after it moved LEFT by one column and a date appeared under
+#: "Owner"; a wrapped `<w:tr>` vanished outright, its paragraphs already
+#: claimed by `_close_element()`'s `<w:tc>` arm so not even hoisted as blocks.
+#: Neither set `rows_cut`/`columns_cut`, so `notes` reported the document shown
+#: whole -- the same silent column shear `_merge_map()`'s docstring refuses on
+#: the spreadsheet side ("a cell must never vanish under a span that is not
+#: visible").
+#:
+#: An enumerated set and not "descend into anything": a `<w:tbl>` NESTED in a
+#: cell holds `<w:tr>` elements of its own, and a search that walked into it
+#: would hand the outer table the inner table's rows. Nothing here is a `w:tr`,
+#: `w:tc` or `w:tbl`, so the descent cannot cross into another table; its depth
+#: is bounded by `_MAX_ELEMENT_DEPTH`, the same bound that already stops
+#: `_cell_pieces()`' own recursion through these wrappers.
+_TABLE_WRAPPERS = frozenset({"sdt", "sdtContent", "customXml"})
+
+#: The `<sheet>` kinds this preview has no grid for, by the last segment of
+#: their relationship `Type`. A chart sheet's part resolves and exists, so
+#: `_sheet_targets()` accepted it, `_read_sheet()` opened a part with no
+#: `<sheetData>` at all and the macro printed "This sheet is empty." about a
+#: sheet that holds a chart -- a false statement about the file, in the one
+#: feature whose docstring says the gaps are said out loud rather than left
+#: for a reader to find. It spent one of `_MAX_SHEETS` as well, so a real
+#: worksheet was pushed off the end to make room for it.
+#:
+#: Matched on `Type` and never on the target's path, and only when `Type`
+#: SAYS one of these: a relationship with no type, or one this table does not
+#: know, is read as a worksheet exactly as before, so the failure direction is
+#: the one that shows too much rather than the one that drops a real tab.
+_UNDRAWN_SHEET_KINDS = frozenset({"chartsheet", "dialogsheet"})
+
+#: `<sheet state>`: what Excel does not show. Read to REPORT and never to act
+#: -- see `_SheetList.hidden`.
+_HIDDEN_SHEET_STATES = frozenset({"hidden", "veryhidden"})
 _OFFICE_REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 
 #: Hard ceiling on how many DECOMPRESSED bytes one zip member may contribute.
 #: The number that bounds what this route READS: a zip bomb's ratio is
 #: irrelevant if the reader stops at 4 MiB, and unlike a declared-size
-#: pre-check (which a forged local header can lie about, though `zipfile`
-#: catches that with a CRC error) it is a property of what we did, not of what
-#: the file said about itself. Sheets and documents usually stop far earlier
-#: -- the walkers quit feeding the parser once their caps are met.
+#: pre-check it is a property of what we did, not of what the file said about
+#: itself. Sheets and documents usually stop far earlier -- the walkers quit
+#: feeding the parser once their caps are met.
+#:
+#: The parenthetical here used to say the lie a pre-check would believe is a
+#: forged LOCAL header, "though `zipfile` catches that with a CRC error", and
+#: both halves were wrong. `ZipFile.open()` reads the local header only to
+#: skip it and to compare the NAME; every size and CRC it uses comes from the
+#: CENTRAL directory, which is also all a Python pre-check could ever consult.
+#: Measured: forging the local header's compressed or uncompressed size to 4
+#: or to 1 GiB, or its CRC, changes nothing and raises nothing -- all four
+#: preview cleanly. The CRC error described belongs to a CENTRAL-directory
+#: lie, which is where `_read_capped()`'s own handler comment puts it.
 #:
 #: It is NOT on its own the number that bounds the route, which this comment
 #: used to claim: bytes read and work done are different quantities, and a
@@ -184,6 +254,17 @@ _INDEX_BYTE_LIMIT = 512 * 1024
 #: How much of a part is decompressed per turn of the streaming walkers. Also
 #: the unit the DTD scan has to survive: see `_XmlPart`.
 _CHUNK_BYTES = 64 * 1024
+
+#: The slice `_elements()` feeds the parser, which is the GRANULARITY of
+#: `_MAX_INDEX_ELEMENTS` and nothing else: a cap tested between slices admits
+#: one slice more than it says, so the overshoot is whatever a slice can hold.
+#: An eighth of `_CHUNK_BYTES` and not `_CHUNK_BYTES` itself, because 64 KiB of
+#: `<a>` is ~21,800 elements -- comparable to the cap, so the worst shape built
+#: nearly twice the cap and 13.9 MB with it, over `_SHEET_COST_CEILING`. At
+#: 8 KiB the overshoot is ~2,700. An index part is at most `_INDEX_BYTE_LIMIT`,
+#: so this is at most 64 `feed()` calls, and the DTD scan carries its tail
+#: across every one of them exactly as it does for a 64 KiB chunk.
+_INDEX_CHUNK_BYTES = 8 * 1024
 
 #: -- what the PARSE may build --------------------------------------------------
 #:
@@ -243,13 +324,57 @@ _MAX_LIVE_ELEMENTS = 24_000
 _MAX_DOCUMENT_ELEMENTS = 24_000
 _MAX_ELEMENT_DEPTH = 64
 
-#: What `zipfile` raises while decompressing a member, in one place because
-#: three call sites need the same list and one of them was missing `zlib.error`
-#: -- a corrupt deflate stream (an interrupted Dropbox sync is enough) escaped
-#: the streaming readers as an unhandled exception and 500ed the route.
-#: `RuntimeError` covers an encrypted member and, through `NotImplementedError`,
-#: an unsupported compression method; `ValueError` a closed/unseekable handle.
-_MEMBER_READ_ERRORS = (zipfile.BadZipFile, OSError, RuntimeError, EOFError, ValueError, zlib.error)
+#: The same rule for the three parts that do NOT stream: `xl/workbook.xml`,
+#: `xl/_rels/workbook.xml.rels` and `xl/styles.xml` go through
+#: `_read_capped()` straight into `_elements()`, and the two bounds above went
+#: to the streaming walkers only. `_INDEX_BYTE_LIMIT`'s own comment claimed
+#: bytes were the right unit here on the ground that "an index part's work is
+#: one entry per entry it stores" -- which is true of the entries this reader
+#: LOOKS for and says nothing about the rest of the part: 512 KiB of `<a/>`
+#: is a 1,674-byte `.xlsx` that peaked at **21,350,460 bytes** to render one
+#: correct cell, 52,000 `<a b="1"/>` at 22,025,006, and 85,000 nested `<a>` at
+#: **28,446,007** -- 2.4x `_SHEET_COST_CEILING`, with every clause of the grid
+#: invariant green and `notes` reporting the workbook shown whole. The
+#: expansion factor measured here is 55x, in the same range this module has
+#: measured elsewhere (15x-35x), which is the paragraph that refutes it.
+#:
+#: Counted as elements BUILT -- closed plus still open -- and not as elements
+#: drained, because an end-event reader sees nothing at all until the deepest
+#: element of an opening chain closes; that is the nested case above, and it
+#: is why `_elements()` asks for start events. Checked once per 64 KiB chunk
+#: like every other cap here, so what it actually admits is one chunk more.
+#: 24,000 is the same number the two walkers use: the largest index part in
+#: the vault is `xl/styles.xml` at 3,524 bytes, which is a few dozen elements.
+_MAX_INDEX_ELEMENTS = 24_000
+
+#: What `zipfile` raises while opening or decompressing a member, in one place
+#: because EVERY site that touches a member needs the same list and each one
+#: that hand-wrote its own was missing something: `zlib.error` first -- a
+#: corrupt deflate stream (an interrupted Dropbox sync is enough) escaped the
+#: streaming readers as an unhandled exception and 500ed the route -- and then
+#: `ValueError` at the three `archive.open()` sites, which is reachable because
+#: `ZipFile.open()` decodes the LOCAL header's filename as UTF-8 whenever that
+#: header's flag bit 11 is set, so invalid bytes there raise
+#: `UnicodeDecodeError` out of the open itself. **The rule is that no site
+#: writes its own tuple**, which is why the three that want `KeyError` too
+#: spread this one rather than restating it, and why the count that used to be
+#: written here ("three call sites") is not: it rotted the moment a fourth
+#: site appeared. `RuntimeError` covers an encrypted member and, through
+#: `NotImplementedError`, an unsupported compression method or a
+#: central-directory record whose `version needed to extract` byte exceeds
+#: `zipfile.MAX_EXTRACT_VERSION`; `ValueError` a closed/unseekable handle;
+#: `lzma.LZMAError` a corrupt ZIP_LZMA (method 14) member, which derives from
+#: `Exception` directly and so is caught by nothing else here -- the same shape
+#: as the `zlib.error` gap, one compression method over.
+_MEMBER_READ_ERRORS = (
+    zipfile.BadZipFile,
+    OSError,
+    RuntimeError,
+    EOFError,
+    ValueError,
+    zlib.error,
+    lzma.LZMAError,
+)
 
 #: How much of a workbook/document a modal is worth. These are display
 #: budgets, not safety limits (`_MEMBER_BYTE_LIMIT` is the safety limit): a
@@ -580,10 +705,6 @@ _MAX_LIST_DEPTH = 8
 #: says what the file actually holds.
 _TWIPS_RE = re.compile(r"^-?[0-9]{1,7}$")
 
-#: Word's own Page Setup limits: 1in..22in a side. Smaller is not paper.
-_MIN_PAGE_TWIPS = 1440
-_MAX_PAGE_TWIPS = 31680
-
 #: The quantum a margin is rounded to, and the range it must land in: a
 #: quarter inch, 0.25in..2.00in. `office.css` carries one rule per step.
 _MARGIN_STEP_TWIPS = 360
@@ -592,6 +713,28 @@ _MAX_MARGIN_STEPS = 8
 
 #: How far a declared page may sit from a named paper and still be it. Two
 #: pixels: writers disagree about A4 by a twip or two (11906 vs 11907).
+#:
+#: **With the 1in..22in range gate gone this is the ONLY thing between a
+#: file-declared `<w:pgSz>` and a paper class the stylesheet lays out with**,
+#: so it is pinned in both directions by
+#: `test_the_paper_tolerance_is_two_pixels_and_not_a_twip_more`, with the
+#: numbers written out rather than computed from this constant. Loosening it
+#: does not fall back -- it draws a page that is neither the file's nor the
+#: preview's on the stylesheet's sheet, under a note saying the page size is
+#: the file's own, and the client paginator then divides by the wrong measure.
+#: That is the third number `_page_setup()`'s "reject, never clamp" paragraph
+#: refuses, arriving through the one door that paragraph does not guard.
+#:
+#: `_MIN_PAGE_TWIPS`/`_MAX_PAGE_TWIPS` (1440/31680, "Word's own Page Setup
+#: limits, 1in..22in a side") USED to sit above this and read as the backstop
+#: underneath it. They were not one: the papers this preview has accept a
+#: dimension only in [8361, 20190] (the smallest `_PAPERS` dimension minus the
+#: tolerance, the largest plus it), which is strictly inside [1440, 31680], so
+#: every pair the range test rejected the paper match rejected too and
+#: deleting both lines outright left the whole suite green. The only way that
+#: test could ever have changed an answer was by being TIGHTENED into the
+#: papers' band -- i.e. by wrongly rejecting a real paper. Nothing is lost by
+#: its removal and a false sense of a floor is not gained.
 _PAPER_TOLERANCE_TWIPS = 30
 
 #: 96dpi: 1440 twips to the inch, 96 px to the inch, so 15 twips to the pixel
@@ -715,9 +858,16 @@ _DTD_CARRY = max(len(token) for token in _DTD_TOKENS) - 1
 #: say "the UTF-32 entries stay because their NUL pair sits where the UTF-16
 #: ones do not", which is true of the two BIG-endian rows and false of those
 #: two. They stay as the enumeration of the family -- shorten or drop a
-#: two-byte prefix and they are load-bearing again -- and
-#: `test_the_encoding_refusal_names_every_row_it_can_still_decide` is what
-#: keeps this paragraph from rotting the next time the table changes.
+#: two-byte prefix and they are load-bearing again.
+#:
+#: **What keeps this paragraph from rotting is `tests/test_office_preview.py`'s
+#: `_ENCODING_SIGNATURES`, not a test that reads this tuple.** This line named
+#: `test_the_encoding_refusal_names_every_row_it_can_still_decide` for that
+#: job, and its coverage half was `for signature in _NON_UTF8_SIGNATURES:` --
+#: a loop over the constant it was pinning, so a DELETED row was not tested at
+#: all and five of the nine could be removed with the full suite green. The
+#: enumerated copy lives in the test file and is one parametrized case per
+#: row; the surviving assertion here is only that the two agree.
 _NON_UTF8_SIGNATURES = (
     b"\x00\x00\xfe\xff",
     b"\xff\xfe\x00\x00",
@@ -802,9 +952,16 @@ class Sheet:
     #: was split out to fix, which was still live on the row side: a sheet of
     #: exactly `_MAX_ROWS` rows, every one of them shown, was told it was
     #: longer than `_MAX_ROWS`.
-    #: `capped`: the 4 MiB member limit stopped the read. Reported separately
-    #: and worded as "reading stopped" rather than "the sheet is longer",
-    #: because that one genuinely cannot tell whether anything was left.
+    #: `capped`: a READ limit stopped the read -- `_MEMBER_BYTE_LIMIT` on the
+    #: bytes, or `_MAX_LIVE_ELEMENTS` on the tree those bytes became (see
+    #: `_stream_sheet()`'s assignment). This line named only the 4 MiB byte
+    #: limit for a round after the element cap was folded into the same flag,
+    #: which made it false for the cause that fires FIRST and far earlier: a
+    #: worksheet part of 1,200,174 bytes -- 29% of `_MEMBER_BYTE_LIMIT` --
+    #: comes back capped, and raising the byte limit to read it would do
+    #: nothing at all. Reported separately from `truncated` and worded as
+    #: "reading stopped" rather than "the sheet is longer", because a read
+    #: that stopped genuinely cannot tell whether anything was left.
     #: `wide`: some row had a cell past `_MAX_COLUMNS` that was not rendered.
     #: All three are facts about what this reader REFUSED, reported by the code
     #: that refused it -- none is recoverable afterwards from the rows that
@@ -818,6 +975,14 @@ class Sheet:
     truncated: bool = False
     capped: bool = False
     wide: bool = False
+    #: `hidden_parts`: this sheet holds a `<row hidden="1">` or a
+    #: `<col hidden="1">` and DRAWS it. Not a fourth refusal like the three
+    #: above -- nothing here refuses a hidden row -- but the same obligation:
+    #: what is on screen differs from what Excel shows, and the one note that
+    #: comes closest ("a gap in the numbers is a row the file left empty")
+    #: teaches a reader that consecutive numbering means nothing was left out.
+    #: `_read_spreadsheet()` turns it into the workbook-wide sentence.
+    hidden_parts: bool = False
 
 
 @dataclass(frozen=True)
@@ -1164,11 +1329,30 @@ class _XmlPart:
         return closed
 
 
-def _elements(data: bytes) -> list[ET.Element]:
-    """Every element that closed in one whole (possibly truncated) part."""
-    part = _XmlPart()
-    part.feed(data)
-    return part.drain()
+def _elements(data: bytes) -> tuple[list[ET.Element], bool]:
+    """Every element that closed in one part, and whether the parse was stopped.
+
+    Fed in `_INDEX_CHUNK_BYTES` slices rather than whole, so `_MAX_INDEX_ELEMENTS`
+    is the bound IN FRONT of the work: `part.feed(data)` in one call builds
+    the entire tree before anything can look at it, which is the shape that
+    let 512 KiB of junk cost 28 MB out of a 1,868-byte attachment. The three
+    callers are the workbook index parts; `_read_capped()` has already held
+    `data` to `_INDEX_BYTE_LIMIT`, so this is the second unit and not a
+    replacement for the first.
+
+    The count is `closed + still open`. Draining alone cannot see an opening
+    chain -- 85,000 nested `<a>` drain nothing at all until the innermost one
+    closes -- which is exactly why `_XmlPart` grew `track_depth` for the
+    document walker.
+    """
+    part = _XmlPart(track_depth=True)
+    closed: list[ET.Element] = []
+    for start in range(0, len(data), _INDEX_CHUNK_BYTES):
+        part.feed(data[start : start + _INDEX_CHUNK_BYTES])
+        closed.extend(part.drain())
+        if len(closed) + len(part.open_elements()) > _MAX_INDEX_ELEMENTS:
+            return closed, True
+    return closed, False
 
 
 def _next_chunk(handle) -> bytes:
@@ -1195,6 +1379,16 @@ def _local(element: ET.Element, namespace: str) -> str:
     """
     tag = element.tag
     return tag[len(namespace) :] if isinstance(tag, str) and tag.startswith(namespace) else ""
+
+
+def _is_true(value: str | None) -> bool:
+    """An ECMA-376 `xsd:boolean` attribute, in every spelling the schema has.
+
+    `hidden="1"`, `hidden="true"` and `hidden="TRUE"` are the same attribute
+    and Excel writes the first; a reader that tested `== "1"` would be right
+    about Excel and wrong about everything else that writes these files.
+    """
+    return (value or "").strip().lower() in ("1", "true")
 
 
 #: The cell a padded column stands in for. Shared because `Cell` is frozen
@@ -1337,6 +1531,28 @@ class _TextBudget:
         """
         self.left = max(0, self.left - count)
 
+    def refund(self, count: int) -> None:
+        """Gives back what a block that will never be emitted was charged.
+
+        **The document half charges some text TWICE, and this is the half that
+        gives one of them back.** Every `<w:p>` closes, so every `<w:p>` inside
+        a `<w:tc>` is passed to `_paragraph_block()` and charged here -- and
+        `_close_element()`'s `<w:tc>` arm then throws that block away, because
+        `_table_block()` re-reads the same characters off the tree through
+        `_cell_pieces()` and charges them again. So for a table the budget's
+        unit was not the fragment's: measured, a 969-byte `.docx` of 110
+        one-cell rows holding 209,000 characters emitted **100**, while the
+        identical 209,000 characters as plain paragraphs emitted 201,404, and
+        at 57% of the budget the "more text than a preview shows" note was
+        already on screen. `<mc:Fallback>` is the same shape -- a second copy
+        of what `<mc:Choice>` already contributed, dropped and refunded.
+
+        Exact rather than approximate: the caller records what the budget
+        actually moved while it built the block, so a refund can only ever
+        return characters this walk will not emit.
+        """
+        self.left += count
+
 
 def _no_content_error(archive: zipfile.ZipFile, prefix: str, sentence: str) -> OfficePreviewError:
     """The "nothing readable in here" refusal, with the media count folded in.
@@ -1422,7 +1638,7 @@ def column_label(index: int) -> str:
             return label
 
 
-def _format_kinds(data: bytes) -> tuple[dict[int, str], set[int]]:
+def _format_kinds(data: bytes) -> tuple[dict[int, str], set[int], bool]:
     """Reads `xl/styles.xml` into `(style index -> the format's kind, bold style indexes)`.
 
     The kind is one of `date`, `time`, `duration` and `percent` -- the four
@@ -1439,7 +1655,8 @@ def _format_kinds(data: bytes) -> tuple[dict[int, str], set[int]]:
     bold_styles: set[int] = set()
     custom: dict[int, str] = {}
     font_index = 0
-    for element in _elements(data):
+    elements, capped = _elements(data)
+    for element in elements:
         name = _local(element, _SPREADSHEET_NS)
         if name == "numFmt":
             custom[_declared_count(element.get("numFmtId"), -1)] = element.get("formatCode", "")
@@ -1452,7 +1669,7 @@ def _format_kinds(data: bytes) -> tuple[dict[int, str], set[int]]:
             font_index += 1
         elif name == "cellXfs":
             _read_cell_xfs(element, custom, bold_fonts, number_formats, bold_styles)
-    return number_formats, bold_styles
+    return number_formats, bold_styles, capped
 
 
 def _read_cell_xfs(element, custom, bold_fonts, number_formats, bold_styles) -> None:
@@ -1593,7 +1810,7 @@ def _shared_strings(archive: zipfile.ZipFile) -> tuple[list[str], bool]:
         return [], False
     try:
         handle = archive.open("xl/sharedStrings.xml")
-    except (KeyError, zipfile.BadZipFile, OSError, RuntimeError) as exc:
+    except (KeyError, *_MEMBER_READ_ERRORS) as exc:
         raise OfficePreviewError("This file could not be read -- it may be corrupt.") from exc
     strings: list[str] = []
     truncated = False
@@ -1748,8 +1965,28 @@ def _merge_corners(ref: str) -> tuple[int, int, int, int] | None:
     return top, left, bottom, right
 
 
-def _sheet_targets(archive: zipfile.ZipFile) -> tuple[list[tuple[str, str]], bool]:
-    """`([(sheet name, part name)] in workbook order, reading stopped)`.
+@dataclass(frozen=True)
+class _SheetList:
+    """What `xl/workbook.xml` says the workbook's sheets are.
+
+    `targets`: `(sheet name, part name)` in workbook order, worksheets only.
+    `index_capped`: an index part was cut by bytes or stopped by elements, so
+    this list may be short -- see `_sheet_targets()`.
+    `undrawn`: how many `<sheet>` entries were CHART or DIALOG sheets. Counted
+    rather than silently skipped, because a tab that is not on screen is a
+    difference from Excel and this feature says those out loud.
+    `hidden`: at least one `<sheet state="hidden">` IS on screen. The opposite
+    disclosure to `undrawn` and reported for the same reason.
+    """
+
+    targets: list[tuple[str, str]]
+    index_capped: bool
+    undrawn: int = 0
+    hidden: bool = False
+
+
+def _sheet_targets(archive: zipfile.ZipFile) -> _SheetList:
+    """The workbook's sheet list, resolved to the parts that hold them.
 
     Resolved through `xl/_rels/workbook.xml.rels` rather than assuming
     `xl/worksheets/sheetN.xml`: the numbering does not have to match the tab
@@ -1772,27 +2009,51 @@ def _sheet_targets(archive: zipfile.ZipFile) -> tuple[list[tuple[str, str]], boo
     # outright. Excel's own maximum is 31 characters; `_MAX_TEXT` is the
     # limit every other string here already gets, and one limit is easier to
     # keep true than two.
+    workbook_elements, workbook_capped = _elements(data)
     sheets = [
-        (_clip(element.get("name") or "Sheet"), element.get(f"{_OFFICE_REL_NS}id") or "")
-        for element in _elements(data)
+        (
+            _clip(element.get("name") or "Sheet"),
+            element.get(f"{_OFFICE_REL_NS}id") or "",
+            (element.get("state") or "").strip().lower(),
+        )
+        for element in workbook_elements
         if _local(element, _SPREADSHEET_NS) == "sheet"
     ]
     rels_data, rels_truncated = _read_capped(archive, "xl/_rels/workbook.xml.rels", _INDEX_BYTE_LIMIT)
+    rels_elements, rels_capped = _elements(rels_data)
     targets = {
-        element.get("Id") or "": element.get("Target") or ""
-        for element in _elements(rels_data)
+        element.get("Id") or "": (element.get("Target") or "", element.get("Type") or "")
+        for element in rels_elements
         if _local(element, _PACKAGE_REL_NS) == "Relationship"
     }
     names = set(archive.namelist())
     resolved: list[tuple[str, str]] = []
-    for name, relationship_id in sheets:
-        target = targets.get(relationship_id, "")
+    undrawn = 0
+    hidden = False
+    for name, relationship_id, state in sheets:
+        target, kind = targets.get(relationship_id, ("", ""))
         if not target:
+            continue
+        if kind.rsplit("/", 1)[-1].lower() in _UNDRAWN_SHEET_KINDS:
+            # A chart sheet's part resolves and holds no `<sheetData>`, so it
+            # became a tab asserting "This sheet is empty." about a sheet that
+            # holds a chart -- and spent one of `_MAX_SHEETS` doing it.
+            undrawn += 1
             continue
         part = target[1:] if target.startswith("/") else f"xl/{target}"
         if part in names:
             resolved.append((name, part))
-    return resolved, truncated or rels_truncated
+            hidden = hidden or state in _HIDDEN_SHEET_STATES
+    # Four flags, one answer: either index part can be cut by BYTES
+    # (`_INDEX_BYTE_LIMIT`) or stopped by ELEMENTS (`_MAX_INDEX_ELEMENTS`), and
+    # all four lose sheets the same way -- which is what `_sheet_list_notes()`
+    # says instead of counting off a list this reader already shortened.
+    return _SheetList(
+        targets=resolved,
+        index_capped=truncated or rels_truncated or workbook_capped or rels_capped,
+        undrawn=undrawn,
+        hidden=hidden,
+    )
 
 
 def _row_number(element: ET.Element, previous: int) -> int:
@@ -1830,8 +2091,17 @@ def _row_in_window(rows: list, widest: int, budget: int, *, truncated: bool) -> 
     return not truncated and len(rows) < _MAX_ROWS and len(rows) * widest < budget
 
 
-def _collect_merge(tail: list[ET.Element], rows, element: ET.Element, *, rows_final: bool) -> bool:
+def _collect_merge(tail: list[ET.Element], rows, element: ET.Element, *, rows_final: bool) -> tuple[bool, int]:
     """Keeps one `<mergeCell>` if `_merge_map()` could still honour it.
+
+    Returns `(keep reading, elements freed)`. The second half used to be the
+    caller's, as `standing -= len(element)` under a comment saying it accounted
+    for what the clear released -- and it cannot: the clear happens HERE, so
+    `len(element)` is 0 by construction on the way out (instrumented over 2,640
+    dropped merges: `{0}` was the entire set of values observed). Worse, that
+    line sat under `if not kept`, and the path that actually drops-and-continues
+    returns `True`, so the one case with something to account for never reached
+    it. Counted before the clear and reported, the way the `<row>` arm does it.
 
     HOW MANY merge elements there are is a quantity the file declares, and it
     was the last one in this module taken on trust. `_merge_map()` bounds the
@@ -1866,16 +2136,17 @@ def _collect_merge(tail: list[ET.Element], rows, element: ET.Element, *, rows_fi
         # Cleared for the same reason a read row is: an element this reader
         # has no further use for, whose 27 bytes of XML would otherwise be
         # held for the whole walk.
+        freed = sum(1 for _node in element.iter()) - 1
         element.clear()
-        return not rows_final
+        return not rows_final, freed
     tail.append(element)
-    return True
+    return True, 0
 
 
 def _stream_sheet(handle, strings: list[str], styles, budget: int, text: _TextBudget):
     """Decompresses one worksheet part, stopping at the first cap it hits.
 
-    Returns `(rows, merge elements, truncated, capped, wide)` -- the reading
+    Returns `(rows, merge elements, truncated, capped, wide, hidden parts)` -- the reading
     half of `_read_sheet()`, split out so the assembling half (sorting, merges,
     the `Sheet`) reads as the one pass it is.
 
@@ -1902,6 +2173,15 @@ def _stream_sheet(handle, strings: list[str], styles, budget: int, text: _TextBu
     #: holds none of them met no cap at all and expanded to whatever
     #: `_MEMBER_BYTE_LIMIT` bytes of junk decompress to.
     standing = 0
+    #: Whether this sheet draws anything Excel does not: a `<row hidden="1">`
+    #: or a `<col hidden="1">`. Nothing here reads a visibility flag to ACT on
+    #: -- a hidden row is still the file's content and a reader who opened the
+    #: preview asked for it -- but a preview that shows a different document
+    #: from Excel's and says nothing is the class this module's notes policy
+    #: exists to refuse. `<row hidden="1">` is also what an applied AutoFilter
+    #: and a collapsed outline group write, so the sheet a reader sees in Excel
+    #: can be a strict subset of this one.
+    hidden_parts = False
     with handle:
         part = _XmlPart()
         while True:
@@ -1914,7 +2194,13 @@ def _stream_sheet(handle, strings: list[str], styles, budget: int, text: _TextBu
             standing += len(drained)
             for element in drained:
                 tag = _local(element, _SPREADSHEET_NS)
-                if tag == "row":
+                if tag == "col":
+                    # `<cols>` is not read for widths -- every column here is
+                    # the same width, which `notes` already says -- so this is
+                    # the only thing it is read for.
+                    hidden_parts = hidden_parts or _is_true(element.get("hidden"))
+                elif tag == "row":
+                    hidden_parts = hidden_parts or _is_true(element.get("hidden"))
                     row_number = _row_number(element, row_number)
                     if _row_in_window(rows, widest, budget, truncated=truncated):
                         cells, clipped = _read_row(element, strings, number_formats, bold_styles, text)
@@ -1946,12 +2232,14 @@ def _stream_sheet(handle, strings: list[str], styles, budget: int, text: _TextBu
                     # not reached yet, silently.
                     rows_final = True
                 elif tag == "mergeCell":
-                    kept = _collect_merge(tail, rows, element, rows_final=rows_final)
+                    # `freed` and not `len(element)`: the clear happens inside
+                    # `_collect_merge()`, so anything measured here is measured
+                    # after it. The element itself stays a child of
+                    # `<mergeCells>` and goes on standing, which is why the
+                    # count is of its subtree and not of it.
+                    kept, freed = _collect_merge(tail, rows, element, rows_final=rows_final)
                     merges_full = not kept
-                    if not kept:
-                        # `_collect_merge()` cleared it; the element itself is
-                        # still a child of `<mergeCells>`.
-                        standing -= len(element)
+                    standing -= freed
             capped = consumed > _MEMBER_BYTE_LIMIT or standing > _MAX_LIVE_ELEMENTS
             if truncated or merges_full or capped:
                 # Stop DECOMPRESSING, not just stop collecting: this is what
@@ -1961,7 +2249,7 @@ def _stream_sheet(handle, strings: list[str], styles, budget: int, text: _TextBu
                 # list itself, so the tree the parser holds is bounded by one
                 # chunk rather than by the file.
                 break
-    return rows, tail, truncated, capped, wide
+    return rows, tail, truncated, capped, wide, hidden_parts
 
 
 def _read_sheet(
@@ -1988,10 +2276,10 @@ def _read_sheet(
     """
     try:
         handle = archive.open(part)
-    except (KeyError, zipfile.BadZipFile, OSError, RuntimeError) as exc:
+    except (KeyError, *_MEMBER_READ_ERRORS) as exc:
         raise OfficePreviewError("This file could not be read -- it may be corrupt.") from exc
     read = _stream_sheet(handle, strings, styles, budget, text)
-    rows, tail, truncated, capped, wide = read
+    rows, tail, truncated, capped, wide, hidden_parts = read
     # ASCENDING, before anything reasons about what a `rowspan` reaches. A
     # `<row>` element out of order is not a shape Excel writes and is a shape
     # a hostile file can: a span anchored on a row emitted BELOW the row it
@@ -2013,6 +2301,7 @@ def _read_sheet(
         truncated=truncated or overflowed,
         capped=capped,
         wide=wide,
+        hidden_parts=hidden_parts,
     )
 
 
@@ -2345,7 +2634,7 @@ def _text_budget_notes(text: _TextBudget, strings_capped: bool, styles_capped: b
     return notes
 
 
-def _sheet_list_notes(targets: list[tuple[str, str]], index_capped: bool) -> list[str]:
+def _sheet_list_notes(listing: _SheetList) -> list[str]:
     """What the reader is told about the SET of sheets, before any of them.
 
     The two cannot be one sentence: `len(targets)` is a count taken off a list
@@ -2355,15 +2644,44 @@ def _sheet_list_notes(targets: list[tuple[str, str]], index_capped: bool) -> lis
     for one round and neither sentence existed.
     """
     notes: list[str] = []
-    if index_capped:
+    if listing.index_capped:
         notes.append("This workbook's own sheet list is larger than a preview reads, so sheets may be missing.")
-    if len(targets) > _MAX_SHEETS:
-        notes.append(f"Showing the first {_MAX_SHEETS} of {len(targets)} sheets.")
+    if listing.undrawn:
+        # A count of elements this reader saw, like every other number in these
+        # sentences -- never one the file declared.
+        notes.append(
+            f"This workbook has {listing.undrawn} chart or dialog sheet"
+            f"{'s' if listing.undrawn > 1 else ''}, which a preview does not draw."
+        )
+    if len(listing.targets) > _MAX_SHEETS:
+        notes.append(f"Showing the first {_MAX_SHEETS} of {len(listing.targets)} sheets.")
     return notes
 
 
+def _hidden_note(listing: _SheetList, sheets: list[Sheet]) -> str | None:
+    """The one sentence for everything on screen that Excel does not show.
+
+    Nothing in this module reads a visibility flag in order to ACT on it: a
+    hidden row is still the file's own content, the Download button hands the
+    whole file over anyway, and a preview that quietly drops rows would be the
+    same defect in the other direction. What it must not do is show a
+    DIFFERENT document from Excel's and say nothing -- an applied AutoFilter
+    and a collapsed outline group both write `<row hidden="1">`, so a filtered
+    sheet previews as the unfiltered one, and the note that comes closest
+    ("a gap in the numbers is a row the file left empty") actively teaches a
+    reader that consecutive numbering means nothing was left out.
+
+    One sentence and not three, because the three are the same fact about
+    different axes and a reader needs the fact, not the axis.
+    """
+    if not listing.hidden and not any(sheet.hidden_parts for sheet in sheets):
+        return None
+    return "Rows, columns and sheets the file hides are shown here; Excel does not show them."
+
+
 def _read_spreadsheet(archive: zipfile.ZipFile) -> Preview:
-    targets, index_capped = _sheet_targets(archive)
+    listing = _sheet_targets(archive)
+    targets, index_capped = listing.targets, listing.index_capped
     if not targets:
         # WHICH of the two, because "no sheets could be found in this file" is
         # a statement about the FILE and it is false when the cut is this
@@ -2383,7 +2701,13 @@ def _read_spreadsheet(archive: zipfile.ZipFile) -> Preview:
     styles_capped = False
     if "xl/styles.xml" in archive.namelist():
         style_data, styles_capped = _read_capped(archive, "xl/styles.xml", _INDEX_BYTE_LIMIT)
-        styles = _format_kinds(style_data)
+        number_formats, bold_styles, styles_elements_capped = _format_kinds(style_data)
+        styles = (number_formats, bold_styles)
+        # Two units, one sentence: the part was cut at `_INDEX_BYTE_LIMIT`
+        # bytes, or the parse was stopped at `_MAX_INDEX_ELEMENTS`. Either way
+        # the formats past the cut are missing and every date they governed is
+        # back to being a serial, which is what the note says.
+        styles_capped = styles_capped or styles_elements_capped
     shown = targets[:_MAX_SHEETS]
     sheets: list[Sheet] = []
     remaining = _MAX_CELLS
@@ -2438,8 +2762,10 @@ def _read_spreadsheet(archive: zipfile.ZipFile) -> Preview:
         "percentages are converted, at full precision rather than the file's chosen digit places.",
         "A formula cell shows the value saved with the file, and is blank if the file saved none.",
     ]
+    if (hidden := _hidden_note(listing, sheets)) is not None:
+        notes.insert(0, hidden)
     notes[:0] = _text_budget_notes(text, strings_capped, styles_capped)
-    notes[:0] = _sheet_list_notes(targets, index_capped)
+    notes[:0] = _sheet_list_notes(listing)
     # PER SHEET, and naming the sheet. With tabs, three of the four sheets are
     # off screen, so "a sheet was longer than 200 rows" no longer tells a
     # reader which grid in front of them is the incomplete one -- and with a
@@ -2714,8 +3040,6 @@ def _page_setup(section: ET.Element) -> PageSetup | None:
     width, height = _twips(size, "w"), _twips(size, "h")
     if width is None or height is None:
         return None
-    if not (_MIN_PAGE_TWIPS <= width <= _MAX_PAGE_TWIPS and _MIN_PAGE_TWIPS <= height <= _MAX_PAGE_TWIPS):
-        return None
     paper = next(
         (
             name
@@ -2904,6 +3228,26 @@ def _table_cell(cell: ET.Element, grid: _Budget, text_budget: _TextBudget) -> Ce
     return Cell(text=text_budget.take(_clip(raw.strip())), colspan=_grid_span(cell))
 
 
+def _table_rows(table: ET.Element) -> Iterator[ET.Element]:
+    """Every `<w:tr>` of one `<w:tbl>`, through `_TABLE_WRAPPERS`."""
+    for child in table:
+        name = _local(child, _DOCUMENT_NS)
+        if name == "tr":
+            yield child
+        elif name in _TABLE_WRAPPERS:
+            yield from _table_rows(child)
+
+
+def _row_cells(row: ET.Element) -> Iterator[ET.Element]:
+    """Every `<w:tc>` of one `<w:tr>`, through `_TABLE_WRAPPERS`."""
+    for child in row:
+        name = _local(child, _DOCUMENT_NS)
+        if name == "tc":
+            yield child
+        elif name in _TABLE_WRAPPERS:
+            yield from _row_cells(child)
+
+
 def _table_block(table: ET.Element, grid: _Budget, text_budget: _TextBudget) -> Block | None:
     """One `<w:tbl>` -> a `table` block, against the DOCUMENT's two budgets.
 
@@ -2923,16 +3267,12 @@ def _table_block(table: ET.Element, grid: _Budget, text_budget: _TextBudget) -> 
     reading; `grid` is the same argument for the document as a whole.
     """
     rows: list[list[Cell]] = []
-    for row in table:
-        if _local(row, _DOCUMENT_NS) != "tr":
-            continue
+    for row in _table_rows(table):
         if len(rows) >= _MAX_TABLE_ROWS:
             grid.rows_cut = True
             break
         cells: list[Cell] = []
-        for cell in row:
-            if _local(cell, _DOCUMENT_NS) != "tc":
-                continue
+        for cell in _row_cells(row):
             if len(cells) >= _MAX_COLUMNS:
                 grid.columns_cut = True
                 break
@@ -2967,7 +3307,12 @@ def _grid_span(cell: ET.Element) -> int:
         return 1
 
 
-def _drop_inside(container: ET.Element, pending: list[tuple[ET.Element, Block]], sections: _Sections) -> None:
+def _drop_inside(
+    container: ET.Element,
+    pending: list[tuple[ET.Element, Block, int]],
+    sections: _Sections,
+    text_budget: _TextBudget,
+) -> None:
     """Forgets every held block -- and every offered section -- whose element
     lives inside `container`.
 
@@ -3006,6 +3351,13 @@ def _drop_inside(container: ET.Element, pending: list[tuple[ET.Element, Block]],
     keep = len(pending)
     while keep and id(pending[keep - 1][0]) in inside:
         keep -= 1
+    # What a forgotten block was charged goes back: the container either
+    # re-reads those characters itself (a `<w:tc>`, and a `<w:tbl>` reading a
+    # table nested in one of its cells) or drops them for good (`<mc:Fallback>`
+    # is `<mc:Choice>`'s second copy). Either way the fragment holds them at
+    # most once, so the budget must too -- see `_TextBudget.refund`.
+    for _element, _block, spent in pending[keep:]:
+        text_budget.refund(spent)
     del pending[keep:]
     sections.drop(inside)
 
@@ -3046,8 +3398,8 @@ def _trim_row(row: ET.Element, table: ET.Element | None, grid: _Budget) -> int:
     This runs at `</w:tr>` and therefore cannot bound ONE row: a single row of
     200,000 `<w:tc/>` is a 2,550-byte attachment and was 17,885,670 bytes of
     heap. That half is `_MAX_DOCUMENT_ELEMENTS`', which is checked per chunk
-    and does not wait for anything to close -- 4,317,433 bytes now, measured on
-    the same file.
+    and does not wait for anything to close -- 4,376,710 bytes now, re-measured
+    on the same file on 2026-08-28.
     """
     freed = 0
     kept = 0
@@ -3070,13 +3422,27 @@ def _trim_row(row: ET.Element, table: ET.Element | None, grid: _Budget) -> int:
     # `_table_block()` will draw: the same argument one axis up. A 300 x 40
     # table is 48,301 elements and 200 of its rows are ones nothing will ever
     # read -- measured, 7,389,718 bytes of traced heap out of a 2,730-byte
-    # attachment, against 4,798,008 with this.
+    # attachment, against 4,789,074 with this (re-measured 2026-08-28).
     #
     # `clear()` and not a `remove()`, because the surplus row's POSITION is not
     # knowable here: `feed()` parses a whole chunk before `drain_pairs()` hands
     # any of it back, so the table already holds rows this walk has not reached
     # and `table[-1]` is one of those. What is left behind is an empty `<w:tr>`,
     # which `_table_block()` skips (`if cells:`) and never reaches anyway.
+    #
+    # **In the unit `_table_block()` counts, which is rows that PRODUCE a
+    # cell.** This counted every `<w:tr>` that closed, and `_table_block()`
+    # appends `if cells:` only -- so every row shape that is legal and
+    # cell-less to this reader (`<w:tr/>`, a row carrying only `<w:trPr>`)
+    # spent one of the 100 here and nothing there, and the clear then
+    # destroyed real content rows behind them: 50 `<w:tr/>` in front of 100
+    # one-cell rows rendered 50 of them, out of a 969-byte attachment, under
+    # a note reading "A table longer than 100 rows shows its first 100" --
+    # false in both halves. That is this module's own named bug class (the
+    # budget counts a different unit than the output emits), introduced by
+    # the fix below it.
+    if not any(True for _cell in _row_cells(row)):
+        return freed
     seen = grid.rows_seen.get(id(table), 0) + 1
     grid.rows_seen[id(table)] = seen
     if seen > _MAX_TABLE_ROWS:
@@ -3088,7 +3454,7 @@ def _trim_row(row: ET.Element, table: ET.Element | None, grid: _Budget) -> int:
 
 def _close_table(
     table: ET.Element,
-    pending: list[tuple[ET.Element, Block]],
+    pending: list[tuple[ET.Element, Block, int]],
     sections: _Sections,
     grid: _Budget,
     text_budget: _TextBudget,
@@ -3100,10 +3466,11 @@ def _close_table(
     stay reachable so the outer one can drop it when it closes. The whole of
     `pending` is flushed in document order when the walk ends.
     """
-    _drop_inside(table, pending, sections)
+    _drop_inside(table, pending, sections, text_budget)
+    before = text_budget.left
     block = _table_block(table, grid, text_budget)
     if block is not None:
-        pending.append((table, block))
+        pending.append((table, block, before - text_budget.left))
 
 
 @dataclass(frozen=True)
@@ -3259,7 +3626,7 @@ class _Sections:
 def _close_element(
     element: ET.Element,
     parent: ET.Element | None,
-    pending: list[tuple[ET.Element, Block]],
+    pending: list[tuple[ET.Element, Block, int]],
     sections: _Sections,
     grid: _Budget,
     text_budget: _TextBudget,
@@ -3296,11 +3663,16 @@ def _close_element(
     if name in _SECTION_OWNERS:
         sections.offer(element)
     if name == "p":
+        before = text_budget.left
         block = _paragraph_block(element, text_budget)
         if block is not None:
-            pending.append((element, block))
+            pending.append((element, block, before - text_budget.left))
+        else:
+            # A blank line `_trim_runs()` dropped still charged for whatever
+            # whitespace runs it built.
+            text_budget.refund(before - text_budget.left)
     elif name == "tc":
-        _drop_inside(element, pending, sections)
+        _drop_inside(element, pending, sections, text_budget)
     elif name == "tr":
         return _trim_row(element, parent, grid)
     elif name == "tbl":
@@ -3308,14 +3680,14 @@ def _close_element(
     elif name == "txbxContent":
         sections.drop_inside(element)
     elif _local(element, _MC_NS) == "Fallback":
-        _drop_inside(element, pending, sections)
+        _drop_inside(element, pending, sections, text_budget)
     return 0
 
 
 def _stop_walk(
     part: _XmlPart,
     blocks: list[Block],
-    pending: list[tuple[ET.Element, Block]],
+    pending: list[tuple[ET.Element, Block, int]],
     sections: _Sections,
     grid: _Budget,
     text_budget: _TextBudget,
@@ -3340,11 +3712,12 @@ def _stop_walk(
             _close_table(element, pending, sections, grid, text_budget)
             break
         if name == "p":
+            before = text_budget.left
             block = _paragraph_block(element, text_budget)
             if block is not None:
-                pending.append((element, block))
+                pending.append((element, block, before - text_budget.left))
             break
-    blocks.extend(block for _paragraph, block in pending)
+    blocks.extend(block for _paragraph, block, _spent in pending)
     return sections.walk(blocks, grid, stopped=reason, text_cut=text_budget.exhausted)
 
 
@@ -3419,7 +3792,7 @@ def _document_blocks(handle) -> _Walk:
       `_read_document()` puts the geometry note beside it.
     """
     blocks: list[Block] = []
-    pending: list[tuple[ET.Element, Block]] = []
+    pending: list[tuple[ET.Element, Block, int]] = []
     consumed = 0
     tables = 0
     elements = 0
@@ -3487,7 +3860,7 @@ def _document_blocks(handle) -> _Walk:
                 return _stop_walk(part, blocks, pending, sections, grid, text_budget, "elements")
             if part.max_depth > _MAX_ELEMENT_DEPTH:
                 return _stop_walk(part, blocks, pending, sections, grid, text_budget, "depth")
-    blocks.extend(block for _paragraph, block in pending)
+    blocks.extend(block for _paragraph, block, _spent in pending)
     return sections.walk(blocks, grid, stopped="", text_cut=text_budget.exhausted)
 
 
@@ -3725,9 +4098,10 @@ def _document_notes(archive: zipfile.ZipFile, blocks: list[Block], walk: _Walk, 
     # that does the squeezing -- one such query per paper band now, since A5
     # is narrower than the phone breakpoint and is squeezed by a rule of its
     # own, and none of them fires in the PAGED state, where the sheets keep
-    # the file's paper however narrow the window gets; where it was not, the
-    # sheet is this preview's own at every width and one unconditional
-    # sentence is the whole truth.
+    # the file's paper however narrow the window gets. **Where it was NOT
+    # read, the claim is a pair for the same reason** -- see the `else` branch
+    # below, which said one unconditional sentence for a round while the page
+    # it describes was being squeezed by the identical rule.
     paper_notes: list[str] = []
     squeezed_notes: list[str] = []
     notes = [
@@ -3779,7 +4153,25 @@ def _document_notes(archive: zipfile.ZipFile, blocks: list[Block], walk: _Walk, 
             "This window is too narrow for the file's own page size, so this page is shown at the window's width."
         )
     else:
-        notes.append("The page size and margins are this preview's own; the file's own page setup could not be shown.")
+        # **The fallback is a PAIR too**, and this was one `notes` row for a
+        # round on the ground stated above -- "where it was not, the sheet is
+        # this preview's own at every width and one unconditional sentence is
+        # the whole truth". Measured, that is false: a fallback page carries
+        # `office-page` and NOTHING else, so it matches `office.css`'s
+        # `.office-page:not(.office-pg-a5)` and is squeezed at every width
+        # <= 40rem exactly like a Letter page -- `--page-squeeze: 1.4rem`,
+        # `width: auto`, 22.4px of padding at a 390px viewport -- while
+        # `--page-w` is still 51rem and `--page-mh`/`--page-mv` still 6rem.
+        # So the ONE state where this preview cannot show the file's geometry
+        # was also the one state where it misstated its own, with no second
+        # sentence for the media query to swap in.
+        paper_notes.append(
+            "The page size and margins are this preview's own; the file's own page setup could not be shown."
+        )
+        squeezed_notes.append(
+            "The file's own page setup could not be shown, and this window is too narrow for this preview's "
+            "own page size, so this page is shown at the window's width."
+        )
     if (stopped_note := _stopped_note(walk, len(blocks))) is not None:
         notes.insert(0, stopped_note)
     if (media := _media_note(archive, "word/media/")) is not None:
@@ -3792,7 +4184,7 @@ def _read_document(archive: zipfile.ZipFile) -> Preview:
         raise OfficePreviewError("This does not look like a Word document.")
     try:
         handle = archive.open("word/document.xml")
-    except (KeyError, zipfile.BadZipFile, OSError, RuntimeError) as exc:
+    except (KeyError, *_MEMBER_READ_ERRORS) as exc:
         raise OfficePreviewError("This file could not be read -- it may be corrupt.") from exc
     walk = _document_blocks(handle)
     blocks, page = walk.blocks, walk.page
@@ -3839,7 +4231,7 @@ def preview(path: Path) -> Preview:
     from fixed sentences and, at most, a count of the file's own members --
     never from anything derived from the path.
 
-    **The backstop.** Everything below `zipfile.ZipFile` is wrapped, because
+    **The backstop.** Everything below the suffix check is wrapped, because
     "every failure is an `OfficePreviewError`" was a claim about this module
     having enumerated every raising expression correctly, and it had not: a
     heading style ending in a superscript two, a `<v>1e999</v>`, a merge
@@ -3852,18 +4244,32 @@ def preview(path: Path) -> Preview:
     traceback because an operator has to be able to find it, and it is last
     rather than instead of the specific handlers, which say something truer to
     the reader than "corrupt" does.
+
+    **This used to read "everything BELOW `zipfile.ZipFile`", and the one
+    statement it left outside was the one that 500ed.** `_RealGetContents`
+    raises `NotImplementedError` -- a `RuntimeError`, which this module's own
+    `_MEMBER_READ_ERRORS` comment already knew `zipfile` raises -- for any
+    central-directory record whose `version needed to extract` byte exceeds
+    `zipfile.MAX_EXTRACT_VERSION`, and the constructor's hand-written tuple
+    listed neither. One byte at CD offset +6 was an uncaught exception out of
+    an unauthenticated GET (Word writes 20 there, so no real file trips it).
+    The open is inside the wrapped region now, so the property is structural
+    rather than a claim about that tuple being complete; the tuple is
+    `_MEMBER_READ_ERRORS` for the same reason.
     """
     suffix = path.suffix.lower()
     if suffix not in (".xlsx", ".docx"):
         raise OfficePreviewError("This kind of file cannot be previewed.")
     try:
-        archive = zipfile.ZipFile(path)
-    except (zipfile.BadZipFile, OSError, ValueError) as exc:
-        # A `.docx` that is really a text file lands here, which is the
-        # common case for a renamed export -- and the reason the message
-        # names the shape of the problem rather than the exception.
-        raise OfficePreviewError("This file is not a readable Office file -- it may be corrupt or renamed.") from exc
-    try:
+        try:
+            archive = zipfile.ZipFile(path)
+        except _MEMBER_READ_ERRORS as exc:
+            # A `.docx` that is really a text file lands here, which is the
+            # common case for a renamed export -- and the reason the message
+            # names the shape of the problem rather than the exception.
+            raise OfficePreviewError(
+                "This file is not a readable Office file -- it may be corrupt or renamed."
+            ) from exc
         with archive:
             if suffix == ".xlsx":
                 return _read_spreadsheet(archive)

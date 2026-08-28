@@ -20,6 +20,18 @@ from wiki_api import markup
 from wiki_api.storage.exceptions import PAGE_LEVEL_READ_ERRORS
 
 
+def _folded(text: str) -> str:
+    """`text` reduced to the form `search()` compares on: NFC first, then case.
+
+    Round 51. NFC before `casefold()`, in that order, the same way
+    `markup.build_target_index()`/`resolve_target_path()` and
+    `unresolved_links()` above do it -- so the query, the path and the body
+    line all go through one transform and a decomposed spelling of a name
+    matches a precomposed query for it.
+    """
+    return unicodedata.normalize("NFC", text).casefold()
+
+
 @dataclass(frozen=True)
 class PageContent:
     """A single version of a page, including its content."""
@@ -808,8 +820,23 @@ class WikiStorage(ABC):
         one, and a searcher left with nothing is worse off than one served
         the other 106 pages. Same reasoning -- and, since round 47, the same
         `PAGE_LEVEL_READ_ERRORS` tuple -- as `alias_index()`'s own skip.
+
+        "Case-insensitively" is `_folded()` (top of this module): NFC
+        composition folded as well as case, since round 51. Unicode gives one
+        visible name several byte spellings -- precomposed "회의록" versus the same syllables
+        decomposed into Jamo -- and the deployment target (ext4, and this
+        project's own container) stores them as distinct bytes. Every other
+        matching surface in this codebase already folds composition, each
+        one an explicit audit fix: `extract_tags` (round 20),
+        `resolve_target_path`/`build_target_index`, `_strip_block_id` (round
+        22), `unresolved_links` (round 47), `ambiguous_targets`,
+        `external_changes`, `asset_candidates`. Search was the leftover, and
+        the gap showed exactly where it hurts most: a page a `[[wikilink]]`
+        opens perfectly was unfindable by the very name printed on it -- a
+        reader concludes it does not exist, and an agent calling
+        `search_wiki` before writing creates a duplicate.
         """
-        needle = query.casefold()
+        needle = _folded(query)
         if not needle.strip():
             # An empty query matches every line of every page -- not a
             # useful answer to any question, and the one shape most likely
@@ -820,7 +847,7 @@ class WikiStorage(ABC):
         for path in self.list_page_paths():
             if len(hits) >= limit:
                 break
-            title_hit = needle in path.casefold()
+            title_hit = needle in _folded(path)
             try:
                 content = self.read_page(path).content
             except PAGE_LEVEL_READ_ERRORS:
@@ -837,7 +864,10 @@ class WikiStorage(ABC):
                 if title_hit:
                     hits.append(SearchHit(path=path, lines=(), unreadable=True))
                 continue
-            matching = tuple(line.strip() for line in content.splitlines() if needle in line.casefold())
+            # Matched on the folded line, but the ORIGINAL line is what
+            # goes into the hit -- a reader must be shown the bytes the page
+            # actually holds, not a normalized rewrite of them.
+            matching = tuple(line.strip() for line in content.splitlines() if needle in _folded(line))
             if matching or title_hit:
                 hits.append(SearchHit(path=path, lines=matching[:context_lines]))
         return hits

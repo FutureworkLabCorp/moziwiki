@@ -53,9 +53,17 @@ dialog.office-preview-dialog {
   background: var(--bg); color: var(--ink); overflow: hidden;
 }
 dialog.office-preview-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+/* A COLUMN, and only while OPEN. The UA sheet's `dialog:not([open]) { display:
+none }` is a UA rule, so a bare `display: flex` on the dialog would beat it by
+origin no matter the specificity and paint the shell over the article before
+anyone clicked the chip -- the `[hidden]`/`display` lesson the tab strip
+records further down, on the element that has to stay hidden rather than the
+one that has to stay laid out. */
+dialog.office-preview-dialog[open] { display: flex; flex-direction: column; }
 .office-preview-head {
   display: flex; align-items: center; gap: 0.75rem; padding: 0.75rem 1rem;
   border-bottom: 1px solid var(--rule); background: var(--bg-raised);
+  flex: 0 0 auto;
 }
 .office-preview-title { margin: 0; font-size: 1rem; flex: 1 1 auto; overflow-wrap: anywhere; }
 .office-preview-download, .office-preview-close {
@@ -63,11 +71,30 @@ dialog.office-preview-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
   background: var(--bg); color: var(--ink); font: inherit; text-decoration: none; cursor: pointer;
 }
 .office-preview-download { border-color: var(--accent); color: var(--accent); }
-/* max-height on the BODY, not the dialog: the header (and the download
+/* The scroll is on the BODY, not on the dialog: the header (and the download
 button in it) must stay visible while a long spreadsheet scrolls under it --
 the button being reachable at all times is the whole point of the shell
-holding it. */
-.office-preview-body { padding: 1rem; overflow: auto; max-height: calc(85vh - 3.5rem); }
+holding it.
+
+THE HEIGHT COMES FROM THE FLEX COLUMN, not from arithmetic on the header.
+This was `max-height: calc(85vh - 3.5rem)` (and `calc(100dvh - 3.5rem)` at the
+phone breakpoint), and 3.5rem is 56px, which the header has never been: it is
+63px with a one-line title and grows without bound, because
+`.office-preview-title` is `overflow-wrap: anywhere` and the file's own name
+goes into it verbatim. The surplus was not scrolled but CLIPPED -- the dialog
+is `overflow: hidden` and `dialog.scrollTop` stays 0 through six wheel events
+and an End keypress -- and the row at the bottom of the body is the NOTES,
+the surface this feature uses to say what it is not showing. Measured with
+the panel scrolled to its end, Chromium 151: at 1600x1000 with a short name
+the header is 63px and the body ran 8px past the dialog (absorbed by the
+notes' own bottom padding); at 390x844 with a 41-character name the header is
+two lines, 87.4px, the body ran 31.4px past, and the last line of the last
+note sat 16.5px BELOW the dialog's bottom edge, which is the viewport's; at
+360x780 the same file lost 16.8px of that note; with a 93-character name the
+header is 149.8px and the body ran 93.8px past. `flex: 1 1 auto` with
+`min-height: 0` gives the body exactly what the header leaves, whatever the
+header turned out to be. */
+.office-preview-body { padding: 1rem; overflow: auto; flex: 1 1 auto; min-height: 0; }
 
 /* A preview table is data, not prose: tighter than the article's own tables,
 with the numeric column alignment the file's own cell types imply. The
@@ -424,7 +451,7 @@ table.office-grid th.office-cur-head, table.office-grid td.office-cur-head {
   dialog.office-preview-dialog {
     width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border: none; border-radius: 0;
   }
-  .office-preview-body { max-height: calc(100dvh - 3.5rem); padding: 0.75rem; }
+  .office-preview-body { padding: 0.75rem; }
   .office-grid-scroll { max-height: calc(100dvh - 17rem); }
   table.office-grid td, table.office-grid th { width: 7rem; }
 }
@@ -780,10 +807,21 @@ table.office-grid th.office-cur-head, table.office-grid td.office-cur-head {
    lists four papers by name: the class set is closed and CSS cannot compare a
    paper's width against the viewport.
    The desk rule above is deliberately not excepted FOR A5 (it is scoped
-   `:not(.office-paged)`, which is a different exception): in that band an A5 page is
-   its own size on a full-bleed white desk, which is the one state where the
-   paragraph above ("the sheet is the whole body") is approximate rather than
-   exact. Nothing on screen claims otherwise -- the note pair follows the
+   `:not(.office-paged)`, which is a different exception): in the 560-640px
+   band an A5 page is its own size on a full-bleed white desk, which is the
+   one state where the paragraph above ("the sheet is the whole body") is
+   approximate rather than exact. THAT STATE IS THE UNSCRIPTED ONE, and this
+   sentence did not say so for a round, so a reader who opened an A5 document
+   at 600px to look at it saw the opposite. In the band A5 is not squeezed --
+   the flat sheet is exactly the paper `paperBox()` measures -- so `paginate()`
+   SUCCEEDS, sets `.office-paged`, and takes the desk rule out of play:
+   measured at 560/600/640px on an A5 `.docx`, 23 sheets of 559px paper on a
+   desk painted rgb(232,234,237) in light and rgb(10,10,10) in dark, with 24px
+   of desk padding, i.e. the ordinary themed desk. Strip `.office-paged` at
+   the same widths -- which is what a dead, thrown or refusing script leaves --
+   and the desk is rgb(255,255,255), `color-scheme: light`, padding 0, around
+   a 559px page with its own 96px margins: the state this paragraph describes.
+   Nothing on screen claims otherwise in either -- the note pair follows the
    squeeze, not the desk. */
 @media (max-width: 34.9375rem) {
   .office-page.office-pg-a5 { --page-squeeze: 1.4rem; width: auto; max-width: 100%; border: none; box-shadow: none; }
@@ -861,21 +899,53 @@ table.office-grid th.office-cur-head, table.office-grid td.office-cur-head {
    cost of splitting, and the reason the download button never moves. */
 .office-sheet-flow > [data-cont] { margin-top: 0; }
 
-/* PRINT: NOT DONE, and this is the measurement rather than an oversight.
-   `@page` plus `break-after: page` on the sheets looks nearly free once pages
-   exist, and it is UNREACHABLE here: the preview lives inside a `<dialog>`
-   opened with `showModal()`, so it is in the TOP LAYER, and Chromium does not
-   fragment top-layer content into the print flow at all. Measured on the vault
-   report -- `page.pdf()` returns the SAME 6 pages of the wiki page underneath
-   whether the dialog is open or closed, with the print rules computing exactly
-   as written (`max-height: none`, `break-after: page`, sheets 1,259px tall).
-   Moving that same DOM out of the dialog prints 7 pages for 9 sheets, so even
-   there it is not one-for-one without more work.
-   The fix is not CSS -- it is relocating the fragment out of the top layer on
-   `beforeprint` -- and that is real machinery for a button nobody has asked
-   for, next to a download button that hands over the actual `.docx`. Left
-   undone deliberately: do not re-add a print block without re-measuring, or it
-   is a screenful of rules that never match. */
+/* PRINT: NOT DONE, and as of 2026-08-28 that is a KNOWN COST rather than a
+   free choice -- the measurement this decision rested on has rotted.
+   What it said, for several rounds and in AGENTS.md's gotcha list: print CSS
+   here is UNREACHABLE, because the preview lives inside a `<dialog>` opened
+   with `showModal()`, so it is in the TOP LAYER, and Chromium does not
+   fragment top-layer content into the print flow at all -- `page.pdf()`
+   returned the SAME 6 pages of the wiki page underneath whether the dialog
+   was open or closed, with the print rules computing exactly as written
+   (`max-height: none`, `break-after: page`, sheets 1,259px tall). Moving the
+   same DOM out of the dialog printed 7 pages for 9 sheets.
+   RE-MEASURED 2026-08-28 on Chromium 151.0.7922.34 (Playwright, 1600x1000, a
+   Letter `.docx` that paginates to 15 sheets), and both halves are now false.
+   The dialog is painted onto EVERY printed page, over the article: dialog
+   closed, the PDF is 227,392 bytes / 5 pages / 3,343 characters of extracted
+   text with ZERO occurrences of the document's own body word; dialog open,
+   732,820 bytes / 5 pages / 10,282 characters, with 105 occurrences of that
+   word -- 14 lines of it on EACH of pages 1-5 -- plus the Download button on
+   all five pages and the Close button on the first.
+   SO THIS IS WHAT "NOT DONE" COSTS TODAY: a reader who hits Cmd-P with a
+   preview open gets every page of the wiki article overprinted with the
+   dialog -- header, Download button, and the top of the document surface --
+   rather than the article. That is the accepted risk, written down with its
+   numbers rather than left as a stale "it cannot happen".
+   THE FIX IS ONE RULE and it is blocked on a pin, not on a design question:
+   a print-media block setting `display: none` on
+   `dialog.office-preview-dialog[open]` restores what this feature always
+   claimed printing did, and IS reachable -- which is the second half of the
+   re-measurement. In the same session, with that one rule live, the same
+   fixture prints 227,392 bytes / 3,343 characters with the dialog closed
+   against 227,369 / 3,343 with it open: 0 occurrences of the body word, of
+   the Download button and of the Close button either way, i.e. the article,
+   twice. It has to carry `[open]` to tie with the flex rule at the top of
+   this file and win by order. What stops it landing here is
+   `tests/test_office_preview.py`'s
+   `test_the_sheet_is_laid_out_on_the_paper_it_was_measured_on`, which pins
+   the OLD measurement by asserting that no print-media at-rule appears in
+   this file at all -- that assertion and its comment have to be replaced by
+   the numbers above before the rule can be added, and neither may be dropped
+   silently. (This paragraph cannot spell the at-rule out for the same
+   reason: the pin is a substring search over this whole file, comments
+   included.)
+   Print SUPPORT for the preview itself is a separate and larger thing, still
+   not CSS: it is relocating the fragment out of the top layer on
+   `beforeprint`, real machinery for a button nobody has asked for, next to a
+   download button that hands over the actual `.docx`. Do not add
+   sheet-fragmentation rules without re-measuring first -- the last
+   measurement did not survive a Chromium release. */
 .office-preview-notes {
   margin: 1rem 0 0; padding: 0.6rem 0.6rem 0.6rem 1.8rem; border-top: 1px solid var(--rule);
   color: var(--ink-dim); font-size: 0.85rem;

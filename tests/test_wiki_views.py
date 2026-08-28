@@ -3201,6 +3201,66 @@ def test_the_pagination_refusal_names_a_recovery_the_script_actually_performs():
     assert code.count("schedulePagination(") == 2, "pagination is reached from somewhere new; re-check the promise"
 
 
+def test_the_preview_body_height_is_the_flex_columns_and_not_arithmetic_on_the_header():
+    # Regression test for a confirmed round-51 audit finding.
+    # `.office-preview-body` used to budget its own height by subtracting a
+    # guessed header from the viewport -- `max-height: calc(85vh - 3.5rem)`,
+    # and `calc(100dvh - 3.5rem)` at the phone breakpoint. 3.5rem is 56px and
+    # the header has never been 56px: it is 63px with a one-line title and
+    # grows without bound, because `.office-preview-title` is `overflow-wrap:
+    # anywhere` and the file's own name goes into it verbatim. The surplus was
+    # not scrolled but CLIPPED -- `dialog.office-preview-dialog` is `overflow:
+    # hidden`, and `dialog.scrollTop` stayed 0 through six wheel events and an
+    # End keypress -- and what sits at the bottom of the body is the NOTES,
+    # the surface this feature uses to say what it is not showing.
+    #
+    # Measured in Chromium 151 with the panel scrolled to its end. Before:
+    # 1600x1000 short name, header 63px, body 8px past the dialog (absorbed by
+    # the notes' own bottom padding); 390x844 with a 41-character name, header
+    # 87.4px on two lines, body 31.4px past, and the last line of the last note
+    # 16.5px BELOW the dialog's bottom edge, which is also the viewport's;
+    # 360x780 the same file, 16.8px lost; 390x844 with a 93-character name,
+    # header 149.8px, body 93.8px past. After: the body ends at or above the
+    # dialog's bottom edge in all four (-1, 0, 0, 0 px), `dialog.scrollHeight`
+    # equals `dialog.clientHeight` in all four (848/848, 780/780, 844/844,
+    # 844/844), and the last note's last line box ends above it every time
+    # (910.1 < 925, 765.8 < 780, 829.5 < 844, 829.6 < 844).
+    #
+    # The header is not a number this file can know, so it must not be written
+    # down: the dialog is a flex column and the body takes what is left.
+    from wiki_api.templating import _OFFICE_CSS
+
+    rules = _office_css_rules(_OFFICE_CSS)
+    bodies = [(query, selector, body) for query, selector, body in rules if ".office-preview-body" in selector]
+    assert bodies, "the preview body has no rules at all any more"
+    for query, selector, body in bodies:
+        assert not re.search(r"(?<![-\w])(?:max-)?height\s*:", body), (
+            f"@media {query} {{ {selector} {{{body}}} }} sizes the preview body itself; "
+            "the header above it has no fixed height, so any such number is a guess that clips the notes"
+        )
+
+    flex = [
+        (query, selector, body)
+        for query, selector, body in rules
+        if "office-preview-dialog" in selector and "flex-direction" in body
+    ]
+    assert len(flex) == 1, [selector for _query, selector, _body in flex]
+    query, selector, body = flex[0]
+    assert query == "", f"the dialog is only a flex column inside @media {query}"
+    assert "[open]" in selector, (
+        "a bare `display: flex` on the dialog beats the UA sheet's `dialog:not([open]) { display: none }` "
+        "by origin, so the shell would be on screen before anyone clicked the chip"
+    )
+    assert "column" in body, body
+    assert any("flex: 1 1 auto" in b and "min-height: 0" in b for _q, _s, b in bodies), (
+        "the body no longer fills the flex column, so it has no height budget at all"
+    )
+    heads = [b for _q, s, b in rules if ".office-preview-head" in s and "flex:" in b]
+    assert any("flex: 0 0 auto" in b for b in heads), (
+        "the header can shrink in the flex column now, so the download button is no longer the fixed row"
+    )
+
+
 def test_unresolved_wikilink_has_non_color_marker(client):
     # Regression test for a confirmed round-6 audit finding: an unresolved
     # ("red-link") wikilink used to be distinguished from a resolved one

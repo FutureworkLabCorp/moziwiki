@@ -1763,6 +1763,108 @@ def test_embed_depth_is_capped():
     assert "bottom." not in html
 
 
+def test_a_block_embed_consumes_its_own_line():
+    """`EMBED_BLOCK_PATTERN` ends at `$`, which under `re.M` stops just
+    BEFORE the newline, and `_parse_embed_block` used to hand that one
+    character back to mistune's block loop -- which turned it into
+    `add_paragraph("\\n")`, an OPEN paragraph the embed's block has no
+    business opening. Round 51.
+
+    Two things went wrong at once, and both are asserted here: a following
+    setext underline converted the empty paragraph into a heading nobody
+    wrote (which also claimed a slug in the TOC and in `[[Page#Heading]]`
+    resolution), and a CommonMark type-7 raw HTML block -- the one kind
+    that may NOT interrupt a paragraph -- was refused, so `<span>` stayed
+    inline and `markup._mask_chunk()`, which correctly reads it as a block
+    head, blanked the live wikilink and tag under it out of every index.
+    """
+    pages = {"Note.md": "# Note\n\nbody.\n"}
+    ctx = embed_context_for(pages)
+
+    # No phantom heading, and `---` is the thematic break it is. (The
+    # transcluded note brings its own `<h1>`, so the assertions are about
+    # the EMPTY heading the stray newline used to manufacture: `<h2></h2>`
+    # with an `id` of its own, and an `<h1></h1>` for `===`.)
+    html = render_page_html("![[Note]]\n---\nafter\n", list(pages), embed=ctx)
+    assert "<h2" not in html
+    assert "<hr />" in html
+    html = render_page_html("![[Note]]\n===\nafter\n", list(pages), embed=ctx)
+    assert "></h1>" not in html
+    assert "<p>===" in html
+
+    # The next line starts a block: a type-7 opener opens one.
+    html = render_page_html("![[Note]]\n<span>\nSee [[Alpha]] and #realtag\n", ["Note.md", "Alpha.md"])
+    assert "&lt;span&gt;" in html
+    assert 'class="wikilink"' not in html
+    assert 'class="wikitag"' not in html
+
+    # An ordinary paragraph after an embed is untouched.
+    html = render_page_html("![[Note]]\ntext [[Alpha]]\n", ["Note.md", "Alpha.md"])
+    assert '<a class="wikilink" href="/wiki/Alpha.md">Alpha</a>' in html
+
+
+def embed_context_for(pages: dict[str, str]):
+    from wiki_api.render import embed_context
+
+    return embed_context(pages.get)
+
+
+def test_a_section_embed_stops_at_its_own_heading_when_the_source_has_a_stray_fence():
+    """`_extract_section()` reads its headings out of
+    `markup.mask_fenced_blocks()`, so an unclosed fence inside a LIST ITEM
+    -- masked to end of document before round 51 -- hid every heading after
+    it and ran the transclusion past its own boundary, splicing a later
+    section into the host page.
+    """
+    from wiki_api.render import _extract_section  # noqa: PLC0415
+
+    source = "# Top\n\n## Sec A\n\n- item\n  ```\n\n## Sec B\n\nconfidential draft [[Beta]]\n"
+    section = _extract_section(source, "Sec A")
+    assert "Sec B" not in section
+    assert "confidential draft" not in section
+
+    pages = {"Src.md": source}
+    html = render_page_html("![[Src#Sec A]]\n", ["Src.md", "Beta.md"], embed=embed_context_for(pages))
+    assert "Sec B" not in html
+    assert "confidential draft" not in html
+
+
+def test_the_embed_depth_cap_is_three_and_a_literal_six_deep_chain_stops_at_it():
+    """`test_embed_depth_is_capped` above builds its chain as
+    `MAX_EMBED_DEPTH + 2`, so the fixture grows with the constant and the
+    test passes at any value -- round 51 measured `MAX_EMBED_DEPTH` x10
+    (3 -> 30) leaving the whole suite green.
+
+    Every page here is written out, so the numbers are the test's and not
+    the constant's. Transclusion cost is exponential in depth for a diamond
+    (each page embedding two DISTINCT children, so the cycle stack cannot
+    stop it). Re-measured on a two-pages-per-level DAG of `cap + 2` levels,
+    every page tiny: cap 3 -> 10 pages, 2,300 chars, 0.007 s; cap 8 -> 20
+    pages, 77,136 chars, 0.068 s; cap 12 -> 28 pages, 1,276,464 chars,
+    1.562 s. `views.py`'s `_MAX_VIEW_EMBED_EXPANSIONS` is the backstop on
+    the page-view path and is pinned by a test of its own; a caller of
+    `render_page_html()` that does not carry that counter has only this.
+    """
+    from wiki_api.render import MAX_EMBED_DEPTH, embed_context
+
+    assert MAX_EMBED_DEPTH == 3
+    pages = {
+        "D0.md": "# D0\n\n![[D1]]\n",
+        "D1.md": "# D1\n\n![[D2]]\n",
+        "D2.md": "# D2\n\n![[D3]]\n",
+        "D3.md": "# D3\n\n![[D4]]\n",
+        "D4.md": "# D4\n\n![[D5]]\n",
+        "D5.md": "# D5\n\nbottom.\n",
+    }
+    html = render_page_html(pages["D0.md"], list(pages), embed=embed_context(pages.get))
+    assert "nested deeper than" in html
+    assert "bottom." not in html
+    # Three levels of embed reach the page, the fourth does not -- the
+    # absolute shape of the cap, not `MAX_EMBED_DEPTH` counted back out.
+    assert ">D3</h1>" in html
+    assert ">D4</h1>" not in html
+
+
 def test_embedded_heading_ids_do_not_collide_with_the_host_document():
     # Host and embedded content share one id space; duplicate ids in a
     # document are invalid HTML and make #fragment links ambiguous.

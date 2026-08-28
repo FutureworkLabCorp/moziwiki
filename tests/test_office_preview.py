@@ -15,6 +15,7 @@ is a preview that works on the files the tests made and not on the files a
 reader has.
 """
 
+import lzma
 import re
 import tracemalloc
 import zipfile
@@ -361,6 +362,35 @@ def test_a_billion_laughs_is_refused_by_the_same_guard(tmp_path):
     assert "document type" in str(error.value)
 
 
+def test_a_dtd_that_declares_no_entity_is_refused_too(tmp_path):
+    """The member of `_DTD_TOKENS` that no other fixture exercises.
+
+    Every DOCTYPE fixture in this file carries an internal subset with an
+    `<!ENTITY` in it, so `b"<!entity"` alone caught all of them and
+    `b"<!doctype"` was never the token that decided: deleting it left the full
+    suite green. The direction that matters has no entity at all -- a DTD that
+    points somewhere -- and `b"<!doctype"` is the only thing that sees it. The
+    mirror mutation is an equivalent mutant, since an `<!ENTITY` is legal only
+    inside a `<!DOCTYPE` internal subset, so the asymmetry is the point: one
+    member is load-bearing and was untested, the other is redundant.
+
+    `ET` does not fetch an external DTD today, so what this pins is the guard
+    `_XmlPart`'s docstring claims -- all three DTD attacks refused before expat
+    sees the part -- rather than a live fetch.
+    """
+    source = _docx(tmp_path / "externaldtd.docx", _paragraph("hi"))
+    _rewrite_member(
+        source,
+        "word/document.xml",
+        lambda xml: '<!DOCTYPE w:document SYSTEM "http://127.0.0.1:9/evil.dtd">' + xml,
+    )
+
+    with pytest.raises(office.OfficePreviewError) as error:
+        office.preview(source)
+
+    assert "document type" in str(error.value)
+
+
 def test_a_dtd_in_a_utf16_part_is_refused_rather_than_read_straight_past(tmp_path):
     """The DTD guard is a scan over raw BYTES, so it is a guard only over bytes
     that spell its tokens in ASCII -- and expat picks the encoding of a part
@@ -515,7 +545,9 @@ def test_a_merge_costs_the_window_this_preview_renders_not_the_range_it_declares
     this preview renders rather than at the range the file declares.
     """
     rows = [(number, [office.Cell(text="one")]) for number in range(3)]
-    elements = office._elements(f'<mergeCells {_SHEET_NS}><mergeCell ref="A1:A1048576"/></mergeCells>'.encode())
+    elements, _capped = office._elements(
+        f'<mergeCells {_SHEET_NS}><mergeCell ref="A1:A1048576"/></mergeCells>'.encode()
+    )
 
     tracemalloc.start()
     try:
@@ -532,7 +564,7 @@ def test_a_merge_costs_the_window_this_preview_renders_not_the_range_it_declares
     # loop stops before honouring any of them.
     wide_rows = [(number, [office.Cell(text="one")] * 3) for number in range(3)]
     columns = "".join(f'<mergeCell ref="{letter}1:{letter}1048576"/>' for letter in "ABC")
-    every_column = office._elements(f"<mergeCells {_SHEET_NS}>{columns}</mergeCells>".encode())
+    every_column, _more = office._elements(f"<mergeCells {_SHEET_NS}>{columns}</mergeCells>".encode())
 
     assert set(office._merge_map(every_column, wide_rows)) == {(0, 0), (0, 1), (0, 2)}
 
@@ -617,7 +649,14 @@ def test_an_unexpected_exception_type_still_leaves_the_reader_a_panel(client, tm
     an `OfficePreviewError`" was a claim about having enumerated every raising
     expression in this module correctly, and four separate ones say it was not.
     The next one is a bug either way; what it must not be is a 500 out of the
-    one process that serves the whole wiki."""
+    one process that serves the whole wiki.
+
+    Note what this can and cannot reach: injecting into `_read_row` proves the
+    property for every site INSIDE the wrapped region, which for a long time
+    was every site but one.
+    `test_one_container_byte_the_zip_reader_refuses_is_a_panel_not_a_500` is
+    the one that corrupts the container instead, and it is the test that would
+    have caught `zipfile.ZipFile()` sitting outside the backstop."""
     source = _xlsx(
         tmp_path / "fine.xlsx", [("S", _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>hi</t></is></c></row>'))]
     )
@@ -691,6 +730,97 @@ def test_a_file_that_is_not_what_its_name_says_is_a_preview_error(tmp_path, name
 
     with pytest.raises(office.OfficePreviewError):
         office.preview(source)
+
+
+@pytest.mark.parametrize("name", ["container.docx", "container.xlsx"])
+def test_one_container_byte_the_zip_reader_refuses_is_a_panel_not_a_500(client, tmp_path, name):
+    """The other half of "never a 500", and the half the named guard above
+    cannot reach. `test_an_unexpected_exception_type_still_leaves_the_reader_a_panel`
+    injects into `_read_row`, which is inside the wrapped region by
+    construction; `zipfile.ZipFile(path)` was the one statement OUTSIDE it,
+    carrying its own three-type tuple. `NotImplementedError` -- raised by
+    `_RealGetContents` for a `version needed to extract` byte over 63 -- was in
+    neither, so ONE byte of the central directory was an uncaught exception out
+    of an unauthenticated GET, with the suite green at 2,058 passed.
+
+    The three payloads next door are not zips at all, so nothing in the suite
+    fed a well-formed container with a hostile field. This does, and asserts on
+    the ROUTE, because a panel plus a working download button is the contract.
+    """
+    source = (
+        _docx(tmp_path / name, _paragraph("hi"))
+        if name.endswith(".docx")
+        else _xlsx(tmp_path / name, [("S", _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>hi</t></is></c></row>'))])
+    )
+    _forge_extract_version(source, 64)
+    _vault(tmp_path / "wiki", (name, source))
+
+    with pytest.raises(office.OfficePreviewError) as error:
+        office.preview(source)
+
+    assert "not a readable Office file" in str(error.value)
+    response = client.get(f"/assets/attachments/{name}/preview")
+    assert response.status_code == 200
+    assert "can still be downloaded" in response.text
+
+
+def test_a_member_this_zip_can_open_but_not_decompress_says_so(tmp_path):
+    """`_MEMBER_READ_ERRORS` exists because `zlib.error` is not an `OSError`.
+    `lzma.LZMAError` is not either -- it derives from `Exception` directly --
+    and `zipfile` decompresses ZIP_LZMA (method 14) members through `lzma`, so
+    a corrupt one escaped both readers into `preview()`'s backstop: a full
+    traceback logged per unauthenticated GET and the least informative of this
+    module's sentences shown to the reader.
+
+    The message is what tells the fix from the backstop: the backstop says
+    "could not be previewed", the mapped handler says "could not be read".
+    """
+    source = _lzma_docx(tmp_path / "lzma.docx", _paragraph("hi") * 50)
+    _corrupt_member_bytes(source, "word/document.xml")
+
+    with pytest.raises(office.OfficePreviewError) as error:
+        office.preview(source)
+
+    assert "could not be read -- it may be corrupt or password-protected" in str(error.value)
+    assert isinstance(error.value.__cause__, lzma.LZMAError)
+
+
+@pytest.mark.parametrize(
+    ("name", "member"),
+    [
+        ("localname.docx", "word/document.xml"),
+        ("localname.xlsx", "xl/sharedStrings.xml"),
+        ("localname.xlsx", "xl/worksheets/sheet1.xml"),
+    ],
+)
+def test_a_local_header_filename_that_is_not_utf8_says_so(tmp_path, name, member):
+    """`_read_document`, `_shared_strings` and `_read_sheet` each hand-wrote
+    `(KeyError, zipfile.BadZipFile, OSError, RuntimeError)` rather than
+    spreading `_MEMBER_READ_ERRORS`, and the `ValueError` that copy dropped is
+    reachable: `ZipFile.open()` decodes the LOCAL header's filename as UTF-8
+    whenever THAT header's flag bit 11 is set, before it compares the name
+    against the central directory's. `_read_capped`, the one open site that
+    used the constant, handled the identical file correctly.
+
+    Asserted per site, because the bug was per site -- and on the message,
+    since the backstop answers an `OfficePreviewError` too.
+    """
+    source = (
+        _docx(tmp_path / name, _paragraph("hi"))
+        if name.endswith(".docx")
+        else _xlsx(
+            tmp_path / name,
+            [("S", _rows('<row r="1"><c r="A1" t="s"><v>0</v></c></row>'))],
+            shared=["hi"],
+        )
+    )
+    _forge_local_header_name(source, member)
+
+    with pytest.raises(office.OfficePreviewError) as error:
+        office.preview(source)
+
+    assert "could not be read -- it may be corrupt." in str(error.value)
+    assert isinstance(error.value.__cause__, UnicodeDecodeError)
 
 
 def test_a_preview_error_never_names_a_filesystem_path(tmp_path):
@@ -1144,6 +1274,46 @@ def _corrupt_member_bytes(archive_path: Path, member: str) -> None:
     for index in range(data_at + 5, data_at + 40):
         raw[index] ^= 0xFF
     archive_path.write_bytes(bytes(raw))
+
+
+def _forge_extract_version(archive_path: Path, version: int) -> None:
+    """Sets the first central-directory record's `version needed to extract`
+    byte -- one byte, at CD offset +6. Word writes 20 there; anything above
+    `zipfile.MAX_EXTRACT_VERSION` (63) makes `_RealGetContents` raise
+    `NotImplementedError` out of the `ZipFile()` constructor itself, which is
+    the one raising site no monkeypatch of a reader function can reach."""
+    raw = bytearray(archive_path.read_bytes())
+    record = raw.find(b"PK\x01\x02")
+    assert record != -1, "no central directory in the fixture"
+    raw[record + 6] = version
+    archive_path.write_bytes(bytes(raw))
+
+
+def _forge_local_header_name(archive_path: Path, member: str) -> None:
+    """Makes one member's LOCAL header claim a UTF-8 name (flag bit 11) whose
+    bytes are not UTF-8, leaving the central directory correct so the member
+    is still found. `ZipFile.open()` decodes that name before it compares the
+    two, so the open itself raises `UnicodeDecodeError` -- a `ValueError`, and
+    the type the three hand-written `archive.open()` tuples used to drop."""
+    raw = bytearray(archive_path.read_bytes())
+    with zipfile.ZipFile(archive_path) as archive:
+        header = archive.getinfo(member).header_offset
+    name_length = int.from_bytes(raw[header + 26 : header + 28], "little")
+    flags = int.from_bytes(raw[header + 6 : header + 8], "little") | 0x800
+    raw[header + 6 : header + 8] = flags.to_bytes(2, "little")
+    raw[header + 30 : header + 30 + name_length] = b"\xff" * name_length
+    archive_path.write_bytes(bytes(raw))
+
+
+def _lzma_docx(path: Path, body: str) -> Path:
+    """A `.docx` whose members are ZIP_LZMA (method 14). `zipfile` supports it
+    and decompresses it through `lzma`, whose `LZMAError` derives from
+    `Exception` directly -- so it is caught by nothing `_MEMBER_READ_ERRORS`
+    listed before it."""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_LZMA) as archive:
+        archive.writestr("[Content_Types].xml", _CONTENT_TYPES)
+        archive.writestr("word/document.xml", f"<w:document {_W_NS}><w:body>{body}</w:body></w:document>")
+    return path
 
 
 def _rewrite_member(archive_path: Path, member: str, transform) -> None:
@@ -2094,6 +2264,74 @@ def test_an_elapsed_duration_is_not_wrapped_onto_a_clock(tmp_path):
     assert [cell.text for cell in row.cells] == ["30:00:00", "30:00:00", "06:00:00"]
 
 
+#: One case per EDGE of the number-format classifier that no other test could
+#: tell right from wrong. Each of the four mutations below left the full suite
+#: green while putting what `_format_kinds()`' own docstring calls "a different
+#: fact" in a cell: `_DATE_FORMAT_IDS`' two ranges shortened by one, 45 dropped
+#: from `_ELAPSED_FORMAT_IDS`, `_FORMAT_LITERAL_RE` losing its `[...]`
+#: alternative, and `_ELAPSED_CODE_RE` losing `re.IGNORECASE`.
+#:
+#: `(numFmts, cellXfs entry, cell value, what Excel shows)`.
+_FORMAT_EDGES = {
+    # The last id of each CJK range. `range(27, 37)` / `range(50, 59)` are
+    # written as half-open ranges, so their last members are the two ids an
+    # off-by-one tidy-up drops -- and this wiki's content is substantially
+    # Korean, which is what those calendars are for.
+    "the last id of the first CJK date range": ("", '<xf numFmtId="36" fontId="0"/>', "46260", "2026-08-26"),
+    "the last id of the second CJK date range": ("", '<xf numFmtId="58" fontId="0"/>', "46260", "2026-08-26"),
+    # 45 (`mm:ss`) is in NEITHER `_TIME_FORMAT_IDS` nor `_DATE_FORMAT_IDS`, so
+    # dropping it does not fall back to a clock time -- it falls all the way
+    # back to the raw serial.
+    "the elapsed built-in no other family holds": ("", '<xf numFmtId="45" fontId="0"/>', "1.25", "30:00:00"),
+    # The case `_FORMAT_LITERAL_RE`'s own comment names: a currency format with
+    # a bracketed section reads as a DATE, because `[Red]` contains a `d`.
+    "a bracketed colour section in a currency format": (
+        '<numFmts count="1"><numFmt numFmtId="166" formatCode="[Red]#,##0"/></numFmts>',
+        '<xf numFmtId="166" fontId="0"/>',
+        "46260",
+        "46260",
+    ),
+    # Excel accepts `[H]` as readily as `[h]`; without `re.IGNORECASE` this is
+    # the precise wrong number `_ELAPSED_FORMAT_IDS`' comment records -- thirty
+    # hours shown as six o'clock.
+    "an elapsed code spelled in capitals": (
+        '<numFmts count="1"><numFmt numFmtId="167" formatCode="[H]:mm:ss"/></numFmts>',
+        '<xf numFmtId="167" fontId="0"/>',
+        "1.25",
+        "30:00:00",
+    ),
+}
+
+
+@pytest.mark.parametrize("edge", sorted(_FORMAT_EDGES))
+def test_every_edge_of_the_number_format_classifier_shows_what_excel_shows(tmp_path, edge):
+    """`_format_kinds()` converts at all because "showing 46260 where Excel
+    shows a date is a different fact" -- so every branch that decides WHICH
+    fact a cell holds needs a case that can only pass one way.
+
+    Four of them had none. The tables and their two regexes were each mutable
+    in an obvious-looking direction with the whole suite green, and each
+    mutation put a different number on screen: a CJK-calendar date as a bare
+    serial, a `mm:ss` duration as `1.25`, a red currency amount as the date
+    `2026-08-26`, and a thirty-hour span as six o'clock.
+    """
+    numfmts, cellxf, value, expected = _FORMAT_EDGES[edge]
+    styles = (
+        f"<styleSheet {_SHEET_NS}>"
+        '<fonts count="1"><font/></fonts>'
+        f"{numfmts}"
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0"/></cellStyleXfs>'
+        f'<cellXfs count="1">{cellxf}</cellXfs>'
+        "</styleSheet>"
+    )
+    body = _rows(f'<row r="1"><c r="A1" s="0"><v>{value}</v></c></row>')
+    source = _xlsx(tmp_path / "formats.xlsx", [("S", body)], styles=styles)
+
+    (row,) = office.preview(source).sheets[0].rows
+
+    assert [cell.text for cell in row.cells] == [expected]
+
+
 def test_a_row_number_is_an_address_this_sheet_could_have(tmp_path):
     """`<row r="...">` was the one quantity in this module read with a bare
     `int()`, and a bare `int()` is not a bound: it refuses only above CPython's
@@ -2528,6 +2766,246 @@ def _workbook_with_index(path: Path, workbook: str, body: str) -> Path:
     return path
 
 
+#: An index part built out of elements no reader here is looking for. Three
+#: shapes, because they cost differently: flat siblings, siblings carrying an
+#: attribute, and an opening CHAIN -- which drains nothing at all until its
+#: innermost element closes, so a cap counted on drained elements cannot see
+#: it. 512 KiB is `office._INDEX_BYTE_LIMIT`, i.e. each of these is a part
+#: `_read_capped()` accepts whole.
+_INDEX_JUNK = {
+    "flat elements": "<a/>" * 131_072,
+    "elements with an attribute": '<a b="1"/>' * 52_000,
+    "an opening chain": "<a>" * 85_000 + "</a>" * 85_000,
+}
+
+
+def _workbook_with_rels(path: Path, rels: str, body: str) -> Path:
+    """A one-sheet `.xlsx` whose `xl/_rels/workbook.xml.rels` is the caller's."""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", _CONTENT_TYPES)
+        archive.writestr(
+            "xl/workbook.xml",
+            f'{_WORKBOOK_HEAD}<sheet {_R_NS} name="S" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        )
+        archive.writestr("xl/_rels/workbook.xml.rels", rels)
+        archive.writestr("xl/worksheets/sheet1.xml", f"<worksheet {_SHEET_NS}>{body}</worksheet>")
+    return path
+
+
+@pytest.mark.parametrize("junk", sorted(_INDEX_JUNK))
+@pytest.mark.parametrize("part", ["xl/styles.xml", "xl/workbook.xml", "xl/_rels/workbook.xml.rels"])
+def test_a_workbook_index_part_is_bounded_by_elements_and_not_only_by_bytes(tmp_path, part, junk):
+    """Round 50 bounded the tree the two STREAMING walkers build
+    (`_MAX_LIVE_ELEMENTS`, `_MAX_DOCUMENT_ELEMENTS`). The three parts that do
+    not stream kept their old argument: `_INDEX_BYTE_LIMIT`'s comment said
+    "bytes ARE the right unit here, unlike on the sheet side", which is the
+    claim round 50 refuted one paragraph above it.
+
+    Measured at 512 KiB -- a part `_read_capped()` accepts whole -- out of an
+    attachment under 2.2 KB: 21,350,460 bytes of traced heap for the flat
+    shape, 22,025,006 with an attribute apiece and **28,446,007** for an
+    opening chain, all three answering one correct cell with `notes` reporting
+    the workbook shown whole. That is 2.4x `_SHEET_COST_CEILING`, the absolute
+    ceiling round 50 added for this half, and no `_HOSTILE_SHEETS` entry had
+    this shape because every one of them is a WORKSHEET.
+
+    Three assertions, because the fix has three ways to be wrong: the one real
+    cell must still be read, the cost must be under the ceiling, and the cut
+    must be SAID -- an index part stopped early loses sheets or number formats,
+    which is the whole reason `_INDEX_BYTE_LIMIT`'s own note policy exists.
+    """
+    body = _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>CELL</t></is></c></row>')
+    payload = _INDEX_JUNK[junk]
+    if part == "xl/styles.xml":
+        source = _xlsx(
+            tmp_path / "junk-index.xlsx", [("S", body)], styles=f"<styleSheet {_SHEET_NS}>{payload}</styleSheet>"
+        )
+        sentence = "This workbook stores more cell formats than a preview reads"
+    elif part == "xl/workbook.xml":
+        workbook = f'{_WORKBOOK_HEAD}<sheet {_R_NS} name="S" sheetId="1" r:id="rId1"/></sheets>{payload}</workbook>'
+        source = _workbook_with_index(tmp_path / "junk-index.xlsx", workbook, body)
+        sentence = "This workbook's own sheet list is larger than a preview reads"
+    else:
+        rels = (
+            f'<Relationships {_REL_NS}><Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+            f"{payload}</Relationships>"
+        )
+        source = _workbook_with_rels(tmp_path / "junk-index.xlsx", rels, body)
+        sentence = "This workbook's own sheet list is larger than a preview reads"
+
+    preview = None
+
+    def read():
+        nonlocal preview
+        preview = office.preview(source)
+
+    peak = _peak_bytes(read)
+
+    assert [cell.text for row in preview.sheets[0].rows for cell in row.cells] == ["CELL"]
+    assert peak <= _SHEET_COST_CEILING, f"{peak} bytes of heap out of a {source.stat().st_size}-byte attachment"
+    assert [note for note in preview.notes if note.startswith(sentence)], preview.notes
+
+
+#: The two relationship types this preview has no grid for, spelled the way
+#: `xl/_rels/workbook.xml.rels` spells them.
+_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def _workbook_of_kinds(path: Path, entries, body: str) -> Path:
+    """`entries` is `[(sheet name, relationship type, state)]`, in tab order.
+
+    Hand-built because `_xlsx()` writes relationships with no `Type` attribute
+    at all -- which is itself the case that must keep working, since a
+    relationship this table does not recognise has to read as a worksheet.
+    """
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", _CONTENT_TYPES)
+        sheets = "".join(
+            f'<sheet {_R_NS} name="{name}" sheetId="{index}" r:id="rId{index}"'
+            + (f' state="{state}"' if state else "")
+            + "/>"
+            for index, (name, _kind, state) in enumerate(entries, start=1)
+        )
+        archive.writestr("xl/workbook.xml", f"{_WORKBOOK_HEAD}{sheets}</sheets></workbook>")
+        relationships = "".join(
+            f'<Relationship Id="rId{index}"'
+            + (f' Type="{kind}"' if kind else "")
+            + f' Target="{"chartsheets" if kind.endswith("chartsheet") else "worksheets"}/sheet{index}.xml"/>'
+            for index, (_name, kind, _state) in enumerate(entries, start=1)
+        )
+        archive.writestr("xl/_rels/workbook.xml.rels", f"<Relationships {_REL_NS}>{relationships}</Relationships>")
+        for index, (_name, kind, _state) in enumerate(entries, start=1):
+            if kind.endswith("chartsheet"):
+                archive.writestr(f"xl/chartsheets/sheet{index}.xml", f"<chartsheet {_SHEET_NS}><sheetPr/></chartsheet>")
+            else:
+                archive.writestr(f"xl/worksheets/sheet{index}.xml", f"<worksheet {_SHEET_NS}>{body}</worksheet>")
+    return path
+
+
+def test_a_chart_sheet_is_not_a_tab_asserting_that_it_is_empty(tmp_path):
+    """A chart sheet's part RESOLVES and holds no `<sheetData>` at all, so it
+    became a tab whose grid said "This sheet is empty." about a sheet that
+    holds a chart -- a false statement about the file, in the one feature whose
+    module docstring says the gaps are "said out loud in `Preview.notes` rather
+    than left for a reader to discover". `truncated`/`capped`/`wide` are all
+    false for it, so nothing else hedged the claim.
+
+    And it spent one of `_MAX_SHEETS`: with six entries and two of them chart
+    sheets, two real worksheets were pushed off the end of "Showing the first
+    4 of 6 sheets" to make room for tabs that assert their own emptiness.
+
+    The count in the note is a count of elements this reader saw, never one the
+    file declared -- and the number of sheets in "the first 4 of N" is now
+    counted off worksheets only, which is what a reader is comparing against.
+    """
+    worksheet = _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row>')
+    entries = [
+        ("Q1", f"{_REL_TYPE}/worksheet", ""),
+        ("Q1 Chart", f"{_REL_TYPE}/chartsheet", ""),
+        ("Q2", f"{_REL_TYPE}/worksheet", ""),
+        ("Q3", f"{_REL_TYPE}/worksheet", ""),
+        ("Q4", f"{_REL_TYPE}/worksheet", ""),
+        ("Q4 Chart", f"{_REL_TYPE}/chartsheet", ""),
+    ]
+
+    preview = office.preview(_workbook_of_kinds(tmp_path / "charts.xlsx", entries, worksheet))
+
+    assert [sheet.name for sheet in preview.sheets] == ["Q1", "Q2", "Q3", "Q4"]
+    assert "This workbook has 2 chart or dialog sheets, which a preview does not draw." in preview.notes
+    assert not [note for note in preview.notes if "Showing the first" in note]
+    assert "This sheet is empty" not in _fragment(preview)
+
+
+def test_a_relationship_type_this_table_does_not_know_is_still_a_worksheet(tmp_path):
+    """The failure direction is chosen: an unknown or absent `Type` reads as a
+    worksheet, so the rule can show too much and never drop a real tab.
+
+    `_xlsx()` itself writes no `Type` at all, which is why this is the case to
+    pin rather than an edge -- and openpyxl-written workbooks are the ones the
+    suite's fixtures are modelled on.
+    """
+    worksheet = _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row>')
+    entries = [("No type", "", ""), ("Odd type", f"{_REL_TYPE}/somethingElse", "")]
+
+    preview = office.preview(_workbook_of_kinds(tmp_path / "untyped.xlsx", entries, worksheet))
+
+    assert [sheet.name for sheet in preview.sheets] == ["No type", "Odd type"]
+    assert not [note for note in preview.notes if "chart or dialog" in note]
+
+
+@pytest.mark.parametrize(
+    ("shape", "state", "body"),
+    [
+        (
+            "a hidden sheet",
+            "hidden",
+            _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row>'),
+        ),
+        (
+            "a veryHidden sheet",
+            "veryHidden",
+            _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row>'),
+        ),
+        (
+            "a hidden row",
+            "",
+            _rows(
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row>',
+                '<row r="2" hidden="1"><c r="A2" t="inlineStr"><is><t>b</t></is></c></row>',
+            ),
+        ),
+        (
+            "a hidden row spelled the other legal way",
+            "",
+            _rows('<row r="1" hidden="true"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row>'),
+        ),
+        (
+            "a hidden column",
+            "",
+            '<cols><col hidden="1" min="3" max="3"/></cols>'
+            + _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row>'),
+        ),
+    ],
+    ids=["hidden sheet", "veryHidden sheet", "hidden row", "hidden row, other spelling", "hidden column"],
+)
+def test_what_the_file_hides_is_drawn_and_said_out_loud(tmp_path, shape, state, body):
+    """Nothing here reads a visibility flag in order to ACT on it -- a hidden
+    row is still the file's own content, and the Download button hands the
+    whole file over anyway -- but the preview was showing a DIFFERENT document
+    from the one Excel shows and saying nothing about it.
+
+    `<row hidden="1">` is what an applied AutoFilter and a collapsed outline
+    group both write, so a filtered sheet previewed as the unfiltered one; a
+    `state="hidden"` sheet got an ordinary tab; and the note that comes closest
+    ("a gap in the numbers is a row the file left empty") actively teaches a
+    reader that consecutive numbering means nothing was left out.
+
+    One sentence for all three axes, and the content is still on screen -- the
+    assertion is both halves, because dropping the rows would be the same
+    defect in the other direction.
+    """
+    entries = [("S", f"{_REL_TYPE}/worksheet", state)]
+
+    preview = office.preview(_workbook_of_kinds(tmp_path / "hidden.xlsx", entries, body))
+
+    assert "Rows, columns and sheets the file hides are shown here; Excel does not show them." in preview.notes, shape
+    assert preview.sheets[0].rows, shape
+
+
+def test_a_workbook_that_hides_nothing_says_nothing_about_hiding(tmp_path):
+    """The other half of the note policy: a sentence that is always there is
+    not a caveat, and every real workbook in the vault would carry it."""
+    source = _xlsx(
+        tmp_path / "plain.xlsx", [("S", _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row>'))]
+    )
+
+    notes = office.preview(source).notes
+
+    assert not [note for note in notes if "hides" in note], notes
+    for vault in sorted((Path(__file__).resolve().parent.parent / "wiki_data" / "attachments").glob("*.xlsx")):
+        assert not [note for note in office.preview(vault).notes if "hides" in note], vault.name
+
+
 def test_a_workbook_index_a_preview_could_not_read_whole_says_so(tmp_path):
     """`_sheet_targets()` dropped BOTH its truncation flags on the floor.
 
@@ -2582,6 +3060,70 @@ def test_a_workbook_index_a_preview_could_not_read_whole_says_so(tmp_path):
     )
 
 
+#: The enumerated, ENFORCED copy of `office._NON_UTF8_SIGNATURES` -- one row
+#: per byte signature expat auto-detects as an encoding that is not
+#: ASCII-compatible, written out here rather than read out of the module.
+#:
+#: The coverage half of `test_the_encoding_refusal_names_every_row_it_can_still_decide`
+#: used to be `for signature in office._NON_UTF8_SIGNATURES:`, i.e. it iterated
+#: the very constant it was supposed to pin, so a DELETED row was simply not
+#: tested: five of the nine could be removed with the full suite green
+#: (`b"\x00\x00\xfe\xff"`, `b"\xfe\xff"`, `b"\x00\x00\x00<"`, `b"\x00<"`,
+#: `b"Lo\xa7\x94"`). `b"\x00<"` is the one that costs something: without it a
+#: BOM-less UTF-16BE `word/document.xml` opening straight into `<!DOCTYPE`
+#: matches no signature, spells its DTD tokens in bytes `_DTD_TOKENS` cannot
+#: see, and reaches expat with entity expansion live -- the end-to-end defeat
+#: `office._NON_UTF8_SIGNATURES`' own comment records as having happened once
+#: already, and which `test_a_bomless_utf16be_doctype_is_refused_by_the_signature_table`
+#: below reproduces as a payload rather than as a prefix.
+_ENCODING_SIGNATURES = (
+    (b"\x00\x00\xfe\xff", "utf-32be-bom"),
+    (b"\xff\xfe\x00\x00", "utf-32le-bom"),
+    (b"\xfe\xff", "utf-16be-bom"),
+    (b"\xff\xfe", "utf-16le-bom"),
+    (b"\x00\x00\x00<", "utf-32be-bare"),
+    (b"<\x00\x00\x00", "utf-32le-bare"),
+    (b"\x00<", "utf-16be-bare"),
+    (b"<\x00", "utf-16le-bare"),
+    (b"\x4c\x6f\xa7\x94", "ebcdic"),
+)
+
+
+@pytest.mark.parametrize(("signature", "label"), _ENCODING_SIGNATURES, ids=[row[1] for row in _ENCODING_SIGNATURES])
+def test_every_encoding_signature_this_suite_names_still_refuses(tmp_path, signature, label):
+    """One case per row of `_ENCODING_SIGNATURES`, the test file's own copy, so
+    that deleting a row from `office._NON_UTF8_SIGNATURES` turns this red
+    instead of quietly shrinking the loop."""
+    source = _docx(tmp_path / f"{label}.docx", "")
+    _rewrite_member(source, "word/document.xml", lambda _data, prefix=signature: prefix + b"<w:document/>")
+
+    with pytest.raises(office.OfficePreviewError, match="text encoding"):
+        office.preview(source)
+
+
+def test_a_bomless_utf16be_doctype_is_refused_by_the_signature_table(tmp_path):
+    """The payload `b"\x00<"` is the only thing standing between and expat, and
+    the reason the row above cannot be tidied away as "redundant with
+    `b"<\x00"`".
+
+    No BOM, no XML declaration, big-endian: the part opens on a NUL, so the
+    ASCII `_DTD_TOKENS` scan is blind to the `<!DOCTYPE` that follows and expat
+    auto-detects UTF-16 from the NUL+`<` pair alone. Measured with only that
+    row removed: this file previews and `&hi;` comes back EXPANDED.
+    """
+    source = _docx(tmp_path / "utf16be.docx", _paragraph("&hi;"))
+    _rewrite_member(
+        source,
+        "word/document.xml",
+        lambda xml: ('<!DOCTYPE w:document [<!ENTITY hi "EXPANDED-ENTITY-VALUE">]>' + xml).encode("utf-16-be"),
+    )
+
+    with pytest.raises(office.OfficePreviewError) as error:
+        office.preview(source)
+
+    assert "text encoding" in str(error.value)
+
+
 def test_the_encoding_refusal_names_every_row_it_can_still_decide(tmp_path):
     """`bytes.startswith(tuple)` matches on ANY member, so a row whose prefix
     another row already covers can never be the row that refuses.
@@ -2601,12 +3143,10 @@ def test_the_encoding_refusal_names_every_row_it_can_still_decide(tmp_path):
 
     assert subsumed == {b"\xff\xfe\x00\x00", b"<\x00\x00\x00"}
 
-    # And every row still refuses, whichever one of them does the refusing.
-    for signature in office._NON_UTF8_SIGNATURES:
-        source = _docx(tmp_path / "encoded.docx", "")
-        _rewrite_member(source, "word/document.xml", lambda _data, prefix=signature: prefix + b"<w:document/>")
-        with pytest.raises(office.OfficePreviewError, match="text encoding"):
-            office.preview(source)
+    # And the table is exactly the one `_ENCODING_SIGNATURES` names, which is
+    # what makes the per-row cases above a bound on the module rather than a
+    # loop over whatever it happens to hold.
+    assert office._NON_UTF8_SIGNATURES == tuple(signature for signature, _label in _ENCODING_SIGNATURES)
 
 
 def test_a_workbook_that_fits_the_budget_is_shown_whole(tmp_path):
@@ -2685,6 +3225,18 @@ _HOSTILE_DOCUMENTS = {
     # run into one block before it is applied would make this one block and
     # stop the cap binding, with the notes still reporting the document whole.
     "a list longer than the block cap": "".join(_list_item(f"L{index}") for index in range(3000)),
+    # A document that is nothing but TABLE text, which is where
+    # `_MAX_DOCUMENT_TEXT` was spent twice for every character: a cell's
+    # paragraph is charged when it closes and its block is then thrown away by
+    # `_close_element()`'s `<w:tc>` arm, and `_table_cell()` charges the same
+    # characters again. 480,000 source characters against a 200,000 budget --
+    # charge them twice and this collapses; refund them twice and the budget
+    # stops binding at all.
+    "a table of nothing but text": (
+        "<w:tbl>"
+        + ("<w:tr>" + f"<w:tc><w:p><w:r><w:t>{_LONG_RUN}</w:t></w:r></w:p></w:tc>" * 4 + "</w:tr>") * 60
+        + "</w:tbl>"
+    ),
     # More headings than the outline can list, each longer than a row can show.
     "more headings than the outline holds": "".join(
         _paragraph(f"{index} " + "제목" * 140, style="Heading2") for index in range(400)
@@ -2976,10 +3528,13 @@ _OUTLINE_COST_CEILING = 100 * office._MAX_OUTLINE_ROWS * (office._MAX_OUTLINE_TE
 #:
 #: The second is that a ceiling derived from `_MEMBER_BYTE_LIMIT` cannot see
 #: `_MEMBER_BYTE_LIMIT` change, which is round 48's finding in the guard that
-#: was supposed to answer it. So this is a literal, re-measured 2026-08-28
-#: across every entry below: the worst is 7.51 MB (the sections shape) and the
-#: next is 7.09 MB (100 rows x 4,000 `<w:tc/>`), so 8 MB is those with room and
-#: still an order of magnitude under what any of them used to cost.
+#: was supposed to answer it. So this is a literal, re-measured across every
+#: entry below (2026-08-28, after the row/cell wrapper descent and the table
+#: text refund): the worst is 7.53 MB (the sections shape) and the next is
+#: 7.09 MB (100 rows x 4,000 `<w:tc/>`), so 8 MB is those with room and still
+#: an order of magnitude under what any of them used to cost. This is also the
+#: one place the 100 x 4,000 figure is written down -- `office._trim_row()`'s
+#: docstring kept a second copy and it went 33% low without anything noticing.
 _DOCUMENT_COST_CEILING = 8_000_000
 
 #: The same for a whole `.xlsx`, and it did not exist: `_GRID_COST_CEILING`
@@ -2987,8 +3542,12 @@ _DOCUMENT_COST_CEILING = 8_000_000
 #: read at all -- which is how a worksheet holding no `<row>` reached 138 MB of
 #: live `ElementTree` out of 9,109 bytes with every clause of the grid
 #: invariant green. `office._MAX_LIVE_ELEMENTS` is the bound; this is the
-#: absolute number over it. Measured 2026-08-28: that shape is now 9.40 MB and
-#: the vault's largest workbook is 2.73 MB.
+#: absolute number over it. Re-measured 2026-08-28 after `_MAX_INDEX_ELEMENTS`
+#: landed: that shape is 9.46 MB, the worst `_HOSTILE_SHEETS` entry is 6.71 MB,
+#: the worst junk INDEX part (512 KiB of `<a b="1"/>` in `xl/styles.xml`, which
+#: `test_a_workbook_index_part_is_bounded_by_elements_and_not_only_by_bytes`
+#: prices against this same ceiling) is 8.96 MB, and the vault's largest
+#: workbook is 2.75 MB.
 _SHEET_COST_CEILING = 12_000_000
 
 
@@ -3411,8 +3970,9 @@ def test_a_page_setup_this_preview_cannot_draw_claims_no_section(tmp_path):
     preview = office.preview(_docx(tmp_path / "no-paper.docx", body))
 
     assert preview.page_class == ""
-    assert "The page size and margins are this preview's own; the file's own page setup could not be shown." in (
-        preview.notes
+    assert (
+        "The page size and margins are this preview's own; the file's own page setup could not be shown."
+        in preview.paper_notes
     )
     assert not any("every page below uses the first one" in note for note in preview.notes)
 
@@ -3602,6 +4162,51 @@ def test_a_heading_that_is_only_whitespace_is_a_blank_line_not_an_outline_row(tm
     assert '<a href="#office-h1">Real</a>' in fragment
 
 
+def test_a_table_cells_text_is_charged_to_the_document_budget_once(tmp_path):
+    """The document's text budget is spent in the unit the FRAGMENT emits, and
+    for a table it was spent twice per character.
+
+    Every `<w:p>` closes, so every `<w:p>` inside a `<w:tc>` reaches
+    `_paragraph_block()` and is charged -- and `_close_element()`'s `<w:tc>`
+    arm then throws that block away, because `_table_block()` re-reads the same
+    characters off the tree through `_cell_pieces()`. Measured before the
+    refund: this 100-row table, 190,000 characters against a 200,000 budget,
+    emitted **100** of them under a note saying only that "some of it is cut
+    short", while the identical characters written as plain paragraphs emitted
+    all of them. A reader could not tell the file was well inside the limit.
+
+    Both halves are asserted, because the fix has two ways to be wrong: refund
+    too little and the table collapses, refund too much and the budget stops
+    binding. 1,900 x 100 is 190,000, which is under `office._MAX_DOCUMENT_TEXT`
+    (200,000); 1,900 x 200 is 380,000, which is not.
+    """
+    text = "x" * 1900
+    cell_row = f"<w:tr><w:tc><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc></w:tr>"
+
+    inside = office.preview(_docx(tmp_path / "inside.docx", f"<w:tbl>{cell_row * 100}</w:tbl>"))
+
+    assert sum(len(cell.text) for row in inside.blocks[0].rows for cell in row) == 190_000
+    assert not [note for note in inside.notes if "more text than a preview shows" in note]
+
+    # And the same characters as paragraphs, which is the comparison that made
+    # the defect visible: one shape must not be able to show 190,000 while the
+    # other shows 100.
+    paragraphs = office.preview(_docx(tmp_path / "paras.docx", _paragraph(text) * 100))
+
+    assert sum(len(run.text) for block in paragraphs.blocks for run in block.runs) == 190_000
+
+    # The budget still binds: two of those tables' worth of text is past it,
+    # and the cut is reported.
+    over = office.preview(_docx(tmp_path / "over.docx", f"<w:tbl>{cell_row * 100}</w:tbl>" + _paragraph(text) * 100))
+
+    emitted = sum(
+        len(cell.text) for block in over.blocks if block.kind == "table" for row in block.rows for cell in row
+    )
+    emitted += sum(len(run.text) for block in over.blocks if block.kind != "table" for run in block.runs)
+    assert emitted <= office._MAX_DOCUMENT_TEXT + office._MAX_TEXT, emitted
+    assert [note for note in over.notes if "more text than a preview shows" in note]
+
+
 def test_a_word_table_cell_is_clipped_before_it_is_built_not_after(tmp_path):
     """`_clip()` is a bound on the RESULT, so the `"\\n".join(...)` in front of
     it built every character the file put in a cell before anything looked at
@@ -3780,7 +4385,12 @@ _HOSTILE_PAGE_SETUPS = {
     "top and bottom margins that differ": _sect(_LETTER, 'w:top="1440" w:right="1440" w:bottom="720" w:left="1440"'),
     "no pgSz at all": '<w:sectPr><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>',
     "no pgMar at all": f"<w:sectPr><w:pgSz {_LETTER}/></w:sectPr>",
-    "one twip past Word's largest page": _sect('w:w="31681" w:h="31681"'),
+    # A page far larger than any paper this preview has. It used to be refused
+    # by a 1in..22in range gate; that gate was provably inert (every dimension
+    # `_PAPERS` can accept was strictly inside it) and is gone, so what refuses
+    # this now is the paper match itself -- which is the point of keeping the
+    # fixture.
+    "a page larger than any paper this preview has": _sect('w:w="31681" w:h="31681"'),
     "a paper this preview has no sheet for": _sect('w:w="10000" w:h="13000"'),
     # THE PAIR CHECK's own fixture, and the only shape that reaches it: every
     # value here is individually inside its range -- A5 is paper this preview
@@ -3835,7 +4445,7 @@ def test_a_page_setup_this_preview_cannot_draw_falls_back_and_says_so(tmp_path, 
     assert preview.page_class == "", f"{shape} reached the stylesheet as {preview.page_class!r}"
     assert (
         "The page size and margins are this preview's own; the file's own page setup could not be shown."
-        in preview.notes
+        in preview.paper_notes
     )
     assert peak <= _DOCUMENT_COST_CEILING, f"{peak} bytes of heap out of a {source.stat().st_size}-byte attachment"
     fragment = _assert_document_invariant(preview)
@@ -3912,6 +4522,52 @@ def test_the_paper_is_the_files_own_page_setup_quantized_to_a_sheet_this_preview
     assert (f'class="office-page {expected}"' if expected else 'class="office-page"') in fragment
 
 
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        # A4 is 11906 x 16838. The tolerance is 30 twips -- two pixels -- and
+        # every number below is written out rather than computed from
+        # `office._PAPER_TOLERANCE_TWIPS`, because a test that derives its
+        # inputs from the constant it pins moves with the constant and pins
+        # nothing. Both mutations left the whole suite green before this
+        # existed: at 3 the first two rows fall back, at 300 the last three
+        # are drawn as A4.
+        ('w:w="11936" w:h="16868"', "office-pg-a4 office-pmv-4 office-pmh-4"),
+        ('w:w="11876" w:h="16808"', "office-pg-a4 office-pmv-4 office-pmh-4"),
+        ('w:w="11937" w:h="16868"', ""),
+        ('w:w="11936" w:h="16869"', ""),
+        ('w:w="11875" w:h="16808"', ""),
+    ],
+    ids=["+30 both", "-30 both", "+31 wide", "+31 tall", "-31 wide"],
+)
+def test_the_paper_tolerance_is_two_pixels_and_not_a_twip_more(tmp_path, size, expected):
+    """With the 1in..22in range gate gone (it could never change an answer),
+    `_PAPER_TOLERANCE_TWIPS` is the ONLY thing between a file-declared
+    `<w:pgSz>` and a paper class the stylesheet lays out with -- and a page
+    admitted by a loose tolerance is not drawn at the file's size, it is drawn
+    on the stylesheet's sheet under a note saying the page size is the file's
+    own. That is the third number `_page_setup()` refuses to invent, arriving
+    through the one gate that paragraph does not guard, and the client
+    paginator then divides by the wrong measure, so the "Preview page N of M"
+    captions are wrong too.
+
+    Pinned in BOTH directions: a writer that disagrees about A4 by up to two
+    pixels is still writing A4; one that disagrees by one twip more is a paper
+    this preview has no sheet for and falls back whole.
+    """
+    margins = 'w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"'
+    source = _docx(tmp_path / "tolerance.docx", _paragraph("body") + _sect(size, margins))
+
+    preview = office.preview(source)
+
+    assert preview.page_class == expected
+    if not expected:
+        assert (
+            "The page size and margins are this preview's own; the file's own page setup could not be shown."
+            in preview.paper_notes
+        )
+
+
 def test_the_paper_classes_office_py_can_emit_all_have_a_rule_in_office_css():
     """The closed set lives in two files and has to agree in both.
 
@@ -3978,7 +4634,7 @@ def test_the_first_section_wins_and_a_block_cap_cannot_change_the_paper(tmp_path
     assert any("only the beginning is shown" in note for note in truncated.notes)
     assert (
         "The page size and margins are this preview's own; the file's own page setup could not be shown."
-        in truncated.notes
+        in truncated.paper_notes
     )
 
 
@@ -4112,7 +4768,7 @@ def test_which_documents_reach_their_own_page_setup_does_not_depend_on_a_read_bo
         assert preview.page_class == "", f"{part} bytes of document.xml reached a page setup {part} bytes did not"
         assert (
             "The page size and margins are this preview's own; the file's own page setup could not be shown."
-            in preview.notes
+            in preview.paper_notes
         )
 
 
@@ -4378,8 +5034,23 @@ def test_every_state_this_fragment_can_be_in_agrees_about_the_paper(tmp_path):
     So the claim ships as a pair and the swap is a MEDIA QUERY, one per
     squeeze and each at the same query as the squeeze it is about -- not a
     script, because a reader whose script never ran is in exactly these two
-    states as well. The fallback state needs no pair: this preview's own sheet
-    is this preview's own at every width, and one sentence is the whole truth.
+    states as well.
+
+    **FALLBACK and TOO NARROW are not disjoint, and this test asserted that
+    they were.** It required `fallback.paper_notes == [] and
+    fallback.squeezed_notes == []` under a docstring arguing that "this
+    preview's own sheet is this preview's own at every width, and one sentence
+    is the whole truth" -- so the fix was not merely missing, it was forbidden.
+    A fallback page carries `office-page` and no `office-pg-*`, which is
+    exactly what `office.css`'s `.office-page:not(.office-pg-a5)` matches: it
+    is squeezed at <= 40rem like any other, `--page-squeeze: 1.4rem` against a
+    `--page-w` still 51rem and a `--page-mh`/`--page-mv` still 6rem. So the one
+    state where this preview cannot show the file's geometry was the one state
+    where it misstated its OWN, and `refuse()`'s "reopen the preview in a wider
+    window" landed in the same list contradicting it. The set-comparison clause
+    below cannot see this either -- both @media blocks mention `--page-squeeze`
+    AND `.office-note-paper`, so the sets match while a whole class of page
+    has no `.office-note-paper` element to swap.
 
     What this test can see is the CSS and the fragment. The PAGED state it
     names is a live-DOM fact -- `.office-paged` is a class only `paginate()`
@@ -4393,11 +5064,17 @@ def test_every_state_this_fragment_can_be_in_agrees_about_the_paper(tmp_path):
 
     assert read.paper_notes and read.squeezed_notes, "the geometry claim is unconditional again"
     assert not any("page size" in note for note in read.notes), read.notes
-    assert fallback.paper_notes == [] and fallback.squeezed_notes == []
+    assert fallback.paper_notes and fallback.squeezed_notes, "the fallback claim is unconditional again"
+    assert not any("page size" in note for note in fallback.notes), fallback.notes
     assert (
         "The page size and margins are this preview's own; the file's own page setup could not be shown."
-        in fallback.notes
+        in fallback.paper_notes
     )
+    # And the squeezed half claims neither geometry: not the file's, which was
+    # not read, and not this preview's 816px/96px, which is not what is drawn.
+    (squeezed,) = fallback.squeezed_notes
+    assert "could not be shown" in squeezed and "shown at the window's width" in squeezed
+    assert "51rem" not in squeezed
     # The flat/paged pair is untouched by any of this and still says what it said.
     for preview in (read, fallback):
         assert preview.flat_notes == ["Pages are not shown here: this is one continuous sheet."]
@@ -4412,6 +5089,11 @@ def test_every_state_this_fragment_can_be_in_agrees_about_the_paper(tmp_path):
     assert '<li class="office-note-paper" hidden' not in fragment
     assert '<li class="office-note-squeezed" hidden' not in fragment
     assert "office-note-paper" not in script and "office-note-squeezed" not in script
+    # And the FALLBACK fragment carries the same two elements, which is what
+    # gives the media query something to swap in the state that had nothing.
+    fallback_fragment = _fragment(fallback)
+    assert '<li class="office-note-paper">' in fallback_fragment
+    assert '<li class="office-note-squeezed">' in fallback_fragment
 
     # ONE QUERY PER SQUEEZE, and the swap at that same query, and if the two
     # sets ever differ there is a band of window widths where the sheet and
@@ -5188,6 +5870,129 @@ def test_a_paragraph_one_level_below_a_table_cell_is_still_that_cells_text(tmp_p
     assert row[0].text == "CELL\nINNER", f"{wrapper} hid its paragraph from the cell that holds it"
 
 
+@pytest.mark.parametrize(
+    ("shape", "table", "expected"),
+    [
+        # A cell-level content control. The wrapped cell was skipped inside a
+        # row that rendered, so every value after it moved LEFT by one column:
+        # the due date arrived under "Owner".
+        (
+            "a cell in a content control",
+            "<w:tbl>"
+            "<w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>Owner</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>Due</w:t></w:r></w:p></w:tc></w:tr>"
+            "<w:tr><w:tc><w:p><w:r><w:t>Spec</w:t></w:r></w:p></w:tc>"
+            "<w:sdt><w:sdtContent><w:tc><w:p><w:r><w:t>Alice</w:t></w:r></w:p></w:tc></w:sdtContent></w:sdt>"
+            "<w:tc><w:p><w:r><w:t>2026-09-01</w:t></w:r></w:p></w:tc></w:tr>"
+            "</w:tbl>",
+            [["Item", "Owner", "Due"], ["Spec", "Alice", "2026-09-01"]],
+        ),
+        # A Repeating Section content control around a whole ROW. It vanished
+        # outright -- `_close_element()`'s `<w:tc>` arm had already claimed its
+        # paragraphs, so they were not even hoisted as loose blocks.
+        (
+            "a row in a content control",
+            "<w:tbl>"
+            "<w:tr><w:tc><w:p><w:r><w:t>h0</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>h1</w:t></w:r></w:p></w:tc></w:tr>"
+            "<w:sdt><w:sdtContent><w:tr>"
+            "<w:tc><w:p><w:r><w:t>s0</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>s1</w:t></w:r></w:p></w:tc></w:tr></w:sdtContent></w:sdt>"
+            "<w:tr><w:tc><w:p><w:r><w:t>z0</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>z1</w:t></w:r></w:p></w:tc></w:tr>"
+            "</w:tbl>",
+            [["h0", "h1"], ["s0", "s1"], ["z0", "z1"]],
+        ),
+        # `w:customXml` is the other member of `EG_ContentRowContent` /
+        # `EG_ContentCellContent`, at both levels at once.
+        (
+            "a row and a cell in a customXml wrapper",
+            "<w:tbl>"
+            "<w:customXml><w:tr>"
+            "<w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc>"
+            "<w:customXml><w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:customXml>"
+            "</w:tr></w:customXml></w:tbl>",
+            [["a", "b"]],
+        ),
+        # And the descent must not cross into a table nested in a cell: those
+        # `<w:tr>` elements belong to the inner table, which `_cell_pieces()`
+        # flattens into the cell that holds it.
+        (
+            "a table nested in a cell is not the outer table's rows",
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>outer</w:t></w:r></w:p>"
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+            "</w:tc></w:tr></w:tbl>",
+            [["outer\ninner"]],
+        ),
+    ],
+    ids=["cell in sdt", "row in sdt", "row and cell in customXml", "nested table is not a row"],
+)
+def test_a_table_row_or_cell_inside_a_content_control_is_still_the_tables_own(tmp_path, shape, table, expected):
+    """`_table_block()` read the DIRECT children of `<w:tbl>` for `w:tr` and
+    the direct children of `<w:tr>` for `w:tc`. ECMA-376 puts `w:sdt` and
+    `w:customXml` in both `EG_ContentRowContent` and `EG_ContentCellContent`,
+    and `w:sdt` is what Word writes for a Repeating Section or a cell-level
+    content control -- the wrapper `_cell_pieces()`' own comment calls "the
+    content control every Word form and template uses", handled one level down
+    and nowhere else.
+
+    Neither loss set `rows_cut`/`columns_cut`, so `notes` reported the document
+    shown whole while a column had sheared. That is the failure the spreadsheet
+    half has an enforced invariant against: `_merge_map()`'s "a cell must never
+    vanish under a span that is not visible", after a merge "dropped row 3's
+    `A` and shifted `B`/`C` left under the wrong headers, silently".
+    """
+    source = _docx(tmp_path / "wrapped-table.docx", table)
+
+    preview = office.preview(source)
+
+    assert [[cell.text for cell in row] for row in preview.blocks[0].rows] == expected, shape
+    assert not [note for note in preview.notes if "table" in note.lower()], shape
+
+
+@pytest.mark.parametrize(
+    ("shape", "prefix"),
+    [
+        ("empty rows", "<w:tr/>"),
+        ("rows carrying only row properties", '<w:tr><w:trPr><w:trHeight w:val="240"/></w:trPr></w:tr>'),
+    ],
+)
+def test_the_rows_the_row_cap_counts_are_the_rows_the_table_draws(tmp_path, shape, prefix):
+    """`_trim_row()`'s row clear counted every `<w:tr>` that CLOSED while
+    `_table_block()` appends `if cells:` only, so the budget's unit was not the
+    output's -- this module's own named bug class, introduced by the fix that
+    reasons about exactly that.
+
+    Fifty cell-less rows in front of a hundred one-cell rows: the fifty spend
+    the allowance, the clear then EMPTIES rows the table was going to draw, and
+    the note says "A table longer than 100 rows shows its first 100" -- untrue
+    in both halves, out of a 969-byte attachment, with the rows destroyed in
+    the tree so nothing downstream can recover them.
+
+    100 is `_MAX_TABLE_ROWS`; the fixture is built from the constant so it
+    tracks it, and the assertion is that the table is drawn WHOLE -- there is
+    nothing here to cut.
+    """
+    body = (
+        "<w:tbl>"
+        + prefix * 50
+        + "".join(
+            f"<w:tr><w:tc><w:p><w:r><w:t>r{index}</w:t></w:r></w:p></w:tc></w:tr>"
+            for index in range(office._MAX_TABLE_ROWS)
+        )
+        + "</w:tbl>"
+    )
+    source = _docx(tmp_path / "cell-less-rows.docx", body)
+
+    preview = office.preview(source)
+
+    rows = preview.blocks[0].rows
+    assert len(rows) == office._MAX_TABLE_ROWS, shape
+    assert rows[-1][0].text == f"r{office._MAX_TABLE_ROWS - 1}", shape
+    assert not [note for note in preview.notes if "table" in note.lower()], shape
+
+
 def test_a_table_cell_does_not_read_the_fallback_copy_of_a_text_box(tmp_path):
     """`<mc:AlternateContent>` carries the SAME `<w:txbxContent>` twice.
 
@@ -5293,6 +6098,13 @@ def test_the_read_bounds_are_pinned_absolutely() -> None:
     assert office._MAX_LIVE_ELEMENTS == 24_000
     assert office._MAX_DOCUMENT_ELEMENTS == 24_000
     assert office._MAX_ELEMENT_DEPTH == 64
+    # The same rule for the three index parts that do not stream, and the
+    # slice `_elements()` tests it between -- which is the only thing deciding
+    # how far past 24,000 the worst shape gets to build. At 64 KiB the opening
+    # chain built 43,690 elements and 13.9 MB, over `_SHEET_COST_CEILING`; at
+    # 8 KiB it is ~2,700 past the cap.
+    assert office._MAX_INDEX_ELEMENTS == 24_000
+    assert office._INDEX_CHUNK_BYTES == 8 * 1024
     assert office._MAX_SECTIONS_COMPARED == 64
     assert office._MAX_ROWS == 1000
     assert office._MIN_SHEET_CELLS == 2_000

@@ -943,12 +943,34 @@ def _nothing_is_open_above(lines: list[str], line_index: int) -> bool:
     under `- item` and a blank line renders inline) and this walk cannot
     tell it from a top-level one.
     Declining there leaves the line exactly as it was before round 50.
+
+    An OPEN raw-HTML block above is the third answer, and round 51 measured
+    the gap: `md.block` is not consulted at all while one is open, so the
+    embed rule cannot fire inside it -- `"<div>\\nx\\n![[Note]]\\n[[Alpha]] #realtag\\n"`
+    is ONE escaped `block_html` token in mistune, and the boundary this
+    function used to allow put the embed line at the head of a chunk that
+    no longer started with the `<div>`, so `_mask_chunk()` never blanked it
+    and both extractors read the whole block as live prose (a `/graph` edge
+    nobody wrote, and `retarget_wikilinks()` rewriting text the reader can
+    SEE). `pending_html` is why that is a FLAG and not a return: an opener
+    only opens a block where a paragraph is not already open above it, so
+    `"Intro\\n<span>\\n![[Note]]\\n"` really does embed (type 7 may not
+    interrupt a paragraph) while `"<span>\\nx\\n![[Note]]\\n"` does not. The
+    flag therefore tracks the EARLIEST line of the run, and the walk's own
+    terminators are exactly the block starts that make that line an opener.
+    The two openers are asked together rather than split by whether they
+    interrupt a paragraph, because the shape that separates them
+    (`"Intro\\n<div>\\n![[Note]]\\n"`, type 6, which does interrupt) is the
+    documented top-level case `_split_into_scan_chunks()` never reaches
+    either way: the chunk still starts at `Intro`, so nothing is blanked
+    and the answer here changes no output at all (measured).
     """
     index = line_index - 1
+    pending_html = False
     while index >= 0:
         above = lines[index]
         if not above.strip():
-            return True
+            return not pending_html
         if _BLOCKQUOTE_RE.match(above) or _LIST_START_RE.match(above):
             return False
         if (
@@ -957,9 +979,10 @@ def _nothing_is_open_above(lines: list[str], line_index: int) -> bool:
             or _FENCE_CLOSE_RE.match(above)
             or _EMBED_BLOCK_LINE_RE.match(above)
         ):
-            return True
+            return not pending_html
+        pending_html = bool(_HTML_BLOCK_OPEN_RE.match(above) or _HTML_TYPE7_OPEN_RE.match(above))
         index -= 1
-    return True
+    return not pending_html
 
 
 def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -- round-36 bare-'>'-line boundary check added a branch
@@ -1012,6 +1035,25 @@ def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -
     # own shape, since a heading can never share a chunk with anything
     # that follows it (see this module-level comment above).
     close_after_this_line = False
+    # The blockquote depth of an open CommonMark type-6/type-7 raw HTML
+    # block whose OPENER is the current chunk's first line, or `None` --
+    # round 51. `_mask_chunk()` blanks such a chunk, and the block runs to
+    # the next BLANK line, but every boundary this function makes at an ATX
+    # heading, a list marker, a blockquote line, a thematic break or a `$$`
+    # cut the block in two: the lines after the boundary started a chunk
+    # that no longer began with the opener, were never masked, and were
+    # scanned as live prose although mistune emits the whole block as one
+    # escaped `block_html` token. `"<br>\nSee [[Alpha]] and #realtag\n"` is
+    # correctly silent and `"<br>\n# See [[Alpha]] and #realtag\n"` was not
+    # -- same render, no anchor and no tag anywhere on the page, and
+    # `retarget_wikilinks()` REWROTE the visible literal text. So no
+    # boundary is made inside one. It ends at a blank line (type 6's and
+    # type 7's real terminator) or where the quote depth DROPS BELOW the
+    # opener's, because inside a quote mistune ends the block with the
+    # quote and blanking past that is the deletion direction round 48
+    # measured. Deeper is not an end: a `>` line inside a top-level block
+    # is escaped raw text like every other line in it.
+    html_block_depth: int | None = None
     # True whenever the line just processed was itself a blockquote-
     # marker line -- lets the next iteration tell "first `>` line of a
     # new quote" (starts a fresh chunk) apart from "another `>` line
@@ -1125,6 +1167,12 @@ def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -
                 chunks.append((chunk_start, line_start))
             chunk_start = line_start
             close_after_this_line = False
+
+        if html_block_depth is not None:
+            html_depth, html_rest = _blockquote_nesting_depth_and_rest(line)
+            if html_depth >= html_block_depth and html_rest.strip():
+                continue
+            html_block_depth = None
 
         if _BLANK_LINE_RE.match(line):
             if chunk_start < line_start:
@@ -1514,6 +1562,10 @@ def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -
         # `"p [[Real Page]]\n<div>\np"` (no quote flag to reset) and
         # `"> q\n> <div>\n> p"` (the opener nested at the same depth).
         is_html_block_open = bool(_HTML_BLOCK_OPEN_RE.match(callout_rest))
+        # Snapshotted here because the flag reset further down overwrites it
+        # with THIS line's answer, and the raw-HTML-block check at the very
+        # end of the loop needs the state ABOVE this line -- see there.
+        quote_open_above = prev_was_blockquote
         # A whole-line `![[...]]` -- round 50. Since round 47 this is a real
         # mistune BLOCK rule (`EMBED_BLOCK_PATTERN`, registered
         # `before="table"`), so it interrupts an open paragraph and ends the
@@ -1669,6 +1721,41 @@ def _split_into_scan_chunks(text: str) -> list[tuple[int, int]]:  # noqa: C901 -
         # immediately on the next line, matching mistune's real fallback.
         if _MATH_BLOCK_OPEN_RE.match(line) and has_closer_at_or_after[line_index + 1]:
             math_block_open = True
+
+        # Asked LAST, of a line whose own chunk membership is now settled,
+        # and only when this line is its chunk's FIRST -- exactly the
+        # condition `_mask_chunk()` blanks on, which is what keeps the two
+        # reading the same block. See `html_block_depth` above.
+        # `is_html_block_open` and `callout_depth`/`callout_rest`, not a
+        # second `_blockquote_nesting_depth_and_rest()` and a second
+        # `_HTML_BLOCK_OPEN_RE` match: all three are this same line's,
+        # computed unconditionally above and unchanged since, and this loop
+        # runs once per line of every page scanned per request.
+        #
+        # `_opens_a_block()` as well as the chunk head, and it is load-
+        # bearing: a chunk can START at a line mistune has a container open
+        # at, where the raw-HTML block ends EARLY rather than at the blank
+        # line. Measured on `"1. >q\n$$x$$\n<br>\n\t- tabbed\n# H\n$$x$$\n"
+        # "See [[Alpha]] and #realtag\n<!--\n"`, where the excluded `$$x$$`
+        # line starts a chunk at the `<br>` while mistune is still inside
+        # the quote: suppressing every later boundary handed `_mask_chunk()`
+        # one chunk running to end of document and deleted a live link and
+        # tag. Requiring a provable block start above the opener leaves
+        # those lines exactly as they were, the phantom direction.
+        # `not quote_open_above` is the second half of the same guard:
+        # `_opens_a_block()` reads one line back, and an ATX heading nested
+        # in a still-open quote satisfies it while the quote is what
+        # actually decides where the block ends. Measured on
+        # `"``\n# H\n> quote\n# H\n<details>\n- item\n[^1]: #tag\nsee[^1]\n"`,
+        # whose `#tag` mistune renders live in the list item after the
+        # quote closes.
+        if (
+            chunk_start == line_start
+            and not quote_open_above
+            and _opens_a_block(text, line_start)
+            and (is_html_block_open or _HTML_TYPE7_OPEN_RE.match(callout_rest))
+        ):
+            html_block_depth = callout_depth
 
     if chunk_start < len(text):
         chunks.append((chunk_start, len(text)))
@@ -1851,7 +1938,7 @@ _LIST_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+(?P<fence>`
 _FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
 
 
-def mask_fenced_blocks(text: str) -> str:
+def mask_fenced_blocks(text: str) -> str:  # noqa: C901 -- round-51 raw-HTML-block and list-continuation-fence branches
     """Blanks every fenced code block, same length, blockquote- and
     list-aware -- round 45, replacing two regexes that between them got
     three contexts wrong.
@@ -1885,14 +1972,43 @@ def mask_fenced_blocks(text: str) -> str:
     check in this module reads, and the masked copy is indexed by offsets
     computed against the real text.
 
-    An unclosed fence runs to end of document, which is what CommonMark
-    says and what mistune does. List-opened fences are handled separately
-    and more conservatively -- see `_LIST_FENCE_RE`.
+    An unclosed fence runs to end of document at the TOP LEVEL, which is
+    what CommonMark says and what mistune does. Inside a list item it does
+    not, and round 51 measured the difference: mistune ends the block with
+    the ITEM, so `"- Example:\\n  ```md\\n  sample\\n\\nSee [[Alpha]] and #realtag\\n"`
+    renders that last line as a paragraph with a live wikilink and a live
+    tag while this scanner -- which matched the continuation-line fence
+    with `_FENCE_OPEN_RE`'s own `^ {0,3}` anchor and then never cleared
+    `fence_char` -- blanked every remaining line of the document out of
+    both extractors, `retarget_wikilinks()` and `render._extract_section()`
+    at once. `fence_indent` is that bound: a fence opened on a line
+    INDENTED inside an open list item also ends at the first non-blank line
+    indented LESS than the opener, which is where the item's own content
+    ends. Ending there rather than at EOF is the direction this module
+    always takes -- masking less, leaving a phantom rather than deleting a
+    rendered link.
+
+    List-opened fences -- a fence on the item's own MARKER line -- are
+    handled separately and more conservatively still; see `_LIST_FENCE_RE`.
     """
     out: list[str] = []
     fence_char: str | None = None
     fence_len = 0
     fence_depth = 0
+    #: The space indent of an open fence that sits INSIDE a list item, or 0
+    #: for one that does not -- round 51, see the docstring above. 0 can
+    #: never bite (no line is indented less than nothing), which is exactly
+    #: what keeps a top-level fence running to end of document.
+    fence_indent = 0
+    # Whether a LIST ITEM is still open at this line, and at which
+    # blockquote depth -- round 51, asked only of an indented fence opener
+    # below. A list is closed by dropping out of its quote, or by a blank
+    # line followed by a column-0 line that is not itself a marker; a blank
+    # line ALONE does not close one (that is the loose list). Erring open
+    # only widens which fences get the dedent bound, which is the masking-
+    # less direction.
+    list_open_depth: int | None = None
+    list_open_blank = False
     # The blockquote depth of an UNMASKED list-opened fence whose body we
     # are still walking through, or `None` -- round 49, see
     # `_LIST_FENCE_OPEN_RE`. Everything from such an opener to the end of
@@ -1903,7 +2019,30 @@ def mask_fenced_blocks(text: str) -> str:
     list_fence_depth: int | None = None
     list_fence_run = ""
     list_fence_blank = False
-    for line in text.split("\n"):
+    # The blockquote depth of an open CommonMark raw HTML BLOCK, or `None`
+    # -- round 51. Inside one a ``` line is raw HTML, not a fence opener:
+    # mistune never runs its fence rule there, and this scanner claiming it
+    # anyway left an UNCLOSED fence that blanked the rest of the document
+    # out of both extractors. Measured on
+    # `"<details>\n```\n</details>\n\nSee [[Alpha]] and #realtag\n"`, whose
+    # last line renders a live wikilink and a live tag and whose extractors
+    # returned nothing at all; same for `<div>`, `<pre>` and `<br>`, and the
+    # blast radius is the rest of the FILE, not the block. This is only the
+    # ORDER of `_mask_code()`'s two passes made visible -- the chunk pass
+    # identifies the same block correctly a moment later, by which time the
+    # blanking has happened and cannot be undone.
+    #
+    # Believed only at a BLOCK START (the document's start or after a blank
+    # line), because a type-7 opener may not interrupt a paragraph, and only
+    # when the block does not also CLOSE on its own line -- `<pre>x</pre>`
+    # is a whole block, and swallowing the fence that follows it would trade
+    # this deletion for a phantom. Ends at the next blank line: that is
+    # type 6's and type 7's real terminator, and for the types that end at a
+    # closing marker instead it ends LATE, which masks LESS rather than more.
+    html_block_depth: int | None = None
+    fence_anywhere = "```" in text or "~~~" in text
+    lines = text.split("\n")
+    for line_index, line in enumerate(lines):
         depth, rest = _blockquote_nesting_depth_and_rest(line)
         prefix = line[: len(line) - len(rest)]
         if fence_char is not None:
@@ -1921,10 +2060,31 @@ def mask_fenced_blocks(text: str) -> str:
                 fence_char = None
             else:
                 closer = _FENCE_CLOSE_RE.match(rest) if depth == fence_depth else None
-                out.append(prefix + " " * len(rest))
-                if closer is not None and closer.group("fence")[0] == fence_char and len(closer["fence"]) >= fence_len:
+                closes = (
+                    closer is not None and closer.group("fence")[0] == fence_char and len(closer["fence"]) >= fence_len
+                )
+                # The CLOSER is asked first, because its own `^ {0,3}` anchor
+                # legitimately admits a line indented LESS than the opener:
+                # `"  - nested\n  ```\n```\n"` closes on that column-0 fence
+                # in mistune, and letting the dedent below claim it instead
+                # turned the closer into a fresh opener that ran to end of
+                # document.
+                if not closes and fence_indent and rest.strip() and len(rest) - len(rest.lstrip(" ")) < fence_indent:
+                    # Dedenting out of the list item ends the fence with the
+                    # item, and -- exactly like the blockquote case above --
+                    # this line is ordinary content again, so the state is
+                    # cleared and the line FALLS THROUGH to be read normally.
                     fence_char = None
+                else:
+                    out.append(prefix + " " * len(rest))
+                    if closes:
+                        fence_char = None
+                    continue
+        if html_block_depth is not None:
+            if depth == html_block_depth and rest.strip():
+                out.append(line)
                 continue
+            html_block_depth = None
         if list_fence_depth is not None:
             closer = _FENCE_CLOSE_RE.match(rest) if depth == list_fence_depth else None
             if (
@@ -1959,6 +2119,26 @@ def mask_fenced_blocks(text: str) -> str:
                 list_fence_blank = list_fence_blank or not rest.strip()
                 out.append(line)
                 continue
+        # Tracked only for a document that could contain a fence at all --
+        # the state's one consumer is the INDENTED fence opener below, and
+        # this loop runs over every line of every page scanned per request.
+        if fence_anywhere:
+            if list_open_depth is not None and (
+                depth != list_open_depth or (list_open_blank and rest[:1] not in {"", " ", "\t"})
+            ):
+                list_open_depth, list_open_blank = None, False
+            if _LIST_START_RE.match(rest):
+                list_open_depth, list_open_blank = depth, False
+            elif list_open_depth is not None and not rest.strip():
+                list_open_blank = True
+        if (
+            (line_index == 0 or not lines[line_index - 1].strip())
+            and (_HTML_BLOCK_OPEN_RE.match(rest) or _HTML_TYPE7_OPEN_RE.match(rest))
+            and _explicitly_closed_raw_html_end(rest + "\n") is None
+        ):
+            html_block_depth = depth
+            out.append(line)
+            continue
         list_fence_open = _LIST_FENCE_OPEN_RE.match(rest)
         if list_fence_open is not None:
             list_fence_depth, list_fence_run, list_fence_blank = depth, list_fence_open["fence"], False
@@ -1970,6 +2150,8 @@ def mask_fenced_blocks(text: str) -> str:
             continue
         run = m.group("btick") or m.group("tilde")
         fence_char, fence_len, fence_depth = run[0], len(run), depth
+        indent = len(rest) - len(rest.lstrip(" "))
+        fence_indent = indent if list_open_depth == depth else 0
         out.append(prefix + " " * len(rest))
     return "\n".join(out)
 
@@ -2115,7 +2297,30 @@ def _list_content_indent(line: str, *, nested: bool) -> int | None:
     the caller does with it is monotone -- a larger content indent always
     masks less -- so an under-read of the list structure cannot turn content
     into code.
+
+    EVERY marker on the line is read, not just the first -- round 51, and the
+    sentence above is why it has to be. A sublist opened on its parent's own
+    marker line (`- - item`, `1. - item`) is two items, and stopping at the
+    first one recorded the OUTER item's content indent: `code_indent` came out
+    2+4=6 instead of 4+4=8, so a six-space continuation paragraph -- item
+    content in CommonMark, and rendered as a live `<a class="wikilink">` --
+    was blanked as code. Under-reading the INDENT lowers the bar and masks
+    MORE; only under-reading the DEPTH masks less, and this function reads
+    both. Each step is the same one-marker read, asked of what the previous
+    marker left, and it stops at the first thing that is not a marker.
     """
+    indent = 0
+    while True:
+        step = _one_list_content_indent(line[indent:], nested=nested or indent > 0)
+        if step is None:
+            return indent or None
+        if step == _INDENT_UNKNOWN:
+            return _INDENT_UNKNOWN
+        indent += step
+
+
+def _one_list_content_indent(line: str, *, nested: bool) -> int | None:
+    """One marker's worth of `_list_content_indent()` above -- see there."""
     match = _NESTED_LIST_MARKER_RE.match(line)
     if match is None:
         return None
@@ -2147,8 +2352,23 @@ def _list_content_indent(line: str, *, nested: bool) -> int | None:
 #: alone on a line at a BLOCK START opens a CommonMark type-7 block in
 #: mistune too, and markdown inside one is not parsed at all. See
 #: `_HTML_TYPE7_OPEN_RE` just below.
+#:
+#: The tag name is followed by `(?![A-Za-z0-9-])` and NOT by a required
+#: delimiter -- round 51, and the delimiter was the last hand-written part
+#: of this pattern still narrower than the rule it models.
+#: `BlockParser.SPECIFICATION["raw_html"]` is
+#: `^ {0,3}(</?[A-Za-z][A-Za-z0-9-]*|<!--|<\?|<![A-Z]|<!\[CDATA\[)`: it takes
+#: the LONGEST tag-name run and requires nothing after it, and
+#: `parse_raw_html` then looks that run up in `BLOCK_TAGS`/`PRE_TAGS`. So
+#: `<div[[Alpha]]` opens a type-6 block in the renderer -- the AST is one
+#: `block_html` token and the page shows `&lt;div[[Alpha]]` with no anchor
+#: -- while `(?:[ \t/>]|$)` matched nothing here, both extractors read the
+#: block as prose, and `retarget_wikilinks()` rewrote the literal text a
+#: reader can SEE. The lookahead is the same "longest run" rule spelled as
+#: a boundary: `<divx` is still not `div` (`x` is a tag-name character),
+#: `<div[`, `<div"` and `<div` at end of line all are.
 _HTML_BLOCK_OPEN_RE = re.compile(
-    r"^ {0,3}</?(?:" + "|".join(sorted(BLOCK_TAGS + PRE_TAGS)) + r")(?:[ \t/>]|$)",
+    r"^ {0,3}</?(?:" + "|".join(sorted(BLOCK_TAGS + PRE_TAGS)) + r")(?![A-Za-z0-9-])",
     re.IGNORECASE,
 )
 
@@ -2182,6 +2402,14 @@ _HTML_BLOCK_OPEN_RE = re.compile(
 #: branch, and returns early when one is open), which is why this is only
 #: ever asked of a line that STARTS a chunk -- `"Intro\n<span>\n[[Alpha]]"`
 #: keeps the link live and must keep reporting it.
+#:
+#: "A chunk head is a block start" was an assumption when this was written
+#: and is enforced as of round 51: the round-50 boundary after a whole-line
+#: `![[...]]` promoted the next line to a chunk head while mistune had an
+#: OPEN paragraph there (`render._parse_embed_block` returned `m.end()`,
+#: leaving the newline behind), so `"![[Note]]\n<span>\nSee [[Alpha]]\n"`
+#: kept the link live and this pattern blanked it. That rule now consumes
+#: its own line.
 _HTML_TYPE7_OPEN_RE = re.compile(
     r"^ {0,3}(?:<" + HTML_TAGNAME + HTML_ATTRIBUTES + r"|</" + HTML_TAGNAME + r")[ \t]*>[ \t]*$",
 )
@@ -2547,6 +2775,18 @@ def _mask_code(text: str, chunks: list[tuple[int, int]] | None = None, *, source
     tag. `_excluding_would_strand_an_html_opener()` is what keeps the
     sentence above true rather than weakening this branch.
 
+    It depends on the reverse too -- that no boundary lands INSIDE an open
+    block -- and round 51 measured that failing in both directions at once.
+    `"<br>\\n# See [[Alpha]] and #realtag\\n"` put the heading's line at the
+    head of a chunk that no longer began with the opener, so escaped text
+    was scanned as live prose (and `retarget_wikilinks()` rewrote it); the
+    round-50 boundary at a whole-line `![[...]]` did the same from inside
+    an open `<div>` block. `_split_into_scan_chunks()`'s `html_block_depth`
+    is what makes the sentence true again -- it makes no boundary at all
+    between an opener at a chunk head and the blank line that ends its
+    block -- and `_nothing_is_open_above()` declines the embed boundary for
+    the same reason one level up.
+
     It also depends on the block ENDING where its chunk does, and this
     paragraph said "blanked wholesale" until round 50 measured that too:
     the blank line is only type 6's terminator, and a type-1..5 block ends
@@ -2846,9 +3086,45 @@ def _mask_block_structure_markers(masked: str, source: str) -> str:
 _MAX_BLOCKQUOTE_MASK_DEPTH = 32
 
 
-def _mask_quoted_run(masked_lines: list[str], source_lines: list[str], depth: int = 0) -> list[str]:
+def _continues_an_open_blockquote_paragraph(line: str) -> bool:
+    """Whether a non-blank line carrying NO `>` marker lazily continues the
+    blockquote paragraph above it, rather than ending it. Round 51.
+
+    mistune's `extract_block_quote` break set is
+    `blank_line | thematic_break | fenced_code | list | block_html`
+    (`_BLOCK_HTML_RE` is that last one, imported rather than restated), and
+    an ATX heading is added here because this asks about the PARAGRAPH, not
+    about the quote: a heading ends the paragraph while leaving the quote
+    open, which is the state in which a following `>     x` line really is
+    indented code.
+    """
+    return not (
+        _THEMATIC_BREAK_RE.match(line)
+        or _LIST_START_RE.match(line)
+        or _FENCE_OPEN_RE.match(line)
+        or _ATX_HEADING_RE.match(line)
+        or _BLOCK_HTML_RE.match(line)
+    )
+
+
+def _mask_quoted_run(
+    masked_lines: list[str], source_lines: list[str], depth: int = 0, *, prev_blank: bool = True
+) -> list[str]:
     """One level of blockquote, unwrapped and handed back to
     `_mask_indented_code_blocks()`.
+
+    `prev_blank` is the caller's answer to "is this run's first line a fresh
+    block, or the continuation of a quote paragraph opened ABOVE the run?"
+    -- round 51. It was hardcoded True, and a run whose quote was opened on
+    a line the run does not contain then started with "a blank line came
+    before me", the one state that opens an indented code block: measured on
+    `"1. >quote\\n   >     See [[Alpha]]\\n"` (the quote opens on the LIST
+    ITEM's own marker line, so the run begins on line 2) and on
+    `">quote\\nlazy\\n>     #tag\\n"` (a lazy continuation ends the first run
+    and the second one is the same paragraph), both of which render a live
+    wikilink/tag and whose extractors returned nothing at all. Also
+    `"- >e\\n  >     [[a]]"`, `">1. 1. m\\n>\\n>        [[a]]"` and
+    `">>- - i\\n>>\\n>>       [[a]]"`.
 
     CommonMark defines a blockquote's content as a document in its own
     right, so an indented code block inside one is decided by exactly the
@@ -2869,14 +3145,14 @@ def _mask_quoted_run(masked_lines: list[str], source_lines: list[str], depth: in
     stripped_source = [_strip_one_blockquote_level(line) for line in source_lines]
     prefixes = [len(line) - len(rest) for line, rest in zip(source_lines, stripped_source, strict=True)]
     stripped_masked = [line[width:] for line, width in zip(masked_lines, prefixes, strict=True)]
-    body = _mask_indented_code_blocks("\n".join(stripped_masked), source="\n".join(stripped_source), depth=depth).split(
-        "\n"
-    )
+    body = _mask_indented_code_blocks(
+        "\n".join(stripped_masked), source="\n".join(stripped_source), depth=depth, prev_blank=prev_blank
+    ).split("\n")
     return [line[:width] + rest for line, width, rest in zip(masked_lines, prefixes, body, strict=True)]
 
 
 def _mask_indented_code_blocks(  # noqa: C901 -- round-47 blockquote depth bound added a branch
-    masked: str, source: str, depth: int = 0
+    masked: str, source: str, depth: int = 0, *, prev_blank: bool = True
 ) -> str:
     """Blanks CommonMark §4.4 indented (4-space) code blocks in `masked`,
     deciding where they are from `source`. Same length, newlines kept.
@@ -2925,6 +3201,15 @@ def _mask_indented_code_blocks(  # noqa: C901 -- round-47 blockquote depth bound
       depends on where the tab lands, and reimplementing that to save a few
       masked lines is not worth a rule that can be wrong in the unsafe
       direction.
+
+      "An under-read can only leave a phantom" is a claim about the DEPTH,
+      and round 51 measured it false for the INDENT, which is the other
+      half of the same read: a sublist on its parent's own marker line
+      (`- - item`) was recorded at the OUTER item's content indent, so
+      `code_indent` came out 6 instead of 8 and a six-space continuation
+      paragraph the renderer draws was blanked as code. A larger indent
+      masks less; a SMALLER one masks more. `_list_content_indent()` now
+      reads every marker on the line -- see there.
     - Blockquote content is handled by RECURSING: a run of `>`-prefixed
       lines has one level of marker stripped, this same function runs on
       what is left, and each line's original prefix is put back. A
@@ -2933,6 +3218,12 @@ def _mask_indented_code_blocks(  # noqa: C901 -- round-47 blockquote depth bound
       unchanged one level down, and a callout (`> [!note]`) is just a
       blockquote here. Lines WITHOUT a `>` end the run (a lazy
       continuation is left to the outer pass), which again masks less.
+      Where the run BEGINS is the caller's `prev_blank`, not a fresh block
+      boundary -- round 51, see `_mask_quoted_run()`: a quote opened on a
+      list item's own marker line (`1. >quote`), or continued lazily
+      between two runs, leaves its paragraph open across a run this pass
+      does not contain, and "a blank line came before me" is the one state
+      that opens an indented code block.
 
     Length is preserved through the recursion because stripping removes a
     prefix of known length per line and the same prefix is re-attached to
@@ -2944,6 +3235,9 @@ def _mask_indented_code_blocks(  # noqa: C901 -- round-47 blockquote depth bound
     preserves length. Reading state off `masked` instead would lose the
     list markers that a blanked list-opened fence has already erased, and
     with them the list context this function relies on.
+
+    `prev_blank` defaults True because the start of a document is a block
+    boundary; only `_mask_quoted_run()` ever passes otherwise -- see there.
 
     "The original text" is a claim about the CALLER, and round 50 found
     `_mask_code()` breaking it: it had no way to be told a source and so
@@ -2960,7 +3254,13 @@ def _mask_indented_code_blocks(  # noqa: C901 -- round-47 blockquote depth bound
     # guessing.
     list_indent: int | None = None
     indent_unknown = False
-    prev_blank = True  # the start of the document is a block boundary
+    # Whether a blockquote PARAGRAPH is open here -- round 51, and the seed
+    # `_mask_quoted_run()` needs; see
+    # `_continues_an_open_blockquote_paragraph()`. Tracked at this level
+    # because the two shapes that get it wrong are both lines the run itself
+    # does not contain: the quote opened after a LIST MARKER on the line
+    # above, and a lazy continuation between two runs.
+    quote_open = False
     i = 0
     while i < len(source_lines):
         line = source_lines[i]
@@ -2971,7 +3271,10 @@ def _mask_indented_code_blocks(  # noqa: C901 -- round-47 blockquote depth bound
             if depth >= _MAX_BLOCKQUOTE_MASK_DEPTH:
                 out.extend(masked_lines[start:i])
             else:
-                out.extend(_mask_quoted_run(masked_lines[start:i], source_lines[start:i], depth + 1))
+                out.extend(
+                    _mask_quoted_run(masked_lines[start:i], source_lines[start:i], depth + 1, prev_blank=not quote_open)
+                )
+            quote_open = bool((_strip_one_blockquote_level(source_lines[i - 1]) or "").strip())
             # `prev_blank = False`, and the list state left ALONE -- found
             # auditing this in round 47. All three assignments used to be
             # reset here, and all three failed in the UNSAFE direction the
@@ -3007,6 +3310,7 @@ def _mask_indented_code_blocks(  # noqa: C901 -- round-47 blockquote depth bound
         if not line.strip():
             out.append(masked_lines[i])
             prev_blank = True
+            quote_open = False
             i += 1
             continue
         # A nested marker is only believed once a list is already open. At
@@ -3014,6 +3318,14 @@ def _mask_indented_code_blocks(  # noqa: C901 -- round-47 blockquote depth bound
         # reading `    - x` there as a list item would stop masking a block
         # the old rule masked correctly.
         marker_indent = _list_content_indent(line, nested=list_indent is not None)
+        # A quote opened AFTER this line's own list markers (`1. >quote`)
+        # keeps its paragraph open across the lines that follow, and a line
+        # with no marker at all continues one that is already open.
+        if quote_open:
+            quote_open = _continues_an_open_blockquote_paragraph(line)
+        if not quote_open and marker_indent is not None and marker_indent != _INDENT_UNKNOWN:
+            after_markers = line[marker_indent:]
+            quote_open = after_markers.startswith(">") and bool(after_markers.lstrip(">").strip())
         if marker_indent == _INDENT_UNKNOWN:
             indent_unknown = True
             list_indent = list_indent if list_indent is not None else 0
@@ -3057,7 +3369,44 @@ _BLANK_LINE_SEARCH_RE = re.compile(BlockParser.BLANK_LINE.pattern, re.M)
 _REF_LINK_LINE_END_RE = re.compile(r"[ \t]*(?:\n|$)")
 
 
-def _link_reference_definition_end(text: str, match: re.Match[str]) -> int | None:
+class _BlankLineCursor:
+    """Where the next blank line at or after an offset starts, memoized for
+    a strictly ASCENDING sequence of offsets. Round 51.
+
+    `_BLANK_LINE_SEARCH_RE.search()` runs FORWARD to the next blank line,
+    and a run of link reference definitions -- the ordinary way a
+    reference-link list is written, with no blank line between them -- has
+    none until the run ends, so asking once per definition made
+    `_mask_link_reference_definitions()` O(n^2) on the hot path of BOTH
+    extractors. Re-measured on this machine, `extract_tags()`: 1,000
+    definitions (16,780 B) 0.330 s -> 0.023 s, 2,000 (35,780 B) 1.520 s ->
+    0.040 s, 4,000 (73,780 B) 6.684 s -> 0.084 s, 8,000 (149,780 B)
+    25.254 s -> 0.170 s -- clean quadratic against clean linear. Because
+    `get_backlinks()`/`get_link_graph()` re-scan every page's raw content
+    per request, ONE such page slows every other page in the wiki.
+
+    The memo is sound precisely because the offsets ascend: a hit found by
+    searching from an EARLIER offset is the first blank at or after that
+    offset, so there is none between it and any later offset below it, and
+    it is that later offset's answer too. When it is not a hit the search
+    restarts past the previous answer, so the scanned ranges never overlap
+    and the whole pass is one linear walk.
+    """
+
+    __slots__ = ("_found", "_text")
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._found = -1
+
+    def at_or_after(self, pos: int) -> int:
+        if self._found < pos:
+            match = _BLANK_LINE_SEARCH_RE.search(self._text, pos)
+            self._found = match.start() if match else len(self._text)
+        return self._found
+
+
+def _link_reference_definition_end(text: str, match: re.Match[str], blanks: _BlankLineCursor) -> int | None:
     """Where the link reference definition opening at `match` ENDS, or
     `None` if `match` does not actually open one.
 
@@ -3066,6 +3415,9 @@ def _link_reference_definition_end(text: str, match: re.Match[str]) -> int | Non
     apply to a whole-document scan: the `state.env` bookkeeping, and the
     "may not interrupt a paragraph" check, which is the CALLER's (see
     `_mask_link_reference_definitions()`).
+
+    `blanks` is the caller's `_BlankLineCursor` over the same `text` -- see
+    there for why the blank-line search cannot be a fresh one per call.
     """
     if not unikey(match.group("reflink_label")):
         return None
@@ -3074,8 +3426,7 @@ def _link_reference_definition_end(text: str, match: re.Match[str]) -> int | Non
         return None
     # The title may legally sit on the NEXT line, but never past the blank
     # line that ends the definition's own block.
-    blank = _BLANK_LINE_SEARCH_RE.search(text, href_pos)
-    _title, title_pos = parse_link_title(text, href_pos, blank.start() if blank else len(text))
+    _title, title_pos = parse_link_title(text, href_pos, blanks.at_or_after(href_pos))
     if title_pos is not None:
         line_end = _REF_LINK_LINE_END_RE.match(text, title_pos)
         title_pos = line_end.end() if line_end else None
@@ -3135,12 +3486,28 @@ def _mask_link_reference_definitions(text: str) -> str:
         return text
     spans: list[tuple[int, int]] = []
     block_start = 0
+    blanks = _BlankLineCursor(text)
     for match in _REF_LINK_OPEN_RE.finditer(text):
         if match.start() < block_start:
             continue
         if match.start() != 0 and match.start() != block_start and not _opens_a_block(text, match.start()):
             continue
-        end = _link_reference_definition_end(text, match)
+        # A FOOTNOTE definition is not one of these -- round 51. `[^key]:`
+        # satisfies `_REF_LINK_OPEN_RE` exactly (`[` + the label `^key` +
+        # `]:`), and when the body also parses as a link destination the
+        # whole definition was blanked. mistune registers `ref_footnote`
+        # AHEAD of `ref_link` in the document's block rules, so the line is
+        # a footnote, its text is rendered live in `<section
+        # class="footnotes">`, and `extract_tags()` -- the one caller with
+        # no footnote mask underneath this pass -- lost every tag in it:
+        # `'[^1]: https://example.com "the #android guide"\n\nsee[^1]\n'`
+        # renders `#android` as a live tag chip and returned `set()`.
+        # Leaving the line alone hands it to
+        # `_mask_hidden_content_in_footnote_definitions()`, which is what
+        # already decides whether a definition's text reaches the page.
+        if _REF_FOOTNOTE_RE.match(text, match.start()) is not None:
+            continue
+        end = _link_reference_definition_end(text, match, blanks)
         if end is None:
             continue
         spans.append((match.start(), end))
@@ -3862,6 +4229,7 @@ def _scan_range(text: str, pos: int, endpos: int) -> list[tuple]:
 # re-stripped with a bare `.strip()`, undoing that exact preservation right
 # before the lookup that actually matters.
 _STRIP_CHARS = " \t\n\r\f\v"
+
 
 # Requires the '#' to not be preceded by a non-space character (so "C#" or a
 # URL fragment doesn't count) and to be followed by at least one tag

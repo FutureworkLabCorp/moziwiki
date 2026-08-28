@@ -2,6 +2,7 @@
 
 import time
 import unicodedata
+from urllib.parse import unquote
 
 import pytest
 
@@ -3284,12 +3285,35 @@ def test_list_indent_tracking_survives_the_containers_around_it(name: str, conte
     assert (markup.extract_wikilinks(content) == []) is expect_masked, name
 
 
-_LIST_SHAPES = [
-    f"{marker}{' ' * gap}item\n\n{' ' * indent}[[Target]]\n"
-    for marker in ("-", "*", "1.", "10.")
-    for gap in (1, 2, 5)
-    for indent in range(0, 13)
-] + [f"- a\n\n{' ' * inner}- b\n\n{' ' * indent}[[Target]]\n" for inner in (2, 4) for indent in range(0, 15)]
+_LIST_SHAPES = (
+    [
+        f"{marker}{' ' * gap}item\n\n{' ' * indent}[[Target]]\n"
+        for marker in ("-", "*", "1.", "10.")
+        for gap in (1, 2, 5)
+        for indent in range(0, 13)
+    ]
+    + [f"- a\n\n{' ' * inner}- b\n\n{' ' * indent}[[Target]]\n" for inner in (2, 4) for indent in range(0, 15)]
+    # A SUBLIST on its parent's own marker line, and a QUOTE on one --
+    # round 51. The generator above builds its shapes from markers, gaps
+    # and indents alone, so it contained neither, and the invariant this
+    # list feeds did not hold for either: `_list_content_indent()` read
+    # only the FIRST marker on a line, and `_mask_quoted_run()` began every
+    # run with "a blank line came before me". Both DELETED a link the
+    # renderer draws, which is the one direction the test below forbids.
+    + [
+        f"{outer} {inner} item\n\n{' ' * indent}[[Target]]\n"
+        for outer in ("-", "1.")
+        for inner in ("-", "*", "1.")
+        for indent in range(0, 13)
+    ]
+    + [
+        f"{marker} >quote\n{' ' * lead}>{' ' * gap}[[Target]]\n"
+        for marker in ("-", "1.")
+        for lead in (0, 2, 3)
+        for gap in (1, 5)
+    ]
+    + [f">quote\nlazy\n>{' ' * gap}[[Target]]\n" for gap in (1, 5)]
+)
 
 
 @pytest.mark.parametrize("content", _LIST_SHAPES)
@@ -3723,6 +3747,243 @@ def test_a_tag_hidden_in_a_comment_inside_a_footnote_definition_stays_hidden():
     assert extract_tags(plain) == {"realtag"}
 
 
+def _renderer_link_and_tag_targets(content: str, known: list[str]) -> tuple[list[str], list[str]]:
+    """Every page-to-page wikilink and every tag `render.py` really draws."""
+    import re as _re
+
+    from wiki_api.render import render_page_html
+
+    html = render_page_html(content, known)
+    links = [h for h in _re.findall(r'<a class="wikilink[^"]*" href="([^"]*)"', html) if not h.startswith("#")]
+    return links, _re.findall(r'<a class="wikitag" href="/tags/([^"]*)"', html)
+
+
+_KNOWN = ["Note.md", "Alpha.md", "Beta.md", "Gamma.md"]
+
+#: Shapes where the RENDERER escapes the markup and the extractors must be
+#: silent about it -- round 51. Every one of them reported a link or a tag
+#: (a `/graph` edge nobody wrote, a `/check-links` "missing page" invented
+#: out of escaped text, and `retarget_wikilinks()` editing text the reader
+#: can SEE) or, in the first group, blanked one the renderer draws.
+_ESCAPED_BLOCKS = [
+    # A whole-line `![[...]]` left mistune an OPEN paragraph, so a type-7
+    # opener on the next line could not interrupt it while `_mask_chunk()`
+    # read it as a block head. Fixed in `render._parse_embed_block`.
+    "![[Note]]\n<span>\nSee [[Alpha]] and #realtag\n",
+    "![[Note]]\n</pre>\nSee [[Alpha]] and #realtag\n",
+    "![[Note]]\n<my-tag>\nSee [[Alpha]] and #realtag\n",
+    # The chunk boundary at that same line cut an OPEN raw-HTML block in
+    # two, so the chunk no longer began with the opener.
+    "<div>\nx\n![[Note]]\n[[Alpha]] #realtag\n",
+    "</div>\n![[Note]]\n[[Alpha]] #realtag\n",
+    "<span>\nx\n![[Note]]\n[[Alpha]] #realtag\n",
+    # Every other boundary inside a type-6/type-7 block did the same.
+    "<br>\n# See [[Alpha]] and #realtag\n",
+    "<br>\n- See [[Alpha]] and #realtag\n",
+    "<br>\n> See [[Alpha]] and #realtag\n",
+    "<br>\n---\nSee [[Alpha]] and #realtag\n",
+    "<span>\n1. See [[Alpha]] and #realtag\n",
+    "<v>\n$$x$$\nSee [[Alpha]] and #realtag\n",
+    # `_HTML_BLOCK_OPEN_RE` required a delimiter after the tag name that
+    # mistune's own rule does not.
+    "<div[[Alpha]] #realtag\nmore text\n",
+    '<p"[[Alpha]] #realtag\nmore text\n',
+]
+
+
+@pytest.mark.parametrize("content", _ESCAPED_BLOCKS)
+def test_no_extractor_reads_a_raw_html_block_the_renderer_escapes(content: str):
+    """The renderer is the oracle, asserted first so the expectation cannot
+    drift away from it."""
+    links, tags = _renderer_link_and_tag_targets(content, _KNOWN)
+    assert (links, tags) == ([], []), f"premise: {content!r}"
+    assert [link.target for link in extract_wikilinks(content) if link.target != "Note"] == []
+    assert extract_tags(content) == set()
+    index = markup.build_target_index(["Alpha.md", "New.md"])
+    assert markup.retarget_wikilinks(content, old_path="Alpha.md", new_path="New.md", path_index=index)[1] == 0
+
+
+#: The mirror image: shapes the renderer draws LIVE, which the extractors
+#: were blanking. Every one of them is a DELETED link -- missing from
+#: `/graph`, backlinks, `/check-links` and `/tags/*`, and silently skipped
+#: by `move_page`'s rewrite -- on a page that renders perfectly.
+_LIVE_AFTER_A_MASK = [
+    # An unclosed fence on a list item's CONTINUATION line. mistune ends the
+    # block with the ITEM; this module ran it to end of document.
+    "- Example:\n  ```md\n  sample\n\nSee [[Alpha]] and #realtag\n",
+    "1. Example:\n   ```md\n   sample\n\nSee [[Alpha]] and #realtag\n",
+    "- Example:\n  ```md\n  sample\n- next\n\nSee [[Alpha]] and #realtag\n",
+    # A fence-SHAPED line inside a raw HTML block is raw HTML, not a fence.
+    "<details>\n```\n</details>\n\nSee [[Alpha]] and #realtag\n",
+    "<div>\n```\n</div>\n\nSee [[Alpha]] and #realtag\n",
+    "<pre>\n```\n</pre>\n\nSee [[Alpha]] and #realtag\n",
+    "<br>\n```\n\nSee [[Alpha]] and #realtag\n",
+]
+
+
+@pytest.mark.parametrize("content", _LIVE_AFTER_A_MASK)
+def test_no_mask_deletes_a_link_or_tag_the_renderer_draws(content: str):
+    links, tags = _renderer_link_and_tag_targets(content, _KNOWN)
+    assert (links, tags) == (["/wiki/Alpha.md"], ["realtag"]), f"premise: {content!r}"
+    assert [link.target for link in extract_wikilinks(content)] == ["Alpha"]
+    assert extract_tags(content) == {"realtag"}
+
+
+#: The near-misses round 51's own fixes had to be narrowed for, kept as
+#: their own cases because each one is a guard that produces no symptom
+#: when it is wrong -- it deletes MORE, quietly. Found by a 40,000-document
+#: differential against `render_page_html()` as oracle, which finished at
+#: zero new deletions and 107 fixed.
+_SUPPRESSION_NEAR_MISSES = [
+    # `_split_into_scan_chunks()` may not stop making boundaries at a chunk
+    # head that mistune still has a BLOCKQUOTE open at: the raw-HTML block
+    # ends with the quote, not at the blank line. (`# H` one line up
+    # satisfies `_opens_a_block()`, which is why that check is not enough
+    # on its own.)
+    ("``\n# H\n> quote\n# H\n<details>\n- item\n[^1]: #tag\nsee[^1]\n", [], {"tag"}),
+    # ... nor at one it has a LIST open at, which is what `_opens_a_block()`
+    # does refuse: the excluded `$$x$$` line starts the chunk at `<br>`.
+    ("1. >q\n$$x$$\n<br>\n\t- tabbed\n# H\n$$x$$\nSee [[Alpha]] and #realtag\n<!--\n", ["Alpha"], {"realtag"}),
+    (
+        "![[Note]]\n<pre>\n>\n</pre>\n        deep [[Beta]]\n## H2\n- item\nSee [[Alpha]] and #realtag\n",
+        ["Note", "Alpha"],
+        {"realtag"},
+    ),
+    # `mask_fenced_blocks()` asks the CLOSER before the list-item dedent:
+    # a closing fence legitimately sits at column 0 under an indented
+    # opener, and reading it as a dedent turned it into a fresh opener that
+    # ran to end of document.
+    ("  - nested\n[a]: /x\n  ```\n```\n[^1]: #tag\nsee[^1]\n  - nested\n", [], {"tag"}),
+]
+
+
+@pytest.mark.parametrize(("content", "links", "tags"), _SUPPRESSION_NEAR_MISSES)
+def test_round_51s_own_masking_never_swallowed_more_than_the_block_it_bounds(
+    content: str, links: list[str], tags: set[str]
+):
+    assert [link.target for link in extract_wikilinks(content)] == links, content
+    assert extract_tags(content) == tags, content
+
+
+def test_a_footnote_definition_is_not_a_link_reference_definition():
+    """`[^key]:` satisfies `_REF_LINK_OPEN_RE` exactly, and when the body
+    also parses as a link destination the whole definition was blanked --
+    round 51. mistune registers `ref_footnote` AHEAD of `ref_link`, so the
+    line is a footnote whose text renders live in `<section
+    class="footnotes">`, and `extract_tags()` is the one caller with no
+    footnote mask underneath that pass.
+
+    The last two cases are the control: a definition nobody references
+    renders nothing and must stay unfound, and a real link reference
+    definition is still masked.
+    """
+    for content, expected in (
+        ('[^1]: https://example.com "the #android guide"\n\nsee[^1]\n', {"android"}),
+        ("[^src]: #출처\n\n본문[^src]\n", {"출처"}),
+        ("[^1]: #tag\n\nsee[^1]\n", {"tag"}),
+        ("[^1]: #unreferenced\n\nno reference here\n", set()),
+        ('[a]: /x "the #android guide"\n\n[a]\n', set()),
+    ):
+        _links, tags = _renderer_link_and_tag_targets(content, [])
+        # The href is percent-encoded; the tag itself is what is compared.
+        assert {unquote(tag) for tag in tags} == expected, f"premise: {content!r}"
+        assert extract_tags(content) == expected, content
+
+
+def test_extract_tags_does_not_quadratically_blow_up_on_many_link_reference_definitions():
+    """A run of CONSECUTIVE definitions has no blank line until the run
+    ends, and `_link_reference_definition_end()` searched forward to one
+    per definition -- O(n^2) on the hot path of BOTH extractors, which
+    `get_backlinks()`/`get_link_graph()` run over every page per request.
+
+    Re-measured for `extract_tags()`, before `_BlankLineCursor` -> after:
+    1,000 definitions (16,780 B) 0.330 -> 0.023 s, 2,000 (35,780 B)
+    1.520 -> 0.040 s, 4,000 (73,780 B) 6.684 -> 0.084 s. 4,000 is the size
+    below because the unbounded version FAILS this ceiling in about seven
+    seconds rather than hanging.
+    """
+    content = "".join(f"[l{i}]: /x{i}.md\n" for i in range(4_000))
+    start = time.monotonic()
+    extract_tags(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+def test_extract_wikilinks_does_not_quadratically_blow_up_on_many_link_reference_definitions():
+    content = "".join(f"[l{i}]: /x{i}.md\n" for i in range(4_000))
+    start = time.monotonic()
+    extract_wikilinks(content)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
+
+
+def test_a_two_character_backtick_run_is_neither_a_fence_opener_nor_a_fence_closer():
+    """`_FENCE_OPEN_RE` spells the run length `{3,}`, and round 51 measured
+    it surviving a mutation to `{2,}` with the full suite green -- nothing
+    asserted that a line of exactly two backticks is not a fence opener.
+
+    The failure direction is the one this whole masking rule exists to
+    avoid: at `{2,}` an opener blanks every `[[link]]` and `#tag` below it,
+    on a page documenting backtick syntax, which is exactly the page class
+    `_mask_code()` was added for. The literals below are two and three
+    backticks written out, never a slice of the pattern -- a guard derived
+    from the constant it pins cannot see that constant loosen.
+
+    `_FENCE_CLOSE_RE`'s own `{3,}` was reported as the same gap and is not
+    one: re-measured, `{2,}` there changes NO output, because every site
+    that consults it compares run lengths afterwards
+    (`len(closer["fence"]) >= fence_len`) and `_nothing_is_open_above()`
+    reaches the same answer for a two-backtick line either way. So the
+    closer half below pins the LENGTH COMPARISON, which is the thing that
+    actually decides it -- dropping that clause makes this test fail.
+    """
+    # Opener: `` on its own line is a paragraph, not a fence.
+    opener = "``\n\n[[Real Target]] and #realtag\n"
+    from wiki_api.render import render_page_html
+
+    assert 'class="wikilink"' in render_page_html(opener, ["Real Target.md"])
+    assert [link.target for link in extract_wikilinks(opener)] == ["Real Target"]
+    assert extract_tags(opener) == {"realtag"}
+
+    # Closer: `` inside a ``` block does not close it, so the block runs to
+    # end of document and neither link is real.
+    closer = "```\n[[Hidden]]\n``\n[[Also Hidden]]\n"
+    assert 'class="wikilink"' not in render_page_html(closer, ["Hidden.md", "Also Hidden.md"])
+    assert extract_wikilinks(closer) == []
+
+
+def test_frontmatter_is_only_ever_the_block_the_document_opens_with():
+    """`_FRONTMATTER_RE` is compiled with `re.DOTALL`, and its lazy `.*?` is
+    the only thing keeping the YAML from running to the LAST `---` in the
+    file. Round 51 measured that mutation surviving with the full suite
+    green: nothing fed `split_frontmatter()` a page whose body contains a
+    `---` line. It matters beyond cosmetics -- frontmatter drives
+    `aliases:` resolution and the tag index, and the matched span is
+    removed from the rendered body, so the greedy variant loses a page's
+    whole first section into the YAML block.
+
+    The `\\A` anchor was reported as the same gap and is NOT one on its
+    own: re-measured, dropping it changes no output at all, because both
+    call sites use `.match()`, which already anchors at 0 and never
+    consults `^`. What the first case below actually pins is the PAIR --
+    it fails for `.search()` with the anchor dropped (the rewrite the
+    report names), and passes for either change alone.
+    """
+    # The `\A` anchor: a thematic break with a `key: value` line under it is
+    # body, all of it.
+    body_rule = "# Title\n\nsome text\n\n---\ntitle: not frontmatter\n---\n\nmore\n"
+    meta, body = split_frontmatter(body_rule)
+    assert meta == {}
+    assert body == body_rule
+
+    # The lazy `.*?`: a real block plus one later `---` keeps the first
+    # section in the BODY.
+    two_rules = "---\na: 1\n---\n\nbody\n\n---\n\nmore body\n"
+    meta, body = split_frontmatter(two_rules)
+    assert meta == {"a": 1}
+    assert body == "\nbody\n\n---\n\nmore body\n"
+
+
 def test_a_backslash_a_wikilink_claims_is_not_an_escape():
     """Escapes were blanked by one unconditional sub over the whole
     document, ignoring mistune's leftmost rule.
@@ -3734,6 +3995,17 @@ def test_a_backslash_a_wikilink_claims_is_not_an_escape():
     and silently RENAMED the extracted target otherwise, giving the graph a
     different node from the one the href points at. The escaped display
     pipe AGENTS.md recommends inside a table cell is the likeliest shape.
+
+    That last one is a BUG the extractor faithfully mirrors, not a
+    behaviour worth keeping: `[[Page\\|display]]` resolves to a red
+    `/wiki/Page%5C.md` beside a `Page.md` that exists, because the wikilink
+    rule claims the whole span before mistune's `escape` rule can act.
+    Round 51 measured it and left it, because the fix is not local to this
+    module: `mcp_server.INSTRUCTIONS` deploys "drop the alias in a table
+    cell" as this wiki's markup rule precisely BECAUSE of it, and
+    `tests/test_mcp_server.py::test_the_table_pipe_rule_the_instructions_deploy_is_the_one_the_renderer_implements`
+    pins that pair against the renderer. Whoever unescapes the pipe has to
+    move all three together.
     """
     assert [link.target for link in extract_wikilinks("see [[Backup\\]] here\n")] == ["Backup\\"]
     assert _rendered_link_targets("see [[Backup\\]] here\n", []) == ["/wiki/Backup%5C.md"]

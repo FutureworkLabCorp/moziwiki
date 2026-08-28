@@ -614,7 +614,28 @@ def _parse_embed(inline, m, state) -> int:
 
 
 def _parse_embed_block(block, m, state) -> int:
-    """Block-level `![[...]]` on a line of its own -- Obsidian's block embed."""
+    """Block-level `![[...]]` on a line of its own -- Obsidian's block embed.
+
+    Returns the offset PAST the line's own newline, not `m.end()`. The
+    pattern ends at `$`, which under `re.M` stops just BEFORE the `\\n`, and
+    round 51 measured what leaving that one character behind costs: mistune's
+    block loop finds its next rule match at the following line, so the
+    newline in between becomes `add_paragraph("\\n")` -- an OPEN paragraph
+    that this line's block has no business opening. Two things then go wrong
+    at once. A following setext underline converts it, so
+    `"![[Note]]\\n---\\nafter\\n"` rendered an EMPTY `<h2 id="section-2"></h2>`
+    (and `"===\\n"` an empty `<h1>`), a heading nobody wrote that also claims
+    a slug in the TOC and in `[[Page#Heading]]` resolution. And a CommonMark
+    type-7 raw HTML block -- the one kind that may NOT interrupt a paragraph
+    -- was refused by `parse_raw_html`'s `state.append_paragraph()`, so
+    `"![[Note]]\\n<span>\\nSee [[Alpha]] and #realtag\\n"` kept the wikilink and
+    the tag LIVE inside a paragraph while `markup._mask_chunk()`, which
+    correctly reads `<span>` as the head of a type-7 block, blanked them out
+    of `/graph`, backlinks, `/check-links`, `/tags/*` and
+    `retarget_wikilinks()`. Consuming the newline is what makes the two agree:
+    the embed is one whole line, exactly like the ATX heading it is modelled
+    on, and the next line starts a block.
+    """
     target = (m.group("eb_target") or "").strip(_STRIP_CHARS)
     heading = (m.group("eb_heading") or "").strip(_STRIP_CHARS)
     if not target and not heading:
@@ -632,7 +653,8 @@ def _parse_embed_block(block, m, state) -> int:
             },
         },
     )
-    return m.end()
+    end = m.end()
+    return end + 1 if state.src[end : end + 1] == "\n" else end
 
 
 def _embed_notice(message: str, label: str) -> str:

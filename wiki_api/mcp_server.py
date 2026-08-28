@@ -10,7 +10,7 @@ all). Capability belongs in the storage layer, where the HTML views, the
 JSON API and this surface all reach it. What belongs HERE is only what is
 genuinely specific to talking to a model.
 
-Which is two things, and it's worth being precise about both:
+Which is three things, and it's worth being precise about each:
 
 1. **The writing conventions travel with the server.** `instructions`
    below, and each tool's own docstring, are what make an agent write
@@ -35,6 +35,19 @@ Which is two things, and it's worth being precise about both:
    tool to omit the header from, so a model never has to receive a 428 and
    work out what to do about it.
 
+3. **Every argument is checked HERE, because a model is what supplies
+   it.** `WikiStorage` is deliberately a mechanism and validates only
+   `path`; the rules for everything else live on the HTTP path, in
+   FastAPI's `Query`/`Header` declarations and `schemas.PageWriteRequest`
+   -- none of which run for a tool call. So each `_checked_*` helper below
+   restates one of those rules rather than adding a new one: `limit`'s
+   bounds (`_checked_limit`), `base_version`'s refusal of an `If-Match`
+   wildcard (`_checked_if_match`), and, from round 51, `author`'s length
+   and character class (`_checked_author`) plus `content`/`message`'s
+   (`_checked_free_text`). This is the one place where "a thin adapter"
+   does NOT mean "pass it through": between the model and
+   `rcs.commit(author=..., log=...)` there is nothing else.
+
 Mounted only when `WIKI_MCP_TOKEN` is set -- see `main.py`. That is a
 deliberate secure default: this endpoint can write, and unlike the rest of
 the app (POC-scope, `X-Wiki-Author` trusted, no auth -- GPC-188) it is new
@@ -48,8 +61,9 @@ from typing import Any
 import anyio.to_thread
 from mcp.server.mcpserver import MCPServer
 
-from wiki_api.config import get_settings
+from wiki_api.config import _has_control_character, get_settings
 from wiki_api.dependencies import _local_storage
+from wiki_api.schemas import _MAX_MESSAGE_BYTES, _has_dangerous_control_character
 from wiki_api.storage.base import WikiStorage
 from wiki_api.storage.exceptions import PageConflictError, WikiStorageError
 from wiki_api.storage.local import LocalFileStorage
@@ -59,6 +73,15 @@ from wiki_api.storage.local import LocalFileStorage
 #: gets its arguments from a MODEL, and nothing between the model and the
 #: storage call validates them -- see `_checked_limit`.
 _MAX_SEARCH_LIMIT = 200
+
+#: The same cap `dependencies.get_author()` enforces on `X-Wiki-Author`,
+#: for the same reason `_MAX_SEARCH_LIMIT` is restated above -- see
+#: `_checked_author`. Restated rather than imported because the HTTP one is
+#: a literal inside that function's body, so there is nothing to import;
+#: `test_the_author_cap_is_the_same_two_hundred_characters_on_both_write_surfaces`
+#: is what keeps the two from drifting apart, by driving both surfaces at
+#: the boundary.
+_MAX_AUTHOR_CHARS = 200
 
 INSTRUCTIONS = """\
 An Obsidian-style wiki, version-controlled per page with SimpleRCS.
@@ -307,6 +330,75 @@ def _checked_if_match(base_version: str, *, header: str | None = None) -> str:
     return base_version if header is None else header
 
 
+def _checked_author(author: str) -> str:
+    """Validates a model-supplied `author` the way `dependencies.get_author()`
+    validates the `X-Wiki-Author` header.
+
+    Same argument as `_checked_limit`'s, applied to the other value this
+    surface takes from a model and hands straight to
+    `rcs.commit(author=...)`: nothing between the model and the storage
+    call checks anything, because storage is deliberately a mechanism and
+    validates only `path`. Until round 51 that meant every rule this app
+    states about an author name held on the HTTP path ONLY -- and the HTTP
+    path is the one with no authentication at all, so the guarded surface
+    was the open one and the gated one was unguarded.
+
+    Both of `get_author()`'s rules, and no others:
+
+    - at most `_MAX_AUTHOR_CHARS` characters. An author name is a name, not
+      prose; see that function's docstring for why 200 rather than
+      `message`'s 2,000. `create_page(author='z' * 100_000)` committed a
+      100,000-character author permanently, and `.srcs` history cannot be
+      amended after the fact.
+    - no character `config._has_control_character()` flags -- the WIDE
+      check (no `\\n`/`\\r`/`\\t` either), because this is a single-line
+      identifier, exactly as on the HTTP side. The concrete harm is the one
+      `config._BIDI_CONTROL_CODEPOINTS` spends a paragraph on: a U+202E in
+      an author name is CVE-2021-42574 Trojan Source text spoofing, it is
+      not neutralised by `html.escape()`, and it reached the rendered
+      `/wiki/{path}` and `/recent-changes` HTML verbatim.
+
+    No mojibake recovery step (`dependencies._fix_latin1_mojibake`): that
+    exists because HTTP header values arrive latin-1-decoded off the wire.
+    A tool argument arrives as a real `str` out of the JSON body, so the
+    length measured here is already the caller's intended one.
+    """
+    if len(author) > _MAX_AUTHOR_CHARS:
+        raise RuntimeError(f"author must be at most {_MAX_AUTHOR_CHARS} characters (got {len(author)})")
+    if _has_control_character(author):
+        raise RuntimeError("author must not contain control characters (including bidi overrides and line separators)")
+    return author
+
+
+def _checked_free_text(value: str, *, field: str, max_bytes: int | None = None) -> str:
+    """Validates a model-supplied `content`/`message` the way
+    `schemas.PageWriteRequest`'s field validators validate the JSON body's.
+
+    The narrow `schemas._has_dangerous_control_character()`, not
+    `_checked_author`'s wide check: these are genuinely multi-line free
+    text, so `\\n`/`\\r`/`\\t` are ordinary content and everything else in
+    the control range -- ESC and the bidi overrides above all -- is not.
+    See that function's docstring for the full reasoning; the point of
+    importing it rather than restating the predicate is that the two
+    surfaces cannot drift into checking different character sets.
+
+    `max_bytes` is `schemas._MAX_MESSAGE_BYTES` for `message` and absent
+    for `content`, which is not an oversight: `content`'s HTTP cap is
+    20,000,000 UTF-8 bytes and the MCP SDK refuses a body over 4 MiB well
+    before it, so a cap here would be a bound no request could ever reach
+    and no test could ever exercise. `message` has no such backstop -- a
+    100,000-byte commit message went through this surface and into history
+    while the same value over HTTP was a 422.
+    """
+    if max_bytes is not None:
+        size = len(value.encode("utf-8"))
+        if size > max_bytes:
+            raise RuntimeError(f"{field} is too large ({size} UTF-8 bytes) -- the cap is {max_bytes} bytes")
+    if _has_dangerous_control_character(value):
+        raise RuntimeError(f"{field} must not contain control characters (other than newlines/carriage returns/tabs)")
+    return value
+
+
 def _as_tool_error(exc: WikiStorageError) -> RuntimeError:
     """Maps a storage exception to the error an agent actually sees.
 
@@ -444,7 +536,22 @@ async def read_page(path: str) -> dict[str, Any]:
 
 @mcp.tool()
 async def list_pages(prefix: str = "") -> dict[str, Any]:
-    """Lists page paths, optionally limited to those under `prefix`.
+    """Lists page paths, optionally limited to those whose path STARTS WITH
+    `prefix`.
+
+    A plain string prefix, not a folder test. End it with `/` to mean a
+    folder: `prefix="notes/"` lists what is inside `notes`, while
+    `prefix="notes"` also matches every sibling whose name merely begins
+    with those letters -- `notes-archive/old.md`, `notebook.md`.
+
+    This sentence used to name a FOLDER rather than a string prefix, which
+    is not what the code does; round 47 read that as imprecise-but-not-
+    false because a caller who already knows to add the slash gets the
+    folder semantics, and round 51 pointed out that nothing here told them
+    to. This docstring is the tool's schema description and the only
+    statement of these semantics anywhere -- no other surface in this app
+    has a `prefix` parameter -- so it is the only place an agent can learn
+    the slash matters.
 
     Paths only -- this is the cheap "what exists" call. Use `search_wiki`
     to find pages by what is in them.
@@ -550,11 +657,14 @@ async def move_page(
     """
 
     def _move() -> dict[str, Any]:
+        # `author` only -- a move carries no content or message. Same check
+        # `create_page`/`update_page` apply; see `_checked_author`.
+        checked_author = _checked_author(author)
         try:
             result = _storage().move_page(
                 path,
                 new_path,
-                author=author,
+                author=checked_author,
                 # `_checked_if_match`, not the bare f-string this used to
                 # be -- round 50. `update_page` has refused a wildcard
                 # `base_version` since round 47 (and every comma spelling
@@ -837,12 +947,19 @@ async def create_page(path: str, content: str, author: str, message: str = "") -
     """
 
     def _create() -> dict[str, Any]:
+        # See `_checked_author`/`_checked_free_text`: the same rules the
+        # HTTP write surface applies to these exact three values, restated
+        # here because storage validates only `path` and this surface takes
+        # its arguments from a model.
+        checked_author = _checked_author(author)
+        checked_content = _checked_free_text(content, field="content")
+        checked_message = _checked_free_text(message, field="message", max_bytes=_MAX_MESSAGE_BYTES)
         try:
             page = _storage().write_page(
                 path,
-                content,
-                author=author,
-                message=message,
+                checked_content,
+                author=checked_author,
+                message=checked_message,
                 # `*`, i.e. "this page must NOT currently exist" (RFC 7232
                 # §3.2). The create/update split on this surface is
                 # entirely this one argument -- without it, a `create_page`
@@ -879,12 +996,16 @@ async def update_page(path: str, content: str, base_version: str, author: str, m
         # The whole argument, and why this belongs in the adapter rather
         # than in `write_page`, now lives in that helper's docstring.
         checked = _checked_if_match(base_version)
+        # Same three checks `create_page` applies -- see `_checked_author`.
+        checked_author = _checked_author(author)
+        checked_content = _checked_free_text(content, field="content")
+        checked_message = _checked_free_text(message, field="message", max_bytes=_MAX_MESSAGE_BYTES)
         try:
             page = _storage().write_page(
                 path,
-                content,
-                author=author,
-                message=message,
+                checked_content,
+                author=checked_author,
+                message=checked_message,
                 # Required, never defaulted to None: an omitted If-Match is
                 # a last-write-wins overwrite, which is precisely the thing
                 # this surface refuses to make reachable. A caller who
@@ -912,6 +1033,27 @@ class BearerTokenMiddleware:
     ASGI-level rather than a FastAPI dependency because the MCP app is
     `Mount`ed as an opaque sub-application -- FastAPI's DI never runs for
     anything inside it.
+
+    Compared as BYTES, never as decoded text -- round 51. This used to
+    `.decode("latin-1")` the wire value (correct per the ASGI/HTTP header
+    grammar) and compare the result against `f"Bearer {self.token}"`,
+    whose non-ASCII characters were then re-encoded as UTF-8. The two
+    encodings disagree, and for a token whose codepoints are all above
+    U+00FF -- a Korean or CJK passphrase, which for this deployment is the
+    ordinary case -- the comparison was UNSATISFIABLE: `latin-1` decoding
+    can only produce U+0000..U+00FF, so no byte sequence any client could
+    put on the wire would ever match. `WIKI_MCP_TOKEN=비밀번호` mounted the
+    endpoint, passed `Settings._reject_blank_mcp_token`, answered
+    `/health` 200 and then 401'd the correct token forever, with nothing
+    in the startup output or the 401 body distinguishing "your token is
+    wrong" from "this token can never be right". Encoding the EXPECTED
+    value as UTF-8 and comparing it to the raw bytes fixes that: UTF-8 is
+    what every mainstream client puts on the wire for a non-ASCII header
+    (`dependencies._fix_latin1_mojibake` documents the same wire fact from
+    the receiving end), and the official `mcp` client's httpx2 refuses to
+    build a latin-1 one at all. An ASCII token, which is what
+    `openssl rand -hex 32` produces and what the README recommends, is
+    byte-identical under both encodings and is unaffected either way.
     """
 
     def __init__(self, app: object, token: str) -> None:
@@ -922,9 +1064,8 @@ class BearerTokenMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        headers = dict(scope.get("headers") or [])
-        presented = headers.get(b"authorization", b"").decode("latin-1")
-        expected = f"Bearer {self.token}"
+        presented = _first_header_value(scope, b"authorization")
+        expected = b"Bearer " + self.token.encode("utf-8")
         # `secrets.compare_digest`, not `==`: the comparison is against a
         # value an unauthenticated caller controls and can send repeatedly,
         # which is the exact shape a timing side channel needs.
@@ -934,10 +1075,38 @@ class BearerTokenMiddleware:
         await self.app(scope, receive, send)
 
 
-def _tokens_equal(presented: str, expected: str) -> bool:
+def _first_header_value(scope: dict, name: bytes) -> bytes:
+    """The FIRST `name` header in the ASGI scope, raw, or `b""`.
+
+    `dict(scope["headers"])`, which this replaced in round 51, collapses a
+    repeated field to its LAST occurrence. Nothing else in this process
+    resolves a header that way: Starlette's `Headers.get` -- what the
+    mounted SDK app and every FastAPI route here use -- returns the FIRST,
+    and `routers/pages.py` deliberately joins repeated `If-Match` lines
+    rather than picking one at all. So the one gate in front of the write
+    surface answered a request differently from the app behind it: two
+    `Authorization` lines, `Bearer <good>` then `Bearer <bad>`, were a
+    401, and the same two bytes in the opposite order a 200.
+
+    Not a demonstrated hole in this deployment -- nothing in front of the
+    gate appends an `Authorization` header, and a caller who can inject a
+    second one can inject the first. It is fixed as a divergence: a
+    front-end proxy that appends rather than replaces the header (an
+    ordinary misconfiguration) must not be able to flip the gate's answer
+    by which side of the client's own line its addition lands on, and the
+    gate must read the same credential the SDK's own middleware behind it
+    would.
+    """
+    for key, value in scope.get("headers") or ():
+        if key.lower() == name:
+            return value
+    return b""
+
+
+def _tokens_equal(presented: bytes, expected: bytes) -> bool:
     import secrets
 
-    return secrets.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+    return secrets.compare_digest(presented, expected)
 
 
 async def _send_401(send: Callable[[dict], Awaitable[None]]) -> None:

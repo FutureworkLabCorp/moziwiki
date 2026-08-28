@@ -26,6 +26,7 @@ from wiki_api.storage.exceptions import (
     CompositionTwinError,
     DestinationExistsError,
     InvalidPagePathError,
+    LiveFileChangedError,
     PageConflictError,
     PageEncodingError,
     PageNotFoundError,
@@ -203,20 +204,80 @@ def test_delete_page_placed_directly_on_disk_still_gets_a_tombstone(
 def test_delete_page_placed_directly_on_disk_with_non_utf8_content_still_deletes(
     storage: LocalFileStorage,
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Regression guard for the fix above: content that can't be captured
     as a text version (non-UTF-8 bytes) must not block the deletion
-    outright -- falls back to a tombstone-only history, still strictly
-    better than no history trail at all."""
+    outright -- it falls back to a tombstone-only history.
+
+    This docstring used to call that "still strictly better than no history
+    trail at all", which measures the decision against the wrong
+    alternative: the bytes on disk are perfectly intact and perfectly
+    recoverable right up until this call removes them, so what is actually
+    traded away is the content, not a trail. The decision stands -- there is
+    no way to commit non-UTF-8 bytes as a text version, and `reconcile()`
+    (which destroys nothing) reports such a page as `skipped` instead -- but
+    round 51 made it an announced one: see the warning asserted below, which
+    is the administrator's only notice that a CP949/EUC-KR note in a Korean
+    vault is about to stop existing."""
     (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
     (tmp_path / "wiki" / "bad.md").write_bytes(b"\xff\xfe binary junk, not valid utf-8")
 
-    storage.delete_page("bad.md", author="alice")
+    with caplog.at_level(logging.WARNING, logger="wiki_api.storage.local"):
+        storage.delete_page("bad.md", author="alice")
 
     assert not storage.page_exists("bad.md")
     history = storage.get_history("bad.md")
     assert len(history) == 1
     assert history[0].message == "[deleted]"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1, warnings
+    assert "delete_page" in warnings[0]
+    assert "'bad.md'" in warnings[0]
+    assert "not valid UTF-8" in warnings[0]
+
+
+def test_write_page_over_a_non_utf8_live_file_warns_before_it_overwrites_the_bytes(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The `write_page()` half of the branch above, which had no coverage at
+    all -- round 51. A PUT over a page whose live bytes are not UTF-8 is the
+    obvious human reaction to `GET /pages/{path}` answering 422 for it, and
+    it used to overwrite those bytes with the call reporting success, no
+    history entry for them, and not one log record at any level."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "notes.md").write_bytes("옵시디언에서 CP949로 저장된 회의록\n".encode("cp949"))
+
+    with caplog.at_level(logging.DEBUG, logger="wiki_api.storage.local"):
+        storage.write_page("notes.md", "brand new content\n", author="bob", message="edit")
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1, warnings
+    assert "write_page" in warnings[0]
+    assert "'notes.md'" in warnings[0]
+    assert "not valid UTF-8" in warnings[0]
+
+
+def test_reconcile_does_not_warn_about_a_non_utf8_page_it_leaves_alone(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The warning above says the bytes "are about to be overwritten or
+    removed". `reconcile()` reaches the same branch and removes nothing --
+    it reports the page as `skipped` -- so that sentence would be false for
+    it, and a sweep over a vault with one such page must not cry wolf on
+    every run."""
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "notes.md").write_bytes(b"\xff\xfe not utf-8")
+
+    with caplog.at_level(logging.DEBUG, logger="wiki_api.storage.local"):
+        report = storage.reconcile()
+
+    assert report.skipped == ["notes.md"]
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
 def test_if_match_conflict_reports_current_version(storage: LocalFileStorage) -> None:
@@ -549,10 +610,14 @@ def test_concurrent_read_is_serialized_against_in_flight_write(
     release_write = threading.Event()
     original_atomic_write = LocalFileStorage._atomic_write  # unbound: staticmethod already unwraps to a plain function
 
-    def slow_atomic_write(path, content, rel_path):
+    def slow_atomic_write(path, content, rel_path, **kwargs):
+        # `**kwargs` so this stand-in keeps accepting whatever keyword-only
+        # arguments the real `_atomic_write` grows -- `witness` since round
+        # 51 -- and forwards them, instead of turning a signature change
+        # into a TypeError inside the thread this test is timing.
         write_reached_critical_section.set()
         assert release_write.wait(timeout=5), "test deadlocked waiting to release the writer"
-        original_atomic_write(path, content, rel_path)
+        original_atomic_write(path, content, rel_path, **kwargs)
 
     monkeypatch.setattr(LocalFileStorage, "_atomic_write", staticmethod(slow_atomic_write))
 
@@ -1394,18 +1459,27 @@ def test_write_page_osr_abort_removes_stray_history_file_so_retry_still_seeds(
     page_path = storage.root / "dropped.md"
     page_path.write_text("Original content here.\n")
 
-    real_read_text = Path.read_text
+    # `Path.open`, not `Path.read_text` -- round 51 moved the capture's read
+    # onto an explicit `open()` so it can `os.fstat()` the descriptor it read
+    # from. Injecting on `read_text` after that landed simply never fired, and
+    # this test passed while exercising nothing.
+    #
+    # `PermissionError` specifically, and it matters: round 51 also split
+    # `FileNotFoundError` out of this abort (an external `rsync --delete` is
+    # not a reason to refuse a write), so ENOENT no longer reaches it. EACCES
+    # is the shape the abort is actually for.
+    real_open = Path.open
     call_count = 0
 
-    def flaky_read_text(self, *args, **kwargs):
+    def flaky_open(self, *args, **kwargs):
         nonlocal call_count
         if self == page_path:
             call_count += 1
             if call_count == 1:
                 raise PermissionError("simulated transient error")
-        return real_read_text(self, *args, **kwargs)
+        return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    monkeypatch.setattr(Path, "open", flaky_open)
     with pytest.raises(StorageAccessError):
         storage.write_page("dropped.md", "New content\n", author="tester")
     monkeypatch.undo()
@@ -1431,18 +1505,27 @@ def test_delete_page_osr_abort_removes_stray_history_file_so_retry_still_seeds(
     page_path = storage.root / "dropped.md"
     page_path.write_text("Original content here.\n")
 
-    real_read_text = Path.read_text
+    # `Path.open`, not `Path.read_text` -- round 51 moved the capture's read
+    # onto an explicit `open()` so it can `os.fstat()` the descriptor it read
+    # from. Injecting on `read_text` after that landed simply never fired, and
+    # this test passed while exercising nothing.
+    #
+    # `PermissionError` specifically, and it matters: round 51 also split
+    # `FileNotFoundError` out of this abort (an external `rsync --delete` is
+    # not a reason to refuse a write), so ENOENT no longer reaches it. EACCES
+    # is the shape the abort is actually for.
+    real_open = Path.open
     call_count = 0
 
-    def flaky_read_text(self, *args, **kwargs):
+    def flaky_open(self, *args, **kwargs):
         nonlocal call_count
         if self == page_path:
             call_count += 1
             if call_count == 1:
                 raise PermissionError("simulated transient error")
-        return real_read_text(self, *args, **kwargs)
+        return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    monkeypatch.setattr(Path, "open", flaky_open)
     with pytest.raises(StorageAccessError):
         storage.delete_page("dropped.md", author="tester")
     monkeypatch.undo()
@@ -2705,9 +2788,9 @@ def test_write_page_catches_a_hard_link_created_immediately_before_the_rename(
 
     real_atomic_write = LocalFileStorage._atomic_write
 
-    def atomic_write_then_race_a_hardlink(path, content, rel_path):
+    def atomic_write_then_race_a_hardlink(path, content, rel_path, **kwargs):
         os.link(page_path, alias_path)  # lands as late as this test can inject it
-        real_atomic_write(path, content, rel_path)
+        real_atomic_write(path, content, rel_path, **kwargs)
 
     LocalFileStorage._atomic_write = staticmethod(atomic_write_then_race_a_hardlink)
     try:
@@ -5068,7 +5151,7 @@ def test_reconcile_reports_a_non_utf8_page_as_skipped_not_in_sync(
     report = storage.reconcile()
 
     assert report.skipped == ["binary.md"]
-    assert report.captured == []
+    assert [info.path for info in report.captured] == []
     assert report.scanned - len(report.skipped) == 0, "it must not also be counted as in-sync"
 
 
@@ -5098,7 +5181,7 @@ def test_reconcile_ignores_a_soft_deleted_page(storage: LocalFileStorage) -> Non
 
     report = storage.reconcile()
 
-    assert report.captured == []
+    assert [info.path for info in report.captured] == []
     assert len(storage.get_history("gone.md")) == before
 
 
@@ -9341,3 +9424,229 @@ def test_the_composition_twin_remedy_names_a_surface_an_mcp_agent_actually_has()
         assert "list_pages" in message, f"the remedy names no surface an agent has: {message}"
         assert "GET /pages" in message, "and the HTTP client that also reads this must keep its own"
     assert "exact spelling" in leaf and "exact spelling" in directory
+
+
+# --- the out-of-band capture's own window (round 51) ----------------------
+#
+# `_capture_out_of_band_content()` reads the live file near the START of a
+# write/delete; the rename or unlink that destroys it happens at the END.
+# Everything in between is real I/O -- SimpleRCS round trips, corruption
+# checks, mkdir, the temp-file write -- and measured on macOS over 250 trials
+# per cell it is where 0.4% (1 KB page) to 43.6% (92 KB page) of colliding
+# external saves used to disappear without a trace: no history entry, nothing
+# for `reconcile()` or `/external-changes` to find afterwards, and no log
+# line at any level.
+#
+# Both tests below inject the external save at the one instant that is
+# guaranteed to be inside that window -- immediately after the capture
+# returns -- and they are the reason `_capture_out_of_band_content()` returns
+# a witness at all.
+
+
+def _external_atomic_save(page_path: Path, text: str) -> None:
+    """Exactly what Obsidian's autosave, `rsync` and Dropbox do: write a temp
+    file beside the page, then rename it over the page. The rename swaps in a
+    new inode, which is what makes the witness comparison notice."""
+    tmp = page_path.with_name(page_path.name + ".tmp-obsidian")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, page_path)
+
+
+def _save_externally_right_after_the_capture(
+    monkeypatch: pytest.MonkeyPatch,
+    page_path: Path,
+    text: str,
+) -> None:
+    real_capture = LocalFileStorage._capture_out_of_band_content
+
+    def capture_then_external_save(self, rcs, **kwargs):
+        outcome = real_capture(self, rcs, **kwargs)
+        _external_atomic_save(page_path, text)
+        return outcome
+
+    monkeypatch.setattr(LocalFileStorage, "_capture_out_of_band_content", capture_then_external_save)
+
+
+def test_write_page_refuses_to_rename_over_an_external_save_that_landed_after_the_capture(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An Obsidian autosave landing inside `write_page()`'s window used to be
+    erased by `_atomic_write()`'s rename, silently and irrecoverably. The
+    witness taken by the capture makes the rename refuse instead: the
+    external edit stays exactly where it is on disk, where the next write or
+    `reconcile()` captures it by the ordinary rule."""
+    storage.write_page("p.md", "# Meeting notes\n\nold\n", author="alice", message="seed")
+    page = storage._page_fs_path("p.md")
+    external = "# Meeting notes\n\nEverything I typed in Obsidian at 14:32.\n"
+    _save_externally_right_after_the_capture(monkeypatch, page, external)
+
+    with caplog.at_level(logging.ERROR, logger="wiki_api.storage.local"):
+        with pytest.raises(LiveFileChangedError) as exc_info:
+            storage.write_page("p.md", "Bob's edit from the browser.\n", author="bob", message="fix typo")
+
+    assert page.read_text(encoding="utf-8") == external, "the external edit must survive on disk"
+    assert "was NOT applied" in str(exc_info.value)
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] != [], (
+        "the refusal must be logged -- the old behaviour's whole problem was that nothing said anything"
+    )
+    assert list(page.parent.glob("*.tmp-*")) == [], "the refused write must not leak its temp file"
+
+    monkeypatch.undo()
+    assert [info.path for info in storage.reconcile().captured] == ["p.md"]
+    assert storage.get_version("p.md", storage.get_history("p.md")[0].version).content == external
+
+
+def test_delete_page_refuses_to_unlink_an_external_save_that_landed_after_the_capture(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The delete half, where the discarded edit is the ONLY copy -- SPEC 4.5
+    names exactly this ("유일한 사본인 채로 삭제") as the problem the capture
+    was introduced to fix.
+
+    The tombstone commit above the unlink is already durable and SimpleRCS
+    has no undo, so history does end up saying "[deleted]" for a page whose
+    file is still there. That desync is the documented, logged price of not
+    destroying somebody's only copy, and it resolves itself: the next write
+    or `reconcile()` captures the file."""
+    storage.write_page("p.md", "# Meeting notes\n\nold\n", author="alice", message="seed")
+    page = storage._page_fs_path("p.md")
+    external = "# Meeting notes\n\nEverything I typed in Obsidian at 14:32.\n"
+    _save_externally_right_after_the_capture(monkeypatch, page, external)
+
+    with caplog.at_level(logging.ERROR, logger="wiki_api.storage.local"):
+        with pytest.raises(LiveFileChangedError) as exc_info:
+            storage.delete_page("p.md", author="bob")
+
+    assert page.read_text(encoding="utf-8") == external, "the external edit must survive on disk"
+    assert "NOT removed" in str(exc_info.value)
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] != []
+
+    monkeypatch.undo()
+    assert [info.path for info in storage.reconcile().captured] == ["p.md"]
+    assert storage.read_page("p.md").content == external
+
+
+def test_write_page_still_writes_when_nothing_touched_the_live_file(storage: LocalFileStorage) -> None:
+    """The other side of the check above: the witness must not fire on this
+    class's OWN work. Between the capture's read and the rename, `write_page`
+    appends commits to the separate `.srcs` file and writes its new content
+    to a differently-named temp file -- neither of which changes the live
+    file's inode, size or mtime -- so an ordinary edit has to go through
+    untouched, over and over."""
+    storage.write_page("p.md", "one\n", author="alice")
+    for i in range(2, 6):
+        result = storage.write_page("p.md", f"{i}\n", author="alice")
+        assert result.content == f"{i}\n"
+    assert storage.read_page("p.md").content == "5\n"
+    assert [e.version for e in storage.get_history("p.md")][0] == "1.4"
+
+
+def _delete_the_live_file_at_the_next_existence_check(
+    monkeypatch: pytest.MonkeyPatch,
+    page_path: Path,
+) -> None:
+    """Fires an external `unlink` exactly once, right after an existence
+    check has just confirmed the file is there -- i.e. squarely in the gap
+    between `_safe_exists()` and the capture's own read."""
+    real_safe_exists = LocalFileStorage._safe_exists
+    state = {"armed": True}
+
+    def safe_exists_then_external_delete(fs_path, rel_path):
+        answer = real_safe_exists(fs_path, rel_path)
+        if state["armed"] and answer and fs_path == page_path:
+            state["armed"] = False
+            os.unlink(page_path)
+        return answer
+
+    monkeypatch.setattr(LocalFileStorage, "_safe_exists", staticmethod(safe_exists_then_external_delete))
+
+
+def test_write_page_recreates_a_page_deleted_out_of_band_mid_capture(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`rsync --delete` (or a page dropped in Finder) landing between the
+    existence check and the capture's read used to reach the capture's
+    `except OSError` abort -- written for EACCES, on the argument that the
+    content "does exist and would be readable under normal conditions" --
+    and answer the PUT with a 500 `StorageAccessError` whose log line blamed
+    a permission problem that did not exist. ENOENT means there is nothing
+    to capture, so the write simply proceeds."""
+    storage.write_page("p.md", "hello\n", author="alice")
+    _delete_the_live_file_at_the_next_existence_check(monkeypatch, storage._page_fs_path("p.md"))
+
+    result = storage.write_page("p.md", "new\n", author="bob")
+
+    assert result.content == "new\n"
+    assert storage.read_page("p.md").content == "new\n"
+
+
+def test_delete_page_succeeds_when_the_live_file_is_deleted_out_of_band_mid_capture(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same race against a DELETE. The caller asked for the file to be gone
+    and it is gone; refusing with an error (a 500 before round 51, then a 400
+    from the unlink's own OSError branch) described a failure that did not
+    happen, and left history with no tombstone for a page that really had
+    been deleted."""
+    storage.write_page("p.md", "hello\n", author="alice")
+    _delete_the_live_file_at_the_next_existence_check(monkeypatch, storage._page_fs_path("p.md"))
+
+    storage.delete_page("p.md", author="bob")
+
+    assert not storage.page_exists("p.md")
+    assert storage.get_history("p.md")[0].message == "[deleted]"
+
+
+def test_reconcile_does_not_report_a_page_deleted_mid_sweep_as_a_failure(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`_reconcile_one()`'s own guard already calls a page vanishing mid-sweep
+    "an ordinary race for a sweep over a directory people are editing, not an
+    error" -- and then handed the same race to a read that turned it into a
+    `ReconcileFailure`. Run `POST /reconcile` during any tidy-up and the
+    report listed those pages under `failed`, which reads as filesystem
+    trouble rather than as files somebody deleted."""
+    storage.write_page("p.md", "hello\n", author="alice")
+    _delete_the_live_file_at_the_next_existence_check(monkeypatch, storage._page_fs_path("p.md"))
+
+    report = storage.reconcile()
+
+    assert report.failed == []
+    assert [info.path for info in report.captured] == []
+    assert report.skipped == []
+
+
+def test_search_folds_unicode_composition_the_way_every_other_matcher_does(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """A page whose body (or filename) was written by an IME, editor or sync
+    client that emits NFD used to be unfindable by an NFC query for the very
+    name printed on it -- while `[[회의록]]` resolved to it perfectly, because
+    the wikilink resolver folds composition and `search()` was the one text
+    matcher in the app that did not. A reader concludes the page does not
+    exist; an agent calling `search_wiki` first creates a duplicate."""
+    nfc = "회의록"
+    nfd = unicodedata.normalize("NFD", nfc)
+    assert nfc != nfd
+    (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wiki" / "other.md").write_text(f"참고: {nfd}\n", encoding="utf-8")
+
+    assert [h.path for h in storage.search(nfc)] == ["other.md"]
+    assert [h.path for h in storage.search(nfd)] == ["other.md"]
+    # The hit shows the page's REAL bytes back, not a normalized rewrite.
+    assert storage.search(nfc)[0].lines == (f"참고: {nfd}",)
+
+    # The filename half, on any filesystem that actually preserves the
+    # decomposed spelling (ext4 -- the deployment target -- and APFS do;
+    # a normalizing filesystem folds it before this can be asserted).
+    (tmp_path / "wiki" / f"{nfd}.md").write_text("본문\n", encoding="utf-8")
+    if f"{nfd}.md" in storage.list_page_paths():
+        assert sorted(h.path for h in storage.search(nfc)) == sorted(["other.md", f"{nfd}.md"])

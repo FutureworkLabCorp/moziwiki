@@ -1,11 +1,27 @@
 # NO end-of-line normalization anywhere in this vault.
 #
-# SimpleRCS decides whether a page drifted out of band by comparing the live
-# file's CONTENT against the history HEAD (SPEC 4.5). If git rewrote line
-# endings on checkout, every page in a restored clone would compare unequal and
-# get committed as an `(external edit)` version that nobody made -- the restore
-# itself would forge history. Byte fidelity is the contract, so the whole tree
-# opts out of the text/eol machinery.
+# This used to say: SimpleRCS decides drift by comparing the live file's
+# CONTENT against history HEAD, so an EOL-rewriting checkout would make every
+# page compare unequal and take an `(external edit)` version nobody made -- the
+# restore forging history. That has been impossible since round 47.
+# `_without_cr()` folds CRLF and bare CR to LF and BOTH sides of every
+# live-vs-HEAD comparison go through `_for_simple_rcs()`, so the drift test is
+# CR-insensitive by design. Measured on the real storage layer: an LF page
+# rewritten to CRLF (and the reverse) reconciles to `captured=[]` and one
+# version, while a changed WORD still captures `(external edit)`.
+#
+# The rule keeps its place because what an EOL rewrite actually does is worse
+# than a phantom version. It drops CR bytes silently, and in a `.srcs` written
+# BEFORE that fold those CR bytes are the signal
+# `_history_predates_the_carriage_return_fold()` reads to REFUSE a delta chain
+# it cannot reconstruct. Measured: a pre-fold history answered
+# StorageCorruptionError for 1.0 and 1.1, and with its two CRs turned into LFs
+# answered 200 for both -- serving 1.1's text as 1.0. A refusal turned into a
+# silent wrong answer is the worst outcome this store has.
+#
+# Byte fidelity is the contract, so the whole tree opts out of the text/eol
+# machinery, and `snapshot.sh`'s weekly byte comparison is what catches its
+# absence (`git status` cannot: it applies the same filters to both sides).
 * -text
 
 # NEVER auto-merge a SimpleRCS history file.

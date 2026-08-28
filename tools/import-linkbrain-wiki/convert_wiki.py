@@ -25,21 +25,32 @@ What actually has to change, and why:
    block, whose lines are all preserved.
 
 4. **YAML frontmatter + a tag line.** Frontmatter carries title/lang/source;
-   the inline `#tag` line is what this wiki's own tag index reads (it scans
-   the body for `#tag`, and YAML `tags:` has no `#`). Section tags are
-   derived from Home.md's own table of contents rather than guessed, so a
-   page is tagged with the section its authors filed it under.
+   the inline `#tag` line is what makes those tags visible and clickable on
+   the rendered page (`render_page_html()` renders the YAML block itself as
+   nothing). It is NOT what the tag index reads -- `markup.extract_tags()`
+   merges the frontmatter `tags:` property with its body scan, so both halves
+   file the page. Section tags are derived from Home.md's own table of
+   contents rather than guessed, so a page is tagged with the section its
+   authors filed it under.
 
 Nothing else about the prose is touched, and CODE is not prose: a fenced block
 and a backtick span are copied through byte for byte, which is what makes the
 "mermaid blocks are left as-is" half of this sentence true. It was false for a
-while, in both halves. Pass 2's `link_anchors()` had no notion of block context,
-so a `§4` written inside a ```mermaid fence was rewritten into
-`[[#4. Full Heading|§4]]` -- and this wiki does not render mermaid as source, it
-ships `mermaid_init.js` and renders the diagram (`render.py`'s
-`MERMAID_BLOCK_MARKER`), so the injected markup came out as the visible label of
-a flowchart node, inert because `markup._mask_code()` correctly refuses to treat
-anything in a fence as a link. It shipped into 7 live vault pages.
+while, in both halves, and then false again in a third place a round later.
+Pass 2's `link_anchors()` had no notion of block context, so a `§4` written
+inside a ```mermaid fence was rewritten into `[[#4. Full Heading|§4]]` -- and
+this wiki does not render mermaid as source, it ships `mermaid_init.js` and
+renders the diagram (`render.py`'s `MERMAID_BLOCK_MARKER`), so the injected
+markup came out as the visible label of a flowchart node, inert because
+`markup._mask_code()` correctly refuses to treat anything in a fence as a link.
+It shipped into 7 live vault pages. Fixing that left pass 1 untouched, and pass
+1 has the same shape twice: `H1_RE` took a `# comment` inside a ```sh fence for
+the page's H1 (title from a code comment, tag line spliced INTO the script) and
+`build_heading_index()` indexed a `## 4.` shown inside a ```markdown fence, so
+rule 3's "the page owns that heading" guard passed on a heading the renderer
+mints no id for. Both are fixed by the one `_fenced_line_flags()` every pass
+now shares -- separate notions of "inside code" are what let the second defect
+survive the fix for the first.
 
 Usage:  python convert_wiki.py <source-wiki-checkout> <output-dir>
 """
@@ -62,6 +73,50 @@ MD_LINK_RE = re.compile(r"(?<!\!)\[([^\]\[]+)\]\(([^)\s]+)\)")
 # so the loose version swallowed the blank line after the heading and the tag
 # line got inserted one line too low.
 H1_RE = re.compile(r"^#[ \t]+(.+?)[ \t]*$", re.M)
+
+# The converter has to agree with the renderer about code, for the same reason
+# `markup._mask_code()` exists on the engine side (AGENTS.md, "The extractors
+# must agree with the renderer about code"). A CommonMark fence: up to three
+# spaces of indent, then three or more backticks or tildes; the closing fence is
+# the same character, at least as long, and carries no info string.
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _fenced_line_flags(lines: list[str]) -> list[bool]:
+    """`True` for every line inside a fenced code block, fence markers included.
+
+    ONE implementation, deliberately, used by every pass that has an opinion
+    about `#` at the start of a line. Both passes had already been bitten by
+    a `#` inside a fence, a round apart and in the same shape -- pass 2's
+    `link_anchors()` rewrote a `§4` inside a ```mermaid block (it shipped into
+    7 live vault pages), and pass 1's `H1_RE`/`_HEADING_RE` are plain `re.M`
+    patterns that happily match a `# comment` line in a ```sh block. Having the
+    two passes carry separate notions of "inside code" is what let the second
+    survive the fix for the first, so they share this one.
+    """
+    flags: list[bool] = []
+    fence = ""
+    for line in lines:
+        opening = _FENCE_RE.match(line)
+        if fence:
+            flags.append(True)
+            # A closing fence is the same character, at least as long, and has
+            # nothing after it.
+            if (
+                opening
+                and opening.group(1)[0] == fence[0]
+                and len(opening.group(1)) >= len(fence)
+                and not opening.group(2).strip()
+            ):
+                fence = ""
+            continue
+        if opening:
+            fence = opening.group(1)
+            flags.append(True)
+            continue
+        flags.append(False)
+    return flags
+
 
 # Pages Home.md does not file under a content section: the index itself, the
 # changelog, and the GitHub-wiki nav/feedback stubs.
@@ -210,12 +265,6 @@ _REF_RE = re.compile(r"§[0-9][0-9.\-]*|\bD[0-9]+\b")
 # A summary/index row: a list item or table cell whose first element is a page
 # link. Used only when the line carries exactly ONE link.
 _SUMMARY_LINE_RE = re.compile(r"^\s*(?:[-*]|\|)\s*\[\[")
-# The converter has to agree with the renderer about code, for the same reason
-# `markup._mask_code()` exists on the engine side (AGENTS.md, "The extractors
-# must agree with the renderer about code"). A CommonMark fence: up to three
-# spaces of indent, then three or more backticks or tildes; the closing fence is
-# the same character, at least as long, and carries no info string.
-_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 # A backtick code span: N backticks, the shortest run of text with no run of N
 # backticks in it, N backticks.
 _CODE_SPAN_RE = re.compile(r"(`+)(?:(?!\1).)+?\1")
@@ -230,11 +279,29 @@ def _anchor_key(token: str) -> str:
 
 
 def build_heading_index(pages: dict[str, str]) -> dict[str, dict[str, str]]:
-    """stem -> {number key -> full heading text} for [[Page#Heading]] anchors."""
+    """stem -> {number key -> full heading text} for [[Page#Heading]] anchors.
+
+    Fenced blocks are not headings. This ran `_HEADING_RE.findall()` over the
+    whole page with no block context, so a `## 4. ...` shown as an EXAMPLE
+    inside a ```markdown fence entered the index -- and rule 3 of
+    `link_anchors()` ("the page actually owns a heading with that number") then
+    passed on a heading the renderer mints no id for, turning correct prose
+    into an anchor that points at nothing. Measured before the fix: a page
+    whose only `## 4.` sat in a fence got `Below, [[#4. Not a real heading|§4]]
+    explains the rollback.`, rendering `href="#4-not-a-real-heading"` against a
+    document whose only id was `runbook`.
+    """
     index: dict[str, dict[str, str]] = {}
     for stem, text in pages.items():
         found: dict[str, str] = {}
-        for _level, title in _HEADING_RE.findall(text):
+        lines = text.splitlines()
+        for line, in_fence in zip(lines, _fenced_line_flags(lines), strict=True):
+            if in_fence:
+                continue
+            heading = _HEADING_RE.match(line)
+            if not heading:
+                continue
+            title = heading.group(2)
             m = _HEAD_NUM_RE.match(title)
             if m:
                 found.setdefault(_anchor_key(m.group(1)), title)
@@ -266,8 +333,9 @@ def link_anchors(text: str, stem: str, headings: dict[str, dict[str, str]], stat
     All three ask what came BEFORE a reference, so none of them can see a
     reference that is INSIDE something. Two places are therefore not candidates
     at all, ahead of the rules: a fenced block or backtick span (this loop skips
-    fences; `_link_refs_in_line` skips spans) and the interior of an existing
-    wikilink. Both are described where they are enforced.
+    fences via `_fenced_line_flags`; `_link_refs_in_line` skips spans) and the
+    interior of an existing wikilink. Both are described where they are
+    enforced.
 
     Rule 3 emits the same-note form, `[[#Full Heading|§3]]`, which this wiki
     renders as an in-page anchor (`<a class="wikilink" href="#full-heading">`;
@@ -280,28 +348,11 @@ def link_anchors(text: str, stem: str, headings: dict[str, dict[str, str]], stat
     same-note form resolves against the page's own heading ids; measured.)
     """
     out_lines = []
-    fence = ""
-    for line in text.splitlines():
-        opening = _FENCE_RE.match(line)
-        if fence:
-            # A closing fence is the same character, at least as long, and has
-            # nothing after it.
-            if (
-                opening
-                and opening.group(1)[0] == fence[0]
-                and len(opening.group(1)) >= len(fence)
-                and not opening.group(2).strip()
-            ):
-                fence = ""
-            out_lines.append(line)
-            continue
-        if opening:
-            fence = opening.group(1)
-            out_lines.append(line)
-            continue
+    lines = text.splitlines()
+    for line, in_fence in zip(lines, _fenced_line_flags(lines), strict=True):
         # No early-exit when the line has no link: a line with none at all is
         # precisely the same-page-reference shape rule 3 handles.
-        if _REF_RE.search(line):
+        if not in_fence and _REF_RE.search(line):
             line = _link_refs_in_line(line, stem, headings, stats)  # noqa: PLW2901
         out_lines.append(line)
     return "\n".join(out_lines) + ("\n" if text.endswith("\n") else "")
@@ -466,8 +517,24 @@ def build_page(
     body = rewrite_links(raw, index, stats)
     body = convert_callouts(body, stats)
 
-    h1 = H1_RE.search(body)
-    title = h1.group(1).strip() if h1 else stem.replace("-", " ")
+    # The page's H1, found ONCE and outside code. `H1_RE.search(body)` and the
+    # `next(... if H1_RE.match(line))` below used to ask the same question
+    # twice, and both asked it of the raw text: a `# Deploy the thing` comment
+    # inside a ```sh fence became the frontmatter `title:` AND the anchor the
+    # tag line was spliced under, so three lines were inserted into the middle
+    # of a shell script. Measured before the fix, on a page with no H1 of its
+    # own -- normal for a GitHub Wiki page, whose title is its filename.
+    h1_index: int | None = None
+    h1_title = ""
+    body_lines = body.splitlines()
+    for i, (line, in_fence) in enumerate(zip(body_lines, _fenced_line_flags(body_lines), strict=True)):
+        if in_fence:
+            continue
+        found = H1_RE.match(line)
+        if found:
+            h1_index, h1_title = i, found.group(1).strip()
+            break
+    title = h1_title if h1_index is not None else stem.replace("-", " ")
 
     section = section_tags.get(stem) or section_tags.get(stem[:-3] if is_en else stem)
     if not section and stem in META_PAGES:
@@ -494,18 +561,27 @@ def build_page(
         + "---\n\n"
     )
 
-    # The inline tag line is what this wiki's tag index actually reads -- it
-    # scans the body for `#tag`, and the YAML `tags:` above carries no `#`.
+    # The inline tag line is what makes the tags VISIBLE and clickable on the
+    # rendered page: `render_page_html()` turns a body `#tag` into
+    # `<a href="/tags/...">` and renders nothing at all for the YAML block
+    # above (measured -- frontmatter-only gives zero `/tags/` hrefs, the inline
+    # line gives one per tag). It is NOT what the tag INDEX reads, which this
+    # comment and the module docstring both claimed until round 51:
+    # `markup.extract_tags()` merges the frontmatter `tags:` property with the
+    # body scan (its own first sentence says so), and `tag_view` and
+    # `get_link_graph()`'s `page_tags` consume that merge. So a page whose tag
+    # line went missing would still be filed under every one of its tags --
+    # which is exactly why the H1-in-a-fence defect above was invisible.
+    #
     # Placed directly under the H1, on its own line, with a blank line on
     # either side so it never runs into the prose that follows.
     tag_line = " ".join(f"#{t}" for t in tags)
-    lines = body.splitlines()
-    if h1:
-        idx = next(i for i, line in enumerate(lines) if H1_RE.match(line))
-        rest = lines[idx + 1 :]
+    lines = body_lines
+    if h1_index is not None:
+        rest = lines[h1_index + 1 :]
         while rest and not rest[0].strip():
             rest.pop(0)
-        lines = lines[: idx + 1] + ["", tag_line, ""] + rest
+        lines = lines[: h1_index + 1] + ["", tag_line, ""] + rest
     else:
         lines = [tag_line, ""] + lines
         stats["no_h1"] += 1

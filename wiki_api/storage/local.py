@@ -25,6 +25,17 @@ caller's own change is applied. Without that, an Obsidian edit was silently
 absorbed into whoever next hit Save, and `delete_page()` destroyed it
 outright.
 
+That capture reads the live file near the START of the operation, while the
+rename/unlink that replaces it happens at the END, so for most of a round-51
+audit's history the guarantee above held everywhere except inside the
+operation itself: an external atomic save landing in between was captured by
+nothing and then destroyed, on the success path, with no log line. Both
+destructive callers now re-check the file's identity in the instant before
+their mutating step (`_LiveFileWitness`) and refuse rather than proceed, so
+the edit stays on disk for the next write/`reconcile()` to capture -- see
+`LiveFileChangedError`. What remains is the rename/unlink syscall itself,
+which POSIX gives no way to make conditional.
+
 That capture is driven by the next write, not by watching the filesystem,
 which leaves a page nobody writes again out of `get_history()`/
 `get_recent_changes()` indefinitely. `reconcile()` closes that: one sweep
@@ -91,6 +102,7 @@ import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from simple_rcs.simple_rcs import SimpleRCS, SimpleRCSCorruptionError
 
@@ -116,6 +128,7 @@ from wiki_api.storage.exceptions import (
     CompositionTwinError,
     DestinationExistsError,
     InvalidPagePathError,
+    LiveFileChangedError,
     PageConflictError,
     PageEncodingError,
     PageNotFoundError,
@@ -306,6 +319,87 @@ def _content_digest(content: str) -> str:
     content gives equal keys and that the key does not grow with the page.
     """
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+#: The `caller` labels passed to `_capture_out_of_band_content()` whose
+#: operation goes on to OVERWRITE or REMOVE the live file it was asked to
+#: capture. Round 51: only these two get the warning on the non-UTF-8 branch,
+#: because only for these two is "these bytes are about to be destroyed"
+#: true -- `reconcile()` touches no live file at all, and `move_page()`
+#: renames it to its new name with its bytes intact.
+_CALLERS_THAT_DESTROY_THE_LIVE_FILE = frozenset({"write_page", "delete_page"})
+
+
+class _LiveFileWitness(NamedTuple):
+    """Which exact file `_capture_out_of_band_content()` read, and in which
+    exact state. Round 51.
+
+    Taken with `os.fstat()` on the open descriptor the capture read from --
+    not a second `stat()` of the path -- so it describes the inode whose
+    bytes were actually committed, not whatever the name happens to point at
+    a moment later. Compared against a fresh `stat()` of the path immediately
+    before the rename/unlink that would destroy it (`_live_file_unchanged()`
+    below).
+
+    `ino` alone catches the overwhelmingly common shape, an external atomic
+    save (temp file + rename: Obsidian, rsync, Dropbox), which always swaps
+    in a new inode. `size`/`mtime_ns` catch an in-place rewrite of the same
+    inode, which keeps the number. `dev` is carried because an inode number
+    is only unique within one filesystem.
+
+    Nothing this class does to the live file between the two observations
+    changes any of these fields: the capture only ever appends commits to the
+    separate `.srcs` file, and new content is written to a temp file under a
+    different name. So a mismatch is always somebody else.
+    """
+
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+
+
+class _CaptureOutcome(NamedTuple):
+    """What `_capture_out_of_band_content()` did, plus the witness above.
+
+    A pair rather than the bare status string it used to return (round 51):
+    the callers that go on to destroy the live file need to know WHICH file
+    they were promised was captured, and the capture is the only place that
+    can say -- it is the one that had the descriptor open.
+
+    `witness` is `None` exactly when there was no readable live file to
+    witness: no live file at all, one that vanished mid-capture, or one that
+    is not valid UTF-8 (`status == "unreadable"`). A `None` witness DISABLES
+    the pre-rename check rather than failing it -- in every one of those
+    cases there is no captured content a rename could destroy.
+    """
+
+    status: str
+    witness: _LiveFileWitness | None
+
+
+def _witness_of(st: os.stat_result) -> _LiveFileWitness:
+    return _LiveFileWitness(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _live_file_unchanged(path: Path, witness: _LiveFileWitness | None) -> bool:
+    """Is `path` still the same file, in the same state, that `witness` recorded?
+
+    `True` when there is no witness (nothing was captured, so nothing can be
+    destroyed) and when the file is simply gone (an external delete leaves no
+    content for a rename to overwrite, and an unlink of it is what the caller
+    wanted anyway). Any other `OSError` answers `False`: being unable to tell
+    is not a reason to proceed with the destructive step, and refusing is the
+    only answer that cannot silently lose somebody's edit.
+    """
+    if witness is None:
+        return True
+    try:
+        return _witness_of(os.stat(path)) == witness
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
 class _EmbedBudgetSpent(Exception):  # noqa: N818 -- internal signal, never surfaces
@@ -2633,18 +2727,25 @@ class LocalFileStorage(WikiStorage):
         page_exists_live: bool,
         caller: str,
         corruption_detail: str,
-    ) -> str:
+    ) -> _CaptureOutcome:
         """Commits the live `.md` file's content as a version of its own,
         if history doesn't already know about it.
 
-        Returns `"captured"` if it committed one, `"clean"` if history
-        already had this exact content (or there is no live file), and
-        `"unreadable"` if the live file exists but isn't valid UTF-8, so
-        there was nothing commitable to capture. Callers that only need
-        "did anything get written" can test `== "captured"`; `reconcile()`
-        needs the third case distinguished, because a page skipped for
-        being unreadable is a page still carrying an uncaptured edit and
-        has to be reported as such rather than counted as in-sync.
+        Returns a `_CaptureOutcome`. Its `status` is `"captured"` if it
+        committed one, `"clean"` if history already had this exact content
+        (or there is no live file, or the live file vanished before it could
+        be read), and `"unreadable"` if the live file exists but isn't valid
+        UTF-8, so there was nothing commitable to capture. Callers that only
+        need "did anything get written" can test `.status == "captured"`;
+        `reconcile()` needs the third case distinguished, because a page
+        skipped for being unreadable is a page still carrying an uncaptured
+        edit and has to be reported as such rather than counted as in-sync.
+
+        Its `witness` identifies the exact live file whose bytes were read
+        (see `_LiveFileWitness`), for the callers that go on to rename or
+        unlink that file: it is what lets them tell, in the instant before
+        they destroy it, that it is no longer the file this method captured.
+        Round 51 -- see `_atomic_write()`'s and `delete_page()`'s own checks.
 
         This is the one implementation of the out-of-band-edit rule, shared
         by `write_page()`, `delete_page()` and `reconcile()`. The caller
@@ -2692,16 +2793,34 @@ class LocalFileStorage(WikiStorage):
         `author` (which is what the pre-widening seed commit used): the
         caller did not make the edit being captured. See those constants.
 
-        Unreadable live files are split deliberately: non-UTF-8 content is
-        SKIPPED (there is no way to commit it as a text version, and
-        blocking the caller over an encoding issue in content they aren't
-        touching helps nobody), while an OSError ABORTS (the content does
-        exist and would be readable under normal conditions -- proceeding
-        would overwrite or unlink genuinely recoverable content, which is
-        the exact data loss this whole mechanism exists to prevent).
+        A live file this method cannot read splits three ways, and round 51
+        corrected what the split is:
+
+        - NON-UTF-8 content is SKIPPED, and now LOGGED (see that branch).
+          There is no way to commit it as a text version, so there is
+          nothing to capture. This paragraph used to justify skipping with
+          "blocking the caller over an encoding issue in content they
+          aren't touching helps nobody", which is not true of the callers
+          that reach it: `write_page()` overwrites and `delete_page()`
+          unlinks exactly that content, so they are touching precisely it.
+          Skipping is still the decision (`reconcile()` needs the third
+          status, and the pinned test in `tests/test_local_storage.py` says
+          a DELETE of such a page still deletes) -- it just is not a
+          decision that can be made quietly, hence the warning.
+
+        - ENOENT does NOT abort: the file was removed by somebody else
+          while this method was reading it, and a file that no longer
+          exists has nothing to lose. Treated as `"clean"`, same as the
+          `not page_exists_live` case above.
+
+        - Any OTHER OSError ABORTS. EACCES is the shape this is written
+          for: the content does exist and would be readable under normal
+          conditions, so proceeding would overwrite or unlink genuinely
+          recoverable content, which is the exact data loss this whole
+          mechanism exists to prevent.
         """
         if not page_exists_live:
-            return "clean"
+            return _CaptureOutcome("clean", None)
         try:
             # `newline=""`, i.e. newline translation OFF -- found auditing
             # this in round 47. `read_text()`'s DEFAULT universal-newline
@@ -2723,9 +2842,86 @@ class LocalFileStorage(WikiStorage):
             # mechanism's whole point: the fabricated commit's content had
             # the CRs stripped, so it was not "exactly what was there"
             # either. Reading the real bytes fixes both.
-            live_content = page_path.read_text(encoding="utf-8", newline="")
+            #
+            # Opened explicitly instead of via `read_text()` -- round 51 --
+            # for the `os.fstat()` two lines down: the witness has to
+            # describe the inode these very bytes came from, not whatever
+            # `page_path` names by the time a second `stat()` of the path
+            # could run. `newline=""` and the encoding are exactly what
+            # `read_text()` was passing.
+            with page_path.open("r", encoding="utf-8", newline="") as live_file:
+                live_content = live_file.read()
+                live_witness = _witness_of(os.fstat(live_file.fileno()))
         except UnicodeDecodeError:
-            return "unreadable"
+            # Logged, not silent -- round 51. The bytes on disk are intact
+            # and perfectly recoverable; what is missing is any way to
+            # commit them as a TEXT version, which is why this returns
+            # rather than aborting (see the docstring above). But both
+            # destructive callers go on to overwrite (`write_page()`) or
+            # unlink (`delete_page()`) exactly the file this branch just
+            # declined to preserve, and until this round they did it with
+            # no record anywhere at any level: no history entry, no error,
+            # and not one log line. `reconcile()`, which destroys nothing,
+            # reports the same page as `skipped` in its own report. A
+            # deliberate non-capture that ends in the content being deleted
+            # is still a deliberate decision (see
+            # `tests/test_local_storage.py`'s
+            # `test_delete_page_placed_directly_on_disk_with_non_utf8_content_still_deletes`),
+            # but it has to be an ANNOUNCED one -- an administrator whose
+            # Korean vault holds a CP949 note has exactly one chance to
+            # learn the bytes are about to go, and this is it.
+            if caller in _CALLERS_THAT_DESTROY_THE_LIVE_FILE:
+                logger.warning(
+                    "%s: the live file for %r is not valid UTF-8, so its current bytes cannot be "
+                    "captured as a version -- they are about to be overwritten or removed and "
+                    "will not be recoverable from this page's history",
+                    caller,
+                    rel_path,
+                )
+            else:
+                # `reconcile()` reports the page as `skipped` in its own
+                # report and `move_page()` carries the file to its new name
+                # intact -- neither destroys anything, so neither gets the
+                # warning above, whose whole content would be false for them.
+                logger.info(
+                    "%s: the live file for %r is not valid UTF-8, so its current bytes were not captured as a version",
+                    caller,
+                    rel_path,
+                )
+            return _CaptureOutcome("unreadable", None)
+        except FileNotFoundError:
+            # BEFORE the `except OSError` below, which would otherwise
+            # catch this -- round 51. That branch aborts the whole
+            # operation on the argument (stated in the docstring above)
+            # that "the content does exist and would be readable under
+            # normal conditions -- proceeding would overwrite or unlink
+            # genuinely recoverable content". True for EACCES; false for
+            # ENOENT, which is the likeliest OSError on this exact path,
+            # because this module's whole premise is a directory outside
+            # tools write to and DELETE from: `rsync --delete`, a page
+            # removed in Finder or Obsidian, a `git checkout` of a tree
+            # without it. The `_safe_exists()` check that ran earlier
+            # cannot cover it -- the file can go in between.
+            #
+            # There is nothing to capture, which is what `"clean"` already
+            # means for the `not page_exists_live` case above, so each
+            # caller gets its natural outcome instead of a 500 blaming a
+            # permission problem that does not exist: `write_page()`
+            # recreates the page, `delete_page()` finds the work already
+            # done, and `reconcile()` files it the way its own guard's
+            # comment already says it should ("an ordinary race for a
+            # sweep over a directory people are editing, not an error") --
+            # that guard checks `_safe_exists` and then handed the same
+            # race to this read, which turned it into a `ReconcileFailure`.
+            # A sweep run while anybody tidies the vault reported failures
+            # for files that had merely been deleted.
+            logger.info(
+                "%s: the live file for %r was removed by something else while its pre-existing "
+                "content was being read -- nothing to capture",
+                caller,
+                rel_path,
+            )
+            return _CaptureOutcome("clean", None)
         except OSError as exc:
             logger.error("%s: permission/OS error reading pre-existing content for %r: %s", caller, rel_path, exc)
             # Gated on `not history_exists`, unlike the read above (which
@@ -2778,7 +2974,7 @@ class LocalFileStorage(WikiStorage):
         # its own LF-canonical HEAD, instead of reporting drift on every
         # single call forever.
         if head is not None and head == _for_simple_rcs(live_content):
-            return "clean"
+            return _CaptureOutcome("clean", live_witness)
 
         rcs.commit(_without_cr(live_content), author=_CAPTURE_AUTHOR, log=_CAPTURE_LOG)
         # Same defense as `write_page()`'s own post-commit check, applied
@@ -2807,7 +3003,7 @@ class LocalFileStorage(WikiStorage):
                 rel_path,
             )
             raise StorageCorruptionError(rel_path, corruption_detail)
-        return "captured"
+        return _CaptureOutcome("captured", live_witness)
 
     def _head_meta(self, history_path: Path) -> dict:
         """Reads just the HEAD metadata. Caller must hold `_lock_for(rel_path)`."""
@@ -3086,7 +3282,7 @@ class LocalFileStorage(WikiStorage):
             )
 
     @staticmethod
-    def _atomic_write(path: Path, content: str, rel_path: str) -> None:
+    def _atomic_write(path: Path, content: str, rel_path: str, *, witness: _LiveFileWitness | None = None) -> None:
         tmp_path = path.with_name(f"{path.name}.tmp-{uuid.uuid4().hex}")
         try:
             # `write_text()` moved INSIDE this try block -- found auditing
@@ -3210,6 +3406,52 @@ class LocalFileStorage(WikiStorage):
                         rel_path,
                         exc,
                     )
+            # The LAST thing before the rename, and deliberately after the
+            # hard-link re-check and the mode-preserving `stat()` above --
+            # round 51. `witness` is the identity of the file
+            # `_capture_out_of_band_content()` actually read, taken by
+            # `os.fstat()` on its own descriptor. Everything between that
+            # read and this rename is real I/O -- the capture's
+            # `checkout()`/`commit()`/verify, the caller's SimpleRCS round
+            # trip and its two corruption checks, `mkdir`, this method's own
+            # `os.open()`+write+chmod -- and it is not an edge of the
+            # operation, it IS most of it: measured on this machine the
+            # whole `write_page()` call runs ~2.3ms at 1 KB and ~3.2ms at
+            # 92 KB (the real vault's largest page), nearly all of it inside
+            # that interval. An external atomic save landing anywhere in it
+            # -- Obsidian's autosave, `rsync`, Dropbox: write a temp file,
+            # rename it over the page -- was captured by nothing and then
+            # silently discarded by this rename. Measured over 250 trials
+            # per cell on macOS, conditional on the external save colliding
+            # with the call at all: 0.4% lost at 1 KB, 10.4% at 13 KB,
+            # 43.6% at 92 KB; re-run against this check, 0.0%, 0.0% and
+            # 0.4% (one trial in 250). Nothing afterwards could tell: the rename
+            # erases the drift, so `reconcile()` reports nothing captured,
+            # `external_changes()` (scoped to orphaned history) reports
+            # nothing, and `get_recent_changes()` shows an ordinary edit.
+            #
+            # Re-stating the witness here narrows the exposure to this
+            # method's own `stat()`->`replace()` gap, which is as far as it
+            # can go: POSIX has no compare-and-rename, so the residual can
+            # never reach zero. On a mismatch the honest move is not to
+            # rename. The external edit stays exactly where it is on disk,
+            # which is where the next `write_page()`/`reconcile()` captures
+            # it by the ordinary rule -- nothing is lost -- and the caller
+            # is told its own edit did not land, which is the part that was
+            # impossible before. See `LiveFileChangedError`.
+            if not _live_file_unchanged(path, witness):
+                logger.error(
+                    "_atomic_write: the live file for %r was replaced by something outside this API "
+                    "after its content was captured and before this write's rename -- refusing the "
+                    "rename so that out-of-band edit survives on disk; this write was NOT applied",
+                    rel_path,
+                )
+                raise LiveFileChangedError(
+                    rel_path,
+                    "another program saved this page while your edit was being written -- your "
+                    "edit was NOT applied, so that other change is still on disk; reload the page "
+                    "and re-apply your edit",
+                )
             tmp_path.replace(path)  # atomic rename on POSIX filesystems
         except (OSError, StorageCorruptionError):
             # Found auditing this in round 22 (and extended in round 26 to
@@ -5048,7 +5290,7 @@ class LocalFileStorage(WikiStorage):
                         "content directly from disk before retrying"
                     ),
                 )
-                captured = capture_status == "captured"
+                captured = capture_status.status == "captured"
 
                 # Re-checked here, immediately before the actual mutating
                 # commit -- same reasoning as `_atomic_write()`'s own
@@ -5346,7 +5588,12 @@ class LocalFileStorage(WikiStorage):
                 # before its own rename -- see that method's own comment
                 # (round 24) for why that's strictly tighter than checking
                 # here instead.
-                self._atomic_write(page_path, stored_content, rel_path)
+                # `witness` -- round 51 -- is the identity of the live file
+                # `_capture_out_of_band_content()` read at the top of this
+                # method, so `_atomic_write()` can refuse to rename over a
+                # file that is no longer that one. See its own comment
+                # immediately before the rename.
+                self._atomic_write(page_path, stored_content, rel_path, witness=capture_status.witness)
             except StorageCorruptionError:
                 # `_atomic_write()`'s own re-check (round 24) -- propagated
                 # as-is, not wrapped: unlike the `except OSError` branch
@@ -5724,7 +5971,7 @@ class LocalFileStorage(WikiStorage):
                 # page with no live file); it is passed through anyway so
                 # the shared helper states its own precondition rather
                 # than depending on a guard 140 lines up.
-                self._capture_out_of_band_content(
+                capture = self._capture_out_of_band_content(
                     rcs,
                     rel_path=rel_path,
                     page_path=page_path,
@@ -5869,8 +6116,62 @@ class LocalFileStorage(WikiStorage):
             # surfaces that same condition through its own, already-
             # established OSError handling instead.
             self._refuse_if_hard_linked(page_path, rel_path)
+            # Immediately before the unlink, beside the hard-link re-check
+            # and for exactly the same reason -- round 51. `capture.witness`
+            # is the identity of the file `_capture_out_of_band_content()`
+            # read near the top of this method; everything since (the
+            # capture's own `checkout()`/`commit()`, the hard-link re-check,
+            # the tombstone commit and its corruption check, `_close()`) is
+            # real I/O, and an external atomic save landing in it was
+            # captured by nothing and then deleted outright by the unlink
+            # below. The stakes here are the ones SPEC 4.5 names as the
+            # pre-capture problem in so many words -- an uncaptured edit
+            # "유일한 사본인 채로 삭제", deleted while it is the only copy.
+            # Measured over 250 trials per cell on macOS, conditional on
+            # the external save colliding with the call: 0.4% lost at 13 KB
+            # and 16.1% at 92 KB; re-run against this check, 0.0% at both.
+            #
+            # Refusing beats proceeding even though the tombstone above is
+            # already committed and cannot be rolled back (SimpleRCS has no
+            # undo -- the same limitation every sibling branch here
+            # documents): a page whose history says "[deleted]" while its
+            # file is still on disk is a state this class already handles
+            # (the next `write_page()`/`reconcile()` captures that file),
+            # whereas an unlink here destroys the only copy of somebody's
+            # edit permanently.
+            if not _live_file_unchanged(page_path, capture.witness):
+                logger.error(
+                    "delete_page: the live file for %r was replaced by something outside this API "
+                    "after its content was captured and before this delete's unlink -- refusing to "
+                    "remove it so that out-of-band edit survives on disk; a '[deleted]' tombstone "
+                    "was already committed to history, so .srcs and .md are now out of sync for "
+                    "this page",
+                    rel_path,
+                )
+                raise LiveFileChangedError(
+                    rel_path,
+                    "another program saved this page while it was being deleted -- the file was "
+                    "NOT removed, so that change is still on disk; reload the page and retry the "
+                    "delete if you still want it gone",
+                )
             try:
                 page_path.unlink()
+            except FileNotFoundError:
+                # Round 51. Reaching here means something outside this API
+                # removed the file after this method's own entry-time
+                # existence check (which already 404s a page that was never
+                # there) -- `rsync --delete`, a page dropped in Finder or
+                # Obsidian. The caller asked for the file to be gone and it
+                # is gone; the tombstone above records the delete. Raising
+                # instead -- which is what the generic branch below did --
+                # answered an ordinary race with a 400 for a DELETE that had
+                # in every observable sense succeeded.
+                logger.info(
+                    "delete_page: the live file for %r had already been removed by something else "
+                    "by the time this delete unlinked it -- the '[deleted]' tombstone is committed "
+                    "and the page is gone, which is what was asked for",
+                    rel_path,
+                )
             except OSError as exc:
                 logger.error(
                     "delete_page: committed a '[deleted]' tombstone to history for %r but failed to "
@@ -7051,7 +7352,7 @@ class LocalFileStorage(WikiStorage):
                         "the page's content appears to trigger a storage engine bug and could not "
                         "be safely preserved -- the page was NOT moved; contact an administrator"
                     ),
-                )
+                ).status
                 head = rcs.log(limit=1) if (existing or status == "captured") else []
                 version = head[0]["ver"] if head else ""
             except SimpleRCSCorruptionError as exc:
@@ -7398,7 +7699,7 @@ class LocalFileStorage(WikiStorage):
                         "not be safely preserved -- it was left exactly as it is on disk; "
                         "contact an administrator to recover it directly from the filesystem"
                     ),
-                )
+                ).status
                 # Read INSIDE the try, while `rcs` is still open and still
                 # guarded by the SimpleRCS/OSError handlers below.
                 meta = rcs.log(limit=1)[0] if status == "captured" else None

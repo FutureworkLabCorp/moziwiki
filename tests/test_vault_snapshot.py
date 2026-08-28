@@ -18,10 +18,13 @@ it would write versions into the actual vault.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -465,3 +468,297 @@ def test_the_plist_names_a_script_that_exists_whatever_the_checkout_is_called(
     named = Path(parsed["ProgramArguments"][1])
     assert named == checkout / "vault-snapshot" / "snapshot.sh", why
     assert named.is_file(), "the timer would exit 127 every 15 minutes and say nothing"
+
+
+def _lock_dir(vault: Path, tmpdir: Path) -> Path:
+    """The lock the script will take for `vault` -- same derivation it uses."""
+    gitdir = _git("-C", str(vault), "rev-parse", "--absolute-git-dir").stdout.strip()
+    cksum = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+        ["cksum"],  # noqa: S607 -- via $PATH on purpose, same as test_main.py
+        input=gitdir,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    ).stdout.split()[0]
+    return tmpdir / f"simplercs-wiki-vault-snapshot.{cksum}.lock"
+
+
+def test_a_subdirectory_the_timer_cannot_read_is_reported_not_silently_skipped(vault: Path) -> None:
+    """`git add -A` EXITS 0 on a directory it cannot open.
+
+    It prints `warning: could not open directory 'attachments/'` and stages
+    everything else, and that warning was captured into `$add_error` and --
+    because the command SUCCEEDED -- dropped. Nothing downstream can see the
+    hole: `diff --cached --quiet` says nothing changed, `du` under-reports for
+    the same reason, and BOTH of `run_verify`'s enumerations are blind (one
+    walks the clone by construction, the other cannot open the directory
+    either). Measured before the fix: `restore verified: 4 files
+    byte-identical and nothing in the vault outside them`, `last_error` null,
+    banner `ok`, with an irreplaceable file in no snapshot anywhere.
+    """
+    if os.geteuid() == 0:
+        pytest.skip("root can read a 000 directory, so there is nothing to warn about")
+    (vault / "attachments").mkdir()
+    (vault / "attachments" / "notes.md").write_text("IRREPLACEABLE\n", encoding="utf-8")
+    (vault / "attachments").chmod(0o000)
+    try:
+        result = _run("snapshot.sh", vault, VERIFY_EVERY_DAYS="7")
+    finally:
+        (vault / "attachments").chmod(0o755)
+
+    assert "git add did not stage everything" in result.stdout, result.stdout
+    assert "attachments" in result.stdout, "and it names the directory git could not open"
+    status = json.loads((vault / ".vault-snapshot-status.json").read_text(encoding="utf-8"))
+    assert status["last_error"], "the only channel the wiki's banner reads"
+    assert status["consecutive_failures"] == 1
+
+
+def test_a_copied_vault_is_refused_instead_of_committing_into_the_original(tmp_path: Path, vault: Path) -> None:
+    """`cp -R` does NOT break the `.git` pointer, and both docs said it did.
+
+    `git init --separate-git-dir` writes no `core.worktree`, so the worktree is
+    wherever the discovered `.git` FILE lives: a copy resolves to
+    `--show-toplevel` = the copy and `--absolute-git-dir` = the ORIGINAL's
+    repository. `vault_owns_repo()` -- the guard built to catch "this vault is
+    not its own repository" -- therefore passed. Measured before the fix: the
+    copy committed `COPY-EDITED` onto the original's branch, the original's
+    next tick committed a full revert, and the two vaults' `lock_key` values
+    were identical, so the per-vault lock was one shared lock.
+    """
+    _run("snapshot.sh", vault)
+    copy = tmp_path / "vault-copy"
+    shutil.copytree(vault, copy, symlinks=True)
+    (copy / "note.md").write_text("COPY-EDITED\n", encoding="utf-8")
+
+    result = _run("snapshot.sh", copy)
+
+    assert result.returncode != 0, result.stdout
+    assert "belongs to" in result.stdout, result.stdout
+    assert "vaultsnapshot.vault" in result.stdout, "and it names the one-line fix for a MOVED vault"
+    assert _git("-C", str(vault), "show", "HEAD:note.md").stdout == "hello\n", (
+        "the original's history is untouched by the copy"
+    )
+
+
+def test_a_second_vault_is_refused_the_first_vault_s_repository(tmp_path: Path, vault: Path) -> None:
+    """The other route to one repository with two vaults: `GIT_DIR` defaults to
+    a CONSTANT, so the one-argument form the README advertises re-inits the
+    first vault's repository and repoints it at the second."""
+    second = tmp_path / "second-vault"
+    (second / ".srcs").mkdir(parents=True)
+    (second / "note.md").write_text("second\n", encoding="utf-8")
+
+    result = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+        ["/bin/bash", str(TOOL_DIR / "init-vault-repo.sh"), str(second), str(tmp_path / "vault.git")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig")},
+    )
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "is already the snapshot repository for" in result.stderr, result.stderr
+    assert _git("-C", str(vault), "rev-parse", "--show-toplevel").stdout.strip().endswith("vault"), (
+        "and the first vault still owns it"
+    )
+
+
+def test_gits_own_refusal_is_reported_instead_of_not_a_git_repo(vault: Path) -> None:
+    """ "Not initialised" and "git refuses to open it" are opposite diagnoses,
+    and `2>/dev/null` on both `rev-parse` calls made them one.
+
+    A vault chowned for the container (`sudo chown -R 10001:10001 wiki_data`,
+    which `compose.yaml` instructs) with the timer running as the deploy user
+    hits `fatal: detected dubious ownership`, which prints its own one-line
+    fix. That was answered with `not a git repo (run ./init-vault-repo.sh)` --
+    false, and the string that reaches `last_error` and the wiki's banner.
+    Following it re-inits with the DEFAULT `GIT_DIR`, which MOVES the snapshot
+    repository away from every path the operator recorded.
+    """
+    # Asked of git DIRECTLY, never of the script: the whole defect is that the
+    # script swallowed this, so a skip conditioned on the script's own output
+    # would skip precisely when the test is needed.
+    raw = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+        ["git", "-C", str(vault), "rev-parse", "--show-toplevel"],  # noqa: S607 -- via $PATH, as elsewhere here
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"},
+    )
+    if "dubious ownership" not in raw.stderr:
+        pytest.skip("this git does not honour GIT_TEST_ASSUME_DIFFERENT_OWNER")
+
+    result = _run("snapshot.sh", vault, GIT_TEST_ASSUME_DIFFERENT_OWNER="1")
+
+    assert result.returncode != 0
+    assert "not a git repo" not in result.stdout, result.stdout
+    assert "dubious ownership" in result.stdout, result.stdout
+    assert "safe.directory" in result.stdout, "git's own fix survives to the operator"
+    status = json.loads((vault / ".vault-snapshot-status.json").read_text(encoding="utf-8"))
+    assert "dubious ownership" in status["last_error"], status["last_error"]
+
+
+def test_a_stale_lock_that_cannot_be_broken_is_reported_not_exited_from_quietly(tmp_path: Path, vault: Path) -> None:
+    """The stale-lock breaker's own failure was the wedge it exists to prevent.
+
+    `rm -rf "$LOCK_DIR"` had no `||` and its status was never examined; the
+    `mkdir` after it exited 0 with SKIP_STATUS -- no log line of its own and NO
+    STATUS FILE AT ALL, which `read_snapshot_status()` deliberately reports as
+    `absent` / "No vault snapshot configured." with no banner. An installed,
+    permanently wedged tool read exactly like a tool nobody installed.
+    """
+    if os.geteuid() == 0:
+        pytest.skip("root can remove a lock in a read-only directory")
+    tmpdir = tmp_path / "tmp"
+    tmpdir.mkdir()
+    lock = _lock_dir(vault, tmpdir)
+    lock.mkdir()
+    (lock / "pid").write_text("999999\n", encoding="utf-8")  # a pid nothing owns
+    tmpdir.chmod(0o555)  # so `rm -rf` cannot unlink the directory entry
+    try:
+        result = _run("snapshot.sh", vault, TMPDIR=str(tmpdir))
+    finally:
+        tmpdir.chmod(0o755)
+
+    assert result.returncode != 0, result.stdout
+    assert "could not break the stale lock" in result.stdout, result.stdout
+    assert "backups are STOPPED" in result.stdout, result.stdout
+    status = json.loads((vault / ".vault-snapshot-status.json").read_text(encoding="utf-8"))
+    assert "could not break the stale lock" in status["last_error"], status
+
+
+def test_a_run_broken_out_of_does_not_delete_the_newer_runs_lock(tmp_path: Path, vault: Path) -> None:
+    """`on_exit` removed `$LOCK_DIR` whenever `HELD_LOCK` was set, without
+    asking whether the lock was still this run's.
+
+    The age gate can legitimately hand the lock to a NEWER run while this one
+    is alive -- it fires on mtime and is consulted precisely when `kill -0`
+    said the pid IS alive -- and the older run then deleted its successor's
+    lock on the way out, leaving the following tick free to start a third
+    concurrent run. Simulated here by taking the lock the way the breaker
+    does, while a real run holds it.
+    """
+    import http.server
+    import threading
+
+    class Slow(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 -- BaseHTTPRequestHandler's own spelling
+            time.sleep(3)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"scanned": 0, "captured": [], "skipped": [], "failed": []}')
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    tmpdir = tmp_path / "tmp"
+    tmpdir.mkdir()
+    lock = _lock_dir(vault, tmpdir)
+    server = http.server.HTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    running = subprocess.Popen(  # noqa: S603 -- fixed argv, no shell
+        ["/bin/bash", str(TOOL_DIR / "snapshot.sh")],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={
+            **os.environ,
+            "VAULT_ROOT": str(vault),
+            "TMPDIR": str(tmpdir),
+            "VERIFY_EVERY_DAYS": "0",
+            "WIKI_URL": f"http://127.0.0.1:{server.server_port}",
+        },
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not (lock / "pid").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert (lock / "pid").exists(), "the run never took its lock"
+
+        # What the stale-lock breaker does to a run it judges wreckage.
+        shutil.rmtree(lock)
+        lock.mkdir()
+        (lock / "pid").write_text("999999", encoding="utf-8")
+
+        running.wait(timeout=60)
+    finally:
+        server.shutdown()
+        if running.poll() is None:
+            running.kill()
+
+    assert lock.is_dir(), "the older run deleted the lock the newer run holds"
+    assert (lock / "pid").read_text(encoding="utf-8") == "999999"
+
+
+def test_a_missing_curl_is_not_filed_as_the_wiki_not_responding(tmp_path: Path, vault: Path) -> None:
+    """A third case the reconcile block did not separate.
+
+    `curl` absent from PATH exits 127, which left `$summary` at its initial
+    value -- `reconcile: skipped (no response from <WIKI_URL>)`, a positive
+    claim about the SERVER -- and `$summary` is the body of every snapshot
+    commit, which `git -C wiki_data log` is documented as the record of what
+    was snapshotted when. Reconcile never runs in that state, so out-of-band
+    edits never reach history, while the log, the commit and the status file
+    all blame a wiki that is up and serving.
+    """
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    for entry in os.environ["PATH"].split(os.pathsep):
+        directory = Path(entry)
+        if not directory.is_dir():
+            continue
+        for found in directory.iterdir():
+            if found.name == "curl":
+                continue
+            with contextlib.suppress(OSError):
+                (stub / found.name).symlink_to(found)
+    assert not (stub / "curl").exists(), "the point of the stub PATH"
+
+    result = _run("snapshot.sh", vault, PATH=str(stub), WIKI_URL="http://127.0.0.1:8000")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "curl is not on PATH" in result.stdout, result.stdout
+    assert "no response from" not in result.stdout, result.stdout
+    body = _git("-C", str(vault), "log", "-1", "--format=%B").stdout
+    assert "curl is not on PATH" in body, body
+    assert "no response from" not in body, "and the commit does not carry the wrong diagnosis either"
+
+
+def test_a_failing_restore_proof_retries_three_times_and_then_waits_for_the_schedule(tmp_path: Path) -> None:
+    """A failed proof left `last_verified` untouched and `verify_due()` read
+    only that field, so the proof stayed due forever: a full `git clone` plus a
+    byte-for-byte read of every tracked file on both sides, every 15 minutes,
+    while the log line asserted `(every 7d)` on each of the 96 daily runs. The
+    state that reaches it is documented as permanent (a pre-existing
+    `.gitignore` hiding `attachments/`, pinned by the test above).
+
+    Three retries, written out rather than derived from the script's own
+    constant: one scheduled attempt plus exactly three prompt retries verify,
+    and the fifth tick is silent.
+    """
+    root = tmp_path / "vault"
+    (root / ".srcs").mkdir(parents=True)
+    (root / "note.md").write_text("hello\n", encoding="utf-8")
+    (root / ".srcs" / "note.md.srcs").write_text("history\n", encoding="utf-8")
+    (root / ".gitignore").write_text("attachments/\n", encoding="utf-8")
+    init = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+        ["/bin/bash", str(TOOL_DIR / "init-vault-repo.sh"), str(root), str(tmp_path / "vault.git")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig")},
+    )
+    assert init.returncode == 0, init.stdout + init.stderr
+    (root / "attachments").mkdir()
+    (root / "attachments" / "report.md").write_text("IRREPLACEABLE\n", encoding="utf-8")
+
+    verified = [
+        "verifying that this backup restores" in _run("snapshot.sh", root, VERIFY_EVERY_DAYS="7").stdout
+        for _ in range(6)
+    ]
+
+    assert verified == [True, True, True, True, False, False], verified
+    status = json.loads((root / ".vault-snapshot-status.json").read_text(encoding="utf-8"))
+    assert status["last_verified"] is None, "it never succeeded, and that stays true"
+    assert status["last_verify_attempt"], "but the tool records that it LOOKED, which is the clock"

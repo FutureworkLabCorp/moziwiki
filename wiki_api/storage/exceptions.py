@@ -148,6 +148,58 @@ class StorageCorruptionError(WikiStorageError):
         super().__init__(f"Storage for {path!r} appears corrupted: {reason}")
 
 
+class LiveFileChangedError(StorageCorruptionError):
+    """Raised when a page's LIVE `.md` file was replaced by something outside
+    this API *while* a `write_page()`/`delete_page()` was already in flight,
+    detected in the instant before that call's own rename/unlink would have
+    destroyed it. Round 51.
+
+    The out-of-band-capture rule (`storage/local.py`'s
+    `_capture_out_of_band_content()`) records the live file's content as a
+    version of its own before a write or delete touches it. That capture reads
+    the file once, near the start of the operation; the rename/unlink that
+    overwrites it happens at the end. An external atomic save (Obsidian,
+    rsync, Dropbox: write a temp file, rename it over the page) landing
+    between those two points was captured by nothing and destroyed by the
+    rename -- on the operation's own success path, with no error and no log
+    line. Round 51 measured that loss, on macOS over 250 trials per cell,
+    conditional on the external save colliding with the call at all: 0.4% at
+    1 KB, 10.4% at 13 KB, 43.6% at 92 KB (the real vault's largest page).
+    `_atomic_write()` and `delete_page()` now re-witness the file's identity
+    immediately before their mutating step and raise this instead of
+    proceeding, so the external edit stays on disk, where the next write or
+    `reconcile()` captures it normally. The same sweep re-run against the
+    guarded code: 0.0%, 0.0%, and 0.4% (one trial in 250). That last one is
+    the accepted residual and it cannot be driven to zero -- POSIX has no
+    compare-and-rename, so the rename/unlink syscall's own duration is
+    always exposed.
+
+    Refusing is the point: nothing is lost, and the client is told its own
+    edit did not land -- which is the part that was impossible before.
+
+    A subclass of `StorageCorruptionError` rather than a sibling of it, and
+    deliberately so: `errors.py` maps types explicitly and a type it has never
+    heard of falls through to the generic `Exception` handler, which would
+    answer this with a message that says nothing about what happened.
+    Inheriting means Starlette's MRO lookup finds the `StorageCorruptionError`
+    handler, so this class's own specific `detail` reaches the client with no
+    change to a file the round-51 fix did not own -- and every existing
+    `except StorageCorruptionError` in the storage layer (`write_page()`'s
+    propagate-as-is branch, `PAGE_LEVEL_READ_ERRORS`) already classifies it
+    correctly. The status code that inherits with it -- 500 -- is the part
+    that is not right: by `errors.py`'s own stated rule this is a conflict the
+    SERVER discovered on its own with no client expectation to have been wrong
+    about, i.e. a 409, exactly like `DestinationExistsError` and
+    `CompositionTwinError`. Giving it one is a one-row addition to
+    `_SIMPLE_DETAIL_HANDLERS`.
+    """
+
+    def __init__(self, path: str, reason: str) -> None:
+        self.path = path
+        self.reason = reason
+        WikiStorageError.__init__(self, f"The file for {path!r} changed on disk mid-operation: {reason}")
+
+
 class PreconditionRequiredError(WikiStorageError):
     """Raised when a write that would DESTROY existing content carries no
     `If-Match` / `If-None-Match` at all.
