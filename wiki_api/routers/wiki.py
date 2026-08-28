@@ -173,6 +173,21 @@ def reconcile(storage: Annotated[WikiStorage, Depends(get_storage)]) -> Reconcil
     No `author` is taken. Capture commits are attributed to
     `(external edit)` -- deliberately not to whoever triggered the sweep,
     who did not make any of the edits it records.
+
+    `in_sync` below is a SUBTRACTION, and round 52 measured what that costs.
+    `reconcile()` takes one page listing up front and reports
+    `scanned = len(that listing)`; a page whose live file has gone by the
+    time the sweep reaches it lands in none of `captured`/`skipped`/`failed`
+    (storage/local.py's `_reconcile_one` returns `None` for it, the same
+    answer it gives for a page already in sync), so `scanned` minus those
+    three counts it as verified. Reproduced deterministically -- three
+    pages, one unlinked while the sweep was on the first -- `scanned=3,
+    captured=0, skipped=0, failed=0`, so `in_sync=3`, with two pages left in
+    the wiki. Storage cannot currently tell the two `None`s apart, so both
+    fields are documented as the upper bounds they are (see
+    `ReconcileRead`); making `in_sync` exact means `reconcile()` reporting
+    the vanished pages as their own count, which is a `ReconcileReport`
+    change, not an HTTP-layer one.
     """
     report = storage.reconcile()
     return ReconcileRead(

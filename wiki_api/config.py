@@ -84,6 +84,39 @@ _BIDI_CONTROL_CODEPOINTS = frozenset({0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x
 #: 32/41) were built to catch.
 _UNICODE_LINE_BREAK_CODEPOINTS = frozenset({0x85, 0x2028, 0x2029})
 
+#: The C1 control range, U+0080-U+009F, in full -- found auditing this in
+#: round 52. Until then exactly ONE of its 32 members was refused, NEL
+#: (U+0085), and only on the `str.splitlines()` grounds the set above
+#: argues; the comment there already names this range as the class "the
+#: pre-round-42 ASCII-only check missed entirely" and then covered one
+#: codepoint of it.
+#:
+#: The other 31 include the 8-bit spellings of precisely the control
+#: functions the round-41 guard was written against: U+009B is CSI, the
+#: 8-bit equivalent of `ESC [`; U+009D is OSC (`ESC ]`); U+008F is SS3. So
+#: `dependencies.get_author()`'s stated threat -- "ESC (0x1B), the trigger
+#: for ANSI/terminal escape sequences" -- was blocked in its 7-bit
+#: spelling and admitted in its 8-bit one, by this same predicate, for
+#: page paths, author names and `root`/`history_dirname` alike. Measured:
+#: `PUT /pages/%1B31mred.md` -> 400 "path must not contain control
+#: characters", `PUT /pages/%C2%9B31mred.md` -> 201 Created, with a file
+#: literally named `\x9b31mred.md` in the vault and its name committed to
+#: `.srcs`, where history is never deleted. That is the asymmetry this set
+#: removes; no claim is made here about any particular terminal's C1
+#: handling, and unlike NEL these do not fool `str.splitlines()`.
+#:
+#: Not over-broad, which is the thing worth checking before widening a
+#: refusal: U+0080-U+009F carry no assigned characters in Unicode at all,
+#: so nothing legitimate spells anything with them. The nearby printable
+#: Latin-1 letters a European name really uses (`ü` = U+00FC, `é` =
+#: U+00E9) live at U+00A0 and above and are untouched, and
+#: `dependencies._fix_latin1_mojibake` runs BEFORE this check, so a UTF-8
+#: name arriving as mojibake is repaired into real text first rather than
+#: being refused for the C1 bytes the mojibake would otherwise contain.
+#: Measured against the vault this repo actually serves: 113 pages, zero
+#: filenames and zero bytes of page content anywhere in U+0080-U+009F.
+_C1_CONTROL_CODEPOINTS = frozenset(range(0x80, 0xA0))
+
 
 def _is_unsafe_control_or_bidi_codepoint(ch: str) -> bool:
     """True if the single character `ch` is unsafe for a short, single-line
@@ -91,9 +124,15 @@ def _is_unsafe_control_or_bidi_codepoint(ch: str) -> bool:
     author name, `root`/`history_dirname`) to contain -- the ASCII C0
     control range (0x00-0x1F) and DEL (0x7F) `_has_control_character()`
     already checked before round 42, UNIONED with the Unicode line-break
-    and bidi-control codepoints found auditing this in round 42 (see
-    `_UNICODE_LINE_BREAK_CODEPOINTS`/`_BIDI_CONTROL_CODEPOINTS`'s own
-    docstrings for the full reasoning on each).
+    and bidi-control codepoints found auditing this in round 42 and with
+    the whole C1 control range added in round 52 (see
+    `_UNICODE_LINE_BREAK_CODEPOINTS`/`_BIDI_CONTROL_CODEPOINTS`/
+    `_C1_CONTROL_CODEPOINTS`'s own docstrings for the full reasoning on
+    each). `_UNICODE_LINE_BREAK_CODEPOINTS` and `_C1_CONTROL_CODEPOINTS`
+    overlap by one member, U+0085, and both keep it: the C1 set refuses it
+    for being a control code, the line-break set for the separate fact
+    that `str.splitlines()` breaks on it, and neither reason depends on
+    the other holding.
 
     A single shared predicate -- not independently re-implemented per call
     site -- specifically BECAUSE the pre-round-42 shape of this exact
@@ -111,7 +150,13 @@ def _is_unsafe_control_or_bidi_codepoint(ch: str) -> bool:
     see that module's own docstring on why.
     """
     cp = ord(ch)
-    return cp < 0x20 or cp == 0x7F or cp in _UNICODE_LINE_BREAK_CODEPOINTS or cp in _BIDI_CONTROL_CODEPOINTS
+    return (
+        cp < 0x20
+        or cp == 0x7F
+        or cp in _C1_CONTROL_CODEPOINTS
+        or cp in _UNICODE_LINE_BREAK_CODEPOINTS
+        or cp in _BIDI_CONTROL_CODEPOINTS
+    )
 
 
 def _has_control_character(value: str) -> bool:

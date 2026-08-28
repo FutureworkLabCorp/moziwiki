@@ -274,6 +274,30 @@ def health(settings: Annotated[Settings, Depends(get_settings)]) -> dict[str, st
     every HTML page render too (`templating.snapshot_banner()`, a Jinja global
     `base.html` calls once per render), and those routes were always sync, so
     that read has only ever cost the one request.
+
+    That last measurement is one probe, and round 52 measured what happens at
+    forty. A sync route does not stop blocking; it moves the block from the
+    event loop onto a threadpool token, and anyio's default thread limiter
+    holds exactly 40 tokens per event loop -- shared by every sync route in
+    this app AND by `mcp_server._run`'s `anyio.to_thread.run_sync`. Re-run
+    against the real app with the same 2.0 s stall, N concurrent `GET /health`
+    then one `GET /pages` issued 0.25 s later: N=1 finished at 0.255 s, N=20
+    at 0.254 s, N=39 at 0.254 s, **N=40 at 2.028 s**, N=60 at 2.040 s. A sharp
+    step, not a slope. So what the round-49 fix bought is a threshold of 40
+    concurrent probes where there used to be one -- not the removal of the
+    threshold, which is how the paragraph above reads on its own.
+
+    Forty is reachable without an attacker, and by this endpoint alone:
+    `/health` is the one route here called unattended on a timer, the
+    deployment that stalls the read is exactly the Dropbox/FUSE/network
+    `WIKI_ROOT` named above, and the probes in flight are
+    `stall_duration / probe_interval`, which climbs on its own for as long as
+    the mount is unwell (a 200 s stall against a 5 s liveness interval is 40).
+    Closing that would mean not reading the file per probe at all -- caching
+    the snapshot status, or serving liveness without touching storage -- and
+    that is a behaviour change to what `/health` reports, not a `def`/`async
+    def` question. `tests/test_main.py` pins the 40 so the arithmetic above
+    fails rather than rots if anyio's default ever moves.
     """
     snapshot = read_snapshot_status(settings.root, stale_after_hours=settings.snapshot_stale_after_hours)
     body = {"status": "ok", "snapshot": snapshot.state, "snapshot_detail": snapshot.headline}

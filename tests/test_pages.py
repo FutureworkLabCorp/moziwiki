@@ -1723,3 +1723,124 @@ def test_openapi_documents_409_for_put_and_all_three_of_moves_own_cases(client, 
     move_409 = schema["paths"]["/pages/{path}/move"]["post"]["responses"]["409"]["description"]
     assert "Unicode composition" in move_409, "the third way a destination can be unavailable"
     assert "THREE" in move_409, "the enumeration has to say how many cases it is enumerating"
+
+
+# -- round 52 ---------------------------------------------------------------
+
+
+def test_every_status_this_router_really_answers_is_in_the_published_spec(client) -> None:
+    """Regression test for a confirmed round-52 audit finding, and the guard
+    the finding's root cause needed.
+
+    `DELETE /pages/{path}` on a page that does not exist raises
+    `PageNotFoundError` and answers 404, and its `responses=` block declared
+    400/412/428 only -- so `app.openapi()` reported
+    `['204','400','412','422','428']` for DELETE against its sibling GET's
+    `['200','400','404','422']`. A client generated from the spec
+    (openapi-generator, orval) builds its typed union from `responses` alone,
+    so the 404 arrives as an unmodelled status rather than as the "already
+    gone" branch every other route here models.
+
+    The one-line fix is not the interesting half. Round 50's own module
+    comment claimed it "drove every route/method pair on this router and
+    diffed the real status against the published spec", and it had missed
+    this -- because nothing pinned the result, so the claim was a note about
+    something that happened once. This drives a table of REAL requests
+    through the router and fails on any status it observes that the spec does
+    not declare. It cannot prove exhaustiveness -- no test drives a status
+    nobody thought to provoke -- but it re-runs, which the prose did not.
+
+    Fails rather than hangs without the fix: the DELETE-on-missing row
+    observes 404 and the spec lookup does not contain it."""
+    client.put("/pages/P.md", json={"content": "body\n"}, headers={"If-None-Match": "*"})
+    client.put("/pages/Occupied.md", json={"content": "x\n"}, headers={"If-None-Match": "*"})
+    etag = client.get("/pages/P.md").headers["ETag"]
+
+    # (method, url, template, kwargs) -- `template` is the OpenAPI path this
+    # request routes to, since that is the key the spec is filed under.
+    cases = [
+        ("GET", "/pages", "/pages", {}),
+        ("GET", "/pages/P.md", "/pages/{path}", {}),
+        ("GET", "/pages/nope.md", "/pages/{path}", {}),
+        ("GET", "/pages/nosuffix", "/pages/{path}", {}),
+        ("GET", "/pages/P.md/history", "/pages/{path}/history", {}),
+        ("GET", "/pages/nope.md/history", "/pages/{path}/history", {}),
+        ("GET", "/pages/nosuffix/history", "/pages/{path}/history", {}),
+        ("GET", "/pages/P.md/versions/1.0", "/pages/{path}/versions/{version}", {}),
+        ("GET", "/pages/P.md/versions/9.9", "/pages/{path}/versions/{version}", {}),
+        ("GET", "/pages/nosuffix/versions/1.0", "/pages/{path}/versions/{version}", {}),
+        ("GET", "/pages/P.md/diff?a=1.0&b=1.0", "/pages/{path}/diff", {}),
+        ("GET", "/pages/nope.md/diff?a=1.0&b=1.0", "/pages/{path}/diff", {}),
+        ("GET", "/pages/P.md/diff", "/pages/{path}/diff", {}),
+        ("GET", "/pages/P.md/backlinks", "/pages/{path}/backlinks", {}),
+        ("GET", "/pages/nosuffix/backlinks", "/pages/{path}/backlinks", {}),
+        ("PUT", "/pages/Fresh.md", "/pages/{path}", {"json": {"content": "n\n"}}),
+        ("PUT", "/pages/P.md", "/pages/{path}", {"json": {"content": "n\n"}}),
+        ("PUT", "/pages/P.md", "/pages/{path}", {"json": {"content": "n\n"}, "headers": {"If-Match": '"9.9"'}}),
+        ("PUT", "/pages/P.md", "/pages/{path}", {"json": {"content": "n\n"}, "headers": {"If-Match": etag}}),
+        ("PUT", "/pages/nosuffix", "/pages/{path}", {"json": {"content": "n\n"}}),
+        ("PUT", "/pages/P.md", "/pages/{path}", {"json": {}}),
+        ("POST", "/pages/nope.md/move", "/pages/{path}/move", {"json": {"to": "Q.md"}}),
+        ("POST", "/pages/P.md/move", "/pages/{path}/move", {"json": {"to": "Occupied.md"}}),
+        (
+            "POST",
+            "/pages/P.md/move",
+            "/pages/{path}/move",
+            {"json": {"to": "Q.md"}, "headers": {"If-Match": '"9.9"'}},
+        ),
+        ("POST", "/pages/P.md/move", "/pages/{path}/move", {"json": {"to": "../escape.md"}}),
+        ("POST", "/pages/P.md/move", "/pages/{path}/move", {"json": {}}),
+        ("POST", "/pages/P.md/move", "/pages/{path}/move", {"json": {"to": "Q.md"}}),
+        ("DELETE", "/pages/nope.md", "/pages/{path}", {}),
+        ("DELETE", "/pages/Occupied.md", "/pages/{path}", {}),
+        ("DELETE", "/pages/Occupied.md", "/pages/{path}", {"headers": {"If-Match": '"9.9"'}}),
+        ("DELETE", "/pages/nosuffix", "/pages/{path}", {}),
+        ("DELETE", "/pages/Occupied.md", "/pages/{path}", {"headers": {"If-Match": '"1.0"'}}),
+    ]
+
+    spec = client.app.openapi()
+    observed: dict[tuple[str, str], set[str]] = {}
+    undeclared = []
+    for method, url, template, kwargs in cases:
+        status = str(client.request(method, url, **kwargs).status_code)
+        observed.setdefault((method, template), set()).add(status)
+        declared = spec["paths"][template][method.lower()]["responses"]
+        if status not in declared:
+            undeclared.append((method, url, status, sorted(declared)))
+
+    assert not undeclared, f"statuses this router really answers that the spec does not declare: {undeclared}"
+
+    # The table has to actually reach the shapes the finding is about, or it
+    # would pass by driving nothing. Absolute statuses, not derived ones.
+    assert "404" in observed[("DELETE", "/pages/{path}")], "the DELETE-on-a-missing-page row must really 404"
+    assert {"200", "201", "400", "412", "422", "428"} <= observed[("PUT", "/pages/{path}")]
+    assert {"200", "400", "404", "409", "412", "422"} <= observed[("POST", "/pages/{path}/move")]
+
+
+def test_a_delete_refused_by_the_live_file_guard_is_a_409_the_spec_declares(client, monkeypatch) -> None:
+    """`LiveFileChangedError` reaches the client from DELETE as well as from
+    PUT, and round 52's `errors.py` row makes both a 409 instead of a 500.
+
+    DELETE's `responses=` block had no 409 at all before that, so this pins
+    both halves at once: the real status, and the published contract that has
+    to declare it. Raised from `delete_page` rather than raced for, because
+    the timing of the real collision is exactly what the storage layer's own
+    tests own; what this file owns is what the HTTP surface does with it."""
+    from wiki_api.storage import local as local_storage
+    from wiki_api.storage.exceptions import LiveFileChangedError
+
+    client.put("/pages/P.md", json={"content": "body\n"}, headers={"If-None-Match": "*"})
+
+    def refuse(self, path, **kwargs):
+        raise LiveFileChangedError(path, "another program saved this page while your delete was being written")
+
+    monkeypatch.setattr(local_storage.LocalFileStorage, "delete_page", refuse)
+
+    response = client.delete("/pages/P.md", headers={"If-Match": '"1.0"'})
+
+    assert response.status_code == 409
+    assert "changed on disk mid-operation" in response.json()["detail"]
+
+    declared = client.app.openapi()["paths"]["/pages/{path}"]["delete"]["responses"]
+    assert "409" in declared, "DELETE really returns 409 and the published contract has to say so"
+    assert "404" in declared, "and 404, which it has always really returned"

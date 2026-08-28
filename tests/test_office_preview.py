@@ -5165,15 +5165,30 @@ def test_the_sheet_is_laid_out_on_the_paper_it_was_measured_on():
     # the desk or being clipped.
     assert ".office-sheet.office-sheet-tall { height: auto; min-height: var(--page-h); }" in office_css
     assert "paper.width" in script, "the paginator must compare the measured width against the paper's"
-    # PRINT is deliberately not done and the stylesheet says why: a `<dialog>`
-    # opened with `showModal()` is in the top layer, which Chromium does not
-    # fragment into the print flow, so every rule in a `@media print` block for
-    # this fragment would be unreachable. Measured, not assumed -- `page.pdf()`
-    # returns the same 6 pages of the wiki page underneath with the dialog open
-    # or closed. Pinned so the next reader finds the measurement before
-    # re-adding the block.
+    # PRINT is not done, and THE MEASUREMENT THIS PIN RESTS ON HAS BEEN
+    # RETIRED. What this comment used to assert as present fact -- that a
+    # `<dialog>` opened with `showModal()` is in the top layer, which Chromium
+    # does not fragment into the print flow, so every rule in a `@media print`
+    # block for this fragment would be unreachable, `page.pdf()` returning the
+    # same 6 pages of the wiki page underneath with the dialog open or closed
+    # -- was re-measured on 2026-08-28 against Chromium 151.0.7922.34 and is
+    # false in both halves. `office.css`'s own PRINT block carries the new
+    # numbers: the dialog is painted onto EVERY printed page over the article,
+    # and a print-media rule setting `display: none` on
+    # `dialog.office-preview-dialog[open]` reaches it and restores the article.
+    #
+    # The assertion below therefore no longer pins a property this suite
+    # believes. It stands only because it is half of a two-file change:
+    # `office.css` must gain that one rule in the same commit that removes
+    # this line, and that file's closing "blocked on a pin" paragraph, plus
+    # AGENTS.md's gotcha list and SPEC.md §4.10, carry the retired claim too.
+    # Neither half may land alone -- adding the rule with this line in place
+    # turns the suite red, and removing this line with no rule leaves the
+    # stylesheet pointing at a pin that is gone. Until then what it buys is
+    # that no print block appears here WITHOUT those numbers being rewritten.
     assert "@media print" not in office_css
     assert "PRINT: NOT DONE" in office_css
+    assert "RE-MEASURED 2026-08-28" in office_css, "the retired measurement must not come back unannounced"
 
 
 def test_the_paper_declares_its_own_long_token_wrapping():
@@ -6224,3 +6239,366 @@ def test_one_endless_table_row_is_bounded_before_the_row_ends(tmp_path):
     peak = _peak_bytes(lambda: office.preview(source))
 
     assert peak <= _DOCUMENT_COST_CEILING, f"{peak} bytes of heap out of a {source.stat().st_size}-byte attachment"
+
+
+# -- round 52 ------------------------------------------------------------------
+
+
+def test_an_ecma_376_toggle_switched_off_is_not_emphasis(tmp_path):
+    r"""`<w:b w:val="0"/>` is bold OFF, and it was read as bold ON.
+
+    `<w:b>`/`<w:i>` are `CT_OnOff` toggles, not markers: presence is not the
+    value. `w:val="0"`/`"false"`/`"off"` is the ONLY way a run turns bold off
+    against a style that carries it, which is what Word writes when an author
+    un-bolds one clause of a bold heading and what `python-docx` writes for
+    `run.bold = False`. Reading `find(...) is not None` emitted `<strong>` for
+    exactly the runs the file says are not bold -- the file's own emphasis map
+    inverted, and announced to a screen reader as emphasis too, under a note
+    that promises the file's bold is what is shown.
+
+    `w:val="on"` is here because it is the spelling the fix could have lost:
+    `ST_OnOff` is `xsd:boolean` UNIONED with `on`/`off`, and a toggle read
+    through a boolean test that does not know the word answers False for it.
+    """
+    body = (
+        "<w:p>"
+        "<w:r><w:rPr><w:b/></w:rPr><w:t>bare</w:t></w:r>"
+        '<w:r><w:rPr><w:b w:val="1"/></w:rPr><w:t>one</w:t></w:r>'
+        '<w:r><w:rPr><w:b w:val="on"/></w:rPr><w:t>on</w:t></w:r>'
+        '<w:r><w:rPr><w:b w:val="0"/></w:rPr><w:t>zero</w:t></w:r>'
+        '<w:r><w:rPr><w:b w:val="false"/></w:rPr><w:t>false</w:t></w:r>'
+        '<w:r><w:rPr><w:b w:val="off"/></w:rPr><w:t>off</w:t></w:r>'
+        "<w:r><w:rPr><w:i/></w:rPr><w:t>it</w:t></w:r>"
+        '<w:r><w:rPr><w:i w:val="0"/></w:rPr><w:t>notit</w:t></w:r>'
+        "</w:p>"
+    )
+
+    preview = office.preview(_docx(tmp_path / "toggles.docx", body))
+
+    (block,) = preview.blocks
+    assert [(run.text, run.bold, run.italic) for run in block.runs] == [
+        ("bare", True, False),
+        ("one", True, False),
+        ("on", True, False),
+        ("zero", False, False),
+        ("false", False, False),
+        ("off", False, False),
+        ("it", False, True),
+        ("notit", False, False),
+    ]
+    fragment = _fragment(preview)
+    assert "<strong>zero</strong>" not in fragment and "<em>notit</em>" not in fragment
+
+
+def test_a_spreadsheet_font_toggle_switched_off_is_not_bold(tmp_path):
+    """The same inversion on the spreadsheet half, where `_format_kinds()` read
+    `<font><b/></font>` by presence.
+
+    It is the note two screens down that makes this cost something: "Cell
+    colours, borders, italics and the file's own column widths are not shown;
+    bold is" is a promise about the file, and a cell the file says is NOT bold
+    was the one drawn bold.
+    """
+    styles = (
+        f"<styleSheet {_SHEET_NS}>"
+        '<fonts count="4"><font/><font><b/></font><font><b val="0"/></font><font><b val="false"/></font></fonts>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0"/></cellStyleXfs>'
+        '<cellXfs count="4">'
+        '<xf numFmtId="0" fontId="0"/><xf numFmtId="0" fontId="1"/>'
+        '<xf numFmtId="0" fontId="2"/><xf numFmtId="0" fontId="3"/>'
+        "</cellXfs></styleSheet>"
+    )
+    row = "".join(
+        f'<c r="{letter}1" s="{index}" t="inlineStr"><is><t>{letter}</t></is></c>'
+        for index, letter in enumerate("ABCD")
+    )
+    source = _xlsx(tmp_path / "fontoff.xlsx", [("S", _rows(f'<row r="1">{row}</row>'))], styles=styles)
+
+    preview = office.preview(source)
+
+    (sheet,) = preview.sheets
+    assert [(cell.text, cell.bold) for cell in sheet.rows[0].cells] == [
+        ("A", False),
+        ("B", True),
+        ("C", False),
+        ("D", False),
+    ]
+    assert '<td class="office-b">C</td>' not in _fragment(preview)
+
+
+def test_a_ruby_reading_is_not_part_of_the_sentence(tmp_path):
+    """`<w:ruby>` is the document twin of the `<rPh>` bug `_si_text()` fixed.
+
+    A phonetic guide -- 윗주 달기 in Korean Word, furigana in Japanese Word --
+    is `<w:rt>READING</w:rt><w:rubyBase>TEXT</w:rubyBase>`, and both halves
+    hold ordinary `<w:r>` elements. `_own_runs()` walked every descendant, so
+    the reading came out FIRST and was concatenated into the running sentence:
+    `漢字` with the reading `한자` read `한자漢字`, a word that is in no
+    document. That is manufactured text, which is the standard `_run_text()`
+    keeps `<w:noBreakHyphen/>` for -- and it matters here specifically because
+    this wiki's content is substantially Korean and a CJK IME writes the
+    element by itself.
+    """
+    ruby = (
+        "<w:ruby><w:rubyPr/>"
+        "<w:rt><w:r><w:t>한자</w:t></w:r></w:rt>"
+        "<w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase>"
+        "</w:ruby>"
+    )
+    body = f"<w:p><w:r><w:t>회의는 </w:t></w:r>{ruby}<w:r><w:t> 로 적는다.</w:t></w:r></w:p>"
+
+    preview = office.preview(_docx(tmp_path / "ruby.docx", body))
+
+    (block,) = preview.blocks
+    assert [run.text for run in block.runs] == ["회의는 ", "漢字", " 로 적는다."]
+    assert "한자" not in _fragment(preview)
+
+
+def test_a_worksheet_holding_only_a_drawing_is_not_a_tab_asserting_it_is_empty(tmp_path):
+    """`_UNDRAWN_SHEET_KINDS` is keyed on the relationship `Type`, and the
+    ordinary dashboard sheet is not a chart SHEET.
+
+    Excel's own chart-on-a-sheet -- and `openpyxl`'s `ws.add_chart()` -- writes
+    an ordinary `Type=.../worksheet` part with an empty `<sheetData>` and a
+    `<drawing r:id>`. The type-keyed skip cannot see it, so the macro printed
+    "This sheet is empty." about the tab that is the point of the workbook:
+    the exact false statement that constant exists to stop, through the
+    commoner route. `_media_note()` could not hedge it either -- it counts
+    `xl/media/` members and a chart has none, so the sentence arrived with
+    nothing beside it.
+    """
+    grid = _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row>')
+    source = _xlsx(
+        tmp_path / "chartws.xlsx",
+        [("데이터", grid), ("차트", f'<sheetData/><drawing {_R_NS} r:id="rId1"/>')],
+    )
+
+    preview = office.preview(source)
+
+    assert [sheet.name for sheet in preview.sheets] == ["데이터"]
+    assert "“차트”: this sheet holds only a chart or a picture, which a preview does not draw." in preview.notes
+    assert "This sheet is empty" not in _fragment(preview)
+
+
+def test_a_drawing_on_a_sheet_that_has_rows_keeps_its_tab(tmp_path):
+    """The other half, and the failure direction this rule chooses: nothing
+    about a sheet with rows on it is false, so the grid is drawn and the tab
+    stays. Only a sheet whose whole content is a drawing is the one the macro
+    would have called empty."""
+    grid = _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row>')
+    source = _xlsx(tmp_path / "picrows.xlsx", [("S", grid + f'<drawing {_R_NS} r:id="rId1"/>')])
+
+    preview = office.preview(source)
+
+    assert [sheet.name for sheet in preview.sheets] == ["S"]
+    assert not [note for note in preview.notes if "holds only a chart" in note]
+
+
+def test_a_workbook_of_nothing_but_drawings_says_so_instead_of_showing_no_grid(tmp_path):
+    """Dropping the last tab would leave a workbook pane with no sheet in it,
+    which is the shape `_read_spreadsheet()`'s own "no sheets" refusal exists
+    for. Said as what it is, rather than as "No sheets could be found in this
+    file", which is a claim about the FILE and false here."""
+    source = _xlsx(tmp_path / "alldrawings.xlsx", [("차트", f'<sheetData/><drawing {_R_NS} r:id="rId1"/>')])
+
+    with pytest.raises(office.OfficePreviewError) as raised:
+        office.preview(source)
+
+    assert str(raised.value) == (
+        "Every sheet a preview reads from this workbook holds only a chart or a picture, which a preview does not draw."
+    )
+
+
+def test_a_binding_gutter_is_a_page_this_preview_has_no_sheet_for(tmp_path):
+    """`w:gutter` is extra space added ON TOP of `w:left`/`w:right`, on one
+    edge, so it never disturbs the left/right pair check -- and the comment at
+    that check claimed binding gutters "land here, and are reported".
+
+    Word's measure for Letter with 1in margins and a half-inch gutter is
+    12240 - 1440 - 1440 - 720 = 8640 twips = 576px; this preview lays out
+    816 - 2x96 = 624px, 8.3% wider, and `paginate()` divides by it -- under a
+    note telling the reader the page size is the file's own. A gutter is
+    asymmetric by construction and `office.css` has one symmetric margin class
+    per step, so the honest answer is `_page_setup()`'s own rule: reject,
+    never clamp, and say which sheet the reader is on.
+
+    The control is byte-identical but for the gutter's value, so nothing but
+    the gutter can be what moved the answer.
+    """
+    margins = 'w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"'
+    bound = _docx(tmp_path / "bound.docx", _paragraph("body") + _sect(_LETTER, f'{margins} w:gutter="720"'))
+    unbound = _docx(tmp_path / "unbound.docx", _paragraph("body") + _sect(_LETTER, f'{margins} w:gutter="0"'))
+
+    bound_preview, unbound_preview = office.preview(bound), office.preview(unbound)
+
+    assert unbound_preview.page_class == "office-pg-letter office-pmv-4 office-pmh-4"
+    assert bound_preview.page_class == ""
+    assert (
+        "The page size and margins are this preview's own; the file's own page setup could not be shown."
+        in bound_preview.paper_notes
+    )
+
+
+def test_a_hidden_sheet_past_the_sheet_cap_is_not_reported_as_shown(tmp_path):
+    """ "Rows, columns and sheets the file hides are shown here" is a sentence
+    about what is IN FRONT OF THE READER.
+
+    `_sheet_targets()` set one flag for every sheet it resolved and
+    `_read_spreadsheet()` then drew only the first `_MAX_SHEETS`, so a workbook
+    with a hidden lookup sheet at the end -- an ordinary shape -- printed the
+    sentence with nothing hidden on screen at all. A reader who trusts it goes
+    looking through four grids for rows Excel would not show, and there are
+    none. `_SheetList.hidden`'s own docstring said the flag meant one IS on
+    screen.
+
+    Both directions, because the fix must not go the other way: hidden at
+    position 2 is on screen and still says so.
+    """
+    body = _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row>')
+
+    def sheets(hidden_position: int):
+        entries = [
+            (f"S{index}", f"{_REL_TYPE}/worksheet", "hidden" if index == hidden_position else "")
+            for index in range(1, 7)
+        ]
+        return office.preview(_workbook_of_kinds(tmp_path / f"h{hidden_position}.xlsx", entries, body))
+
+    offscreen, onscreen = sheets(5), sheets(2)
+
+    assert [sheet.name for sheet in offscreen.sheets] == ["S1", "S2", "S3", "S4"]
+    assert "Showing the first 4 of 6 sheets." in offscreen.notes
+    assert not [note for note in offscreen.notes if "hides" in note], offscreen.notes
+    assert "Rows, columns and sheets the file hides are shown here; Excel does not show them." in onscreen.notes
+
+
+def test_a_paragraph_word_draws_no_marker_for_is_not_a_list_item(tmp_path):
+    r"""Two shapes Word writes, both of which came out as bullets.
+
+    `<w:numPr><w:numId w:val="0"/></w:numPr>` is numbering REMOVED (ECMA-376
+    §17.9.18: a `numId` of 0 means none is applied). It is the direct
+    formatting Word writes to take one paragraph out of a list whose numbering
+    it inherits from its style -- an un-numbered note under the previous item
+    -- and nothing here read `<w:numId>` at all, so `_group_lists()` folded it
+    in as a second `<li>` and changed what the list contains.
+
+    `<w:pStyle w:val="ListParagraph"/>` with no `<w:numPr>` is Word's indent
+    style, applied by every paste and every converter; `startswith("list")`
+    made a bullet of it, so ordinary prose rendered as a one-item list.
+
+    The note this preview prints ("List markers are this preview's own; the
+    file's own numbering is not read") covers a marker of the wrong KIND. It
+    does not cover a marker where the file has none.
+    """
+    numbered = '<w:pPr><w:pStyle w:val="ListParagraph"/><w:numPr><w:ilvl w:val="0"/></w:numPr></w:pPr>'
+    removed = (
+        '<w:pPr><w:pStyle w:val="ListParagraph"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="0"/></w:numPr></w:pPr>'
+    )
+    indented = '<w:pPr><w:pStyle w:val="ListParagraph"/><w:ind w:left="720"/></w:pPr>'
+    body = "".join(
+        f"<w:p>{properties}<w:r><w:t>{text}</w:t></w:r></w:p>"
+        for properties, text in ((numbered, "item"), (removed, "note"), (indented, "prose"))
+    )
+
+    preview = office.preview(_docx(tmp_path / "markers.docx", body))
+
+    assert [block.kind for block in preview.blocks] == ["list", "paragraph", "paragraph"]
+    assert [item.runs[0].text for item in preview.blocks[0].items] == ["item"]
+    assert [block.runs[0].text for block in preview.blocks[1:]] == ["note", "prose"]
+
+
+@pytest.mark.parametrize(
+    ("serial", "expected"),
+    [
+        # Written out, never computed from `_EXCEL_EPOCH` or
+        # `_EXCEL_LEAP_SERIAL`: a test that derives its expectation from the
+        # constant it pins moves with the constant and pins nothing. Serial 1
+        # is the first day of Excel's 1900 system; 59 and 61 are the days
+        # either side of the one that never happened; 60 IS that day, which
+        # Excel draws and `datetime` cannot hold; 45000 is an ordinary modern
+        # date, where the two-day epoch is already correct and nothing moves.
+        ("1", "1900-01-01"),
+        ("59", "1900-02-28"),
+        ("60", "1900-02-29"),
+        ("61", "1900-03-01"),
+        ("45000", "2023-03-15"),
+    ],
+    ids=["first day", "the day before", "the day that never was", "the day after", "an ordinary date"],
+)
+def test_an_excel_date_serial_below_the_phantom_leap_day_is_the_date_excel_shows(tmp_path, serial, expected):
+    """`_EXCEL_EPOCH` is two days back so that serials from 61 on absorb
+    Excel's phantom 29 February 1900 -- which makes every serial from 1 to 59
+    one day EARLY, and makes 59 and 60 render the same date.
+
+    Not an approximation: `_format_kinds()`' own docstring justifies converting
+    anything at all on the ground that "showing 46260 where Excel shows a date
+    is not an approximation at all -- it is a different fact", and a date one
+    day off is the same kind of different fact. `openpyxl`, the writer this
+    suite's fixtures are modelled on, disagreed with this reader on exactly
+    that range.
+    """
+    source = _xlsx(
+        tmp_path / "serials.xlsx",
+        [("S", _rows(f'<row r="1"><c r="A1" s="1"><v>{serial}</v></c></row>'))],
+        styles=_STYLES,
+    )
+
+    preview = office.preview(source)
+
+    assert preview.sheets[0].rows[0].cells[0].text == expected
+
+
+def test_the_grid_note_describes_the_layout_the_stylesheet_actually_ships(tmp_path):
+    """The note every spreadsheet reader sees used to say "Every column is the
+    same width here, so a value wider than its column is cut off on screen",
+    and both clauses were false.
+
+    `table.office-grid` is `table-layout: fixed` AND `width: max-content`.
+    Under a max-content table the per-cell `width: 9rem` is a floor, not a
+    ceiling: a column whose content is wider is laid out at its content width.
+    Measured in Chromium with the shipped declarations and a 1,999-character
+    cell in column B of three -- header widths [54, 144, 23476, 144] px, the
+    long `<td>` 23,476px wide with `scrollWidth == clientWidth`. So the
+    columns are not all the same width, nothing is cut off, and the
+    `overflow: hidden; text-overflow: ellipsis` pair on grid cells is dead for
+    this purpose.
+
+    Pinned as the note plus the two declarations the note now describes,
+    because the sentence is only true while both are what `office.css` ships:
+    restoring the old claim, or making the table anything but `max-content`,
+    has to break something here.
+    """
+    office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
+    grid = office_css[office_css.index("table.office-grid {") :].split("}")[0]
+    cells = office_css[office_css.index("table.office-grid td, table.office-grid th {") :].split("}")[0]
+    source = _xlsx(
+        tmp_path / "grid.xlsx", [("S", _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row>'))]
+    )
+    notes = office.preview(source).notes
+
+    assert "width: max-content" in grid and "table-layout: fixed" in grid
+    assert "width: 9rem" in cells
+    assert (
+        "Columns here are a fixed width of this preview's own, widened to fit a longer value, "
+        "so a wide sheet scrolls sideways rather than wrapping." in notes
+    )
+    assert not [note for note in notes if "cut off on screen" in note or "Every column is the same width" in note]
+
+
+def test_the_index_element_cap_admits_one_eight_kibibyte_slice_and_not_a_sixty_four_kibibyte_chunk():
+    """`_MAX_INDEX_ELEMENTS` is checked once per `_INDEX_CHUNK_BYTES` slice,
+    and its comment said "once per 64 KiB chunk like every other cap here" --
+    describing the design the commit that added `_INDEX_CHUNK_BYTES` rejected.
+
+    Every number here is written out rather than derived from the constants,
+    which is the point: a reader budgeting headroom off the old sentence got
+    an overshoot of 8,767 where the real one is 575, a factor of fifteen, and
+    the obvious "fix" for the mismatch is to feed 64 KiB again -- reinstating
+    the 13.9 MB shape `_INDEX_CHUNK_BYTES` exists to prevent.
+    """
+    worst = b"<r>" + b"<a/>" * 131_070 + b"</r>"
+    assert len(worst) == 524_287
+
+    elements, capped = office._elements(worst)
+
+    assert capped
+    assert len(elements) == 24_575

@@ -158,24 +158,45 @@ class LiveFileChangedError(StorageCorruptionError):
     `_capture_out_of_band_content()`) records the live file's content as a
     version of its own before a write or delete touches it. That capture reads
     the file once, near the start of the operation; the rename/unlink that
-    overwrites it happens at the end. An external atomic save (Obsidian,
-    rsync, Dropbox: write a temp file, rename it over the page) landing
-    between those two points was captured by nothing and destroyed by the
-    rename -- on the operation's own success path, with no error and no log
-    line. Round 51 measured that loss, on macOS over 250 trials per cell,
-    conditional on the external save colliding with the call at all: 0.4% at
-    1 KB, 10.4% at 13 KB, 43.6% at 92 KB (the real vault's largest page).
-    `_atomic_write()` and `delete_page()` now re-witness the file's identity
-    immediately before their mutating step and raise this instead of
-    proceeding, so the external edit stays on disk, where the next write or
-    `reconcile()` captures it normally. The same sweep re-run against the
-    guarded code: 0.0%, 0.0%, and 0.4% (one trial in 250). That last one is
-    the accepted residual and it cannot be driven to zero -- POSIX has no
-    compare-and-rename, so the rename/unlink syscall's own duration is
-    always exposed.
+    overwrites it happens at the end. An external save (Obsidian, rsync,
+    Dropbox writing a temp file and renaming it over the page; `cat >`,
+    `rsync --inplace` or an importer rewriting it in place) landing between
+    those two points was captured by nothing and destroyed by the rename --
+    on the operation's own success path, with no error and no log line.
+    `_atomic_write()` and `delete_page()` now re-read the live file
+    immediately before their mutating step, compare it against what the
+    capture read, and raise this instead of proceeding, so the external edit
+    stays on disk, where the next write or `reconcile()` captures it normally.
+
+    Round 51 made that comparison a `stat()` tuple and round 52 made it the
+    CONTENT, because `stat()` cannot see an in-place rewrite that keeps the
+    file's length inside one timestamp tick. Measured with the external save
+    injected at the instant after the capture returns, 50 trials per cell, in
+    the shipped container on an ext4 named volume -- edits destroyed with no
+    trace anywhere, `write_page()` / `delete_page()`:
+
+        atomic save (temp file + rename)      r51  0/50, 0/50   r52  0/50, 0/50
+        in-place, same length, same tick      r51 50/50, 50/50  r52  0/50, 0/50
+        in-place, same length, unforced       r51 29/50, 23/50  r52  0/50, 0/50
+        two atomic saves back to back         r51 22/50, 17/50  r52  0/50, 0/50
+
+    What remains is NOT a single syscall, which is what this paragraph used
+    to say. It is the check's own read-to-rename gap (measured median
+    0.4-0.8us, worst single observation 15.9us, over 201 calls per page size
+    in each of three runs) -- that one really is irreducible, POSIX has no
+    compare-and-rename -- plus a network filesystem
+    that can answer the re-read from a client-side cache, plus an external
+    writer that still holds the page open and writes its bytes after the
+    rename. `storage/local.py`'s module docstring lists all three.
 
     Refusing is the point: nothing is lost, and the client is told its own
-    edit did not land -- which is the part that was impossible before.
+    edit did not land ON DISK -- which is the part that was impossible
+    before. What the client is NOT told by refusing is that the write's own
+    commit is already durable: `write_page()` commits before it renames and
+    SimpleRCS has no undo, so the caller's version exists at HEAD even though
+    the file does not hold it. Both messages raised with this say so, and
+    name the version, precisely because the history and `/recent-changes`
+    would otherwise contradict the error the caller just read.
 
     A subclass of `StorageCorruptionError` rather than a sibling of it, and
     deliberately so: `errors.py` maps types explicitly and a type it has never
@@ -186,12 +207,14 @@ class LiveFileChangedError(StorageCorruptionError):
     change to a file the round-51 fix did not own -- and every existing
     `except StorageCorruptionError` in the storage layer (`write_page()`'s
     propagate-as-is branch, `PAGE_LEVEL_READ_ERRORS`) already classifies it
-    correctly. The status code that inherits with it -- 500 -- is the part
-    that is not right: by `errors.py`'s own stated rule this is a conflict the
-    SERVER discovered on its own with no client expectation to have been wrong
-    about, i.e. a 409, exactly like `DestinationExistsError` and
-    `CompositionTwinError`. Giving it one is a one-row addition to
-    `_SIMPLE_DETAIL_HANDLERS`.
+    correctly. The status code that would otherwise inherit with it -- 500 --
+    is the part that was not right, and round 52 fixed it: by `errors.py`'s
+    own stated rule this is a conflict the SERVER discovered on its own with
+    no client expectation to have been wrong about, i.e. a 409, exactly like
+    `DestinationExistsError` and `CompositionTwinError`. `errors.py`'s
+    `_SIMPLE_DETAIL_HANDLERS` now carries that row explicitly, ahead of the
+    `StorageCorruptionError` row it would otherwise inherit from; this
+    paragraph used to say the row was still missing.
     """
 
     def __init__(self, path: str, reason: str) -> None:

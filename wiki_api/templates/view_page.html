@@ -69,36 +69,49 @@
    5,220 bytes of a 62,530-byte page. THOSE NUMBERS ARE HISTORY NOW, and
    leaving them in the present tense inverted the argument they were making:
    measured again (2026-08-28, the same page pair the suite builds), the gate
-   saves 111,213 bytes of a 165,144-byte page -- 60,972 of office.css and
+   saves 120,718 bytes of a 174,649-byte page -- 70,477 of office.css and
    49,710 of office_preview.js, both of which have more than doubled since --
-   so the gated payload is about two thirds of the page and the largest
+   so the gated payload is over two thirds of the page and the largest
    saving in this app that is not a vendored bundle. `needs_mermaid`'s
    3,566,058 is still exact (re-measured), and still the only bigger one.
    Re-measure with `wc -c` on the two assets rather than trusting this
    paragraph. `tests/test_office_preview.py` pins both directions.
 
-   THIS IS THE ONE PLACE THE SIZE IS WRITTEN DOWN IN BYTES, and it has now
-   gone stale twice, each time in a way that says something about how to keep
-   it. First the totals were added up from the parts instead of read off the
-   pair -- 107,884/161,815 against a measured 107,896/161,827 -- which is why
-   the instruction two lines up is to re-measure and not to check the
-   arithmetic. Then the paragraph was re-measured correctly and the SAME
-   commit went on to grow office.css by 2,032 bytes (58,940 -> 60,972), so all
-   three figures shipped 2,032 low: re-measuring is the LAST thing to do
-   before the commit closes, not the first. `views.py`'s `needs_office`
-   comment carried the same three numbers and the two copies contradicted each
-   other on the same day -- 44,620 bytes of script there against 47,464 here,
-   for a file `wc -c` then put at 48,425 and now at 49,710. It keeps the
-   enumeration and its order (stylesheet, script, markup -- largest first) and
-   points here for the bytes. The one other copy is a DIFFERENT UNIT and
-   cannot rot into a wrong assertion: `test_a_page_without_an_office_attachment_does_not_ship_the_office_stylesheet`'s
+   THIS IS THE ONE PLACE THE SIZE IS WRITTEN DOWN IN BYTES, and it goes
+   stale every time either asset grows and nobody comes back here -- which
+   has now happened more than once, each time in a way that says something
+   about how to keep it (a COUNT of those times is the one thing not written
+   down, for the reason AGENTS.md gives about counts). First the totals were
+   added up from the parts instead of read off the pair -- 107,884/161,815
+   against a measured 107,896/161,827 -- which is why the instruction two
+   lines up is to re-measure and not to check the arithmetic. Then the
+   paragraph was re-measured correctly and the SAME commit went on to grow
+   office.css by 2,032 bytes (58,940 -> 60,972), so all three figures shipped
+   2,032 low: re-measuring is the LAST thing to do before the commit closes,
+   not the first. `views.py`'s `needs_office` comment carried the same three
+   numbers and the two copies contradicted each other on the same day --
+   44,620 bytes of script there against 47,464 here, for a file `wc -c` then
+   put at 48,425 and now at 49,710. It keeps the enumeration and its order
+   (stylesheet, script, markup -- largest first) and points here for the
+   bytes. Then it drifted a third way, with nothing to announce it and no
+   commit to blame it on: office.css had reached 65,798 bytes under a
+   paragraph still reading 60,972, 4,826 low, and it was round 52's own
+   +4,679 (the title's two-line clamp and the outline pane's budget) that
+   sent someone back to `wc -c` to find it. Nothing FAILED in between and
+   nothing could: the test below pins the gate against the two files' OWN
+   lengths, which is what makes it immune to this paragraph being wrong --
+   and is why the only defence this paragraph has is the habit two lines up.
+
+   The one other copy is a DIFFERENT UNIT and cannot rot into a wrong
+   assertion: `test_a_page_without_an_office_attachment_does_not_ship_the_office_stylesheet`'s
    docstring records the same block in CHARACTERS (Python `len`, not `wc -c`,
-   111,197 of them today) to explain why its bound stopped being a constant,
-   and the assertion under it reads both files' own lengths rather than any
-   number -- which is exactly why that docstring's own stated figure went stale
-   alongside this one with nothing failing, and is staler still now that this
-   commit has grown office_preview.js too. Correcting it takes a re-measure in
-   CHARACTERS, not a copy of the bytes above.
+   111,197 of them when it was written) to explain why its bound stopped being
+   a constant, and the assertion under it reads both files' own lengths rather
+   than any number -- which is exactly why that docstring's own stated figure
+   went stale alongside this one with nothing failing, and is staler still
+   after the round that grew office_preview.js and the one that grew
+   office.css again. Correcting it takes a re-measure in CHARACTERS, not a
+   copy of the bytes above.
 
    The DOWNLOAD LINK is server-rendered here, inside the shell, not fetched
    with the preview. That is what makes "a file that cannot be previewed can
@@ -116,7 +129,7 @@
    construction"). -#}
 {% if needs_office %}
 {#- The office stylesheet rides the SAME gate as the script, and for the
-    same reason: it is 58 KB (58,940 bytes on 2026-08-27, up from the 23 KB
+    same reason: it is 68 KB (70,477 bytes on 2026-08-28, up from the 23 KB
     this line named when the file was split out) that only a page with an
     attachment embed on it has anything to apply. It was in wiki.css -- which
     base.html inlines into every page -- until the pageless-document rendering

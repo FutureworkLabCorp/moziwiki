@@ -341,8 +341,17 @@ _MAX_ELEMENT_DEPTH = 64
 #: Counted as elements BUILT -- closed plus still open -- and not as elements
 #: drained, because an end-event reader sees nothing at all until the deepest
 #: element of an opening chain closes; that is the nested case above, and it
-#: is why `_elements()` asks for start events. Checked once per 64 KiB chunk
-#: like every other cap here, so what it actually admits is one chunk more.
+#: is why `_elements()` asks for start events. Checked once per
+#: `_INDEX_CHUNK_BYTES` SLICE -- 8 KiB, and NOT the 64 KiB every other cap
+#: here is checked at -- so what it admits past the cap is one 8 KiB slice,
+#: at most ~2,730 elements. This line said "once per 64 KiB chunk like every
+#: other cap here" and was wrong at birth: `_INDEX_CHUNK_BYTES` was added in
+#: the same commit precisely to stop `_elements()` feeding 64 KiB, so the
+#: sentence described the design that commit rejected. Re-measured on 512 KiB
+#: of `<a/>` -- `_INDEX_BYTE_LIMIT` filled with self-closing elements:
+#: **24,575** come back, 575 past the cap. Fed in 64 KiB chunks instead, the
+#: same input builds 32,767 -- an overshoot of 8,767, fifteen times as much,
+#: which is the headroom a reader budgeting off the old sentence believed in.
 #: 24,000 is the same number the two walkers use: the largest index part in
 #: the vault is `xl/styles.xml` at 3,524 bytes, which is a few dozen elements.
 _MAX_INDEX_ELEMENTS = 24_000
@@ -541,10 +550,24 @@ _MAX_DOCUMENT_TEXT = 200_000
 #: Excel's day-zero. 1899-12-30 rather than 1900-01-01 because serial 60 is
 #: the day that does not exist (Excel keeps Lotus 1-2-3's 1900-leap-year bug),
 #: and offsetting the epoch by two days is how every implementation absorbs it
-#: for dates after that -- which is every date anyone stores.
+#: for dates AFTER that. This line used to end "-- which is every date anyone
+#: stores", and that was the whole of a silent off-by-one: below serial 61 the
+#: two-day offset is one day too many, so serial 1 rendered 1899-12-31 where
+#: Excel shows 1900-01-01, serial 59 rendered 1900-02-27 against Excel's
+#: 1900-02-28, and serials 59 and 60 rendered the SAME date. `_format_number()`
+#: carries the correction and `_EXCEL_PHANTOM_DAY` the one date `datetime`
+#: cannot hold; the epoch itself stays what every serial from 61 on needs.
 #: Naive on purpose: a spreadsheet serial carries no timezone, and attaching
 #: one here would invent a fact the file does not contain.
 _EXCEL_EPOCH = datetime(1899, 12, 30)
+
+#: The first serial the epoch above is correct for, and the serial of the day
+#: Excel invents. 1..59 are one day later than `_EXCEL_EPOCH + days`; 60 is
+#: 29 February 1900, a date that never happened and that `datetime` therefore
+#: refuses to hold, so it is rendered from this string rather than computed.
+#: 61 (1900-03-01) and everything above it need no correction at all.
+_EXCEL_LEAP_SERIAL = 60
+_EXCEL_PHANTOM_DAY = "1900-02-29"
 
 #: Built-in `numFmtId`s that mean "this number is a date and/or a time"
 #: (ECMA-376 §18.8.30's implied formats). 27-36 and 50-58 are the CJK
@@ -656,6 +679,20 @@ _QUOTE_STYLES = frozenset({"quote", "intensequote"})
 #: file cannot ask for a nesting Word itself could not have written.
 _LIST_LEVEL_RE = re.compile(r"^[0-9]{1,3}$")
 _MAX_LIST_DEPTH = 8
+
+#: The paragraph styles Word DRAWS A MARKER for, matched whole and case-folded
+#: like `_TITLE_STYLES` above. `ListBullet`/`ListNumber` (and their `2`..`5`
+#: depth variants) are the two built-in styles that carry numbering of their
+#: own; every other built-in name beginning with "list" -- `ListParagraph`,
+#: `List`, `List2`, `ListContinue` -- is an INDENT style and draws no marker
+#: at all. This used to be `style.lower().startswith("list")`, which made a
+#: bullet out of every one of them: `ListParagraph` with no `<w:numPr>` is
+#: what Word and every converter apply to pasted or imported indented prose,
+#: and a paragraph of ordinary text came out as a one-item list. The note this
+#: preview prints ("List markers are this preview's own; the file's own
+#: numbering is not read") covers a marker of the wrong KIND -- it does not
+#: cover a marker where the file has none.
+_LIST_STYLE_RE = re.compile(r"list(bullet|number)[0-9]?")
 
 #: -- page setup ---------------------------------------------------------------
 #:
@@ -983,6 +1020,11 @@ class Sheet:
     #: teaches a reader that consecutive numbering means nothing was left out.
     #: `_read_spreadsheet()` turns it into the workbook-wide sentence.
     hidden_parts: bool = False
+    #: `drawing`: this sheet carries a `<drawing r:id>` -- a chart, a picture
+    #: or a shape. Nothing here draws one; it exists so `_read_spreadsheet()`
+    #: can tell a sheet that is EMPTY from one whose whole content is a
+    #: drawing, which the macro would otherwise call "This sheet is empty."
+    drawing: bool = False
 
 
 @dataclass(frozen=True)
@@ -1382,13 +1424,44 @@ def _local(element: ET.Element, namespace: str) -> str:
 
 
 def _is_true(value: str | None) -> bool:
-    """An ECMA-376 `xsd:boolean` attribute, in every spelling the schema has.
+    """An ECMA-376 `ST_OnOff` attribute, in every spelling the schema has.
 
     `hidden="1"`, `hidden="true"` and `hidden="TRUE"` are the same attribute
     and Excel writes the first; a reader that tested `== "1"` would be right
     about Excel and wrong about everything else that writes these files.
+    `"on"`/`"off"` are the third pair: `ST_OnOff` is a union of `xsd:boolean`
+    with them, and Word writes `w:val="off"` for a toggle it switches off. Only
+    `"off"` was ever read correctly here by accident -- anything unrecognised
+    answers `False` -- so `"on"` is the spelling this list was missing, and it
+    became load-bearing when `_toggle_on()` started reading `w:val` through
+    this function rather than testing for the element's presence.
     """
-    return (value or "").strip().lower() in ("1", "true")
+    return (value or "").strip().lower() in ("1", "true", "on")
+
+
+def _toggle_on(element: ET.Element | None, attribute: str) -> bool:
+    """An ECMA-376 `CT_OnOff` TOGGLE: present, and not switched off.
+
+    Presence is not the value. `<w:b/>` and `<w:b w:val="1"/>` are bold on;
+    `<w:b w:val="0"/>` and `<w:b w:val="false"/>` are bold OFF, and that
+    spelling is not exotic -- it is the only way a run turns bold off against
+    a style that carries it, which is what Word writes when an author
+    un-bolds one clause of a heading or one cell of a bold table header, and
+    what `python-docx` writes for `run.bold = False`. Read as presence, the
+    preview emitted `<strong>` for exactly the runs the file says are NOT
+    bold: the file's own emphasis map, negated, and announced to a screen
+    reader as emphasis too.
+
+    The default for an absent attribute is TRUE, which is the half that makes
+    this a toggle rather than a boolean and the reason `_is_true()` cannot be
+    called on its own here. `attribute` is the fully-qualified name because
+    the two vocabularies disagree: WordprocessingML writes `w:val` and
+    SpreadsheetML's `<font><b val="0"/>` writes a bare `val`.
+    """
+    if element is None:
+        return False
+    value = element.get(attribute)
+    return value is None or _is_true(value)
 
 
 #: The cell a padded column stands in for. Shared because `Cell` is frozen
@@ -1664,7 +1737,13 @@ def _format_kinds(data: bytes) -> tuple[dict[int, str], set[int], bool]:
             # Counted by document order, which IS the index a `cellXfs` entry's
             # `fontId` refers to. `numFmt` elements are read the same way but
             # keyed by their own declared id, because those are not positional.
-            if element.find(f"{_SPREADSHEET_NS}b") is not None:
+            #
+            # `_toggle_on()` and not `is not None`: `<font><b val="0"/></font>`
+            # is a font that is NOT bold, and reading the element's presence
+            # made every such cell bold -- the same inversion the document
+            # half had, in the same module, against the note two screens down
+            # that promises "the file's BOLD is shown".
+            if _toggle_on(element.find(f"{_SPREADSHEET_NS}b"), "val"):
                 bold_fonts.add(font_index)
             font_index += 1
         elif name == "cellXfs":
@@ -1713,6 +1792,44 @@ def _format_kind(format_id: int, code: str | None) -> str | None:
     return None
 
 
+def _format_serial(value: float, kind: str, raw: str) -> str:
+    """An Excel date/time serial -> the text Excel shows, or `raw`.
+
+    Its own function because THE 1900 LEAP-YEAR CORRECTION is three branches
+    and `_format_number()` is already at the complexity ceiling. `_EXCEL_EPOCH`
+    is two days back so that serials from 61 on absorb Excel's phantom
+    29 February 1900, which means serials 1..59 come out one day EARLY and
+    serial 60 comes out as a real date (1900-02-28) that is also what 59
+    produces. openpyxl -- the writer this module's fixtures are modelled on --
+    disagreed with the uncorrected form on exactly that range, and by
+    `_format_kinds()`' own standard a date one day off is not a rougher fact
+    but a different one.
+
+    Only the whole-day part decides it, so a serial carrying a time of day is
+    corrected by the day its date falls on. At or below 0 nothing is
+    corrected: that is Excel's own degenerate region (it draws serial 0 as
+    "1900-01-00" and cannot store a negative in a date cell at all), and there
+    is no true date to move to.
+    """
+    whole = math.floor(value)
+    if 0 < whole < _EXCEL_LEAP_SERIAL:
+        value += 1
+    try:
+        moment = _EXCEL_EPOCH + timedelta(days=value)
+    except (OverflowError, OSError, ValueError):
+        return raw
+    if kind == "time":
+        return moment.strftime("%H:%M:%S")
+    clock = moment.strftime(" %H:%M:%S") if moment.hour or moment.minute or moment.second else ""
+    if whole == _EXCEL_LEAP_SERIAL:
+        # Excel shows 29 February 1900 here and `datetime` cannot hold it, so
+        # it is the one date this module writes rather than formats. The clock
+        # half still comes from `moment`, which is the same time of day on the
+        # day either side of a date that never was.
+        return f"{_EXCEL_PHANTOM_DAY}{clock}"
+    return moment.strftime("%Y-%m-%d") + clock
+
+
 def _format_number(raw: str, kind: str | None) -> str:
     try:
         value = float(raw)
@@ -1738,15 +1855,7 @@ def _format_number(raw: str, kind: str | None) -> str:
         # a traceback.
         return _elapsed(value) if math.isfinite(value * 86400) else raw
     if kind in ("date", "time"):
-        try:
-            moment = _EXCEL_EPOCH + timedelta(days=value)
-        except (OverflowError, OSError, ValueError):
-            return raw
-        if kind == "time":
-            return moment.strftime("%H:%M:%S")
-        if moment.hour or moment.minute or moment.second:
-            return moment.strftime("%Y-%m-%d %H:%M:%S")
-        return moment.strftime("%Y-%m-%d")
+        return _format_serial(value, kind, raw)
     if kind == "percent":
         # And the same one more time: `value * 100` is infinite above
         # 1.7977e306, and 9.99999999999999E+307 is Excel's OWN documented
@@ -1975,14 +2084,20 @@ class _SheetList:
     `undrawn`: how many `<sheet>` entries were CHART or DIALOG sheets. Counted
     rather than silently skipped, because a tab that is not on screen is a
     difference from Excel and this feature says those out loud.
-    `hidden`: at least one `<sheet state="hidden">` IS on screen. The opposite
-    disclosure to `undrawn` and reported for the same reason.
+    `hidden_states`: per RESOLVED target, in the same order as `targets`,
+    whether the file hides it. A list and not one flag, because only the
+    first `_MAX_SHEETS` of `targets` are drawn: a workbook of six sheets whose
+    hidden one is fifth set a single `hidden=True` and printed "sheets the
+    file hides are shown here" about a tab that is not on screen -- and this
+    field's own line used to say the flag meant one IS. `_read_spreadsheet()`
+    slices it by the same bound it slices `targets` by, so the sentence is
+    about what the reader is looking at.
     """
 
     targets: list[tuple[str, str]]
     index_capped: bool
     undrawn: int = 0
-    hidden: bool = False
+    hidden_states: list[bool] = field(default_factory=list)
 
 
 def _sheet_targets(archive: zipfile.ZipFile) -> _SheetList:
@@ -2028,8 +2143,8 @@ def _sheet_targets(archive: zipfile.ZipFile) -> _SheetList:
     }
     names = set(archive.namelist())
     resolved: list[tuple[str, str]] = []
+    hidden_states: list[bool] = []
     undrawn = 0
-    hidden = False
     for name, relationship_id, state in sheets:
         target, kind = targets.get(relationship_id, ("", ""))
         if not target:
@@ -2043,7 +2158,7 @@ def _sheet_targets(archive: zipfile.ZipFile) -> _SheetList:
         part = target[1:] if target.startswith("/") else f"xl/{target}"
         if part in names:
             resolved.append((name, part))
-            hidden = hidden or state in _HIDDEN_SHEET_STATES
+            hidden_states.append(state in _HIDDEN_SHEET_STATES)
     # Four flags, one answer: either index part can be cut by BYTES
     # (`_INDEX_BYTE_LIMIT`) or stopped by ELEMENTS (`_MAX_INDEX_ELEMENTS`), and
     # all four lose sheets the same way -- which is what `_sheet_list_notes()`
@@ -2052,7 +2167,7 @@ def _sheet_targets(archive: zipfile.ZipFile) -> _SheetList:
         targets=resolved,
         index_capped=truncated or rels_truncated or workbook_capped or rels_capped,
         undrawn=undrawn,
-        hidden=hidden,
+        hidden_states=hidden_states,
     )
 
 
@@ -2182,6 +2297,16 @@ def _stream_sheet(handle, strings: list[str], styles, budget: int, text: _TextBu
     #: and a collapsed outline group write, so the sheet a reader sees in Excel
     #: can be a strict subset of this one.
     hidden_parts = False
+    #: Whether this worksheet carries a `<drawing r:id>` -- a chart, a picture
+    #: or a shape anchored on it. Read for one reason: a sheet that holds only
+    #: a drawing produces no `<row>`, and the macro then prints "This sheet is
+    #: empty." about the tab that is the point of the workbook. That is the
+    #: exact false statement `_UNDRAWN_SHEET_KINDS` was added to stop, and it
+    #: was reachable through the commoner route -- `ws.add_chart()` and Excel's
+    #: own dashboard sheet are ordinary WORKSHEETS, `Type=.../worksheet`, not
+    #: chart sheets. Never read to act on the drawing itself: nothing here
+    #: renders one.
+    drawing = False
     with handle:
         part = _XmlPart()
         while True:
@@ -2194,10 +2319,15 @@ def _stream_sheet(handle, strings: list[str], styles, budget: int, text: _TextBu
             standing += len(drained)
             for element in drained:
                 tag = _local(element, _SPREADSHEET_NS)
+                # Recorded ALONGSIDE the chain below rather than as an arm of
+                # it: this is one fact about the sheet as a whole, not a step
+                # in reading its rows, and an `|=` keeps the branch count of
+                # this loop where it was.
+                drawing |= tag == "drawing"
                 if tag == "col":
-                    # `<cols>` is not read for widths -- every column here is
-                    # the same width, which `notes` already says -- so this is
-                    # the only thing it is read for.
+                    # `<cols>` is not read for widths -- the file's own column
+                    # widths are not shown, which `notes` already says -- so
+                    # this is the only thing it is read for.
                     hidden_parts = hidden_parts or _is_true(element.get("hidden"))
                 elif tag == "row":
                     hidden_parts = hidden_parts or _is_true(element.get("hidden"))
@@ -2249,7 +2379,7 @@ def _stream_sheet(handle, strings: list[str], styles, budget: int, text: _TextBu
                 # list itself, so the tree the parser holds is bounded by one
                 # chunk rather than by the file.
                 break
-    return rows, tail, truncated, capped, wide, hidden_parts
+    return rows, tail, truncated, capped, wide, hidden_parts, drawing
 
 
 def _read_sheet(
@@ -2279,7 +2409,7 @@ def _read_sheet(
     except (KeyError, *_MEMBER_READ_ERRORS) as exc:
         raise OfficePreviewError("This file could not be read -- it may be corrupt.") from exc
     read = _stream_sheet(handle, strings, styles, budget, text)
-    rows, tail, truncated, capped, wide, hidden_parts = read
+    rows, tail, truncated, capped, wide, hidden_parts, drawing = read
     # ASCENDING, before anything reasons about what a `rowspan` reaches. A
     # `<row>` element out of order is not a shape Excel writes and is a shape
     # a hostile file can: a span anchored on a row emitted BELOW the row it
@@ -2302,6 +2432,7 @@ def _read_sheet(
         capped=capped,
         wide=wide,
         hidden_parts=hidden_parts,
+        drawing=drawing,
     )
 
 
@@ -2658,7 +2789,7 @@ def _sheet_list_notes(listing: _SheetList) -> list[str]:
     return notes
 
 
-def _hidden_note(listing: _SheetList, sheets: list[Sheet]) -> str | None:
+def _hidden_note(hidden_sheet_shown: bool, sheets: list[Sheet]) -> str | None:
     """The one sentence for everything on screen that Excel does not show.
 
     Nothing in this module reads a visibility flag in order to ACT on it: a
@@ -2673,10 +2804,74 @@ def _hidden_note(listing: _SheetList, sheets: list[Sheet]) -> str | None:
 
     One sentence and not three, because the three are the same fact about
     different axes and a reader needs the fact, not the axis.
+
+    `hidden_sheet_shown` is a fact about the sheets ON SCREEN and not about
+    the workbook: `_SheetList.hidden_states` covers every sheet the file
+    lists, and a hidden one past `_MAX_SHEETS` printed this sentence with
+    nothing hidden anywhere in front of the reader. Same rule as
+    `hidden_parts`, which was already per drawn sheet.
     """
-    if not listing.hidden and not any(sheet.hidden_parts for sheet in sheets):
+    if not hidden_sheet_shown and not any(sheet.hidden_parts for sheet in sheets):
         return None
     return "Rows, columns and sheets the file hides are shown here; Excel does not show them."
+
+
+def _per_sheet_notes(sheets: list[Sheet], drawn_only: list[str]) -> list[str]:
+    """The sentences that are about ONE sheet, in the order the tabs are in.
+
+    PER SHEET, and naming the sheet. With tabs, three of the four sheets are
+    off screen, so "a sheet was longer than 200 rows" no longer tells a reader
+    which grid in front of them is the incomplete one -- and with a shared
+    budget it is not even a fixed number any more.
+
+    `drawn_only` names the tabs that are not there at all, and they come
+    first: a sheet that was dropped is the largest difference from Excel on
+    this list, and it is the one a reader cannot discover from the screen.
+    """
+    notes = [
+        f"“{name}”: this sheet holds only a chart or a picture, which a preview does not draw." for name in drawn_only
+    ]
+    for sheet in sheets:
+        if sheet.wide:
+            notes.append(f"“{sheet.name}”: only the first {_MAX_COLUMNS} columns are shown.")
+        if sheet.capped:
+            notes.append(
+                f"“{sheet.name}”: this sheet stores more data than a preview reads, so reading stopped "
+                f"after {len(sheet.rows)} rows."
+            )
+        elif sheet.truncated:
+            notes.append(f"“{sheet.name}”: only the first {len(sheet.rows)} rows are shown.")
+    return notes
+
+
+def _drop_drawing_only_sheets(archive: zipfile.ZipFile, sheets: list[Sheet]) -> tuple[list[Sheet], list[str]]:
+    """`(the sheets to draw, the names of the ones that are only a drawing)`.
+
+    A sheet whose whole content is a chart or a picture produces no `<row>`,
+    and the macro says "This sheet is empty." about anything with no rows.
+    That is the same false sentence `_UNDRAWN_SHEET_KINDS` exists to stop,
+    reached by the commoner route: a dashboard sheet made with
+    `ws.add_chart()` is an ordinary WORKSHEET and its relationship `Type` says
+    so, so the type-keyed skip in `_sheet_targets()` cannot see it. Handled
+    the same way that one is -- the tab is dropped and the fact is said out
+    loud -- and NAMED, because unlike a chart sheet this one is picked out
+    after reading and its name is in hand. A drawing on a sheet that also has
+    rows keeps its tab: nothing about that one is false.
+    """
+    drawn_only = [sheet.name for sheet in sheets if sheet.drawing and not sheet.rows]
+    kept = [sheet for sheet in sheets if not (sheet.drawing and not sheet.rows)]
+    if not kept:
+        # Every tab read was a drawing, so there is no grid to answer with and
+        # `_read_spreadsheet()`'s "no sheets" refusal is the honest shape.
+        # WHICH of the two, for the reason that refusal already spells out:
+        # "No sheets could be found in this file" is a claim about the FILE.
+        raise _no_content_error(
+            archive,
+            "xl/media/",
+            "Every sheet a preview reads from this workbook holds only a chart or a picture, "
+            "which a preview does not draw.",
+        )
+    return kept, drawn_only
 
 
 def _read_spreadsheet(archive: zipfile.ZipFile) -> Preview:
@@ -2724,6 +2919,7 @@ def _read_spreadsheet(archive: zipfile.ZipFile) -> Preview:
         # that is the quantity the reader's browser and this process both pay,
         # and now also the quantity `_read_sheet()` spent to produce it.
         remaining -= grid_cells(sheet)
+    sheets, drawn_only = _drop_drawing_only_sheets(archive, sheets)
     notes = [
         # Named one attribute at a time rather than by the family, because
         # "fonts are not shown" was the almost-true kind: `_read_cell()` reads
@@ -2733,19 +2929,33 @@ def _read_spreadsheet(archive: zipfile.ZipFile) -> Preview:
         # sentence of `notes` against the file and finds it wrong has no
         # reason to believe the other four.
         "Cell colours, borders, italics and the file's own column widths are not shown; bold is.",
-        # The grid's own trade, said out loud: `table-layout: fixed` is what
-        # makes the frozen header and row numbers hold their place while a
-        # sheet scrolls, and it is also what clips a long value.
+        # The grid's own trade, said out loud, RE-MEASURED 2026-08-28 because
+        # both clauses of what this sentence used to say were false. It said
+        # "Every column is the same width here, so a value wider than its
+        # column is cut off on screen", on the theory that `table-layout:
+        # fixed` clips a long value. It does not, because the same rule set
+        # gives `table.office-grid` `width: max-content`: under a max-content
+        # table the specified `width: 9rem` is a MINIMUM, and a column whose
+        # content is wider is laid out at its content width. Measured in
+        # Chromium with the shipped declarations and a 1,999-character cell in
+        # column B of three: header widths [54, 144, 23476, 144] px, the long
+        # `<td>` 23,476px wide with `scrollWidth == clientWidth` -- so the
+        # columns are NOT all the same width and nothing is cut off. The
+        # `overflow: hidden; text-overflow: ellipsis` pair on those cells is
+        # dead for this purpose; what is actually true is that the grid grows
+        # sideways instead, which is the thing a reader has to do something
+        # about, and that the widths are this preview's and not the file's --
+        # the sentence above already says the second half.
         #
         # It used to go on: "select a cell to read its value above the grid".
         # That half is an instruction about a control that does not exist
         # unless `office_preview.js` built it -- the readout bar is
         # deliberately not in this fragment, and `initGrid()` is deliberately
-        # wrapped in a `try/catch` that degrades to the plain stack. Clipping
-        # is CSS and happens either way, so the true half stays here and the
+        # wrapped in a `try/catch` that degrades to the plain stack. So the
         # instruction moved into the bar's own placeholder ("Select a cell to
         # see its value."), where it cannot appear unless it works.
-        "Every column is the same width here, so a value wider than its column is cut off on screen.",
+        "Columns here are a fixed width of this preview's own, widened to fit a longer value, "
+        "so a wide sheet scrolls sideways rather than wrapping.",
         # Why the gutter skips numbers. Without this a reader who sees 1, 3, 4
         # concludes the preview dropped row 2 rather than that the file has no
         # such row.
@@ -2762,26 +2972,11 @@ def _read_spreadsheet(archive: zipfile.ZipFile) -> Preview:
         "percentages are converted, at full precision rather than the file's chosen digit places.",
         "A formula cell shows the value saved with the file, and is blank if the file saved none.",
     ]
-    if (hidden := _hidden_note(listing, sheets)) is not None:
+    if (hidden := _hidden_note(any(listing.hidden_states[:_MAX_SHEETS]), sheets)) is not None:
         notes.insert(0, hidden)
     notes[:0] = _text_budget_notes(text, strings_capped, styles_capped)
     notes[:0] = _sheet_list_notes(listing)
-    # PER SHEET, and naming the sheet. With tabs, three of the four sheets are
-    # off screen, so "a sheet was longer than 200 rows" no longer tells a
-    # reader which grid in front of them is the incomplete one -- and with a
-    # shared budget it is not even a fixed number any more. Built in reverse
-    # so the first sheet's fact ends up first.
-    for sheet in reversed(sheets):
-        if sheet.capped:
-            notes.insert(
-                0,
-                f"“{sheet.name}”: this sheet stores more data than a preview reads, so reading stopped "
-                f"after {len(sheet.rows)} rows.",
-            )
-        elif sheet.truncated:
-            notes.insert(0, f"“{sheet.name}”: only the first {len(sheet.rows)} rows are shown.")
-        if sheet.wide:
-            notes.insert(0, f"“{sheet.name}”: only the first {_MAX_COLUMNS} columns are shown.")
+    notes[:0] = _per_sheet_notes(sheets, drawn_only)
     if (media := _media_note(archive, "xl/media/")) is not None:
         notes.insert(0, media)
     return Preview(kind="spreadsheet", sheets=sheets, notes=notes)
@@ -2801,6 +2996,18 @@ def _own_runs(paragraph: ET.Element) -> Iterator[ET.Element]:
     `<w:txbxContent>` holds whole `<w:p>` elements, and those are paragraphs in
     their own right.
 
+    `<w:ruby>` is the other one, and it is the document twin of the `<rPh>`
+    exclusion `_si_text()` argues for on the spreadsheet half. A phonetic
+    guide -- 윗주 달기 in Korean Word, furigana in Japanese Word -- is
+    `<w:ruby><w:rt>READING</w:rt><w:rubyBase>TEXT</w:rubyBase></w:ruby>`, and
+    both halves hold ordinary `<w:r>` elements. Walked whole, the READING
+    comes out first and is concatenated into the running sentence: `漢字` with
+    the reading `한자` read `한자漢字`, a word that is in no document, which is
+    exactly the standard `_run_text()` keeps `<w:noBreakHyphen/>` for. Only
+    `<w:rubyBase>` is descended into, so the base text is kept where it stands
+    and the reading -- which Word draws in small type ABOVE it, or not at all,
+    never inline -- is dropped.
+
     An explicit stack rather than recursion, because the depth is the file's
     to choose and a `RecursionError` out of an unauthenticated GET is the
     shape this module's backstop exists to stop being necessary.
@@ -2813,6 +3020,9 @@ def _own_runs(paragraph: ET.Element) -> Iterator[ET.Element]:
             continue
         if name == "r":
             yield node
+            continue
+        if name == "ruby":
+            stack.extend(child for child in reversed(node) if _local(child, _DOCUMENT_NS) == "rubyBase")
             continue
         stack.extend(reversed(node))
 
@@ -2869,8 +3079,11 @@ def _paragraph_runs(paragraph: ET.Element, text_budget: _TextBudget | None = Non
                 text_budget.exhausted = True
             break
         properties = node.find(f"{_DOCUMENT_NS}rPr")
-        bold = properties is not None and properties.find(f"{_DOCUMENT_NS}b") is not None
-        italic = properties is not None and properties.find(f"{_DOCUMENT_NS}i") is not None
+        # `_toggle_on()` and not `is not None` -- see its docstring. `<w:b
+        # w:val="0"/>` is the run that turns bold OFF against a bold style,
+        # and reading presence emitted `<strong>` for exactly those runs.
+        bold = properties is not None and _toggle_on(properties.find(f"{_DOCUMENT_NS}b"), f"{_DOCUMENT_NS}val")
+        italic = properties is not None and _toggle_on(properties.find(f"{_DOCUMENT_NS}i"), f"{_DOCUMENT_NS}val")
         text = _run_text(node)
         if text:
             clipped = _clip(text)
@@ -2966,6 +3179,33 @@ def _trim_runs(runs: list[Run]) -> list[Run]:
     return [run for run in trimmed if run.text]
 
 
+def _numbering(numbering: ET.Element | None) -> ET.Element | None:
+    """`<w:numPr>` if it applies numbering, `None` if it REMOVES it.
+
+    `<w:numPr><w:ilvl w:val="0"/><w:numId w:val="0"/></w:numPr>` is not a list
+    item. ECMA-376 §17.9.18: a `numId` of 0 means no numbering is applied, and
+    it is the direct formatting Word writes to take one paragraph out of a
+    list whose numbering it would otherwise inherit from its style -- an
+    un-numbered note under the previous item. Nothing here read `<w:numId>` at
+    all, so that paragraph became a second `<li>` and `_group_lists()` folded
+    it into the neighbouring list, changing what the list contains.
+
+    An ABSENT `<w:numId>` is not the same thing and stays a list item: the
+    paragraph is then taking its numbering from its style, which is what a
+    `<w:numPr>` carrying only `<w:ilvl>` means. Read through `_declared_count`
+    so a `numId` of `"9" * 4400` is a bound and not a `ValueError`, with a
+    default of -1: any value the pattern refuses is treated as numbering
+    applied, which is the direction that shows a marker the file may not have
+    rather than dropping one it does.
+    """
+    if numbering is None:
+        return None
+    identifier = numbering.find(f"{_DOCUMENT_NS}numId")
+    if identifier is not None and _declared_count(identifier.get(f"{_DOCUMENT_NS}val"), -1) == 0:
+        return None
+    return numbering
+
+
 def _list_level(numbering: ET.Element | None) -> int:
     """`<w:numPr><w:ilvl w:val>` -> 0..`_MAX_LIST_DEPTH`.
 
@@ -3055,12 +3295,31 @@ def _page_setup(section: ET.Element) -> PageSetup | None:
     left, right = _twips(margins, "left"), _twips(margins, "right")
     if top is None or bottom is None or left is None or right is None:
         return None
+    # A BINDING GUTTER is extra space added on top of `w:left`/`w:right`
+    # (ECMA-376 §17.6.11), on one edge only, so it does not disturb the pair
+    # check below: `d_gutter.docx` and `d_nogutter.docx` differ by
+    # `w:gutter="720"` alone and produced the same class and the same note.
+    # This comment used to say gutters "land here, and are reported" at the
+    # pair check, and they never did -- the sentence was about mirror margins,
+    # whose inner and outer edges really are unequal. What it cost: Word's
+    # measure for Letter with 1in margins and a half-inch gutter is
+    # 12240 - 1440 - 1440 - 720 = 8640 twips = 576px, against the 816 - 2x96 =
+    # 624px this preview lays out -- 8.3% wide, under a note telling the
+    # reader the page is the file's own, and `paginate()` divides by it.
+    # A gutter is asymmetric by construction and `office.css` has one
+    # symmetric class per step, so it is the rejection this docstring means:
+    # reject, never clamp, and `_read_document()` says which sheet the reader
+    # is on. An ABSENT attribute is no gutter and is the ordinary case (both
+    # `.docx` files in the vault carry `w:gutter="0"`); anything present that
+    # is not zero -- including a value `_twips()` refuses -- falls back whole.
+    if margins.get(f"{_DOCUMENT_NS}gutter") is not None and _twips(margins, "gutter") != 0:
+        return None
     top_steps, bottom_steps = _margin_steps(top), _margin_steps(bottom)
     left_steps, right_steps = _margin_steps(left), _margin_steps(right)
     # One class carries one number, so a page whose two vertical margins are
     # different after rounding is a page this preview cannot draw -- and
     # picking one of them would invent the third number the paragraph above
-    # refuses. Mirror margins and binding gutters land here, and are reported.
+    # refuses. Mirror margins land here, and are reported.
     if top_steps is None or top_steps != bottom_steps or left_steps is None or left_steps != right_steps:
         return None
     paper_width, paper_height = (_px(dimension) for dimension in _PAPERS[paper])
@@ -3091,7 +3350,7 @@ def _paragraph_block(paragraph: ET.Element, text_budget: _TextBudget) -> Block |
     if properties is not None:
         style_element = properties.find(f"{_DOCUMENT_NS}pStyle")
         style = (style_element.get(f"{_DOCUMENT_NS}val") or "") if style_element is not None else ""
-        numbering = properties.find(f"{_DOCUMENT_NS}numPr")
+        numbering = _numbering(properties.find(f"{_DOCUMENT_NS}numPr"))
     lowered = style.lower()
     heading = _HEADING_STYLE_RE.fullmatch(lowered)
     if heading is not None:
@@ -3106,7 +3365,7 @@ def _paragraph_block(paragraph: ET.Element, text_budget: _TextBudget) -> Block |
         return Block(kind="subtitle", runs=runs)
     if lowered in _QUOTE_STYLES:
         return Block(kind="quote", runs=runs)
-    if numbering is not None or lowered.startswith("list"):
+    if numbering is not None or _LIST_STYLE_RE.fullmatch(lowered) is not None:
         # `ordered` stays what it always was: a style name that says so. It
         # picks a MARKER, never a number -- see `_read_document()`'s note.
         return Block(kind="list-item", runs=runs, level=_list_level(numbering), ordered="number" in lowered)

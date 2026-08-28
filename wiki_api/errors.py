@@ -19,6 +19,7 @@ from wiki_api.storage.exceptions import (
     CompositionTwinError,
     DestinationExistsError,
     InvalidPagePathError,
+    LiveFileChangedError,
     PageConflictError,
     PageEncodingError,
     PageNotFoundError,
@@ -60,6 +61,31 @@ _SIMPLE_DETAIL_HANDLERS: tuple[tuple[type[Exception], int], ...] = (
     # no OSError text, no server filesystem path -- so it is safe under
     # this table's bare `{"detail": str(exc)}` handler.
     (CompositionTwinError, 409),
+    # 409 for the third time, and the row that has to come with a warning
+    # about ORDER-INDEPENDENCE: `LiveFileChangedError` is a SUBCLASS of
+    # `StorageCorruptionError` two rows down, so both rows match it.
+    # Starlette resolves a handler by walking the raised type's own MRO
+    # (`ExceptionMiddleware._lookup_exception_handler`), never by
+    # registration order, so the subclass row wins wherever it sits in
+    # this tuple -- but a reader who assumes first-match-wins would move
+    # it and change nothing, and a reader who assumes last-match-wins
+    # would move it and think they had.
+    #
+    # Why 409 rather than the 500 it inherited until round 52: this is a
+    # conflict the SERVER discovered on its own -- another program saved
+    # the page between this request's capture and its rename -- with no
+    # client expectation to have been wrong about, which is the same line
+    # the two rows above draw. `LiveFileChangedError`'s own docstring
+    # (storage/exceptions.py) had already written this fix down, and
+    # shipping it as a 500 was measurably wrong in practice, not just on
+    # paper: a browser save colliding with an Obsidian save is an ORDINARY
+    # event in the deployment SPEC §4.5 describes, and a 500 is what a
+    # reverse proxy logs as a server fault, what uptime monitoring counts
+    # as downtime, and the one status a retry-on-5xx client is most likely
+    # to retry -- against a write the server deliberately refused. The
+    # refusal message itself is unchanged and still reaches the client;
+    # only the status did.
+    (LiveFileChangedError, 409),
     # 422: a real resource, but its current on-disk representation can't be processed.
     (PageEncodingError, 422),
     # 500s: never the client's fault -- str(exc) is safe to expose for all
@@ -506,13 +532,26 @@ def register_exception_handlers(app: FastAPI) -> None:
         detail = f"{field}: {msg}"
         return JSONResponse(status_code=422, content={"detail": detail})
 
-    # PageNotFoundError/VersionNotFoundError (404), InvalidPagePathError
-    # (400), PageEncodingError (422 -- the path resolved to a real
-    # resource, but its current on-disk representation can't be
-    # processed), StorageMisconfiguredError/StorageAccessError/
-    # StorageCorruptionError (500 -- never the client's fault; str(exc) is
-    # safe to expose for all three, see their own docstrings on why) are
-    # all registered via the _SIMPLE_DETAIL_HANDLERS loop above.
+    # Every exception whose handler is just `{"detail": str(exc)}` is
+    # registered by the _SIMPLE_DETAIL_HANDLERS loop above rather than
+    # here. This comment used to WRITE THAT TUPLE OUT -- seven types with
+    # their statuses, closing "are all registered via the
+    # _SIMPLE_DETAIL_HANDLERS loop above" -- and by round 52 the tuple had
+    # nine rows: it had silently dropped both 409s, `DestinationExistsError`
+    # and `CompositionTwinError`, i.e. exactly the two whose status is
+    # neither 404/400/422 nor 500. That is the rot AGENTS.md names three
+    # times over (`templating.py`'s trust-boundary count, `markup.py`'s
+    # constant list,
+    # `_GLOBAL_RULES_THAT_REACH_THE_PAPER`): a written-out list beside a
+    # property, which falls behind the first time the property grows. It
+    # also did real damage rather than merely being untidy -- a reader
+    # consulting it to decide whether a new exception needed a handler
+    # would conclude this loop only ever produces 404/400/422/500 and let
+    # a conflict-shaped condition inherit a 500, which is precisely what
+    # `LiveFileChangedError` did until round 52 gave it the 409 row above.
+    # So the list is gone and not re-spelled: the tuple is a dozen lines
+    # up, it is short, and it is the copy that cannot rot. Each row's own
+    # comment there carries the reasoning for its status.
 
     app.add_exception_handler(StarletteHTTPException, _handle_http_exception)
 
@@ -523,15 +562,51 @@ def register_exception_handlers(app: FastAPI) -> None:
         # handler above, all producing the same {"detail": ...} JSON
         # shape -- but anything NOT registered here (a bug in this app's
         # own code, or a third-party dependency raising something this
-        # app never anticipated -- e.g. assets.py's own documented
-        # FileResponse TOCTOU RuntimeError, a concurrently-deleted asset
-        # file making Starlette's FileResponse.__call__() raise) fell all
-        # the way through to Starlette's generic ServerErrorMiddleware
-        # instead, whose fallback is a bare `text/plain`
-        # "Internal Server Error" -- breaking the one guarantee every
-        # other response in this app makes, the same class of gap the
-        # `ResponseValidationError` handler above was already added to
-        # close for a different, narrower trigger.
+        # app never anticipated) fell all the way through to Starlette's
+        # generic ServerErrorMiddleware instead, whose fallback is a bare
+        # `text/plain` "Internal Server Error" -- breaking the one
+        # guarantee every other response in this app makes, the same class
+        # of gap the `ResponseValidationError` handler above was already
+        # added to close for a different, narrower trigger.
+        #
+        # This paragraph used to name a concrete trigger -- "assets.py's
+        # own documented FileResponse TOCTOU RuntimeError, a concurrently-
+        # deleted asset file making Starlette's FileResponse.__call__()
+        # raise" -- and round 52 measured that both halves of it are
+        # wrong, in opposite directions.
+        #
+        # That RuntimeError cannot occur here at all. Starlette raises it
+        # only inside `if self.stat_result is None:` (starlette 1.3.1,
+        # responses.py), and `get_asset()` always passes
+        # `stat_result=stat_result` -- deliberately, per its own comment,
+        # which is the whole point of passing it. There is no FileResponse
+        # in this app that can take that branch.
+        #
+        # What a concurrently-deleted asset really raises is a
+        # `FileNotFoundError` from `anyio.open_file` inside
+        # `FileResponse._handle_simple` -- AFTER that method has already
+        # sent `http.response.start`. This handler does run and does log
+        # it, but `ServerErrorMiddleware` sends a handler's response only
+        # `if not response_started`, so nothing of this response reaches
+        # the wire. Reproduced deterministically (unlink the file inside a
+        # wrapped `anyio.open_file`, then GET the asset through the real
+        # app): the client gets `200 OK` carrying
+        # `content-length: 4008`, a matching ETag and Last-Modified, and
+        # ZERO body bytes -- neither the `{"detail": ...}` shape this
+        # paragraph promised for that trigger, nor the bare `text/plain`
+        # it named as the pre-fix behaviour. A HEAD is the same: this
+        # app's own `HeadAsGetMiddleware` rewrites the method to GET, so
+        # Starlette's `send_header_only` short-circuit does not apply and
+        # the file is opened after the headers went out there too.
+        #
+        # So this handler's real value is the exceptions raised BEFORE a
+        # response starts -- which is every unmapped exception raised in a
+        # route function, a dependency, or response serialization, i.e.
+        # everything this app itself raises. Once bytes are on the wire no
+        # ASGI-level handler anywhere can change the answer, and the asset
+        # TOCTOU is on the wrong side of that line. Closing it would mean
+        # not sending `http.response.start` until the file is open, which
+        # is Starlette's `FileResponse` to change, not this module's.
         #
         # What this does NOT do is fix the accompanying HEAD-request
         # contract violation -- found auditing this in round 47, where

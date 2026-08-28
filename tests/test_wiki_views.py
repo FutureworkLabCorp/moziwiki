@@ -478,6 +478,55 @@ def test_wiki_edit_view_save_handles_a_network_level_fetch_failure(client):
     assert "alert('Save failed: ' + e.message" in save_fn_body
 
 
+def test_format_date_trims_to_the_minute_and_hands_back_any_other_shape_whole(client):
+    """The one filter every timestamp on every screen goes through, asserted.
+
+    Regression test for a confirmed round-52 audit finding: `format_date()`
+    was the only function in `wiki_api/` with 100% mutation survival. All six
+    of its mutants lived through the whole suite -- `>= 16` to `>` and to
+    `<=`, `== "T"` to `!=`, `and` to `or`, and BOTH `return`s replaced by
+    `return None`. The last pair is the load-bearing one: the function could
+    answer `None` to every input, every history row and every version header
+    could render the literal string "None", and nothing failed. It is
+    registered as a Jinja filter and reaches the screen through
+    `_macros.html`'s `meta_text`, so that is four screens (the page header,
+    `history`, `list_pages`, `recent_changes`) with no assertion behind them.
+
+    One case per mutant, and then the same value through a real response,
+    because a unit test on a filter cannot see it being unregistered.
+    """
+    from wiki_api.templating import format_date
+
+    # The shape SimpleRCS's engine records, and the whole point of the filter:
+    # microseconds are noise, so 26 characters become 16.
+    assert format_date("2026-08-04T18:10:20.442418") == "2026-08-04 18:10"
+    # `>= 16`, not `> 16`: a timestamp recorded to the minute is already
+    # exactly the length this trims to.
+    assert format_date("2026-08-04T18:10") == "2026-08-04 18:10"
+    # `>= 16`, not `<= 16`: one character short is a shape this does not own.
+    assert format_date("2026-08-04T18:1") == "2026-08-04T18:1"
+    # `== "T"`, not `!=`: same length, same fields, no ISO separator.
+    assert format_date("2026-08-04 18:10:20") == "2026-08-04 18:10:20"
+    # `and`, not `or`: with `or` this raises IndexError rather than falling
+    # back, which is the docstring's promise inverted into a 500.
+    assert format_date("nope") == "nope"
+    assert format_date("") == ""
+
+    client.put("/pages/hello.md", json={"content": "v1\n"})
+    recorded = client.get("/pages/hello.md/history").json()[0]["date"]
+    assert "T" in recorded and len(recorded) >= 16, recorded
+    shown = client.get("/wiki/hello.md/history")
+    assert shown.status_code == 200
+    assert format_date(recorded) in shown.text, recorded
+    # And the raw one is not also on the page: a filter that stopped being
+    # applied would leave both readings true if this only looked for the
+    # trimmed one.
+    assert recorded not in shown.text
+    assert re.search(r"·\s*\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?![\d.])", shown.text), (
+        "no minute-precision timestamp on the history screen at all"
+    )
+
+
 def test_wiki_history_view_and_diff(client):
     client.put("/pages/hello.md", json={"content": "v1\n"})
     client.put("/pages/hello.md", json={"content": "v1\nv2\n"}, headers={"If-Match": "*"})
@@ -3206,9 +3255,14 @@ def test_the_preview_body_height_is_the_flex_columns_and_not_arithmetic_on_the_h
     # `.office-preview-body` used to budget its own height by subtracting a
     # guessed header from the viewport -- `max-height: calc(85vh - 3.5rem)`,
     # and `calc(100dvh - 3.5rem)` at the phone breakpoint. 3.5rem is 56px and
-    # the header has never been 56px: it is 63px with a one-line title and
-    # grows without bound, because `.office-preview-title` is `overflow-wrap:
-    # anywhere` and the file's own name goes into it verbatim. The surplus was
+    # the header has never been 56px: it is 63px with a one-line title, and it
+    # GREW WITHOUT BOUND until round 52 clamped the title to two lines,
+    # because `.office-preview-title` is `overflow-wrap: anywhere` and the
+    # embed's own label goes into it verbatim -- every number below was
+    # measured in that state. The clamp is not a reason to guess again: 63px
+    # is not 56px either, and the test under it is that this file writes no
+    # number down at all. What the clamp is for is the sticky outline pane,
+    # which cannot take this fix -- see the test below. The surplus was
     # not scrolled but CLIPPED -- `dialog.office-preview-dialog` is `overflow:
     # hidden`, and `dialog.scrollTop` stayed 0 through six wheel events and an
     # End keypress -- and what sits at the bottom of the body is the NOTES,
@@ -3259,6 +3313,90 @@ def test_the_preview_body_height_is_the_flex_columns_and_not_arithmetic_on_the_h
     assert any("flex: 0 0 auto" in b for b in heads), (
         "the header can shrink in the flex column now, so the download button is no longer the fixed row"
     )
+
+
+def test_the_sticky_outline_pane_budgets_against_a_header_that_has_a_ceiling():
+    # Regression test for a confirmed round-52 audit finding, and the other
+    # half of the test above. The BODY stopped guessing the header in round 51
+    # because the flex column hands it its height. The outline pane cannot
+    # take that fix and had gone on carrying the retired guess: `.office-doc:
+    # has(.office-outline) > .office-outline` was `position: sticky; top: 0;
+    # max-height: calc(85vh - 3.5rem)` -- the identical 56px the rule above
+    # records as never having been the header's height.
+    #
+    # A sticky pane must not exceed the SCROLLPORT it is sticky in, and that
+    # number is not one CSS can be told here: the dialog is content-sized with
+    # a `max-height`, so nothing definite propagates down. Measured in
+    # Chromium 151: a probe child of `.office-preview-body` with `height:
+    # 100%` computes to 0px, and re-cutting the grid so the desk scrolls
+    # (`.office-doc { height: 100%; grid-template-rows: minmax(0, 1fr) auto }`)
+    # still laid the document out at its full 18,497.9px against a 675.6px
+    # body. So the pane budgets by arithmetic, and the only way arithmetic can
+    # be safe is for the header to have a ceiling -- which it did not, because
+    # `office_preview.js` puts the embed anchor's own `textContent` (the
+    # wikilink's LABEL, page content) into the title verbatim.
+    #
+    # Measured before, `outline130.docx` with a 252-character label, Chromium
+    # 151 at 1400x900 and 1600x1000: header 87.4px, body 675.6px, pane 709px
+    # -- 32.4px of it drawn below the dialog's bottom edge and clipped there
+    # by `dialog { overflow: hidden }` -- and with the pane scrolled to its own
+    # end (`scrollTop === scrollHeight - clientHeight`, 2892 === 2892) the last
+    # row "Heading number 119 of the outline" still ended 15.9px past the
+    # dialog: half-cut, with nowhere further to scroll. With a 2,000-character
+    # label the header was 524.1px at 992x900 and 2,999px at 390x844, where the
+    # body was 0px -- a preview showing nothing but its own title.
+    #
+    # After, at 992x900, 1400x900, 1600x600, 1600x1000 and 390x844 and with
+    # labels of 15, 252 and 1,998 characters: the header is 63px or 66.6px,
+    # never more; the pane ends 28.4-32px ABOVE the dialog's bottom edge; and
+    # the last row ends 44.9px above it in every wide case with a wrapped
+    # label, 48.5px with a one-line one. The label is
+    # untouched in the DOM (252 and 1,998 characters read back), so the
+    # accessible name is still the whole of it.
+    from wiki_api.templating import _OFFICE_CSS
+
+    rules = _office_css_rules(_OFFICE_CSS)
+    panes = [
+        (query, selector, body)
+        for query, selector, body in rules
+        if ".office-outline" in selector and "position: sticky" in body
+    ]
+    assert len(panes) == 1, [selector for _query, selector, _body in panes]
+    query, selector, body = panes[0]
+    cap = re.search(r"max-height:\s*calc\(85vh\s*-\s*([\d.]+)rem\)", body)
+    assert cap, f"@media {query} {{ {selector} {{{body}}} }} no longer budgets the sticky pane at all"
+    assert cap.group(1) == "6", (
+        f"the sticky outline pane budgets 85vh - {cap.group(1)}rem; 3.5rem is the guess the body above "
+        "retired, and anything under the header's own ceiling hangs the pane below the dialog"
+    )
+
+    titles = [(query, selector, body) for query, selector, body in rules if ".office-preview-title" in selector]
+    assert len(titles) == 1, [selector for _query, selector, _body in titles]
+    _query, _selector, title = titles[0]
+    assert "display: -webkit-box" in title and "-webkit-line-clamp: 2" in title, (
+        f"the dialog title is no longer clamped, so a long embed label grows the header without bound: {title}"
+    )
+    assert "overflow: hidden" in title, title
+    ceiling = re.search(r"max-height:\s*([\d.]+)rem", title)
+    assert ceiling, (
+        f"the title's clamp has no fallback bound: an engine that does not know `display: -webkit-box` "
+        f"drops the clamp with it and the header is unbounded again: {title}"
+    )
+    assert ceiling.group(1) == "4", ceiling.group(1)
+
+    # The arithmetic, in absolute pixels at the 16px root these rem values were
+    # measured at. 24px is the header's own `padding: 0.75rem 1rem` top and
+    # bottom; 2px is the dialog's two 1px borders, which come out of the same
+    # 85vh. The clamped title measures 42.6px, so the header is 66.6px in
+    # force; 64px is what it can reach where only the fallback bound applies.
+    pane_px = float(cap.group(1)) * 16
+    title_px = float(ceiling.group(1)) * 16
+    assert (pane_px, title_px) == (96.0, 64.0)
+    assert pane_px >= 24 + title_px + 2, (
+        f"the pane budgets {pane_px}px against a header that can reach {24 + title_px}px, "
+        "so its bottom is drawn below the dialog and clipped"
+    )
+    assert pane_px >= 24 + 42.6 + 2
 
 
 def test_unresolved_wikilink_has_non_color_marker(client):

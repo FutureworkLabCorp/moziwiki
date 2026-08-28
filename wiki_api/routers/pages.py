@@ -78,7 +78,20 @@ router = APIRouter(prefix="/pages", tags=["pages"], responses={422: {"model": Er
 # 404: every route that has to find an existing page (or an existing version
 # of one). `GET /{path}/backlinks` deliberately does not -- see its own
 # comment -- and `GET ""` has no path parameter, so those two are the only
-# routes here that keep the bare router-level block.
+# routes here that keep the bare router-level block. Round 50's sweep said
+# it "drove every route/method pair on this router and diffed the real
+# status against the published spec" and then MISSED one: `DELETE /{path}`
+# on a page that isn't there raises `PageNotFoundError` and answers 404,
+# and its `responses=` block declared 400/412/428 only, so `app.openapi()`
+# reported `['204','400','412','422','428']` against its sibling GET's
+# `['200','400','404','422']`. Round 52 added it. Nothing had caught the
+# miss because nothing PINNED the sweep's result, which is the durable
+# half of the fix: `test_every_status_this_router_really_answers_is_in_the
+# _published_spec` (tests/test_pages.py) drives a table of real requests
+# through this router and fails on any status it OBSERVES that the
+# generated spec does not declare. It is not a proof of exhaustiveness --
+# no test can drive a status nobody thought to provoke -- but it turns
+# "a round once diffed this" into something that re-runs.
 _BAD_PATH_RESPONSE = {
     "model": ErrorDetail,
     "description": "The page path has an empty, `.` or `..` segment.",
@@ -587,28 +600,43 @@ def read_page(
         400: _BAD_PATH_RESPONSE,
         201: {"model": PageRead, "description": "Page created", "headers": _ETAG_RESPONSE_HEADER},
         # 409 added in round 47's second pass, alongside the storage-layer
-        # gate that produces it. This is the only 409 this route can return
-        # and it is NOT a precondition failure -- no If-Match/If-None-Match
-        # value makes the write succeed, because the collision is with a
-        # DIFFERENT path -- so a client/codegen consumer that reads 412 as
-        # "retry with a fresh ETag" would loop forever on it. Same
-        # undocumented-but-reachable gap round 23 closed for 412 on this
-        # route, and it matters more here: 412's shape is at least
+        # gate that produces it. It is NOT a precondition failure -- no
+        # If-Match/If-None-Match value makes the write succeed, because the
+        # collision is with a DIFFERENT path -- so a client/codegen consumer
+        # that reads 412 as "retry with a fresh ETag" would loop forever on
+        # it. Same undocumented-but-reachable gap round 23 closed for 412 on
+        # this route, and it matters more here: 412's shape is at least
         # documented on the sibling routes, while this status had no entry
         # anywhere in the generated spec.
+        #
+        # This comment said "the only 409 this route can return" until round
+        # 52, when `errors.py` gave `LiveFileChangedError` a 409 row of its
+        # own and there were two. One OpenAPI entry can carry only one
+        # description per status, so the text below names both causes rather
+        # than a second row being invented for a status that already has
+        # one. They differ in exactly the way a client cares about: the
+        # composition twin is permanent (nothing the client can send fixes
+        # it), the live-file collision is transient (re-read and decide
+        # again). Both share the property this entry exists to advertise --
+        # neither is a precondition failure.
         409: {
             "model": ErrorDetail,
             "description": (
-                "The page cannot be CREATED under this name because a different name already "
-                "in that directory -- the page's own, or one of its parent folders' -- differs "
-                "from it only in Unicode composition (e.g. precomposed `회의` vs. the same "
-                "syllables decomposed into Jamo). The two render identically, in a listing and "
-                "in a `[[wikilink]]`, so nothing could address either one. Not a precondition "
-                "failure: no `If-Match`/`If-None-Match` value makes it succeed. The message "
-                "names the Unicode normal form the existing name is stored in -- the one thing "
-                "that distinguishes them -- and never echoes that name, which would print as "
-                "the caller's own. Updating a page that already exists is unaffected, so an "
-                "already-twinned vault stays writable."
+                "A conflict the server found on its own. Neither cause is a precondition "
+                "failure: no `If-Match`/`If-None-Match` value makes either succeed. (1) The page "
+                "cannot be CREATED under this name because a different name already in that "
+                "directory -- the page's own, or one of its parent folders' -- differs from it "
+                "only in Unicode composition (e.g. precomposed `회의` vs. the same syllables "
+                "decomposed into Jamo). The two render identically, in a listing and in a "
+                "`[[wikilink]]`, so nothing could address either one. The message names the "
+                "Unicode normal form the existing name is stored in -- the one thing that "
+                "distinguishes them -- and never echoes that name, which would print as the "
+                "caller's own. Updating a page that already exists is unaffected, so an "
+                "already-twinned vault stays writable. (2) Another program saved this page on "
+                "disk between the moment this request read it and the moment it was about to "
+                "write, so the write was refused and that other change is still on disk -- your "
+                "content was NOT written to the file. Unlike (1) this is transient: re-read the "
+                "page and re-apply your edit."
             ),
         },
         412: {"model": ConflictErrorDetail, "description": "Precondition Failed (If-Match/If-None-Match)"},
@@ -733,6 +761,32 @@ def write_page(
     # and routinely returns this same richer ConflictErrorDetail body.
     responses={
         400: _BAD_PATH_RESPONSE,
+        # 404 added in round 52. `delete_page()` raises `PageNotFoundError`
+        # for a page that isn't there and this route answered a real,
+        # undeclared 404 -- the one route in this module's own "every route
+        # that has to find an existing page" rule (see `_BAD_PATH_RESPONSE`
+        # above) that was still missing it. `If-Match: *` on a missing page
+        # 412s instead, which was already declared; the bare DELETE is the
+        # shape that 404s.
+        404: _NO_SUCH_PAGE_RESPONSE,
+        # 409 added in round 52, together with the `LiveFileChangedError`
+        # row in `errors.py`'s `_SIMPLE_DETAIL_HANDLERS`. Another program
+        # (Obsidian, rsync, a sync client) saving this page between this
+        # delete's capture of the live file and its `unlink()` makes the
+        # delete refuse, so the out-of-band edit stays on disk. Like the
+        # PUT's own 409 it is NOT a precondition failure -- no `If-Match`
+        # value makes it succeed -- but unlike that one it IS transient:
+        # the correct client response is to re-read the page and decide
+        # again, not to give up.
+        409: {
+            "model": ErrorDetail,
+            "description": (
+                "Another program saved this page on disk between the moment this request read it "
+                "and the moment it was about to remove it, so the delete was refused and that "
+                "other change is still on disk. Not a precondition failure: no `If-Match` value "
+                "makes it succeed. Re-read the page and decide again."
+            ),
+        },
         412: {"model": ConflictErrorDetail, "description": "Precondition Failed (If-Match)"},
         428: {
             "model": ErrorDetail,

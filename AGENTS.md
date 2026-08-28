@@ -215,15 +215,28 @@ docker compose up -d --build                   # containerised; see compose.yaml
   instead: a class name cannot carry a value at all. A `<style>` ELEMENT is
   strictly worse — it is a raw-text element, so escaping `<` does nothing and
   `</style>` ends it.
-- **A `<dialog>` opened with `showModal()` does not print.** Its contents are
-  in the TOP LAYER, and Chromium does not fragment top-layer content into the
-  print flow: `page.pdf()` returns the same pages of the document underneath
-  whether the dialog is open or closed, with every `@media print` rule inside
-  it computing exactly as written. Measured on the Office preview (6 pages
-  either way, sheets 1,259px tall with `break-after: page` live). Moving the
-  same DOM out of the dialog prints. So print CSS for anything inside a modal
-  dialog is unreachable rules — `office.css` records the measurement where
-  someone would otherwise add them back.
+- **A modal `<dialog>` IS painted onto every printed page — and this entry
+  said the exact opposite until 2026-08-28.** What it said was a real
+  measurement, not a guess: Chromium did not fragment top-layer content into
+  the print flow, so `page.pdf()` returned the same pages of the document
+  underneath whether the dialog was open or closed, every `@media print` rule
+  inside it computing exactly as written, and print CSS for anything inside a
+  modal was therefore unreachable rules. **That did not survive a Chromium
+  release.** Re-measured on 151.0.7922.34: with the dialog open, its content is
+  printed *over* the article — on a minimal repro, on every one of the four
+  pages, plus its button where the geometry puts one. The article prints
+  identically either way, so this is an overprint, not a replacement, and which
+  chrome lands on which page is a function of the dialog's own layout — which
+  is why the numbers for the real preview live in one place and not here. The
+  fix is one print-media rule setting `display: none` on
+  the dialog, and it needs **both** halves or it silently does nothing: it must
+  carry `[open]` to tie on specificity with the `display: flex` rule that opens
+  the dialog, and it must come after it to win by order (measured both ways —
+  without `[open]` the dialog computes `display: flex` in print media and still
+  prints). `office.css`'s PRINT block is the single site for the numbers and
+  for what still blocks that rule from landing; this entry deliberately keeps
+  none of its own. **Re-measure before trusting any print claim, this one
+  included** — the last one was reproducible right up until it wasn't.
 - **`max-width` on paper makes pagination a function of the window.**
   `.office-page` used to be `max-width: 51rem`, so the measure shrank with the
   dialog: the same document paginated to 85, 96 and 281 pages at panel widths

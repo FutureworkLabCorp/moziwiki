@@ -283,7 +283,13 @@ class SearchRead(BaseModel):
 class CheckLinksRequest(BaseModel):
     """Body for `POST /check-links` — content that has not been written yet."""
 
-    content: str = Field(description="The markdown to check. Need not correspond to any saved page.")
+    content: str = Field(
+        description=(
+            f"The markdown to check. Need not correspond to any saved page. Capped at "
+            f"{_MAX_CONTENT_BYTES} UTF-8 bytes, the same cap `PUT /pages/{{path}}` applies to the "
+            f"field of the same name."
+        ),
+    )
     path: str = Field(
         default="",
         description=(
@@ -291,6 +297,40 @@ class CheckLinksRequest(BaseModel):
             "an existing page; omit it for a draft that has no home yet."
         ),
     )
+
+    @field_validator("content")
+    @classmethod
+    def _content_must_not_exceed_byte_cap(cls, value: str) -> str:
+        # The SAME cap `PageWriteRequest.content` carries, and deliberately
+        # not a tighter one -- found auditing this in round 52, where this
+        # field had no bound of any kind. The rationale written on
+        # `_MAX_CONTENT_BYTES` ("so a single PUT can't force the server to
+        # buffer an unbounded body in memory before anything gets to reject
+        # it") applies verbatim here, and this route does strictly MORE
+        # per-byte work with the body than the PUT does: `unresolved_links()`
+        # runs the whole masking/extraction pipeline over it and
+        # `unresolved_assets()` runs the asset scan, both before any answer
+        # exists. Re-measured for round 52 through the real app, one request
+        # at a time, on a body of `[[x]] some words here` lines: 0.25 MB ->
+        # 0.7 s at a 103 MB process peak, 1 MB -> 2.7 s / 130 MB, 4 MB ->
+        # 9.8 s / 238 MB -- linear in both, and the PUT of the same body is
+        # a 422 in milliseconds. Unbounded, that slope puts a 200 MB body at
+        # several minutes of CPU and several GB of RSS in the one worker
+        # this deployment is documented to run, with no authentication in
+        # front of it (there is none in this POC).
+        #
+        # Not tighter than the write cap, because the two have to agree: this
+        # route's whole purpose is to check content that is ABOUT to be
+        # PUT, so a body the write surface would accept must be checkable.
+        # A cap here that bit first would refuse honest traffic and send the
+        # caller to save the page unchecked, which is worse than the cost it
+        # saves.
+        size = len(value.encode("utf-8"))
+        if size > _MAX_CONTENT_BYTES:
+            raise ValueError(
+                f"content is too large ({size} UTF-8 bytes) -- the cap is {_MAX_CONTENT_BYTES} bytes",
+            )
+        return value
 
 
 class CheckLinksRead(BaseModel):
@@ -523,7 +563,13 @@ class ReconcileFailureRead(BaseModel):
 class ReconcileRead(BaseModel):
     """What one `POST /reconcile` sweep found and did."""
 
-    scanned: int = Field(description="Pages examined.")
+    scanned: int = Field(
+        description=(
+            "Pages the sweep set out to examine -- the size of the page listing taken when it "
+            "started. A page DELETED or MOVED between that listing and the sweep reaching it is "
+            "still counted here, and is examined by nothing: see `in_sync`."
+        ),
+    )
     captured: list[PageSummary] = Field(
         default_factory=list,
         description=(
@@ -549,8 +595,15 @@ class ReconcileRead(BaseModel):
     )
     in_sync: int = Field(
         description=(
-            "`scanned` minus everything above -- pages whose live file already matched history. "
-            "Normally all of them; a sweep that captures nothing is the expected steady state."
+            "`scanned` minus everything above. Normally all of them; a sweep that captures "
+            "nothing is the expected steady state. Read it as an UPPER BOUND on the pages "
+            "verified to match history, not as a count of them: this number is computed by "
+            "subtraction, and a page whose live file vanished between the sweep's opening page "
+            "listing and the sweep reaching it lands in none of `captured`/`skipped`/`failed`, "
+            "so it is counted here despite never having been examined. That is an ordinary "
+            "outcome on a wiki people are editing -- delete a page, or move one, while a sweep "
+            "is running. It is also one-directional in the other sense the sweep's own docstring "
+            "describes: a page written AFTER the sweep passed it is in no count at all."
         ),
     )
 

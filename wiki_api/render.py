@@ -57,7 +57,9 @@ from wiki_api.markup import (
     WIKILINK_TEXT_HEADING,
     AliasIndex,
     asset_candidates,
-    block_start_at,
+    atx_heading_line,
+    block_span_at,
+    blockquote_depth,
     build_target_index,
     extend_past_combining_marks,
     mask_fenced_blocks,
@@ -1459,6 +1461,29 @@ def _extract_section(body: str, heading: str) -> str | None:
     Matched on the SLUG, not the raw text, so a link written with different
     spacing/punctuation than the heading still finds it, and so this agrees
     with the `#fragment` `_heading_fragment()` builds for the same input.
+
+    Which lines are headings is `markup.atx_heading_line()`'s answer -- found
+    auditing this in round 52. Both loops used `^(#{1,6})\\s+` anchored at
+    column 0, so they saw only a heading with no container and no indent,
+    while round 12's `_make_heading_id_hook()` above deliberately gives an
+    `id` to a heading nested inside a blockquote, an Obsidian callout or a
+    list item ("silently unreachable from a `[[Page#Heading]]` wikilink" is
+    what it was written to fix). That fix reached the id half only, so the
+    two halves disagreed in public: `[[Note#Section]]` navigated to such a
+    heading and `![[Note#Section]]` answered "No such section" for the same
+    heading on the same page, with nothing to suggest the container was the
+    difference. `_extract_block()` beside it never had the restriction
+    (`.search()`, not a column-0 match), so the two extractors disagreed
+    with each other about nesting as well.
+
+    A section found at blockquote DEPTH N ends where that quote does, not
+    merely at the next same-or-higher heading: a blank line closes a
+    blockquote per CommonMark, so `markup.blockquote_depth()` bounds the
+    walk and the page's ordinary text after the callout is not swept into
+    the quotation. A heading at a DIFFERENT depth is not a boundary at all,
+    in either direction -- a `> # Quoted` inside a top-level section is part
+    of it (as it always was: the old column-0 match could not see it either)
+    and must not truncate it.
     """
     want = slugify_heading(heading)
     lines = body.split("\n")
@@ -1490,18 +1515,20 @@ def _extract_section(body: str, heading: str) -> str | None:
     # with: mistune normalizes to `\n` and splits on nothing else, and
     # `mask_fenced_blocks` itself is written on `text.split("\n")`.
     scan_lines = mask_fenced_blocks(body).split("\n")
-    start = level = None
+    start = depth = level = None
     for i, scan_line in enumerate(scan_lines):
-        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", scan_line)
-        if m and slugify_heading(m.group(2)) == want:
-            start, level = i, len(m.group(1))
+        found = atx_heading_line(scan_line)
+        if found is not None and slugify_heading(found[2]) == want:
+            start, (depth, level, _text) = i, found
             break
     if start is None:
         return None
     out = [lines[start]]
     for i in range(start + 1, len(lines)):
-        m = re.match(r"^(#{1,6})\s+", scan_lines[i])
-        if m and len(m.group(1)) <= level:
+        if depth and blockquote_depth(scan_lines[i]) < depth:
+            break
+        found = atx_heading_line(scan_lines[i])
+        if found is not None and found[0] == depth and found[1] <= level:
             break
         out.append(lines[i])
     return "\n".join(out).strip("\n")
@@ -1531,7 +1558,7 @@ def _extract_block(body: str, block_id: str) -> str | None:
     referenced block. docs/SPEC.md §5.3.2's Tier 3 note pins the unit as a
     paragraph ("범위는 문단만"), and only the `^id` marker itself is stripped.
 
-    Where that block BEGINS is `markup.block_start_at()`'s answer, not a blank
+    Where that block BEGINS is `markup.block_span_at()`'s answer, not a blank
     line -- found auditing this in round 48, when this sentence said the block
     was "delimited by blank lines" and the walk back stepped over only a
     LEADING run of ATX headings. Both halves were wrong in the same direction:
@@ -1543,14 +1570,49 @@ def _extract_block(body: str, block_id: str) -> str | None:
     that hold no `^id` at all into the host document, and with a setext title
     the source page's own `<h1>` besides, the same shape views.py:370 was
     fixed for in round 47. The list read as four for one round and was five;
-    it is asking `block_start_at()` rather than hand-copying a line shape
-    here that keeps the count from being this file's problem at all.
+    it is asking `block_span_at()` (`block_start_at()`'s own answer, plus the
+    end) rather than hand-copying a line shape here that keeps the count from
+    being this file's problem at all.
 
     Markers are looked for in a FENCE-MASKED copy and the text is emitted from
     the real one, the same split `_extract_section` uses above: a `^blk` inside
     a ```` ``` ```` block is never given an id by blockref either, and matching
     one there would now splice the block's UNCLOSED opening fence into the host
     document rather than merely returning the wrong line.
+
+    Where it ENDS is that same splitter's answer, and the marker has to reach
+    it -- found auditing this in round 52. blockref.py mints an id only when
+    the marker run ends the whole rstripped paragraph (`_strip_block_id`:
+    `if end == len(stripped)`), and this side asked only whether a marker
+    ended a LINE. A `^blk` at the end of a NON-FINAL line of a hard-wrapped
+    paragraph therefore has no id anywhere -- the source page renders it as
+    literal visible text and `[[Note#^blk]]` navigates nowhere, both visible
+    mistakes -- while `![[Note#^blk]]` returned `start .. marker`, i.e. the
+    paragraph with everything after that line dropped, and presented it as a
+    complete quotation with no notice. That is round 47's own defect
+    reappearing from the other end, and it is the one shape here whose
+    symptom is invisible from both pages. A setext heading is the same shape
+    (the marker's line is the title, the underline follows it inside the
+    block) and is refused with it.
+
+    An ATX heading line is refused outright, for the other half of the same
+    disagreement: blockref hangs ids on PARAGRAPHS, and `# Title ^blk` is a
+    heading, so the marker is literal text carried into the heading's own
+    slug (`id="title-blk"`) on the source page while the transclusion quoted
+    `<h1 id="title">Title</h1>` -- different visible text from the page it
+    cites. `markup.atx_heading_line()` is asked rather than a line shape
+    written out here, the same reason `block_span_at()` is.
+
+    What is left over-matched is a TIGHT list item (`- first ^blk`): the
+    marker does end that block, and blockref assigns no id there because a
+    tight item's content is a bare `block_text` token with no `<p>` to hang
+    one on (its module docstring, and AGENTS.md's gotcha). Nothing in the
+    raw lines tells a tight item from a loose one -- that is decided by
+    blank lines between SIBLING items, elsewhere in the list -- and a rule
+    that guessed wrong would refuse a loose item's block reference, which is
+    a real and supported one. So the residual is one non-truncating
+    disagreement (the marker is stripped from a quotation the reader
+    otherwise gets whole) rather than a guess that can drop live content.
 
     Compared under NFC for the same reason `_heading_fragment` normalizes the
     id it puts in a fragment: a marker written in one Unicode composition and
@@ -1568,12 +1630,19 @@ def _extract_block(body: str, block_id: str) -> str | None:
         m = _BLOCK_MARKER_RE.search(scan_line)
         if m is None or unicodedata.normalize("NFC", m.group(1)) != want:
             continue
+        if atx_heading_line(scan_line) is not None:
+            continue
         # Block boundaries are read off the MASKED copy, which is what makes
         # a closed fence sitting directly above the paragraph a boundary too:
         # its lines are spaces there, i.e. blank lines to the splitter. The
         # text is still sliced out of the real `body`, which the mask is
         # offset-for-offset aligned with.
-        return body[block_start_at(masked, line_start) : line_start + m.start()].rstrip()
+        block_start, block_end = block_span_at(masked, line_start)
+        if masked[line_start + m.end() : block_end].strip():
+            # The marker ends this LINE but not the BLOCK, so blockref never
+            # gave it an id -- returning the text up to it would truncate.
+            continue
+        return body[block_start : line_start + m.start()].rstrip()
     return None
 
 

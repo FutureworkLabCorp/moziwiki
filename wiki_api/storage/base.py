@@ -23,11 +23,19 @@ from wiki_api.storage.exceptions import PAGE_LEVEL_READ_ERRORS
 def _folded(text: str) -> str:
     """`text` reduced to the form `search()` compares on: NFC first, then case.
 
-    Round 51. NFC before `casefold()`, in that order, the same way
-    `markup.build_target_index()`/`resolve_target_path()` and
-    `unresolved_links()` above do it -- so the query, the path and the body
-    line all go through one transform and a decomposed spelling of a name
-    matches a precomposed query for it.
+    Round 51. The NFC half is the one shared with everything else that puts
+    two names next to each other -- `markup.build_target_index()`/
+    `resolve_target_path()` and `unresolved_links()` above all normalize to
+    NFC -- so the query, the path and the body line agree about composition
+    and a decomposed spelling of a name matches a precomposed query for it.
+
+    The `casefold()` half is `search()`'s ALONE, and this docstring used to
+    say the wikilink resolver did it too, which would have been a decision
+    nobody made: wikilink target resolution is deliberately case-SENSITIVE
+    (the deferred GPC-191 question), and `markup.py` contains no `casefold`
+    at all. `[[alpha]]` does not resolve `Alpha.md`; `search("alpha")` does
+    find it. Anyone making a new matching surface consistent with "the way
+    the others do it" must copy the NFC, not the case fold.
     """
     return unicodedata.normalize("NFC", text).casefold()
 
@@ -217,7 +225,19 @@ class MoveResult:
     `rewrite_links` off they are the pages whose links just went red, and
     with it on they are what was touched. `rewritten` is the subset that
     actually changed -- a page can be a backlink and still not be rewritten
-    (it links via an alias, or its only mention is inside a code block).
+    because nothing needed rewriting (it links via an alias, its only mention
+    is inside a code block, the link text was already correct) OR because
+    rewriting it FAILED. The implementation swallows a per-page failure and
+    leaves that page out of `rewritten`, which is the only signal it has; the
+    move itself still answers 200 and has no failure channel of its own, so
+    a caller cannot tell the two apart from this object. Round 52 wrote the
+    second reason down because listing only the benign ones read as a
+    guarantee: an inner write racing an external save -- an ordinary
+    Obsidian autosave, now that `LiveFileChangedError` exists -- leaves a
+    backlink un-rewritten with its link still red, and (worse) leaves that
+    page's history holding a `[link] old -> new` version whose content was
+    never written to disk. Treat a short `rewritten` as "check these", not
+    as "these did not need it".
 
     `eq=False` for the same reason `LinkGraph` documents: list fields make
     the `__hash__` that `frozen=True` generates a runtime trap.

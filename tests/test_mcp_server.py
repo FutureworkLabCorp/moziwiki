@@ -1296,6 +1296,31 @@ def test_the_table_pipe_rule_the_instructions_deploy_is_the_one_the_renderer_imp
     `[[Page.md|shown]]` that survives a table cell, which is why the rule now
     says to drop the alias.
 
+    Round 48's replacement then said "There is ONE pipe the backslash does
+    not fix" and named that one consequence. Round 52 measured two more
+    shapes with the same cause and DIFFERENT consequences, neither covered by
+    the remedy the paragraph gave:
+
+      `![[logo.png\\|label]]` leaves the attachment world entirely -- the name
+      becomes `logo.png\\`, so `check_links` reports it under `unresolved`
+      rather than `unresolved_assets`, and "drop the alias and write
+      `[[Page.md]]`" is the WRONG repair for it (that creates a page for a
+      filename, which the same INSTRUCTIONS forbids two paragraphs later).
+      The right one keeps the `!`.
+
+      `[[Page.md#^blk\\|shown]]` is the silent one. The paragraph's own
+      reasoning -- the backslash "lands in the HEADING and the heading is
+      slugified away" -- invites a reader to believe every `#`-form is safe.
+      A block id is not slugified: the link RESOLVES, renders blue with no
+      `wikilink-new`, and points at `#blk\\`, which nothing answers to.
+      Nothing reports it -- not `check_links`, not `/graph`, not the red-link
+      styling.
+
+    So the rule is now stated as the property (the backslash survives into
+    whichever part of the link it landed in, and only a heading throws that
+    part away) with the four shapes enumerated under it, rather than as a
+    count of the exceptions.
+
     Pinned against the real renderer rather than by reading the prose, so the
     instruction cannot drift from the behaviour it describes.
     """
@@ -1321,8 +1346,32 @@ def test_the_table_pipe_rule_the_instructions_deploy_is_the_one_the_renderer_imp
     assert "Page.md%5C.md" in broken, "the backslash stayed in the target"
     assert [link.target for link in extract_wikilinks(r"| [[Page.md\|shown]] |")] == ["Page.md\\"]
 
-    assert "drop the alias" in INSTRUCTIONS
+    # The two round-52 shapes, which are the ones with no visible symptom.
+    embed = cell(r"![[logo.png\|label]]")
+    assert "wikilink-new" in embed, "the escaped pipe took the embed out of the attachment world"
+    assert "logo.png%5C.md" in embed, "and turned the filename into a page name"
+
+    block_ref = cell(r"[[Page.md#^blk\|shown]]")
+    assert "wikilink-new" not in block_ref, "this one RESOLVES, which is what makes it silent"
+    assert 'href="/wiki/Page.md#blk%5C"' in block_ref, "with an anchor nothing on the page answers to"
+
+    # ...and the remedies the rule now gives, each of which has to work.
+    assert 'href="/wiki/Page.md"' in cell("[[Page.md]]")
+    assert 'href="/wiki/Page.md#blk"' in cell("[[Page.md#^blk]]")
+    assert 'src="/assets/attachments/logo.png"' in render_page_html(
+        "| a | b |\n|---|---|\n| ![[logo.png]] | y |\n",
+        ["Page.md"],
+        asset_paths=["attachments/logo.png"],
+    )
+
+    assert "Drop the alias" in INSTRUCTIONS
     assert "display pipe included" not in INSTRUCTIONS
+    # The count is gone: the rule states the property and enumerates the
+    # shapes under it, so a fourth shape is a row rather than a new number.
+    assert "There is ONE pipe" not in INSTRUCTIONS
+    assert "unresolved_assets`" in INSTRUCTIONS
+    assert "![[logo.png]]" in INSTRUCTIONS, "the embed repair keeps the `!`"
+    assert "A block id is not" in INSTRUCTIONS, "the silent shape has to be named outright"
 
 
 # -- round 51 ---------------------------------------------------------------
@@ -1569,3 +1618,86 @@ def test_the_gate_reads_the_first_authorization_header_like_the_rest_of_the_app(
     assert two(good, bad) == 200, "a second, appended header must not revoke the first"
     assert two(bad, good) == 401, "the gate must not accept a credential the app behind it would not read"
     assert two("", good) == 401
+
+
+# -- round 52 ---------------------------------------------------------------
+
+
+def test_which_wire_encoding_of_a_latin1_range_token_authenticates_is_pinned():
+    """Regression test for a confirmed round-52 audit finding, and the band
+    round 51's fix moved without saying so.
+
+    `BearerTokenMiddleware`'s docstring justified encoding the expected token
+    as UTF-8 with two claims, and both are false. Re-measured for round 52:
+
+      "UTF-8 is what every mainstream client puts on the wire for a non-ASCII
+      header" -- CPython's own `http.client.HTTPConnection.putheader` encodes
+      a `str` header value as LATIN-1, and `requests`/`urllib3` sit on it.
+      `curl` sends raw UTF-8. Both are mainstream and they disagree.
+
+      "the official `mcp` client's httpx2 refuses to build a latin-1 one at
+      all" -- httpx refuses to build ANY non-ASCII header value, raising
+      `UnicodeEncodeError` client-side before a request exists. A non-ASCII
+      token does not work with the official client under either encoding.
+
+    Above U+00FF the old comparison was unsatisfiable, so nothing could
+    regress. Between U+0080 and U+00FF -- `café`, `Müller2024` -- the old
+    code matched a latin-1 sender and the new code matches a UTF-8 one
+    instead. Re-measured A/B against a local re-implementation of the parent
+    behaviour: `café` over the latin-1 wire went 200 -> 401, over the UTF-8
+    wire 401 -> 200, and an ASCII token was 200 either way.
+
+    Not a security weakening -- both spellings derive from the same secret
+    and only one is ever accepted -- but a swap of which client can
+    authenticate, and the reason the README's ASCII recommendation is the one
+    to follow. Pinned as behaviour so the corrected docstring cannot drift
+    back into a claim nobody drives."""
+    import http.client
+    import inspect
+
+    import anyio
+    import httpx
+
+    token = "café"
+
+    def status_for(wire: bytes) -> int:
+        # Driven as raw ASGI, not through `TestClient`: httpx normalises a
+        # bytes header value by decoding it latin-1 and re-encoding it UTF-8
+        # (verified -- `b"Bearer caf\xe9"` arrives in the scope as
+        # `b"Bearer caf\xc3\xa9"`), so a TestClient cannot put latin-1 bytes
+        # on this wire at all, and a test written through it would silently
+        # assert the same encoding twice.
+        sent: list[dict] = []
+
+        async def send(message: dict) -> None:
+            sent.append(message)
+
+        async def drive() -> None:
+            scope = {"type": "http", "headers": [(b"authorization", wire)]}
+
+            async def receive() -> dict:  # pragma: no cover -- the gate never reads the body
+                return {"type": "http.request", "body": b""}
+
+            await BearerTokenMiddleware(_ok_app, token)(scope, receive, send)
+
+        anyio.run(drive)
+        return next(m["status"] for m in sent if m["type"] == "http.response.start")
+
+    assert status_for(b"Bearer " + token.encode("utf-8")) == 200, "a curl-shaped client authenticates"
+    assert status_for(b"Bearer " + token.encode("latin-1")) == 401, (
+        "a requests/urllib3-shaped client does not, and that is the band round 51 moved"
+    )
+
+    # The two wire facts the corrected docstring rests on.
+    assert "encode('latin-1')" in inspect.getsource(http.client.HTTPConnection.putheader)
+    with pytest.raises(UnicodeEncodeError):
+        httpx.Headers({"authorization": f"Bearer {token}"})
+
+    doc = BearerTokenMiddleware.__doc__ or ""
+    # The two refuted sentences survive only as quotations being corrected --
+    # deleting them would leave a later reader free to re-derive them -- so
+    # what is pinned is that each is followed by its correction.
+    assert "measured both of them false" in doc
+    assert "encodes a `str` header value as LATIN-1" in doc
+    assert "refuses to build ANY non-ASCII header value" in doc
+    assert "U+0080-U+00FF" in doc, "the band this change moved has to be written down"

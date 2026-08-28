@@ -839,6 +839,52 @@ def _blockquote_nesting_depth_and_rest(line: str) -> tuple[int, str]:
         rest = stripped
 
 
+def atx_heading_line(line: str) -> tuple[int, int, str] | None:
+    """`(blockquote_depth, level, text)` if `line` is an ATX heading, else
+    `None` -- the heading may sit inside any number of blockquote levels,
+    which is what an Obsidian callout's body is.
+
+    Public, and here rather than in render.py, for the same reason
+    `block_start_at()`/`mask_fenced_blocks()` are: render.py has two halves
+    that ask this question and each had its own hand-written answer.
+
+    `_extract_section()` matched `^(#{1,6})\\s+` anchored at column 0, so it
+    could not see a heading inside a blockquote, a callout or a list item --
+    the very headings round 12 gave `_make_heading_id_hook()` so that
+    `[[Note#Section]]` could reach them. The two halves then disagreed in
+    public: the link navigated to the heading and `![[Note#Section]]`
+    answered "No such section" for the same heading on the same page
+    (round 52). It also refused CommonMark's 0-3 spaces of indentation and
+    a heading with no text (`#` alone), both of which mistune renders as
+    headings and one of which ends a section.
+
+    `_extract_block()` needed the same predicate for the opposite reason:
+    blockref.py assigns a paragraph id and a heading is not a paragraph, so
+    a `^blk` ending a heading line has no id anywhere while the transclusion
+    happily quoted the heading with the marker stripped -- different visible
+    text from the page it claims to quote.
+    """
+    depth, rest = _blockquote_nesting_depth_and_rest(line)
+    m = _ATX_HEADING_RE.match(rest)
+    if m is None:
+        return None
+    return depth, len(m.group(0).lstrip(" ")), rest[m.end() :].strip()
+
+
+def blockquote_depth(line: str) -> int:
+    """How many `>` levels `line` opens with -- 0 for an ordinary line, and
+    0 for a blank one, which is what ENDS a blockquote per CommonMark.
+
+    The other half of what `atx_heading_line()` above gives `_extract_section()`:
+    a heading found at depth N owns the lines that stay at depth N or deeper,
+    and the section ends where the quote (or the callout) does. Without it a
+    section transcluded out of a callout would run on into the page's ordinary
+    text after it -- which is silently wrong content, strictly worse than the
+    "No such section" notice that bug replaced.
+    """
+    return _blockquote_nesting_depth_and_rest(line)[0]
+
+
 def _blockquote_line_is_blank(line: str) -> bool:
     """True if a `>`-prefixed line's OWN content -- what's left after
     stripping its outermost blockquote marker -- is itself blank (empty
@@ -1787,13 +1833,38 @@ def block_start_at(text: str, offset: int) -> int:
     stops the two drifting rather than a line shape hand-copied into
     render.py -- which is also why the fifth shape needed no change there
     at all.
+
+    Round 52 gave that caller the END too, so it now asks `block_span_at()`
+    below and this is the start half of that one answer -- the same
+    question, kept under the name docs/AUDIT-ROUND-47.md records it by.
+    """
+    return block_span_at(text, offset)[0]
+
+
+def block_span_at(text: str, offset: int) -> tuple[int, int]:
+    """`block_start_at()`'s answer and the block's END, as one span --
+    `(offset, offset)` when no block contains `offset`, for the same reason
+    that function returns `offset` there.
+
+    The END half is round 52. `render._extract_block()` asked only where a
+    block BEGAN and then took any line whose tail is a `^block-id` marker,
+    while blockref.py assigns an id only when the marker run reaches the end
+    of the whole rstripped PARAGRAPH (`_strip_block_id`: `if end ==
+    len(stripped)`). So the two halves disagreed about what a block
+    reference IS, and the disagreement was silent: a marker ending a
+    NON-FINAL line of a hard-wrapped paragraph is literal text on the source
+    page with no id anywhere, and `![[Note#^blk]]` transcluded everything
+    from the block's start UP TO that marker -- a truncated sentence
+    presented as the whole quoted block, with no notice, which is the exact
+    defect round 47 fixed from the other end. Knowing where the block ends
+    is what lets that side ask blockref's own question.
     """
     for start, end in _split_into_scan_chunks(text):
         if start <= offset < end:
-            return start
+            return start, end
         if start > offset:
             break
-    return offset
+    return offset, offset
 
 
 # Mirrors mistune's own `mistune.plugins.footnotes.REF_FOOTNOTE`/

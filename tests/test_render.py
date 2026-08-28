@@ -2155,3 +2155,146 @@ def test_an_inline_embed_of_a_missing_page_says_so():
 
     # A same-note section embed can never be "not created yet".
     assert "wikilink-new" not in render_page_html("See ![[#Heading]] here.\n", [])
+
+
+# -- round 52 ---------------------------------------------------------------
+
+
+def test_a_block_embed_refuses_a_marker_that_does_not_end_its_block():
+    """`_extract_block` matched a `^block-id` ending any LINE; blockref.py
+    mints an id only when the run ends the whole rstripped PARAGRAPH.
+
+    So the two halves disagreed about what a block reference IS, and the
+    disagreement was silent in the one direction that matters. A marker at
+    the end of a NON-FINAL line of a hard-wrapped paragraph gets no id
+    anywhere -- the source page shows it as literal text and `[[Note#^blk]]`
+    goes nowhere, both visible mistakes -- while `![[Note#^blk]]` returned
+    the block's start up to the marker and presented that truncated sentence
+    as the whole quotation, with no notice. Round 47 fixed exactly this
+    defect from the other end.
+    """
+    from wiki_api.render import _extract_block, embed_context  # noqa: PLC0415
+
+    unassigned = {
+        # The marker ends line 1 of a two-line paragraph.
+        "mid-paragraph": "Alpha beta ^blk\ncontinues here\n",
+        # A setext underline follows the marker inside the same block.
+        "setext title": "Title ^blk\n=====\n\nbody\n",
+        # A heading is not a paragraph, so blockref hangs no id on it; the
+        # marker is folded into the heading's own slug instead.
+        "atx heading": "# Title ^blk\n\nbody\n",
+        "quoted atx heading": "> # Title ^blk\n\nbody\n",
+    }
+    for name, body in unassigned.items():
+        assert 'id="blk"' not in render_page_html(body, []), f"{name}: sanity, blockref assigns no id"
+        assert _extract_block(body, "blk") is None, name
+
+        pages = {"Target.md": body}
+        html = render_page_html("![[Target#^blk]]", list(pages), embed=embed_context(pages.get))
+        assert "No such block" in html, name
+        assert "continues here" not in html, name
+
+    # The shapes that DO carry an id are untouched: the marker ending the
+    # paragraph, hard-wrapped or not, and the quote it lives in.
+    assert _extract_block("Alpha beta\ncontinues here ^blk\n", "blk") == "Alpha beta\ncontinues here"
+    assert _extract_block("Alpha beta ^blk\n", "blk") == "Alpha beta"
+    assert _extract_block("> quote\nThe referenced paragraph. ^blk\n", "blk") == "> quote\nThe referenced paragraph."
+
+
+def test_a_section_embed_finds_a_heading_inside_a_callout_or_a_blockquote():
+    """`_extract_section` matched `^(#{1,6})\\s+` anchored at column 0, so it
+    could not see the nested headings round 12's `_make_heading_id_hook`
+    deliberately gives an `id` to.
+
+    `[[Note#Section]]` navigated to such a heading while `![[Note#Section]]`
+    answered "No such section" for the same heading on the same page.
+    """
+    from wiki_api.render import _extract_section, embed_context  # noqa: PLC0415
+
+    nested = {
+        "blockquote": "> # Section\n> body text\n",
+        "callout": "> [!note] T\n> # Section\n> body text\n",
+        "list item": "- item\n\n  # Section\n\n  body text\n",
+    }
+    for name, body in nested.items():
+        assert 'id="section"' in render_page_html(body, []), f"{name}: sanity, the id hook reaches it"
+        assert _extract_section(body, "Section") is not None, name
+
+        pages = {"Target.md": body}
+        html = render_page_html("![[Target#Section]]", list(pages), embed=embed_context(pages.get))
+        assert "No such section" not in html, name
+        assert "body text" in html, name
+
+    # A quoted section ends where its quote does -- a blank line closes a
+    # blockquote, so the page's ordinary text after it is not swept in.
+    assert _extract_section("> # Section\n> body\n\nafter the quote\n", "Section") == "> # Section\n> body"
+
+    # ...and a heading at a DIFFERENT depth is not a boundary in either
+    # direction: a quoted heading inside a top-level section is part of it.
+    assert _extract_section("# Section\n\nintro\n\n> # Quoted\n> q\n\nmore\n", "Section") == (
+        "# Section\n\nintro\n\n> # Quoted\n> q\n\nmore"
+    )
+
+
+def test_a_transcluded_section_owns_its_subsections():
+    """`_extract_section`'s `len(m.group(1)) <= level` boundary was untested:
+    mutating it to `>=` truncated every transclusion at its first
+    sub-heading and the whole suite stayed green.
+
+    No test both embedded a section and put a deeper heading under it, so
+    the one structural fact this function exists to get right -- that a
+    section owns its subsections -- was asserted nowhere.
+    """
+    from wiki_api.render import _extract_section, embed_context  # noqa: PLC0415
+
+    body = "# Top\n\nintro\n\n## Section\n\nalpha\n\n### Sub\n\nbeta\n\n## Next\n\ngamma\n"
+    assert _extract_section(body, "Section") == "## Section\n\nalpha\n\n### Sub\n\nbeta"
+
+    pages = {"Target.md": body}
+    html = render_page_html("![[Target#Section]]", list(pages), embed=embed_context(pages.get))
+    for kept in ("alpha", "Sub", "beta"):
+        assert kept in html, kept
+    for dropped in ("intro", "Next", "gamma"):
+        assert dropped not in html, dropped
+
+
+def test_the_embed_expansion_budget_allows_exactly_as_many_embeds_as_it_names():
+    """`_embed_source_body`'s `ctx.expansions[0] <= 0` boundary was untested:
+    `<` passes the budget's own last unit through and only raises one embed
+    later, so every caller's cap is silently off by one.
+
+    The absolute numbers are the point -- a budget of 1 expands 1 and
+    refuses the 2nd, a budget of 2 expands 2 and refuses the 3rd -- not a
+    count derived from whatever the callers happen to pass.
+    """
+    import pytest  # noqa: PLC0415
+
+    from wiki_api.render import EmbedExpansionsExhausted, embed_context  # noqa: PLC0415
+
+    pages = {"Target.md": "the transcluded body\n"}
+
+    assert (
+        render_page_html("![[Target.md]]\n", list(pages), embed=embed_context(pages.get, 1)).count(
+            "the transcluded body"
+        )
+        == 1
+    )
+
+    with pytest.raises(EmbedExpansionsExhausted):
+        render_page_html("![[Target.md]]\n\n![[Target.md]]\n", list(pages), embed=embed_context(pages.get, 1))
+
+    assert (
+        render_page_html("![[Target.md]]\n\n![[Target.md]]\n", list(pages), embed=embed_context(pages.get, 2)).count(
+            "the transcluded body"
+        )
+        == 2
+    )
+
+    with pytest.raises(EmbedExpansionsExhausted):
+        render_page_html(
+            "![[Target.md]]\n\n![[Target.md]]\n\n![[Target.md]]\n", list(pages), embed=embed_context(pages.get, 2)
+        )
+
+    # 0 refuses the first one outright.
+    with pytest.raises(EmbedExpansionsExhausted):
+        render_page_html("![[Target.md]]\n", list(pages), embed=embed_context(pages.get, 0))

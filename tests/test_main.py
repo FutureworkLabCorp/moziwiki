@@ -869,3 +869,148 @@ def test_the_html_search_pages_cut_banner_is_tied_to_the_limit_it_reports_on(cli
     assert over.status_code == 200
     assert banner in over.text
     assert "100 pages matching" in over.text
+
+
+# -- round 52 ---------------------------------------------------------------
+
+
+def test_the_health_probes_that_can_freeze_the_worker_number_exactly_forty() -> None:
+    """Regression test for a confirmed round-52 audit finding, pinning the
+    absolute number `/health`'s own docstring now states.
+
+    Round 49 made `/health` a plain `def` so its blocking
+    `read_snapshot_status()` would leave the event loop, and measured a
+    single stalled probe no longer delaying anything. The docstring wrote
+    that up as "it never waits on the probe at all", unqualified. A sync
+    route does not stop blocking -- it moves the block onto a threadpool
+    token, and anyio's default thread limiter holds a FIXED number of them
+    per event loop, shared by every sync route in this app and by
+    `mcp_server._run`. So the fix moved a whole-worker stall threshold from
+    1 concurrent probe to exactly that number; it did not remove it. Round
+    52 re-measured against the real app with a 2.0 s stall: N=1 -> 0.255 s,
+    N=20 -> 0.254 s, N=39 -> 0.254 s, N=40 -> 2.028 s, N=60 -> 2.040 s. A
+    sharp step, and `/health` is the one route here called unattended on a
+    timer, so `stall_duration / probe_interval` reaches it on its own.
+
+    Pinned as the ABSOLUTE value rather than by re-deriving it from anyio,
+    because the docstring's arithmetic (a 200 s stall against a 5 s liveness
+    interval is 40 probes) is written in terms of this number. A test that
+    read the limiter and compared it to itself would pass on any value and
+    leave the prose to rot.
+
+    The step itself is not driven here: it needs 40 concurrent 2-second
+    requests, which is 2 seconds of wall clock in a suite that has 40 timing
+    tests already."""
+    import anyio
+
+    async def limiter_tokens() -> float:
+        return anyio.to_thread.current_default_thread_limiter().total_tokens
+
+    assert anyio.run(limiter_tokens) == 40
+
+    from wiki_api import main
+
+    doc = main.health.__doc__
+    assert "N=40" in doc, "the measured step has to stay in the docstring the number belongs to"
+    assert "40 tokens per event loop" in doc
+
+
+def test_a_legacy_or_offset_if_modified_since_is_answered_correctly(client, tmp_path: Path) -> None:
+    """Regression test for a confirmed round-52 audit finding: the naive-
+    timezone branch of `_if_modified_since_matches()` had no test at all.
+    Mutating its `if since.tzinfo is None` to `is not None` survived the
+    whole suite, and it is not an equivalent change -- it breaks in two
+    directions at once.
+
+    Measured through `email.utils.parsedate_to_datetime`, which is what that
+    function parses with: `'Sun Nov  6 08:49:37 1994'` (the asctime form RFC
+    7231 §7.1.1.1 requires servers to accept) comes back with `tzinfo=None`;
+    `'... GMT'` comes back UTC; `'... +0900'` comes back UTC+09:00. Only the
+    middle one was exercised anywhere, and for a GMT date the branch is a
+    no-op either way, which is exactly why the mutant lived.
+
+    Inverted, a naive value stays naive and the comparison one line down
+    raises `TypeError: can't compare offset-naive and offset-aware
+    datetimes`, so every asset URL 500s for a client sending the legacy
+    format; and an offset-carrying value has its tzinfo REPLACED rather than
+    converted, moving the instant by the offset. Both rows below fail rather
+    than hang: they assert on a completed response.
+
+    Driven through the real route, with the asset's mtime pinned, so the
+    answers are the 304/200 a cache actually receives."""
+    import os
+
+    root = tmp_path / "wiki"
+    (root / "attachments").mkdir(parents=True, exist_ok=True)
+    asset = root / "attachments" / "a.png"
+    asset.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    # 1994-11-06 08:49:37 UTC -- the instant the asctime example names.
+    mtime = 784111777
+    os.utime(asset, (mtime, mtime))
+
+    def get(value: str) -> int:
+        return client.get("/assets/attachments/a.png", headers={"If-Modified-Since": value}).status_code
+
+    # Naive (asctime): same second as the file's mtime, so NOT modified.
+    assert get("Sun Nov  6 08:49:37 1994") == 304
+    # One second earlier: modified since, so the body is served.
+    assert get("Sun Nov  6 08:49:36 1994") == 200
+    # Never a 5xx, which is the shape the inverted branch produces.
+    assert get("Sun Nov  6 08:49:37 1994") < 500
+
+    # Aware, with a real offset: 09:49:37 +0100 IS 08:49:37 UTC, so this is
+    # the same instant and must answer 304. Replacing the tzinfo instead of
+    # honouring it would read it as 09:49:37 UTC -- an hour later, still 304
+    # -- so the discriminating row is the one an hour the other way.
+    assert get("Sun, 06 Nov 1994 09:49:37 +0100") == 304
+    assert get("Sun, 06 Nov 1994 08:49:37 +0100") == 200, "an offset date must be converted, not relabelled"
+
+
+def test_reconcile_counts_a_page_that_vanished_mid_sweep_as_scanned_and_in_sync(client, monkeypatch) -> None:
+    """Regression test for a confirmed round-52 audit finding, pinning the
+    contract `ReconcileRead` now publishes rather than the one it used to.
+
+    `scanned` was documented as "Pages examined." and `in_sync` as "`scanned`
+    minus everything above -- pages whose live file already matched history".
+    Neither describes a page DELETED or MOVED between the sweep's opening
+    `list_page_paths()` and the sweep reaching it: `_reconcile_one()` returns
+    `None` for it -- the same answer it gives for a page that is genuinely in
+    sync -- so it lands in none of captured/skipped/failed and the
+    subtraction counts it as verified. It was neither examined nor found to
+    match history.
+
+    Storage cannot currently tell those two `None`s apart, so the honest fix
+    is the published description: both fields now say what they are, and
+    `in_sync` is documented as an UPPER BOUND. This drives the shape
+    deterministically -- one page unlinked while the sweep is on the first --
+    so the documented caveat is enforced rather than asserted in prose, and
+    so a later change that makes the count exact fails here and has to update
+    the description with it.
+
+    Fails rather than hangs: `reconcile()` is a bounded sweep over three
+    pages."""
+    from wiki_api.storage import local as local_storage
+
+    for name in ("a.md", "b.md", "z.md"):
+        client.put(f"/pages/{name}", json={"content": "body\n"}, headers={"If-None-Match": "*"})
+
+    real = local_storage.LocalFileStorage._reconcile_one
+
+    def unlink_z_first(self, path: str):
+        if path == "a.md":
+            (self.root / "z.md").unlink(missing_ok=True)
+        return real(self, path)
+
+    monkeypatch.setattr(local_storage.LocalFileStorage, "_reconcile_one", unlink_z_first)
+
+    report = client.post("/reconcile").json()
+
+    assert report["scanned"] == 3
+    assert report["captured"] == [] and report["skipped"] == [] and report["failed"] == []
+    assert report["in_sync"] == 3, "the vanished page is counted as verified, which is why it is an UPPER BOUND"
+    assert len(client.get("/pages").json()) == 2, "and only two pages are actually there"
+
+    schema = client.app.openapi()["components"]["schemas"]["ReconcileRead"]["properties"]
+    assert "upper" in schema["in_sync"]["description"].lower(), "the caveat has to reach a client reading the spec"
+    assert "DELETED or MOVED" in schema["scanned"]["description"]

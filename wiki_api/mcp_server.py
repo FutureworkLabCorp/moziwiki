@@ -152,15 +152,28 @@ Markup conventions (this wiki, not generic Markdown):
 - In a GFM table cell, escape ANY pipe you mean as content. Unescaped, the
   table is not recognised at all: the whole block renders as a paragraph of
   literal `|` characters. So the symptom is a missing table, not a split cell
-  -- do not go looking at the header row. There is ONE pipe the backslash
-  does not fix, and it is a wikilink's display pipe in the TARGET position:
-  `[[Page.md#H\\|shown]]` is fine, because the backslash lands in the HEADING
-  and the heading is slugified away, but `[[Page.md\\|shown]]` keeps it in the
-  TARGET -- nothing strips it, so the link asks for `Page.md\\` and renders
-  red even though `Page.md` exists, while `check_links` and the graph gain a
-  phantom page and the real one loses the backlink. There is no spelling of
-  `[[Page.md|shown]]` that survives a table cell: drop the alias and write
-  `[[Page.md]]`.
+  -- do not go looking at the header row. The pipe the backslash does not fix
+  is a wikilink's DISPLAY pipe, `[[target|shown]]`. Nothing inside a wikilink
+  ever removes that backslash, so the escape survives into whichever part of
+  the link it landed in, and the only reason any spelling works is that one
+  part is thrown away later. Escaping a display pipe in a table cell is safe
+  in exactly one shape and broken in three:
+    - SAFE: `[[Page.md#H\\|shown]]`. The backslash lands in the HEADING, and a
+      heading is slugified, which drops it. This is the only one.
+    - `[[Page.md\\|shown]]` asks for the page `Page.md\\` -- renders red even
+      though `Page.md` exists, `check_links` and the graph gain a phantom page,
+      and the real page loses the backlink. Drop the alias: `[[Page.md]]`.
+    - `![[logo.png\\|label]]` (any attachment: png jpg pdf mp4 xlsx docx ...)
+      leaves the attachment world entirely -- the name becomes `logo.png\\`,
+      which is not a filename this wiki knows, so it is reported under
+      `unresolved`, NOT under `unresolved_assets`. Do not create a page for it;
+      the repair is `![[logo.png]]`, keeping the `!`.
+    - `[[Page.md#^blk\\|shown]]` is the one with NO symptom. A block id is not
+      slugified, so the link resolves, renders blue, and its anchor points at
+      `#blk\\`, which nothing on the page answers to. `check_links`, `/graph`
+      and the red-link styling all report it as fine. Write `[[Page.md#^blk]]`.
+  The rule underneath all four: in a table cell, write the wikilink WITHOUT an
+  alias unless the pipe you are escaping sits after a `#heading`.
 
 Attachments:
 
@@ -1047,13 +1060,40 @@ class BearerTokenMiddleware:
     `/health` 200 and then 401'd the correct token forever, with nothing
     in the startup output or the 401 body distinguishing "your token is
     wrong" from "this token can never be right". Encoding the EXPECTED
-    value as UTF-8 and comparing it to the raw bytes fixes that: UTF-8 is
-    what every mainstream client puts on the wire for a non-ASCII header
-    (`dependencies._fix_latin1_mojibake` documents the same wire fact from
-    the receiving end), and the official `mcp` client's httpx2 refuses to
-    build a latin-1 one at all. An ASCII token, which is what
-    `openssl rand -hex 32` produces and what the README recommends, is
-    byte-identical under both encodings and is unaffected either way.
+    value as UTF-8 and comparing it to the raw bytes fixes that case. An
+    ASCII token, which is what `openssl rand -hex 32` produces and what the
+    README recommends, is byte-identical under both encodings and is
+    unaffected either way.
+
+    Round 51 justified the choice of UTF-8 with two claims and round 52
+    measured both of them false, so they are corrected here rather than
+    left as the reason a future round trusts.
+
+    "UTF-8 is what every mainstream client puts on the wire for a non-ASCII
+    header": no. CPython's own `http.client.HTTPConnection.putheader`
+    encodes a `str` header value as LATIN-1 (`values[i] =
+    one_value.encode('latin-1')`, verified against the installed stdlib),
+    and that is what `requests` and `urllib3` sit on. `curl` puts the raw
+    UTF-8 bytes. Both are mainstream and they disagree.
+
+    "the official `mcp` client's httpx2 refuses to build a latin-1 one at
+    all": httpx refuses to build ANY non-ASCII header value --
+    `httpx.Headers({"authorization": "Bearer café"})` raises
+    `UnicodeEncodeError: 'ascii' codec ...`, client-side, before a request
+    is sent. So a non-ASCII token does not work with the official client
+    under EITHER encoding, and a reader of the old sentence would conclude
+    a Korean token now does.
+
+    What follows is a band this change moved and round 51's commit message
+    did not mention. For codepoints above U+00FF the old comparison was
+    unsatisfiable, so nothing could regress. For U+0080-U+00FF -- `café`,
+    `Müller2024` -- the old code MATCHED a latin-1 sender and the new code
+    does not; it matches a UTF-8 sender instead. Verified A/B against the
+    parent commit: `café` over the latin-1 wire went 200 -> 401, and over
+    the UTF-8 wire 401 -> 200. Not a weakening (both spellings derive from
+    the same secret, and only one is ever accepted), but a swap of which
+    client can authenticate, and the reason the README's ASCII
+    recommendation is the one to follow.
     """
 
     def __init__(self, app: object, token: str) -> None:

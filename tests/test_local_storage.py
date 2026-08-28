@@ -9487,7 +9487,13 @@ def test_write_page_refuses_to_rename_over_an_external_save_that_landed_after_th
             storage.write_page("p.md", "Bob's edit from the browser.\n", author="bob", message="fix typo")
 
     assert page.read_text(encoding="utf-8") == external, "the external edit must survive on disk"
-    assert "was NOT applied" in str(exc_info.value)
+    message = str(exc_info.value)
+    assert "still holds THAT change, not yours" in message
+    assert "recorded in this page's history as version 1.1" in message, (
+        "the commit is already durable when this fires -- a message that says only 'your edit was "
+        "NOT applied' is contradicted by the page's own history and by /recent-changes"
+    )
+    assert "read_page" in message, "the remedy must name a surface an MCP agent actually has"
     assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] != [], (
         "the refusal must be logged -- the old behaviour's whole problem was that nothing said anything"
     )
@@ -9522,7 +9528,13 @@ def test_delete_page_refuses_to_unlink_an_external_save_that_landed_after_the_ca
             storage.delete_page("p.md", author="bob")
 
     assert page.read_text(encoding="utf-8") == external, "the external edit must survive on disk"
-    assert "NOT removed" in str(exc_info.value)
+    message = str(exc_info.value)
+    assert "NOT removed" in message
+    assert "tombstone was already recorded in its history as version 1.1" in message, (
+        "the tombstone is durable by the time this fires -- saying only that the file survived "
+        "hides the half of the state that did change"
+    )
+    assert "read_page" in message, "the remedy must name a surface an MCP agent actually has"
     assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] != []
 
     monkeypatch.undo()
@@ -9650,3 +9662,526 @@ def test_search_folds_unicode_composition_the_way_every_other_matcher_does(
     (tmp_path / "wiki" / f"{nfd}.md").write_text("본문\n", encoding="utf-8")
     if f"{nfd}.md" in storage.list_page_paths():
         assert sorted(h.path for h in storage.search(nfc)) == sorted(["other.md", f"{nfd}.md"])
+
+
+# --- round 52: the witness compares CONTENT, not a stat() tuple -----------
+#
+# `_LiveFileWitness` was `(dev, ino, size, mtime_ns)`, and its own docstring
+# claimed `size`/`mtime_ns` caught an in-place rewrite of the same inode.
+# They do not: an edit that keeps the file's length leaves `size` alone too,
+# and `mtime_ns` carries no more resolution than the filesystem stores. On an
+# ext4 Docker named volume -- what `compose.yaml` deploys onto -- 1,730 of
+# 2,000 consecutive same-size in-place rewrites left a byte-identical witness,
+# and 29 of 50 external edits injected at this exact instant were destroyed
+# with no trace. On macOS/APFS it is 0 of 2,000, which is why the tests below
+# pin the mtime explicitly: they have to reproduce a coarse-clock filesystem
+# on a machine that does not have one.
+
+
+def _external_in_place_save_inside_one_mtime_tick(page_path: Path, text: str) -> None:
+    """What `cat > page.md`, shell redirection, `Path.write_text()`,
+    `rsync --inplace` and any importer written in Python do: open the page
+    itself and write. Same inode, same length, and -- because the filesystem's
+    timestamp is coarser than the write -- the same `st_mtime_ns`.
+
+    The `os.utime()` is what makes this deterministic on APFS. It is not what
+    makes it real: on ext4 the mtime lands in the same 1 ms tick on its own,
+    which is what the measurements above are.
+    """
+    before = os.stat(page_path)
+    with open(page_path, "w", encoding="utf-8") as live:
+        live.write(text)
+    assert os.stat(page_path).st_size == before.st_size, "this shape is defined by keeping the length"
+    os.utime(page_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+
+def _save_in_place_right_after_the_capture(
+    monkeypatch: pytest.MonkeyPatch,
+    page_path: Path,
+    text: str,
+) -> None:
+    real_capture = LocalFileStorage._capture_out_of_band_content
+
+    def capture_then_in_place_save(self, rcs, **kwargs):
+        outcome = real_capture(self, rcs, **kwargs)
+        _external_in_place_save_inside_one_mtime_tick(page_path, text)
+        return outcome
+
+    monkeypatch.setattr(LocalFileStorage, "_capture_out_of_band_content", capture_then_in_place_save)
+
+
+def test_write_page_refuses_an_in_place_external_edit_a_stat_witness_cannot_see(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A checkbox toggle -- `- [ ]` -> `- [x]` -- saved in place while a
+    browser save is in flight. Same inode, same length, same timestamp tick,
+    so round 51's `(dev, ino, size, mtime_ns)` witness compared byte-identical
+    and the rename went through: the toggle was gone from disk, was never
+    committed, and `reconcile()`/`external_changes()`/`get_recent_changes()`
+    showed an ordinary edit."""
+    seed = "# Notes\n\n- [ ] buy milk\n"
+    external = "# Notes\n\n- [x] buy milk\n"
+    assert len(seed) == len(external), "the whole point of this shape is that the length does not move"
+    storage.write_page("p.md", seed, author="alice", message="seed")
+    page = storage._page_fs_path("p.md")
+    _save_in_place_right_after_the_capture(monkeypatch, page, external)
+
+    with pytest.raises(LiveFileChangedError):
+        storage.write_page("p.md", "browser edit\n", author="bob", message="fix")
+
+    assert page.read_text(encoding="utf-8") == external, "the in-place edit must survive on disk"
+    monkeypatch.undo()
+    assert [info.path for info in storage.reconcile().captured] == ["p.md"]
+    assert storage.get_version("p.md", storage.get_history("p.md")[0].version).content == external
+
+
+def test_delete_page_refuses_an_in_place_external_edit_a_stat_witness_cannot_see(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The delete half, where the discarded bytes are the only copy -- SPEC
+    4.5's "유일한 사본인 채로 삭제"."""
+    seed = "# Notes\n\n- [ ] buy milk\n"
+    external = "# Notes\n\n- [x] buy milk\n"
+    storage.write_page("p.md", seed, author="alice", message="seed")
+    page = storage._page_fs_path("p.md")
+    _save_in_place_right_after_the_capture(monkeypatch, page, external)
+
+    with pytest.raises(LiveFileChangedError):
+        storage.delete_page("p.md", author="bob")
+
+    assert page.read_text(encoding="utf-8") == external
+    monkeypatch.undo()
+    assert storage.read_page("p.md").content == external
+
+
+def test_an_external_save_that_writes_back_the_same_bytes_is_not_refused(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other direction, and the reason comparing content is not just
+    "stricter". A sync client that rewrites a page with the bytes that were
+    already there (Dropbox re-materializing a file, `rsync` without
+    `--checksum`, an editor saving an unmodified buffer) changes the inode
+    and the mtime and destroys nothing at all. Round 51's witness refused
+    that write; comparing content lets it through, because there is nothing
+    to lose."""
+    body = "# Notes\n\nunchanged\n"
+    storage.write_page("p.md", body, author="alice", message="seed")
+    _save_externally_right_after_the_capture(monkeypatch, storage._page_fs_path("p.md"), body)
+
+    result = storage.write_page("p.md", "bob's edit\n", author="bob")
+
+    assert result.content == "bob's edit\n"
+    assert storage.read_page("p.md").content == "bob's edit\n"
+
+
+def test_a_create_does_not_rename_over_a_page_that_appeared_after_the_capture(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`_CaptureOutcome.witness` used to be `None` whenever there was no live
+    file to capture, and a `None` witness DISABLED the pre-rename check --
+    "in every one of those cases there is no captured content a rename could
+    destroy". That reasons about the capture instant and applies the answer at
+    the rename instant. A create is the common case: `page_exists_live` is
+    False at entry, so no precondition can fire, and ~0.5 ms later the rename
+    replaced whatever had appeared. Someone hitting "New note" in Obsidian
+    with the same title, or a Dropbox sync landing the file, got their note
+    destroyed and the API answered 201 `created: true` with a one-version
+    history and nothing in any log."""
+    page = storage._page_fs_path("fresh.md")
+    external = "A note somebody just made in Obsidian.\n"
+    _save_externally_right_after_the_capture(monkeypatch, page, external)
+
+    with pytest.raises(LiveFileChangedError):
+        storage.write_page("fresh.md", "my new page\n", author="agent", message="create", if_none_match="*")
+
+    assert page.read_text(encoding="utf-8") == external, "the note that appeared must survive"
+    monkeypatch.undo()
+    assert storage.read_page("fresh.md").content == external
+
+
+def test_an_ordinary_create_is_not_refused_by_the_absent_file_witness(
+    storage: LocalFileStorage,
+) -> None:
+    """The other side of the check above, and the one that matters more: the
+    `_NO_LIVE_FILE` witness asserts the path is still empty, and nothing this
+    class does between the capture and the rename creates it (the commits go
+    to the separate `.srcs`, the new content to a differently-named temp
+    file). An ordinary create must go straight through, over and over."""
+    for i in range(5):
+        result = storage.write_page(f"new{i}.md", f"page {i}\n", author="alice", if_none_match="*")
+        assert result.created is True
+        assert storage.read_page(f"new{i}.md").content == f"page {i}\n"
+
+
+def test_delete_refuses_when_a_non_utf8_page_is_replaced_by_an_external_save(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The capture cannot commit non-UTF-8 bytes as a text version, and used
+    to return no witness for them either -- so the one live file it had
+    explicitly declined to preserve was also the one the pre-unlink check was
+    switched off for. An importer fixing up a CP949 note mid-delete had its
+    fix unlinked with the check inert. Round 52 witnesses the raw bytes, so
+    the shape is caught like any other."""
+    storage.root.mkdir(parents=True, exist_ok=True)
+    page = storage.root / "cp949.md"
+    page.write_bytes("회의록\n".encode("cp949"))
+    external = "회의록 (재인코딩됨)\n"
+    _save_externally_right_after_the_capture(monkeypatch, page, external)
+
+    with pytest.raises(LiveFileChangedError):
+        storage.delete_page("cp949.md", author="bob")
+
+    assert page.read_text(encoding="utf-8") == external, "the importer's fix must survive"
+
+
+def test_move_page_refuses_a_destination_that_appeared_after_its_own_gates(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`move_page()` checks `DestinationExistsError` at the top and then does
+    the whole SimpleRCS round trip and the out-of-band capture before
+    `source_page.rename(dest_page)` -- and `os.rename` silently REPLACES an
+    existing destination. A note Obsidian/Dropbox/rsync created at the new
+    name inside that window was destroyed with no capture (the destination has
+    no `.srcs` to capture into), no history entry, no log line, and a clean
+    200 `MoveResult` returned to the caller."""
+    storage.write_page("old.md", "source body\n", author="alice", message="init")
+    dest = storage._page_fs_path("new.md")
+    external = "A note somebody just made in Obsidian at the destination.\n"
+    _save_externally_right_after_the_capture(monkeypatch, dest, external)
+
+    with pytest.raises(DestinationExistsError) as exc_info:
+        storage.move_page("old.md", "new.md", author="mover")
+
+    assert exc_info.value.occupied_by_history is False
+    assert dest.read_text(encoding="utf-8") == external, "the destination note must survive"
+    assert storage.read_page("old.md").content == "source body\n", "and the source must stay put"
+
+
+def test_move_page_refuses_a_history_that_appeared_at_the_destination_after_its_own_gates(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The half that is worse in kind. `DestinationExistsError`'s own
+    docstring calls moving onto a soft-deleted page's history "the one thing
+    this storage's never-destroy-history rule forbids" -- and
+    `source_hist.rename(dest_hist)` did exactly that for a `.srcs` restored
+    (by a sync client, a backup, a `git checkout`) after the gate had passed."""
+    storage.write_page("old.md", "source body\n", author="alice", message="init")
+    storage.write_page("victim.md", "victim v1\n", author="vera", message="v1")
+    storage.write_page("victim.md", "victim v2\n", author="vera", message="v2")
+    victims_history = storage._history_fs_path("victim.md").read_bytes()
+    storage.delete_page("victim.md", author="vera")
+    dest_hist = storage._history_fs_path("new.md")
+
+    real_capture = LocalFileStorage._capture_out_of_band_content
+
+    def capture_then_restore_a_history_at_the_destination(self, rcs, **kwargs):
+        outcome = real_capture(self, rcs, **kwargs)
+        dest_hist.parent.mkdir(parents=True, exist_ok=True)
+        dest_hist.write_bytes(victims_history)
+        return outcome
+
+    monkeypatch.setattr(
+        LocalFileStorage, "_capture_out_of_band_content", capture_then_restore_a_history_at_the_destination
+    )
+
+    with pytest.raises(DestinationExistsError) as exc_info:
+        storage.move_page("old.md", "new.md", author="mover")
+
+    assert exc_info.value.occupied_by_history is True
+    assert dest_hist.read_bytes() == victims_history, "the victim's entire past must survive"
+    monkeypatch.undo()
+    assert storage.get_version("new.md", "1.1").content == "victim v2\n"
+
+
+def test_the_capture_refuses_content_read_through_a_symlink_swapped_in_afterwards(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`_normalize_rel_path()` answers "does this path escape the wiki root"
+    ONCE, at the top of an operation. The capture opens the path much later,
+    and `open()` follows whatever symlink is there by then -- so anyone who
+    can write in the vault (a second Obsidian user, a Dropbox/JuiceFS peer)
+    could point a page at `~/.ssh/id_rsa` for an instant and have the private
+    key committed as a permanent VERSION of that page, readable ever after
+    through the history view. `POST /reconcile` drives the capture on demand,
+    so no other user's traffic is needed. Measured before this check: 400
+    `reconcile()` calls against a swapping attacker left 9 to 15 versions of
+    the page holding the key.
+
+    The swap is injected AFTER normalization on purpose -- that is the whole
+    finding, and it is why the check has to live at the read."""
+    outside = tmp_path / "outside" / "id_rsa"
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n", encoding="utf-8")
+    storage.write_page("p.md", "ordinary page\n", author="alice", message="seed")
+    page = storage._page_fs_path("p.md")
+
+    real_normalize = LocalFileStorage._normalize_rel_path
+
+    def normalize_then_swap_in_the_symlink(self, path):
+        answer = real_normalize(self, path)
+        if answer == "p.md" and not page.is_symlink():
+            page.unlink()
+            page.symlink_to(outside)
+        return answer
+
+    monkeypatch.setattr(LocalFileStorage, "_normalize_rel_path", normalize_then_swap_in_the_symlink)
+
+    with pytest.raises(InvalidPagePathError) as exc_info:
+        storage.write_page("p.md", "whatever\n", author="mallory")
+
+    assert "escapes the wiki root" in str(exc_info.value)
+    monkeypatch.undo()
+    page.unlink()
+    page.write_text("ordinary page\n", encoding="utf-8")
+    assert [
+        v.version
+        for v in (storage.get_version("p.md", e.version) for e in storage.get_history("p.md"))
+        if "PRIVATE KEY" in v.content
+    ] == [], "no version of this page may hold a file from outside the vault"
+
+
+def test_external_changes_does_not_report_a_page_being_created_as_deleted(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`external_changes()` builds its candidate set from two independent,
+    UNLOCKED tree walks and calls "history minus live pages" an orphan. But
+    `write_page()` creates a page's `.srcs` before it commits and the live
+    `.md` only appears at the very end, so every create has a window in which
+    the history exists and the page does not. A poll whose walks straddled it
+    reported the page this wiki was creating right then as
+    `verdict: "deleted"`, `reason: "no live page holds this content"`, with
+    `complete: true` -- and a `GET` of that exact path answered 200. On the
+    advice this report exists to give, that is a hunt for a page that never
+    left."""
+    storage.write_page("settled.md", "settled\n", author="alice")
+    # Exactly the state a create is in between SimpleRCS's constructor and
+    # `_atomic_write()`'s rename: a real history with a real first commit,
+    # and no live file yet.
+    live = storage._page_fs_path("being-created.md")
+    history = storage._history_fs_path("being-created.md")
+    history.parent.mkdir(parents=True, exist_ok=True)
+    rcs = SimpleRCS(str(history))
+    try:
+        rcs.commit("brand new page\n", author="alice", log="create")
+    finally:
+        LocalFileStorage._close(rcs, "being-created.md")
+
+    # The control: while the live file really is absent, "deleted" is the
+    # right answer and this test must not be able to pass by suppressing it.
+    control = storage.external_changes()
+    assert [(c.path, c.verdict) for c in control.changes] == [("being-created.md", "deleted")]
+
+    # ...and now the same report, with the create finishing between the two
+    # tree walks -- the window this endpoint reads across.
+    real_list_page_paths = LocalFileStorage.list_page_paths
+
+    def list_page_paths_then_finish_the_create(self):
+        answer = real_list_page_paths(self)
+        if not live.exists():
+            live.write_text("brand new page\n", encoding="utf-8")
+        return answer
+
+    monkeypatch.setattr(LocalFileStorage, "list_page_paths", list_page_paths_then_finish_the_create)
+    report = storage.external_changes()
+    monkeypatch.undo()
+
+    assert report.changes == [], "a page that is on disk right now has not been deleted outside the wiki"
+    assert report.complete is True
+    assert storage.read_page("being-created.md").content == "brand new page\n"
+
+
+def test_live_file_unchanged_refuses_when_it_cannot_tell(tmp_path: Path) -> None:
+    """`_live_file_unchanged()`'s three answers, two of which no test reached
+    -- both of their mutants survived the whole suite in round 52's mutation
+    run, including the fail-closed one whose docstring says "being unable to
+    tell is not a reason to proceed with the destructive step".
+
+    An `OSError` that is not ENOENT is the EACCES case: a permission blip on
+    a synced or locked-down subtree, exactly the Dropbox/JuiceFS deployment
+    this module's own docstring treats as real. Answering True there resumes
+    the rename over content the capture had just read."""
+    page = tmp_path / "p.md"
+    page.write_text("captured content\n", encoding="utf-8")
+    raw = page.read_bytes()
+    witness = local_storage._LiveFileWitness(exists=True, size=len(raw), digest=local_storage._bytes_digest(raw))
+
+    assert local_storage._live_file_unchanged(page, witness) is True
+    assert local_storage._live_file_unchanged(page, None) is True
+
+    # Gone: nothing left for a rename to overwrite, and an unlink of it is
+    # what the caller wanted anyway.
+    page.unlink()
+    assert local_storage._live_file_unchanged(page, witness) is True
+
+    # A directory in its place -- an OSError that is not ENOENT, reached
+    # without needing to be root or to chmod anything.
+    page.mkdir()
+    assert local_storage._live_file_unchanged(page, witness) is False, (
+        "unable to tell must never mean proceed -- refusing is the only answer that cannot lose an edit"
+    )
+
+
+def test_the_absent_file_witness_refuses_a_file_that_appeared_and_nothing_else(tmp_path: Path) -> None:
+    """`_NO_LIVE_FILE` is the witness for "there was nothing here". It has to
+    answer False for a path that has something now -- that file is somebody
+    else's page and a rename would destroy it with no history entry -- and
+    True while the path is still empty, which is every ordinary create."""
+    page = tmp_path / "p.md"
+
+    assert local_storage._live_file_unchanged(page, local_storage._NO_LIVE_FILE) is True
+    page.write_text("appeared\n", encoding="utf-8")
+    assert local_storage._live_file_unchanged(page, local_storage._NO_LIVE_FILE) is False
+
+
+def _log_returning(entries: list[dict]):
+    def fake_log(self, limit=None):
+        return entries[:limit] if limit is not None else entries
+
+    return fake_log
+
+
+def test_get_version_and_diff_refuse_a_duplicated_version_number(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The duplicate-`ver` count is described in both methods as "the
+    PRIMARY, directly-demonstrated corruption signature", and in round 52's
+    mutation run three mutations of it survived the whole suite -- including
+    inverting `==` to `!=`, which would make `diff_versions()` raise on every
+    ordinary three-version page. The existing collision test reaches
+    `StorageCorruptionError` through the earlier blank-author-and-date check,
+    not through this one.
+
+    So this test feeds a log whose metadata is completely intact and whose
+    only defect is two entries sharing one `ver`: `_log_has_corrupted_entry()`
+    passes it, and the count is the only thing left that can notice."""
+    storage.write_page("a.md", "v1\n", author="alice", message="v1")
+    storage.write_page("a.md", "v2\n", author="alice", message="v2")
+    storage.write_page("a.md", "v3\n", author="alice", message="v3")
+
+    # The control, and the half that kills the `==` -> `!=` mutant: an
+    # ordinary page with THREE versions must diff and read normally.
+    assert storage.get_version("a.md", "1.1").content == "v2\n"
+    assert storage.diff_versions("a.md", "1.0", "1.2").diff != ""
+
+    colliding = [
+        {"ver": "1.2", "author": "alice", "date": "2026-08-28T00:00:02", "log": "v3"},
+        {"ver": "1.2", "author": "alice", "date": "2026-08-28T00:00:01", "log": "v2"},
+        {"ver": "1.0", "author": "alice", "date": "2026-08-28T00:00:00", "log": "v1"},
+    ]
+    assert not local_storage._log_has_corrupted_entry(colliding), (
+        "this log must be clean by every OTHER signal, or the test proves nothing about this one"
+    )
+    monkeypatch.setattr(SimpleRCS, "log", _log_returning(colliding))
+
+    with pytest.raises(StorageCorruptionError) as version_error:
+        storage.get_version("a.md", "1.2")
+    assert "ambiguous" in str(version_error.value)
+
+    with pytest.raises(StorageCorruptionError) as diff_error:
+        storage.diff_versions("a.md", "1.0", "1.2")
+    assert "ambiguous" in str(diff_error.value)
+
+    # Still `VersionNotFoundError` for a version that simply is not there --
+    # the duplicate check must not swallow the absent case.
+    with pytest.raises(VersionNotFoundError):
+        storage.get_version("a.md", "9.9")
+
+
+@pytest.mark.parametrize("resolved_through_a_symlink", [False, True])
+def test_the_path_length_caps_are_inclusive_at_exactly_400_and_200_bytes(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+    resolved_through_a_symlink: bool,
+) -> None:
+    """All four byte caps in `_normalize_rel_path()` -- the raw path, the raw
+    segment, and the same two again against the symlink-RESOLVED path -- are
+    `>`, i.e. a name of EXACTLY the cap is accepted. Every one of those four
+    `>` could become `>=` with the whole suite green in round 52's mutation
+    run, so a page whose name sits exactly on the cap could silently become
+    unreachable through every surface.
+
+    The numbers here are written out on purpose. Deriving them from
+    `_MAX_PATH_BYTES`/`_MAX_SEGMENT_BYTES` would pin the comparison and not
+    the cap, and the cap is the part a client's URLs depend on."""
+    assert local_storage._MAX_PATH_BYTES == 400
+    assert local_storage._MAX_SEGMENT_BYTES == 200
+
+    exactly_200 = "a" * 197 + ".md"
+    assert len(exactly_200.encode("utf-8")) == 200
+    directory = "d" * 199
+    exactly_400 = f"{directory}/{exactly_200}"
+    assert len(exactly_400.encode("utf-8")) == 400
+
+    if resolved_through_a_symlink:
+        # The resolved-side pair, which exists so a symlink cannot smuggle a
+        # longer name past the raw pair. `short.md` is well under both caps;
+        # what has to be measured is what it resolves TO.
+        storage.write_page(exactly_400, "on the cap\n", author="alice")
+        storage.root.joinpath("short.md").symlink_to(storage.root / exactly_400)
+        assert storage.read_page("short.md").content == "on the cap\n"
+    else:
+        storage.write_page(exactly_400, "on the cap\n", author="alice")
+        assert storage.read_page(exactly_400).content == "on the cap\n"
+
+    # One byte over, on each cap, is refused -- the other side of the same `>`.
+    with pytest.raises(InvalidPagePathError):
+        storage.write_page(f"{directory}x/{exactly_200}", "401 bytes\n", author="alice")
+    with pytest.raises(InvalidPagePathError):
+        storage.write_page("b" * 198 + ".md", "201 bytes\n", author="alice")
+
+
+def test_ambiguous_targets_leaves_an_alias_declared_on_exactly_one_page_alone(
+    storage: LocalFileStorage,
+) -> None:
+    """`ambiguous_targets()`'s alias half is `if len(candidates) > 1`, and
+    relaxing it to `>= 1` left the whole suite green in round 52's mutation
+    run -- because no test declared an alias on exactly one page and asserted
+    it is absent from the report. `>= 1` is true for every entry in
+    `alias_index()`, so the mutated endpoint answers "every name in this vault
+    is contested", which a maintainer acts on by editing frontmatter that was
+    never wrong.
+
+    The existing "empty while every name is unique" test cannot catch it: it
+    writes pages with no aliases at all, so the alias comprehension has
+    nothing to iterate."""
+    storage.write_page(
+        "notes/System-Overview.md",
+        "---\naliases: [System Overview, Overview Doc]\n---\n\nbody\n",
+        author="alice",
+    )
+    storage.write_page("notes/Other.md", "---\naliases: [Something Else]\n---\n\nbody\n", author="alice")
+
+    report = storage.ambiguous_targets()
+
+    assert [t.target for t in report.targets] == [], "three aliases, each declared once -- none of them is ambiguous"
+
+    # And the report still fires when an alias really IS declared twice, so
+    # this is a boundary and not a switch that was turned off.
+    storage.write_page("archive/Overview.md", "---\naliases: [System Overview]\n---\n\nbody\n", author="alice")
+    contested = storage.ambiguous_targets()
+    assert [(t.target, t.kind) for t in contested.targets] == [("System Overview", "alias")]
+
+
+def test_unresolved_links_counts_the_page_being_written_as_existing(
+    storage: LocalFileStorage,
+) -> None:
+    """`unresolved_links()`'s `if path and path not in known` is what lets a
+    page link to itself before it has been created -- a dry run for content
+    that has not been written yet is exactly the case where `path` is not in
+    `list_page_paths()` yet."""
+    storage.write_page("notes/Alpha.md", "a\n", author="alice")
+
+    assert storage.unresolved_links("[[Gamma]] and [[Alpha]]\n") == ["Gamma.md"]
+    assert storage.unresolved_links("[[Gamma]] and [[Alpha]]\n", path="notes/Gamma.md") == []
+    assert storage.unresolved_links("[[Alpha]]\n", path="notes/Alpha.md") == []

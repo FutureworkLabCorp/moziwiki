@@ -137,9 +137,29 @@ class HeadAsGetMiddleware:
     correctly stripped; the headers were a different representation's, so a
     cache or proxy that used the HEAD to learn the type and size of what a
     GET would return was told the wrong type and a length 13 bytes short.
-    The path is reachable -- `errors.py`'s own catch-all comment cites
-    `assets.py`'s documented `FileResponse` TOCTOU `RuntimeError` (an asset
-    deleted between the stat and the send) as a concrete trigger.
+    This paragraph used to end "The path is reachable -- `errors.py`'s own
+    catch-all comment cites `assets.py`'s documented `FileResponse` TOCTOU
+    `RuntimeError` (an asset deleted between the stat and the send) as a
+    concrete trigger." Round 52 measured that example and it is not one, for
+    two independent reasons; `errors.py`'s catch-all comment now carries the
+    measurement in full. In short: that `RuntimeError` is raised only in
+    Starlette's `if self.stat_result is None:` branch, which `get_asset()`'s
+    always-passed `stat_result=` makes dead, and the exception a deleted
+    asset really produces (`FileNotFoundError`, from the `anyio.open_file`
+    inside `FileResponse._handle_simple`) is raised AFTER
+    `http.response.start` has gone out -- so `response_started` is already
+    True and this fallback deliberately does nothing. Reproduced on HEAD
+    specifically: 200, `content-length: 4008`, empty body, exception logged.
+    The one thing to keep in mind for THIS class is that a HEAD reaches
+    `FileResponse` with the method already rewritten to GET, so Starlette's
+    own `send_header_only` short-circuit -- which would have skipped the
+    open entirely -- does not apply.
+
+    What this fallback is for is therefore an unmapped exception raised
+    BEFORE any byte is on the wire: in a route function, in a dependency, or
+    in response serialization. That is where every exception this app itself
+    raises comes from, and it is the only place where an ASGI-level handler
+    can still decide the answer.
 
     Importing from `wiki_api.errors` is what keeps the two in step, and is
     the one thing in this module that is about THIS app rather than about

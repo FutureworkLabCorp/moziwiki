@@ -65,7 +65,28 @@ dialog.office-preview-dialog[open] { display: flex; flex-direction: column; }
   border-bottom: 1px solid var(--rule); background: var(--bg-raised);
   flex: 0 0 auto;
 }
-.office-preview-title { margin: 0; font-size: 1rem; flex: 1 1 auto; overflow-wrap: anywhere; }
+/* TWO LINES, AND THE TEXT IS NOT A FILE NAME. `office_preview.js` sets this
+from the embed anchor's own `textContent`, which is the wikilink's LABEL
+(`render.py`'s `_asset_embed_element`) -- page content, bounded by nothing
+but the 20,000,000-byte content cap. Unclamped it drove the whole dialog's
+layout: measured in Chromium 151 with a 2,000-character label, the header was
+2,999px at 390x844 and the body was 0px -- a preview dialog showing nothing
+but its own title -- and 524.1px at 992x900, leaving the body 238.9px. The
+flex column below keeps the BODY correct whatever the header turns out to be,
+but the outline pane further down is `position: sticky` INSIDE that body and
+has no such mechanism (see its own comment), so it has to budget against the
+header, and a budget is only possible against a header with a ceiling.
+Clamped: 66.6px, at every width and every label length measured.
+`max-height` is the belt to the clamp's braces -- an engine that does not
+know `display: -webkit-box` drops that declaration and the clamp with it, and
+4rem (64px) still bounds the header at 24px of padding + 64px = 88px, two
+un-clamped lines being 63.4px. The text itself is untouched in the DOM, so
+the accessible name this dialog is labelled by is still the whole label. */
+.office-preview-title {
+  margin: 0; font-size: 1rem; flex: 1 1 auto; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  max-height: 4rem; overflow: hidden;
+}
 .office-preview-download, .office-preview-close {
   flex: 0 0 auto; padding: 0.3em 0.8em; border: 1px solid var(--rule); border-radius: 4px;
   background: var(--bg); color: var(--ink); font: inherit; text-decoration: none; cursor: pointer;
@@ -79,9 +100,17 @@ holding it.
 THE HEIGHT COMES FROM THE FLEX COLUMN, not from arithmetic on the header.
 This was `max-height: calc(85vh - 3.5rem)` (and `calc(100dvh - 3.5rem)` at the
 phone breakpoint), and 3.5rem is 56px, which the header has never been: it is
-63px with a one-line title and grows without bound, because
-`.office-preview-title` is `overflow-wrap: anywhere` and the file's own name
-goes into it verbatim. The surplus was not scrolled but CLIPPED -- the dialog
+63px with a one-line title, and it GREW WITHOUT BOUND until the two-line clamp
+above landed (2026-08-28), because `.office-preview-title` is `overflow-wrap:
+anywhere` and the embed's own label goes into it verbatim -- every number in
+this paragraph was measured in that state, and the 93-character one below is
+the shape the clamp now holds to 66.6px. The clamp does not hand this
+arithmetic back: 63px is not 56px either, and a body that takes what the
+column leaves needs no number at all. The pane that DOES have to budget
+against the header is the outline, which cannot take this fix -- its own
+comment carries that measurement.
+
+The surplus was not scrolled but CLIPPED -- the dialog
 is `overflow: hidden` and `dialog.scrollTop` stays 0 through six wheel events
 and an End keypress -- and the row at the bottom of the body is the NOTES,
 the surface this feature uses to say what it is not showing. Measured with
@@ -733,8 +762,35 @@ table.office-grid th.office-cur-head, table.office-grid td.office-cur-head {
 .office-lv2 a { padding-left: 1.1rem; } .office-lv3 a { padding-left: 1.8rem; }
 .office-lv4 a { padding-left: 2.5rem; } .office-lv5 a { padding-left: 3.2rem; } .office-lv6 a { padding-left: 3.9rem; }
 @media (min-width: 62rem) {
+  /* THE ONE PLACE IN THIS FILE THAT STILL BUDGETS AGAINST THE HEADER, and it
+     is not a choice. The pane is `position: sticky` inside `.office-preview-
+     body`, so what it must not exceed is that scrollport's height -- and no
+     CSS mechanism hands it that number. The dialog is content-sized with a
+     `max-height`, so nothing definite propagates down: measured in Chromium
+     151, a probe child of the body with `height: 100%` computes to 0px, and
+     with the grid re-cut so the desk scrolls (`.office-doc { height: 100%;
+     grid-template-rows: minmax(0, 1fr) auto }`) the doc still laid out at its
+     full 18,497.9px against a 675.6px body. The body's own fix -- take what
+     the flex column leaves -- has no analogue here.
+     So: arithmetic, over an input that was given a ceiling first. 6rem is
+     96px, against a header of at most 24px of padding + the title's 4rem
+     `max-height` + the dialog's two 1px borders = 90px; with the two-line
+     clamp actually in force the header is 66.6px and the pane sits 28.4px
+     clear of the dialog's bottom edge. It was `calc(85vh - 3.5rem)` for a
+     round -- the same 56px the body above had already retired -- and 56px is
+     less than the 63px of even a one-line header, so the pane overhung the
+     panel by 8px in the best case and 32.4px with a two-line title, drawn
+     below the dialog's bottom edge and clipped there by `overflow: hidden`.
+     Measured, `outline130.docx` at 1400x900 and 1600x1000 with a 252-
+     character label: `outline.scrollTop === outline.scrollHeight -
+     outline.clientHeight` (2892 === 2892) and the last row, "Heading number
+     119 of the outline", still ended 15.9px past the dialog -- half-cut at
+     the pane's own end of travel, with nowhere further to scroll. After: the
+     same row ends 44.9px above it at every width in the matrix -- 48.5px with
+     a one-line label, which is the header's 3.6px on the other side of the
+     subtraction. */
   .office-doc:has(.office-outline) > .office-outline {
-    position: sticky; top: 0; align-self: start; max-height: calc(85vh - 3.5rem); overflow: auto;
+    position: sticky; top: 0; align-self: start; max-height: calc(85vh - 6rem); overflow: auto;
     padding: 1rem 0.5rem 1rem 1rem;
   }
 }
@@ -880,13 +936,25 @@ table.office-grid th.office-cur-head, table.office-grid td.office-cur-head {
 .office-sheet-num {
   position: absolute; left: 0; right: 0; bottom: calc(var(--page-mv) / 3);
   text-align: center; font-size: 0.72rem; color: var(--paper-ink-dim); letter-spacing: 0.04em;
-  /* NOT part of the document's own text. Without this, a selection dragged
-     across a page boundary copies the label with it -- measured on the vault
-     report, `article.textContent` reads "...이어진다.Preview page 2 of 122-1문장
-     이..." with the label spliced between the last word of one sheet and the
-     first of the next, which is enough to corrupt a diff of paged text
-     against continuous text. Deliberately NOT `aria-hidden`: the qualifier is
-     precisely what a screen-reader user needs at a boundary. */
+  /* NOT part of what a reader COPIES. Measured in Chromium 151 at 1600x1000
+     on a 12-sheet document, one Range dragged from the last block of sheet 1
+     into the first of sheet 2: with this declaration live the selection is
+     804 characters and carries no caption; with it off the same Range is 825
+     and reads "...ttacker chose. Quantify the / Preview page 1 of 12 /
+     boundary of every p...", the caption spliced between the last word of one
+     sheet and the first word of the next.
+     THE EVIDENCE THIS COMMENT OFFERED FOR THAT WAS MEASURED ON THE WRONG
+     THING for a round: it quoted `article.textContent` (on the vault report,
+     "...이어진다.Preview page 2 of 122-1문장이..."), and `user-select` does not
+     touch `textContent` at all. That reading is what the article says TODAY,
+     with the declaration in force -- re-measured, all 12 captions are spliced
+     into `textContent` either way -- so anything comparing paged text with
+     the continuous fragment through `textContent` (a test, a later round's
+     harness) is reading them right now and has to strip
+     /Preview page \d+ of \d+/ itself. The CLIPBOARD is the surface this
+     declaration defends, and a Selection is the only thing that measures it.
+     Deliberately NOT `aria-hidden`: the qualifier is precisely what a
+     screen-reader user needs at a boundary. */
   user-select: none; -webkit-user-select: none;
 }
 /* A single unit taller than a whole page -- one enormous table row, one

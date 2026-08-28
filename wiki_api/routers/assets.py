@@ -192,6 +192,20 @@ def _if_modified_since_matches(if_modified_since: str, mtime: float) -> bool:
         # -- RFC 7231 §7.1.1.1 requires GMT, so a naive result IS already
         # GMT/UTC, just missing the tzinfo Python needs to compare it
         # against an aware datetime below.
+        #
+        # `.replace()` is correct here and WRONG one branch over, which is
+        # why the condition is a guard and not a normalization applied to
+        # everything: it relabels rather than converts, so an aware value
+        # carrying a real offset (`+0900`, which `parsedate_to_datetime`
+        # returns as UTC+09:00) would be moved by that offset. Until round
+        # 52 the whole branch was untested -- inverting `is None` to
+        # `is not None` survived the entire suite, because the only value
+        # any test sent was a `GMT` date, for which the branch is a no-op
+        # either way. Inverted it 500s the legacy format (`TypeError: can't
+        # compare offset-naive and offset-aware datetimes`) and shifts the
+        # offset format. Both shapes are now driven by
+        # `test_a_legacy_or_offset_if_modified_since_is_answered_correctly`
+        # (tests/test_main.py).
         since = since.replace(tzinfo=UTC)
     return datetime.fromtimestamp(int(mtime), tz=UTC) <= since
 

@@ -781,3 +781,75 @@ def test_an_unset_mcp_token_still_means_the_surface_is_not_mounted(tmp_path: Pat
     root.mkdir()
 
     assert Settings(root=root, mcp_token="").mcp_token == ""
+
+
+# -- round 52 -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "codepoint",
+    [0x80, 0x84, 0x8F, 0x9B, 0x9D, 0x9F],
+    ids=["PAD", "IND", "SS3", "CSI", "OSC", "APC"],
+)
+def test_the_eight_bit_spelling_of_a_control_function_is_refused_like_the_seven_bit_one(codepoint: int) -> None:
+    """Regression test for a confirmed round-52 audit finding: the guard
+    blocked the 7-bit ESC form of an ANSI sequence and admitted the 8-bit C1
+    form of the SAME control function.
+
+    `_is_unsafe_control_or_bidi_codepoint()` covered C0, DEL, three Unicode
+    line breaks, nine bidi controls -- and exactly ONE member of the C1 range
+    U+0080-U+009F, NEL (U+0085), included on `str.splitlines()` grounds
+    rather than as a control code. The other 31 include U+009B (CSI, the
+    8-bit equivalent of `ESC [`), U+009D (OSC, `ESC ]`) and U+008F (SS3), so
+    `dependencies.get_author()`'s stated threat -- "ESC (0x1B), the trigger
+    for ANSI/terminal escape sequences" -- was refused in one spelling and
+    admitted in the other, by the same predicate, for author names,
+    `root`/`history_dirname` and page paths alike. Measured before the fix:
+    `PUT /pages/%1B31mred.md` -> 400 "path must not contain control
+    characters", `PUT /pages/%C2%9B31mred.md` -> 201 Created, leaving a file
+    literally named `\\x9b31mred.md` in the vault and its name committed to
+    `.srcs`, where history is never deleted.
+
+    The whole range is refused, not the three named codepoints, because a
+    written-out list of the interesting members is the rot this codebase
+    names repeatedly; U+0080-U+009F carries no assigned character in Unicode
+    at all, so refusing all of it costs nothing. The ids above are a sample
+    of the range, including both its ends."""
+    from wiki_api.config import _has_control_character
+
+    bad_char = chr(codepoint)
+    assert _has_control_character(bad_char), f"U+{codepoint:04X} is a C1 control character"
+
+    with pytest.raises(ValidationError, match="history_dirname"):
+        Settings(history_dirname=".sr" + bad_char + "cs")
+    with pytest.raises(ValidationError, match="root"):
+        Settings(root="/var/data/wiki" + bad_char + "data")
+
+
+def test_the_printable_latin1_letters_next_to_the_c1_range_are_still_accepted() -> None:
+    """Regression guard for the fix above, and the reason it is not
+    over-broad. The characters a European name really uses live at U+00A0
+    and above -- `ü` is U+00FC, `é` is U+00E9 -- so widening the refusal to
+    U+0080-U+009F must not touch them. Measured against the vault this repo
+    serves: 113 pages, zero filenames and zero bytes of page content
+    anywhere in U+0080-U+009F."""
+    from wiki_api.config import _has_control_character
+
+    assert not _has_control_character("Müller")
+    assert not _has_control_character("café")
+    assert not _has_control_character(chr(0xA0)), "U+00A0 is the first codepoint above the range"
+    settings = Settings(root="/data/café", history_dirname=".sürce")
+    assert settings.root == Path("/data/café")
+
+
+def test_a_page_path_carrying_an_eight_bit_control_is_refused_over_http(client) -> None:
+    """The half of the round-52 C1 finding that is durable on disk: the page
+    path becomes a real filename in the vault, and `.srcs` history is never
+    deleted, so a name created once cannot be taken back. Both spellings of
+    the same control function must get the same answer -- 400, and no file.
+
+    Fails rather than hangs without the fix: the 8-bit row returned 201."""
+    for path in ("%1B31mred.md", "%C2%9B31mred.md"):
+        response = client.put(f"/pages/{path}", json={"content": "x\n"})
+        assert response.status_code == 400, path
+        assert "control characters" in response.json()["detail"]

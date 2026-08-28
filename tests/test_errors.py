@@ -517,10 +517,14 @@ def test_the_unhandled_500_is_the_same_representation_on_head_as_on_get() -> Non
 
     @app.get("/boom")
     def boom() -> dict:
-        # Stands in for the concrete trigger errors.py already documents:
-        # assets.py's FileResponse TOCTOU RuntimeError on an asset deleted
-        # between the stat and the send.
-        raise RuntimeError("an asset vanished mid-response")
+        # Any unmapped exception raised from inside a route function, which
+        # -- per errors.py's corrected catch-all comment and the test below
+        # -- is the shape this handler can actually answer: nothing has been
+        # sent yet. (This comment used to name assets.py's FileResponse
+        # TOCTOU RuntimeError as the trigger; round 52 measured that it
+        # cannot occur, and that the exception which really does occur there
+        # arrives after the response has started.)
+        raise RuntimeError("something unanticipated")
 
     with TestClient(app, raise_server_exceptions=False) as client:
         get = client.get("/boom")
@@ -534,3 +538,172 @@ def test_the_unhandled_500_is_the_same_representation_on_head_as_on_get() -> Non
     assert head.content == b""
     assert head.headers["content-type"] == get.headers["content-type"]
     assert head.headers["content-length"] == get.headers["content-length"]
+
+
+# -- round 52 ---------------------------------------------------------------
+
+
+def test_a_live_file_collision_is_a_conflict_and_not_a_server_error() -> None:
+    """Regression test for a confirmed round-52 audit finding.
+
+    `LiveFileChangedError` is round 51's data-loss guard firing correctly:
+    another program (Obsidian, rsync, a sync client) saved the page between
+    this request's capture of the live file and its rename, so the write is
+    REFUSED and the other program's edit survives. It subclasses
+    `StorageCorruptionError`, which is in `_SIMPLE_DETAIL_HANDLERS` at 500,
+    and it had no row of its own -- so Starlette's MRO lookup answered every
+    one of those refusals `500 Internal Server Error`. Measured before the
+    fix through this same throwaway app: 500, carrying the guard's own
+    detail.
+
+    That is wrong by errors.py's own stated rule, which the class's docstring
+    had already written out: a conflict the SERVER discovered on its own,
+    with no client expectation to have been wrong about, is a 409 -- exactly
+    like `DestinationExistsError` and `CompositionTwinError`. It is also
+    wrong in operation. A browser save colliding with an Obsidian save is an
+    ordinary event in the deployment SPEC §4.5 describes, and 500 is what a
+    reverse proxy logs as a server fault, what uptime monitoring counts as
+    downtime, and the status a retry-on-5xx client is most likely to retry --
+    against a write the server deliberately refused.
+
+    The `StorageCorruptionError` row is asserted alongside it, because the
+    two rows overlap and the whole point is which one wins."""
+    from wiki_api.storage.exceptions import LiveFileChangedError, StorageCorruptionError
+
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    @app.get("/collide")
+    def collide() -> dict:
+        raise LiveFileChangedError("p.md", "another program saved this page while your edit was being written")
+
+    @app.get("/corrupt")
+    def corrupt() -> dict:
+        raise StorageCorruptionError("q.md", "the .srcs file is not readable")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        collision = client.get("/collide")
+        corruption = client.get("/corrupt")
+
+    assert collision.status_code == 409, "the refusal is a conflict, not a server error"
+    assert collision.json() == {
+        "detail": (
+            "The file for 'p.md' changed on disk mid-operation: another program saved this page "
+            "while your edit was being written"
+        ),
+    }, "and the guard's own message still reaches the client unchanged"
+
+    # The base class keeps its 500: this is a subclass row winning an MRO
+    # lookup, not a re-mapping of storage corruption in general. Its own
+    # detail is asserted too, so this cannot be satisfied by the catch-all
+    # (which also answers 500, but with a fixed body).
+    assert corruption.status_code == 500
+    assert corruption.json() == {"detail": "Storage for 'q.md' appears corrupted: the .srcs file is not readable"}
+
+
+def test_the_simple_handler_rows_are_resolved_by_mro_and_not_by_registration_order() -> None:
+    """The property the `LiveFileChangedError` row depends on, pinned.
+
+    `_SIMPLE_DETAIL_HANDLERS` now contains a type and one of its own
+    subclasses with DIFFERENT statuses. That only works because Starlette
+    resolves a handler by walking the raised exception's MRO
+    (`ExceptionMiddleware._lookup_exception_handler`), so the most specific
+    registered class wins wherever it sits in the tuple. Both the "first row
+    wins" and the "last row wins" readings are wrong, and either one would
+    invite reordering the tuple as a fix for something.
+
+    Driven with the rows deliberately registered in the order that would
+    break each wrong reading in turn."""
+    from fastapi.responses import JSONResponse
+
+    from wiki_api.storage.exceptions import LiveFileChangedError, StorageCorruptionError
+
+    rows = {StorageCorruptionError: 500, LiveFileChangedError: 409}
+    for order in ([StorageCorruptionError, LiveFileChangedError], [LiveFileChangedError, StorageCorruptionError]):
+        app = FastAPI()
+        for exc_type in order:
+            app.add_exception_handler(
+                exc_type,
+                lambda request, exc, code=rows[exc_type]: JSONResponse(status_code=code, content={"detail": str(exc)}),
+            )
+
+        @app.get("/collide")
+        def collide() -> dict:
+            raise LiveFileChangedError("p.md", "another program saved this page")
+
+        with TestClient(app, raise_server_exceptions=False) as client:
+            names = [t.__name__ for t in order]
+            assert client.get("/collide").status_code == 409, f"subclass must win in registration order {names}"
+
+
+def test_the_catch_all_cannot_answer_an_asset_that_vanishes_after_the_headers_go_out() -> None:
+    """Regression test for a confirmed round-52 audit finding: the two
+    comments (errors.py's catch-all and routing.py's `HeadAsGetMiddleware`)
+    that named "assets.py's own documented FileResponse TOCTOU RuntimeError"
+    as this handler's concrete trigger. Both halves of that were false, and
+    this pins both corrections.
+
+    (1) The RuntimeError is unreachable. Starlette raises it only inside
+    `if self.stat_result is None:`, and `get_asset()` always passes the
+    `stat_result` it already took -- deliberately, per its own comment. So
+    the branch that raises it is dead in this app.
+
+    (2) The exception that really fires is a `FileNotFoundError` from the
+    `anyio.open_file` inside `FileResponse._handle_simple`, which runs AFTER
+    that method has sent `http.response.start`. The handler is invoked and
+    logs, but `ServerErrorMiddleware` only sends a handler's response `if not
+    response_started`, so none of it reaches the wire: the client gets a
+    `200 OK` promising `content-length` bytes and receives none.
+
+    HEAD is asserted too, because it is the case a reader would expect to be
+    exempt: Starlette's `send_header_only` short-circuit would skip the open
+    entirely, but this app's own `HeadAsGetMiddleware` has already rewritten
+    the method to GET by then, so the file is opened there as well.
+
+    Fails rather than hangs without the corrections: the assertions are on a
+    completed response."""
+    import inspect
+    import tempfile
+    from pathlib import Path
+
+    import anyio
+    import starlette.responses
+
+    from wiki_api.config import Settings, get_settings
+    from wiki_api.dependencies import _local_storage
+    from wiki_api.main import app as real_app
+    from wiki_api.routers.assets import get_asset
+
+    source = inspect.getsource(get_asset)
+    assert "stat_result=stat_result," in source, "the dead-branch half of the correction"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "wiki"
+        (root / "attachments").mkdir(parents=True)
+        asset = root / "attachments" / "a.png"
+        asset.write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 4000)
+
+        real_open = starlette.responses.anyio.open_file
+
+        async def unlink_then_open(*args, **kwargs):
+            asset.unlink(missing_ok=True)
+            return await real_open(*args, **kwargs)
+
+        _local_storage.cache_clear()
+        real_app.dependency_overrides[get_settings] = lambda: Settings(root=root, history_dirname=".srcs")
+        starlette.responses.anyio.open_file = unlink_then_open
+        try:
+            with TestClient(real_app, raise_server_exceptions=False) as client:
+                get = client.get("/assets/attachments/a.png")
+                asset.write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 4000)
+                head = client.head("/assets/attachments/a.png")
+        finally:
+            starlette.responses.anyio.open_file = real_open
+            real_app.dependency_overrides.clear()
+            _local_storage.cache_clear()
+        assert anyio.open_file is not unlink_then_open
+
+    for label, response in (("GET", get), ("HEAD", head)):
+        assert response.status_code == 200, f"{label}: the status was decided before the file was opened"
+        assert response.headers["content-length"] == "4008", label
+        assert response.content == b"", f"{label}: and no body follows it"
