@@ -5165,30 +5165,70 @@ def test_the_sheet_is_laid_out_on_the_paper_it_was_measured_on():
     # the desk or being clipped.
     assert ".office-sheet.office-sheet-tall { height: auto; min-height: var(--page-h); }" in office_css
     assert "paper.width" in script, "the paginator must compare the measured width against the paper's"
-    # PRINT is not done, and THE MEASUREMENT THIS PIN RESTS ON HAS BEEN
-    # RETIRED. What this comment used to assert as present fact -- that a
-    # `<dialog>` opened with `showModal()` is in the top layer, which Chromium
-    # does not fragment into the print flow, so every rule in a `@media print`
-    # block for this fragment would be unreachable, `page.pdf()` returning the
-    # same 6 pages of the wiki page underneath with the dialog open or closed
-    # -- was re-measured on 2026-08-28 against Chromium 151.0.7922.34 and is
-    # false in both halves. `office.css`'s own PRINT block carries the new
-    # numbers: the dialog is painted onto EVERY printed page over the article,
-    # and a print-media rule setting `display: none` on
-    # `dialog.office-preview-dialog[open]` reaches it and restores the article.
-    #
-    # The assertion below therefore no longer pins a property this suite
-    # believes. It stands only because it is half of a two-file change:
-    # `office.css` must gain that one rule in the same commit that removes
-    # this line, and that file's closing "blocked on a pin" paragraph, plus
-    # AGENTS.md's gotcha list and SPEC.md §4.10, carry the retired claim too.
-    # Neither half may land alone -- adding the rule with this line in place
-    # turns the suite red, and removing this line with no rule leaves the
-    # stylesheet pointing at a pin that is gone. Until then what it buys is
-    # that no print block appears here WITHOUT those numbers being rewritten.
-    assert "@media print" not in office_css
-    assert "PRINT: NOT DONE" in office_css
+    # PRINT USED TO BE PINNED SHUT HERE, and the pin is gone. This test
+    # asserted `"@media print" not in office_css` and `"PRINT: NOT DONE" in
+    # office_css` on the strength of a measurement that a `<dialog>` opened
+    # with `showModal()` is in the top layer, which Chromium would not
+    # fragment into the print flow, making every rule in a print block for
+    # this fragment unreachable. That was true when it was taken and false by
+    # Chromium 151.0.7922.34, re-measured 2026-08-28: the dialog is painted
+    # over the article on every printed page, and one print rule setting
+    # `display: none` on `dialog.office-preview-dialog[open]` reaches it and
+    # gives the reader the article back. The rule landed in the same commit
+    # that removed those two assertions;
+    # `test_the_preview_dialog_is_not_painted_onto_a_printed_page` below is
+    # what guards it now, and `office.css`'s own PRINT block carries the
+    # numbers. What survives here is only that those numbers cannot be
+    # dropped from the stylesheet unannounced.
     assert "RE-MEASURED 2026-08-28" in office_css, "the retired measurement must not come back unannounced"
+
+
+def test_the_preview_dialog_is_not_painted_onto_a_printed_page():
+    """A modal `<dialog>` DOES print, on every page, and one rule stops it.
+
+    Measured 2026-08-28 on Chromium 151.0.7922.34 (Playwright, 1600x1000,
+    `page.pdf(format="Letter")`) against a wiki page of 400 marked lines
+    carrying a `.docx` of 120 marked paragraphs that paginates to 15 preview
+    sheets. With the rule removed: dialog closed, 161,140 bytes / 17 pages /
+    22,161 characters and the document's marker word 0 times; dialog open,
+    1,767,111 bytes / 17 pages / 53,311 characters, that word 136 times -- 8
+    on every one of the 17 pages -- plus the Download button on all 17 and the
+    Close button on page 1. The article printed identically either way, so it
+    is an overprint, not a replacement. With the rule: 161,117 bytes / 17
+    pages / 22,161 characters, the marker word and both buttons 0 times.
+
+    BOTH HALVES OF THE SELECTOR ARE LOAD-BEARING, which is why this test
+    asserts placement and not just presence. `[open]` ties the specificity of
+    `dialog.office-preview-dialog[open] { display: flex }` and coming after it
+    wins the tie by order; drop either and the dialog computes `display: flex`
+    in print media and prints in full (measured one at a time -- 1,767,111
+    bytes back both times). A cascade defeat is the failure mode this file
+    already records for `max-width` on `.office-page > *`, so the last rule in
+    this stylesheet that sets `display` on the dialog has to be this one.
+    """
+    office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
+    opens = office_css.index("dialog.office-preview-dialog[open] { display: flex")
+    blocks = [
+        match
+        for match in re.finditer(r"@media\s*([^{]+)\{((?:[^{}]|\{[^{}]*\})*)\}", office_css)
+        if match.group(1).strip() == "print"
+    ]
+    hides = [
+        match
+        for match in blocks
+        if re.search(
+            r"dialog\.office-preview-dialog\[open\][^{}]*\{[^{}]*display:\s*none",
+            match.group(2),
+        )
+    ]
+    assert hides, "no print-media rule hides the OPEN preview dialog"
+    # ORDER: the print block has to come after the rule it is tying with.
+    assert hides[0].start() > opens, "the print rule is before the `display: flex` rule and loses the tie by order"
+    # And nothing AFTER it may set `display` on the dialog again -- the same
+    # cascade defeat `.office-page > *` is scoped against, one selector along.
+    for match in re.finditer(r"([^{}]*dialog\.office-preview-dialog[^{}]*)\{([^{}]*)\}", office_css):
+        if "display:" in match.group(2) and match.start() >= hides[-1].end():
+            raise AssertionError(f"a later rule sets `display` on the dialog: {match.group(0).strip()}")
 
 
 def test_the_paper_declares_its_own_long_token_wrapping():

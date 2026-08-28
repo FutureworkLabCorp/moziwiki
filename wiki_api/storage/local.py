@@ -49,20 +49,152 @@ was the shape of the round-51 claim this file had to correct:
   three runs: median 0.4-0.8us, worst single observation 15.9us. POSIX has
   no compare-and-rename, so this one cannot be driven to zero.
 * a network filesystem that answers the re-read from a client-side cache.
-  NFS revalidates on `open()` through a GETATTR that its own attribute cache
-  may answer, so another client's in-place write can be invisible for the
-  whole call; `noac`/`actimeo=0` is the deployment-side answer. Not measured
-  here -- this box has no NFS mount -- and so not claimed as a number.
+  This entry said "not measured here -- this box has no NFS mount -- and so
+  not claimed as a number". Round 53 stood one up (`nfs-kernel-server`
+  exporting a Docker ext4 volume from a privileged container, mounted back
+  over the loopback by the same container, NFSv3/TCP, `nolock`,
+  `actimeo=60`; overlayfs cannot be exported, so the export has to be a
+  real volume) and ran round 51's own race harness on it: the external save
+  injected at the instant after the capture returns, the writer acting as
+  the OTHER client by writing through the server-side path, and the same
+  harness on the same ext4 volume WITHOUT NFS as the control. 100 trials
+  per cell, counting an edit that survives in neither the live file nor any
+  version as destroyed:
+
+      external writer shape          on the NFS mount   local control
+      in-place, same length, write        32/100            0/100
+      in-place, same length, delete       33/100            0/100
+      atomic save (temp + rename), write   0/100            0/100
+      atomic save (temp + rename), delete  0/100            0/100
+
+  So the finding is real and it is now a number: on NFS the content witness
+  loses roughly a third of same-length in-place edits by another client,
+  where on a local filesystem it loses none. The atomic rows are the reason
+  it is not worse in practice -- Obsidian, Dropbox and `rsync` without
+  `--inplace` all save through a rename, which changes the file handle and
+  is seen every time.
+  Two things were tried and did not work, and are recorded so they are not
+  tried again as if they were new. `noac`/`actimeo=0`, which this entry
+  used to recommend, is the answer for code that STATS; this code reads,
+  and its re-read is governed by close-to-open revalidation rather than by
+  `acregmin`. And an explicit `stat()` in front of the open looked like a
+  one-syscall fix in a first unpaired run (5/50 -> 0/50) and was 32/100 ->
+  24/100, 33/100 -> 27/100 in an A/B inside one container -- noise, not a
+  fix, so it is not in `_live_file_unchanged()`. The rate on this
+  filesystem swings by a factor of six between container runs, which is why
+  the A/B had to be inside one.
+  One mount option makes it total rather than partial, and that one IS
+  saturated enough to state from the primitive probe: `nocto` turns
+  close-to-open off, which is the mechanism the re-read depends on, and at
+  `nocto,actimeo=600` another client's same-length in-place rewrite was
+  invisible 20/20 at each of 0.0s/0.5s/2.0s after it landed -- 60 for 60. A
+  vault on an NFS mount must not be mounted `nocto`. Closing the rest needs
+  either a server reporting a change attribute finer than an mtime tick
+  (NFSv4.2) or a lock, which is GPC-189's territory and not this check's.
 * an external writer that still HOLDS the page open: a shell redirection
   truncates the file at redirect setup and writes its output later, so the
-  capture can read (and commit) a transient 0-byte state and the rename can
-  precede the writer's own `write()`. Measured against a writer that holds
-  the truncated file open across the whole window, this is not a small
-  probability -- it is 4 out of 4 trials, for `write_page()` and
-  `delete_page()` alike, leaving history asserting that an external edit
-  emptied the page. Nothing observable at the moment of the rename
-  distinguishes that from a page somebody really emptied, so this one is
-  written down rather than closed.
+  capture can read (and commit) a transient state and the rename can
+  precede the writer's own `write()`. Round 53 split this in two and said
+  so as a TWO-WAY split; round 54 measured a third shape that falls into
+  neither half, so the list below is three:
+  - the writer whose write lands inside the capture's own
+    `open -> fstat -> read -> fstat` window AND MOVES `st_size` OR
+    `st_mtime_ns` is refused (`_refuse_if_the_file_moved_under_the_read()`).
+    Both qualifications are load-bearing and each was added by a round
+    correcting the one before it, which is the honest shape of this entry:
+    the bullet first said "the writer that is still WRITING when the
+    capture reads" (round 53), which the window's width refutes -- it is
+    tens of microseconds, so what is caught is a writer SATURATING it, not
+    one part-way through its output (round 54); and then said the
+    saturating writer "is now refused" full stop, which a same-length
+    in-place writer refutes (round 55).
+
+    THE GENERAL FACT, so this list stops being read as a partition: no
+    check built on `stat()` or on the bytes we read can see a concurrent
+    writer that changes neither the length nor the timestamp. Verified
+    directly against an `mmap` mutator rewriting a 1,000,001-byte page in
+    place: across the capture's own `open -> fstat -> read -> fstat`,
+    `st_size` was identical, `st_mtime_ns` was identical TO THE NANOSECOND,
+    and `len(read) == st_size` -- so `moved` and `grew` are both False --
+    while the bytes read were a mix of two whole states (A=478,752
+    B=521,248 in the run that caught one). A digest does not help either:
+    a torn read is self-consistent. The bullets below are MEASURED
+    EXAMPLES, not a partition, and a shape absent from them is not
+    thereby covered.
+
+    Measured on the shape it was measured on and no wider -- a real
+    `cmd > page.md` pouring
+    4,148,894 bytes out continuously (65,000 `echo`s, 0.41-0.49s of
+    unbroken writing), capture fired 200ms in, 10 trials per cell,
+    re-measured in round 54: refused 10/10, the producer's bytes lost
+    0/10 (round 52's witness already had that), and the PREFIX committed
+    as an `(external edit)` version -- a version of a state that was never
+    a whole file -- 10/10 before this check and **0/10** now, on
+    `write_page()` and `delete_page()` alike.
+  - the writer that pauses between chunks, which is the ORDINARY importer
+    and gets neither of the two things round 53 bought. Same harness, same
+    `/bin/sh`, the only variable being a `sleep` in the producer's loop
+    (cadence below is the producer's own wall time / chunks, so it
+    includes the fork of `sleep`), 10 trials per cell, write / delete:
+
+        producer      refused       by THIS check  half-written  output
+        cadence                                     version       lost
+        continuous    10/10 10/10   10/10 10/10      0/10  0/10    0/10  0/10
+        4.8ms          1/10  2/10    0/10  0/10     10/10 10/10    9/10  8/10
+        9.6ms          2/10  1/10    0/10  0/10     10/10 10/10    8/10  9/10
+        31.6ms         0/10  0/10    0/10  0/10     10/10 10/10   10/10 10/10
+
+    (each cell is `write_page()` then `delete_page()`).
+
+    The few refusals in the intermittent rows are the round-52 pre-rename
+    witness, not this check: a producer asleep between `write()`s presents
+    a still, self-consistent prefix, and a whole `write_page()` that takes
+    the capture path fits inside a 30ms pause with room to spare (round 54
+    measured it on a 1 KB page, 200 calls: median 0.47ms, p95 0.61ms, worst
+    1.63ms), so the pre-rename re-read matches too. At
+    31.6ms the ordinary shell importer
+    (`for i in $(seq 1 40); do echo ...; sleep 0.02; done > p.md`) loses
+    its whole output 10/10 and leaves a half-written `(external edit)`
+    version in the page's permanent history 10/10, and round 54 measured
+    **0 log records at INFO or above** for it -- neither guard can see it
+    (`_warn_if_the_capture_looks_torn()` fires only on an EMPTY capture and
+    these are kilobytes), which is the one thing round 54 did change: see
+    the capture's own INFO record at the end of
+    `_capture_out_of_band_content()`.
+    A check AFTER the rename was measured before it was written off, since
+    "the live file changed again in the instant after this app wrote it"
+    sounds like exactly this producer. It is not. One stat at the moment
+    the call returns fires 0/10 on the shell importer at 31.6ms, 0/10 on
+    an importer that reopens the page by name for each chunk
+    (`echo ... >> p.md`), and 0/10 with no external writer at all -- quiet,
+    and blind. It is blind for a structural reason worth keeping: `>` holds
+    the descriptor it truncated at redirect setup, our rename ORPHANS that
+    inode, and the producer goes on writing into a file that is no longer
+    at any path, so the path this app just wrote never changes again.
+    Giving the stat a 50ms settle first does not rescue it -- still 0/10
+    and 0/10 on the shell importer, 9/10 and 10/10 on the reopen-by-name
+    one -- and it costs everything: an honest out-of-band save (temp file
+    + rename, i.e. Obsidian) landing 5ms or 30ms after the call fires it
+    **10/10 in all four cells**. Out-of-band editing is this storage's
+    first-class supported scenario, so a signal that fires on every one of
+    those is worse than the silence. The quiet form sees nothing and the
+    form that sees anything cries wolf; the residual stays open.
+  - the writer that HOLDS the page truncated across the whole window --
+    round 52's own `torn3.py`, a command that computes before it prints a
+    word -- is NOT closed and cannot be. It presents a file that never
+    moves, and nothing observable at that instant distinguishes it from a
+    page somebody really emptied. Re-measured on this tree: **10 out of 10
+    trials on `write_page()` and 10 out of 10 on `delete_page()`** (round
+    52's own 4/4 harness reproduces at 4/4 unchanged), leaving history
+    asserting that an external edit emptied the page. The residual has no
+    upper bound in principle: a writer paused for longer simply widens the
+    window, and no number of observations closes it.
+    What DID change is that it is no longer silent. Round 52 measured zero
+    log records at INFO or above for all 4/4; `_warn_if_the_capture_looks_
+    torn()` now announces every one of them at WARNING (10/10 and 10/10),
+    which is the difference between a documented risk and a hidden one.
+    Refusing instead would refuse honest truncations, which is worse than
+    the bug.
 
 That capture is driven by the next write, not by watching the filesystem,
 which leaves a page nobody writes again out of `get_history()`/
@@ -507,6 +639,32 @@ def _live_file_unchanged(path: Path, witness: _LiveFileWitness | None) -> bool:
     `False`: being unable to tell is not a reason to proceed with the
     destructive step, and refusing is the only answer that cannot silently
     lose somebody's edit.
+
+    ON NFS this check is NOT exact, and round 53 measured it rather than
+    leaving the question open. Round 52 could only reason about it; the
+    module docstring carries the numbers and the A/B. The short version: an
+    NFS client's close-to-open revalidation is what makes this re-read see
+    another client's write at all, and it is not reliable for an in-place
+    rewrite that keeps the file's length -- 32 out of 100 of those on
+    `write_page()` and 33 out of 100 on `delete_page()` were invisible for
+    the whole call, against 0 out of 100 for the identical harness on the
+    same ext4 volume without NFS. Atomic external saves (the common shape:
+    temp file + rename) were seen 100/100 either way. Those are round 53's
+    numbers for the code that SHIPPED and are not re-measured here (round
+    54 has no NFS mount): this paragraph said "24 to 33 out of 100" for a
+    round, and 24 and 27 are the A/B arm WITH the `stat()` before the
+    `open()` -- the arm the next paragraph says is deliberately not in this
+    function. A range whose low end comes from code that does not exist
+    reads as a claim about this code and is not one.
+
+    A `stat()` immediately before the open was tried as a one-syscall fix
+    for that and is deliberately NOT here. A first, unpaired measurement
+    made it look like a complete one (5/50 -> 0/50); an A/B in one container
+    over 100 trials per cell put it at 32/100 -> 24/100 and 33/100 ->
+    27/100, which is noise and not a fix. The lesson is the reason this
+    paragraph exists: on this filesystem the rate swings by a factor of six
+    BETWEEN container runs, so any NFS number from a single arm is a
+    coincidence.
     """
     if witness is None:
         return True
@@ -2912,6 +3070,218 @@ class LocalFileStorage(WikiStorage):
                 "and retry",
             )
 
+    def _refuse_if_the_file_moved_under_the_read(
+        self,
+        before: os.stat_result,
+        after: os.stat_result,
+        read_bytes: int,
+        rel_path: str,
+        caller: str,
+    ) -> None:
+        """Did the file hold still for the whole of the capture's read? Round 53.
+
+        Its sibling above asks whether the bytes came from the right FILE.
+        This asks whether they are a whole file at all -- a different
+        question, and the one the TORN READ is about (see this module's
+        docstring's residual list). An external writer that rewrites a page
+        in place truncates first and writes after (`cmd > page.md`,
+        `rsync --inplace`, an importer written in Python), so there is a
+        window in which the path holds a PREFIX of what that program is
+        producing -- 0 bytes of 1,377 at the extreme, but 500 of 1,377 is
+        the same bug and is the shape a big producer spends most of its
+        time in. Commit that prefix as an `(external edit)` version and the
+        caller's rename then destroys the real bytes: history ends up
+        asserting that somebody emptied -- or truncated -- a page nobody
+        did.
+
+        Two clauses, and each sees a case the other misses:
+
+        - the two `fstat()`s disagree on `st_size` or `st_mtime_ns`. Another
+          writer moved the file WHILE it was being read.
+        - the bytes read are not the size the file claims. For a regular
+          file, `read()` to EOF returns exactly `st_size` bytes; anything
+          else means the file grew after the read hit EOF (the common shape
+          -- a producer briefly behind our reader) or was truncated after
+          it. This clause survives a coarse `st_mtime_ns`: on the ext4
+          volume the Dockerfile ships, mtime moves in whole milliseconds,
+          so a writer whose chunks land inside one tick is invisible to the
+          first clause and not to this one. `S_ISREG` guards it because
+          `st_size` means nothing for the other file types.
+
+        This NARROWS the torn read; it does not close it, and round 54 had
+        to make the boundary sharper than "narrows". What this sees is a
+        writer whose write lands INSIDE the observation window above, which
+        is one `open`, one `read` and two `fstat`s wide -- tens of
+        microseconds. It does NOT see "a writer part-way through writing",
+        which is what this docstring and the module's residual list both
+        implied: a producer that writes in bursts and happens to be idle at
+        that instant presents a file that is perfectly still, self-
+        consistent, and a PREFIX of its output all at once. Measured with
+        the same `/bin/sh` producer and only a `sleep` added to its loop,
+        this check refuses 10/10 at a continuous cadence and **0/10** at
+        4.8ms, 9.6ms and 31.6ms, while the half-written version is
+        committed 10/10 in every one of those intermittent cells. The
+        module docstring carries that table, the held-truncated residual,
+        and the post-rename check that was measured and rejected.
+
+        The false-positive rate is structurally zero rather than merely
+        small, which is the bar this guard had to clear before it could
+        ship: nothing this class does between the two observations touches
+        the live file (the capture only appends to the separate `.srcs`, and
+        new content is written to a temp file under another name), so a
+        mismatch is always somebody else. Measured the way round 52 measured
+        the witness's -- sustained ordinary traffic through the real uvicorn
+        server, 8 concurrent clients, 3,296 requests in 23.0s (1,200
+        updating writes, 96 deletes, 400 `reconcile()` sweeps, 128 creates),
+        no external writer anywhere: this check RAN 13,573 times and refused
+        **0**, with 0 of these log lines and 0 of
+        `_warn_if_the_capture_looks_torn()`'s. Repeated on the shipped tree:
+        13,575 executions, 0 refusals again.
+
+        Cost is one `fstat()` on a descriptor that is already open: median
+        0.62-1.25us across three runs, flat in page size as a `stat()` is,
+        against a whole `write_page()` of 0.52ms (1 KB) to 1.87ms (92 KB).
+
+        What it buys, measured against a real `cmd > page.md` through
+        `/bin/sh`, 10 trials per cell, on APFS. `stream` is a producer
+        writing 4 MB continuously -- the exact figure is stated once, in
+        the module docstring's residual list, rather than restated here,
+        because this file carried two different byte counts for the one
+        producer until round 55 measured the output and found this copy
+        wrong. It writes at the microsecond the capture reads, so the
+        capture reads a PREFIX; `burst` is the same
+        producer with a `sleep` in its loop, at a measured 31.6ms cadence
+        -- the ordinary shell importer; `hold` is round 52's own shape, a
+        producer that truncates and computes before writing a word:
+
+            shape    op        round 52                 round 53/54
+                               lost  half-written ver   lost  half-written ver
+            stream   write     0/10      10/10          0/10      0/10
+            stream   delete    0/10      10/10          0/10      0/10
+            burst    write    10/10      10/10         10/10     10/10
+            burst    delete   10/10      10/10         10/10     10/10
+            hold     write    10/10      10/10         10/10     10/10
+            hold     delete   10/10      10/10         10/10     10/10
+
+        The `burst` rows are round 54's, and they are here because the
+        `stream` rows on their own read as though this check had closed
+        "the writer that is still writing" -- it closed the writer that is
+        still writing DURING THE READ, which a saturating producer is and
+        an intermittent one is not.
+
+        The `stream` rows are what this check closes, and the column that
+        moves is the SECOND one: round 52's content witness already stopped
+        the producer's bytes being destroyed there (the pre-rename re-read
+        no longer matches a file that has grown since), but it stops them
+        AFTER the capture has already committed the prefix it read as an
+        `(external edit)` version -- a version of a state that was never a
+        whole file, left behind in the page's permanent history by a call
+        that then failed. Refusing before the commit is what removes it.
+
+        Refusing is the safe answer and costs the caller a retry: nothing
+        has been committed and nothing overwritten at this point, so the
+        external program's bytes stay on disk for the next
+        `write_page()`/`reconcile()` to capture whole.
+        """
+        grew = stat.S_ISREG(after.st_mode) and read_bytes != after.st_size
+        moved = (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
+        if not (grew or moved):
+            return
+        logger.warning(
+            "%s: the live file for %r changed while its current content was being read "
+            "(%d bytes read; size %d -> %d, mtime_ns %d -> %d) -- another program is part-way "
+            "through writing it, so those bytes are not a version and were not committed",
+            caller,
+            rel_path,
+            read_bytes,
+            before.st_size,
+            after.st_size,
+            before.st_mtime_ns,
+            after.st_mtime_ns,
+        )
+        raise LiveFileChangedError(
+            rel_path,
+            "another program is part-way through writing this page's file -- nothing was "
+            "changed; wait for it to finish, then re-read the page (read_page, or "
+            "GET /pages/<path>) and retry",
+        )
+
+    def _warn_if_the_capture_looks_torn(self, rel_path: str, caller: str, head: str | None, live_content: str) -> None:
+        """Announce a capture that may be recording a half-written file. Round 53.
+
+        The torn read that `_refuse_if_the_file_moved_under_the_read()` above
+        cannot see -- a writer holding the page truncated across the whole
+        window -- was, until this round, COMPLETELY silent. Round 52 measured
+        it at 4 out of 4 trials on `write_page()` and on `delete_page()` with
+        zero log records at INFO or above anywhere in the call; re-measured
+        here through a real `cmd > page.md`, 10 out of 10 and 10 out of 10,
+        and announced 10 out of 10 and 10 out of 10. This does not prevent
+        it. It ends the silence, which is the difference between a risk that
+        is documented and one that is not.
+
+        The signal is narrow on purpose: a capture that is about to commit an
+        EMPTY page where history's HEAD had content. That is exactly the
+        state a truncate-and-not-yet-written file presents, it is the state
+        every one of those trials committed, and it is not a state ordinary
+        traffic produces -- a page this API empties never reaches here (the
+        capture compares against HEAD and finds no drift). Widening it to
+        "much shorter than HEAD" would put a warning on every ordinary
+        out-of-band deletion of a paragraph, which is the crying-wolf the
+        refusal above is deliberately not doing either.
+
+        That EMPTY predicate is also, exactly, what excludes the shape round
+        54 measured: an importer writing in bursts
+        (`for ...; do echo ...; sleep 0.02; done > p.md`) is captured
+        mid-output, and mid-output is kilobytes, not zero. So this method
+        returns on its first line for all 10/10 of those trials, which is
+        why they emitted no record at any level at all. Nothing here can be
+        widened to reach them without covering every honest out-of-band
+        edit too -- a capture of 8 lines where HEAD had 1 is what a person
+        adding 7 lines in Obsidian looks like, byte for byte. What round 54
+        added instead is one level down and makes no claim: the capture's
+        own INFO record at the end of `_capture_out_of_band_content()`,
+        which states what was committed rather than that anything is wrong.
+
+        It cannot be narrowed further than that, so the wording is a
+        POSSIBILITY and not a finding: somebody really emptying a page in
+        Obsidian produces the identical bytes, and this message has to be
+        true for them too.
+
+        Why here and not in `external_changes()` or `reconcile()`: both of
+        those compare the LIVE file against HEAD, and by the time either
+        runs the live file is the caller's new content and agrees with HEAD
+        -- they correctly report the page in sync, because it is. The
+        half-written state exists only in the instant this method is called
+        in, and the only durable trace it leaves is the very commit about to
+        be made. That instant is the only place the fact can be noticed at
+        all.
+
+        WARNING for the callers that go on to destroy those bytes, INFO for
+        the ones that do not -- the same split, for the same reason, as the
+        non-UTF-8 branch in `_capture_out_of_band_content()`.
+        """
+        if live_content.strip() or not (head or "").strip():
+            return
+        if caller in _CALLERS_THAT_DESTROY_THE_LIVE_FILE:
+            logger.warning(
+                "%s: the live file for %r is empty while this page's history has %d characters of "
+                "content, so an empty version is being recorded as an external edit -- if another "
+                "program had truncated this page and not yet written its output, that output is "
+                "about to be overwritten or removed and will not be recoverable from this history",
+                caller,
+                rel_path,
+                len(head or ""),
+            )
+        else:
+            logger.info(
+                "%s: the live file for %r is empty while this page's history has %d characters of "
+                "content -- recording an empty version as an external edit; if another program had "
+                "truncated this page and not yet written its output, this version is not that output",
+                caller,
+                rel_path,
+                len(head or ""),
+            )
+
     def _capture_out_of_band_content(
         self,
         rcs: SimpleRCS,
@@ -2944,6 +3314,19 @@ class LocalFileStorage(WikiStorage):
         that file: it is what lets them tell, in the instant before they
         destroy it, that what is there is no longer what this method read.
         Round 51 -- see `_atomic_write()`'s and `delete_page()`'s own checks.
+
+        It can also RAISE rather than return, which round 53 widened, so a
+        caller must not assume a `_CaptureOutcome` is the only way out:
+        `_refuse_if_the_bytes_read_are_not_this_page()` refuses bytes that
+        came from a file other than this page's, and
+        `_refuse_if_the_file_moved_under_the_read()` refuses bytes that are
+        not a whole file -- a page another program is part-way through
+        writing. Both raise `LiveFileChangedError` before anything has been
+        committed or overwritten, which for `reconcile()` means one page
+        filed as a per-page failure and the sweep carrying on. The third
+        round-53 addition, `_warn_if_the_capture_looks_torn()`, does not
+        refuse at all: it announces the half-written state that cannot be
+        told apart from an honest one.
 
         This is the one implementation of the out-of-band-edit rule, and
         EVERY caller that is about to touch a page's live file goes through
@@ -3058,10 +3441,20 @@ class LocalFileStorage(WikiStorage):
             # byte-for-byte what `open(..., encoding="utf-8", newline="")`
             # returned: `newline=""` is newline translation OFF, so the two
             # differ in nothing.
+            #
+            # TWO `fstat()`s, one either side of the read -- round 53, and
+            # the pair is the point (see
+            # `_refuse_if_the_file_moved_under_the_read()`). The one below
+            # the read was already here for the symlink check; the one above
+            # it is the new syscall, and it is what turns "these are the
+            # bytes at the path" into "these are the bytes of a file that
+            # held still while they were read".
             with page_path.open("rb") as live_file:
+                before_stat = os.fstat(live_file.fileno())
                 raw_live = live_file.read()
                 live_stat = os.fstat(live_file.fileno())
             self._refuse_if_the_bytes_read_are_not_this_page(page_path, live_stat, rel_path)
+            self._refuse_if_the_file_moved_under_the_read(before_stat, live_stat, len(raw_live), rel_path, caller)
             live_witness = _LiveFileWitness(exists=True, size=len(raw_live), digest=_bytes_digest(raw_live))
             live_content = raw_live.decode("utf-8")
         except UnicodeDecodeError:
@@ -3195,6 +3588,12 @@ class LocalFileStorage(WikiStorage):
         if head is not None and head == _for_simple_rcs(live_content):
             return _CaptureOutcome("clean", live_witness)
 
+        # Round 53. The settle check above refuses a file that MOVED under
+        # the read; this announces the one it cannot see -- a file held
+        # still, and still half-written. See that method for why this is a
+        # log line rather than a refusal, and why here is the only place
+        # the fact still exists.
+        self._warn_if_the_capture_looks_torn(rel_path, caller, head, live_content)
         rcs.commit(_without_cr(live_content), author=_CAPTURE_AUTHOR, log=_CAPTURE_LOG)
         # Same defense as `write_page()`'s own post-commit check, applied
         # to THIS commit: SimpleRCS's HEAD-detection bug (see that check's
@@ -3222,6 +3621,54 @@ class LocalFileStorage(WikiStorage):
                 rel_path,
             )
             raise StorageCorruptionError(rel_path, corruption_detail)
+        # Round 54. Until this line, a capture that SUCCEEDED said nothing
+        # at any level -- every log record in this method belongs to a
+        # branch that failed or declined -- so a `write_page()` that
+        # committed somebody else's half-written bytes as a version and
+        # then overwrote the rest of them left no trace outside the history
+        # it had just written a false sentence into. Measured on the
+        # ordinary intermittent importer (see the module docstring's
+        # residual list): 10/10 trials lost the importer's whole output
+        # with **0** records at INFO or above from anywhere in `wiki_api`.
+        #
+        # INFO, and not the WARNING/INFO split the two branches above use.
+        # Those two split on whether the bytes are about to become
+        # unrecoverable; here they are recoverable by construction -- they
+        # are being committed as a version, which is the whole point of the
+        # capture. A WARNING on every capture would fire on every honest
+        # out-of-band edit, which is this storage's first-class supported
+        # workflow -- by construction, since a capture is what an honest
+        # out-of-band edit produces, and round 54 measured the nearest
+        # alternative signal (one stat after the rename, given 50ms to
+        # settle) firing 10/10 on an Obsidian-shaped save that landed 5ms
+        # after the call and 10/10 on one that landed 30ms after. A guard
+        # that cries wolf on the supported case is worse than the silence.
+        # So this states a FACT -- what was committed, how big it was, and
+        # what the call is about to do to the file it came from -- and
+        # leaves the judgement to whoever reads it. It cannot distinguish a
+        # torn capture from an honest edit, because nothing at this instant
+        # can (see `_warn_if_the_capture_looks_torn()`); what it can do is
+        # make the call that destroyed an import findable afterwards, which
+        # was the half of round 53 that did not land.
+        if caller in _CALLERS_THAT_DESTROY_THE_LIVE_FILE:
+            logger.info(
+                "%s: committed %d characters found at %r as an '%s' version before this call "
+                "overwrites or removes that file -- if another program was part-way through "
+                "writing it, this version is a prefix of that program's output and the rest is "
+                "not recoverable from this page's history",
+                caller,
+                len(live_content),
+                rel_path,
+                _CAPTURE_AUTHOR,
+            )
+        else:
+            logger.info(
+                "%s: committed %d characters found at %r as an '%s' version -- this call leaves that file where it is",
+                caller,
+                len(live_content),
+                rel_path,
+                _CAPTURE_AUTHOR,
+            )
         return _CaptureOutcome("captured", live_witness)
 
     def _head_meta(self, history_path: Path) -> dict:

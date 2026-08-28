@@ -60,6 +60,15 @@ anyone clicked the chip -- the `[hidden]`/`display` lesson the tab strip
 records further down, on the element that has to stay hidden rather than the
 one that has to stay laid out. */
 dialog.office-preview-dialog[open] { display: flex; flex-direction: column; }
+/* AND IT IS NOT PAINTED ONTO A PRINTED PAGE. Both halves of this rule carry
+their weight and each was measured on its own: `[open]` is what TIES the
+specificity of the rule above (without it the dialog computes `display: flex`
+in print media and prints in full), and standing AFTER that rule is what wins
+the tie by order (written before it, same result). The numbers, and why
+hiding is the answer rather than printing the preview, are in the PRINT block
+at the foot of this file -- one site, because a number kept in two files is
+re-measured in one. */
+@media print { dialog.office-preview-dialog[open] { display: none; } }
 .office-preview-head {
   display: flex; align-items: center; gap: 0.75rem; padding: 0.75rem 1rem;
   border-bottom: 1px solid var(--rule); background: var(--bg-raised);
@@ -967,53 +976,54 @@ table.office-grid th.office-cur-head, table.office-grid td.office-cur-head {
    cost of splitting, and the reason the download button never moves. */
 .office-sheet-flow > [data-cont] { margin-top: 0; }
 
-/* PRINT: NOT DONE, and as of 2026-08-28 that is a KNOWN COST rather than a
-   free choice -- the measurement this decision rested on has rotted.
-   What it said, for several rounds and in AGENTS.md's gotcha list: print CSS
-   here is UNREACHABLE, because the preview lives inside a `<dialog>` opened
-   with `showModal()`, so it is in the TOP LAYER, and Chromium does not
+/* PRINT: THE DIALOG IS HIDDEN, by one rule that lives beside the `display:
+   flex` that opens it, at the top of this file. This block is the single site
+   for its numbers. For several rounds it was the single site for a claim that
+   no such rule was POSSIBLE.
+   WHAT IT USED TO SAY, and it was a measurement rather than a guess: print
+   CSS here is UNREACHABLE, because the preview lives inside a `<dialog>`
+   opened with `showModal()`, so it is in the TOP LAYER, and Chromium did not
    fragment top-layer content into the print flow at all -- `page.pdf()`
    returned the SAME 6 pages of the wiki page underneath whether the dialog
    was open or closed, with the print rules computing exactly as written
    (`max-height: none`, `break-after: page`, sheets 1,259px tall). Moving the
    same DOM out of the dialog printed 7 pages for 9 sheets.
-   RE-MEASURED 2026-08-28 on Chromium 151.0.7922.34 (Playwright, 1600x1000, a
-   Letter `.docx` that paginates to 15 sheets), and both halves are now false.
-   The dialog is painted onto EVERY printed page, over the article: dialog
-   closed, the PDF is 227,392 bytes / 5 pages / 3,343 characters of extracted
-   text with ZERO occurrences of the document's own body word; dialog open,
-   732,820 bytes / 5 pages / 10,282 characters, with 105 occurrences of that
-   word -- 14 lines of it on EACH of pages 1-5 -- plus the Download button on
-   all five pages and the Close button on the first.
-   SO THIS IS WHAT "NOT DONE" COSTS TODAY: a reader who hits Cmd-P with a
-   preview open gets every page of the wiki article overprinted with the
-   dialog -- header, Download button, and the top of the document surface --
-   rather than the article. That is the accepted risk, written down with its
-   numbers rather than left as a stale "it cannot happen".
-   THE FIX IS ONE RULE and it is blocked on a pin, not on a design question:
-   a print-media block setting `display: none` on
-   `dialog.office-preview-dialog[open]` restores what this feature always
-   claimed printing did, and IS reachable -- which is the second half of the
-   re-measurement. In the same session, with that one rule live, the same
-   fixture prints 227,392 bytes / 3,343 characters with the dialog closed
-   against 227,369 / 3,343 with it open: 0 occurrences of the body word, of
-   the Download button and of the Close button either way, i.e. the article,
-   twice. It has to carry `[open]` to tie with the flex rule at the top of
-   this file and win by order. What stops it landing here is
-   `tests/test_office_preview.py`'s
-   `test_the_sheet_is_laid_out_on_the_paper_it_was_measured_on`, which pins
-   the OLD measurement by asserting that no print-media at-rule appears in
-   this file at all -- that assertion and its comment have to be replaced by
-   the numbers above before the rule can be added, and neither may be dropped
-   silently. (This paragraph cannot spell the at-rule out for the same
-   reason: the pin is a substring search over this whole file, comments
-   included.)
-   Print SUPPORT for the preview itself is a separate and larger thing, still
+   THAT DID NOT SURVIVE A CHROMIUM RELEASE. RE-MEASURED 2026-08-28 on Chromium
+   151.0.7922.34 (Playwright, 1600x1000 viewport, `page.pdf(format="Letter")`,
+   a wiki page of 400 marked lines carrying a `.docx` of 120 marked paragraphs
+   that paginates to 15 preview sheets), with this file's print rule taken
+   back out: dialog CLOSED, the PDF is 161,140 bytes / 17 pages / 22,161
+   characters of extracted text, with the document's own marker word 0 times;
+   dialog OPEN, 1,767,111 bytes / 17 pages / 53,311 characters, that word 136
+   times -- 8 of them on EVERY ONE of the 17 pages -- plus the Download button
+   on all 17 pages and the Close button on page 1. The article prints
+   identically either way, page for page (its own marker word 400 times in
+   both), so this was an OVERPRINT and not a replacement; and the chrome came
+   with it -- the mean luminance of a print-media screenshot of the same page
+   fell from 249.88 closed to 202.99 open, which is the `::backdrop` and the
+   dark desk behind the paper, neither of which is anything the reader asked
+   to print.
+   WITH THE RULE, same fixture, same session: dialog open prints 161,117 bytes
+   / 17 pages / 22,161 characters, the document's marker word 0 times, the
+   Download and Close buttons 0 times, and the print-media screenshot back at
+   250.57 against the closed page's 249.88 -- the article, twice, with no
+   backdrop either, because an element with `display: none` is not in the top
+   layer and generates no `::backdrop` box. Each half of the rule was then removed on its own and the print came
+   back at 1,767,111 bytes both times: without `[open]` (specificity tie lost)
+   and placed before the `display: flex` rule (order tie lost), the dialog
+   computes `display: flex` in print media in both cases.
+   HIDING IS THE ANSWER RATHER THAN PRINTING THE PREVIEW, and that is measured
+   too, not assumed. Hiding everything but the dialog in print media on the
+   same fixture prints ONE page carrying 8 of the document's 120 paragraphs;
+   relaxing every `max-height`/`overflow` down the dialog's chain moves the
+   bytes (131,726 -> 173,420) and not the content (still 1 page, still 8 of
+   120). 15 preview pages become 1, silently -- a worse answer than the
+   article, and the reason the download button hands over the actual `.docx`.
+   Print SUPPORT for the preview is therefore still NOT DONE, and it is still
    not CSS: it is relocating the fragment out of the top layer on
-   `beforeprint`, real machinery for a button nobody has asked for, next to a
-   download button that hands over the actual `.docx`. Do not add
-   sheet-fragmentation rules without re-measuring first -- the last
-   measurement did not survive a Chromium release. */
+   `beforeprint`, real machinery for a button nobody has asked for. Do not add
+   sheet-fragmentation rules without re-measuring first -- everything above
+   replaced a measurement that was true on the day it was taken. */
 .office-preview-notes {
   margin: 1rem 0 0; padding: 0.6rem 0.6rem 0.6rem 1.8rem; border-top: 1px solid var(--rule);
   color: var(--ink-dim); font-size: 0.85rem;

@@ -17,21 +17,32 @@ non-functional requirements don't call out markdown rendering latency as a
 concern). If that stops being true, `build_markdown()` below is the one
 place a per-process cache keyed on `known_paths` would go.
 
-Known limitation: `[[Target|Display]]` (the pipe-display-text form) inside
-a GFM table cell breaks the table. mistune's table plugin splits a row into
-cells on every unescaped `|` at the *block* level, before wikilinks are
-even inline-parsed, so the pipe meant to separate a wikilink's display text
-gets misread as a cell boundary and the whole row falls back to literal
-paragraph text (see test_render.py's
+`[[Target|Display]]` (the pipe-display-text form) written UNESCAPED inside
+a GFM table cell still breaks the table, and always will: mistune's table
+plugin splits a row into cells on every unescaped `|` at the *block* level,
+before wikilinks are even inline-parsed, so the pipe meant to separate a
+wikilink's display text is misread as a cell boundary and the whole block
+falls back to literal paragraph text (see test_render.py's
 test_wikilink_pipe_display_breaks_table_cell — a pinning test, not a
-regression guard, since this isn't fixed). GFM's own escape (backslash
-before the pipe) avoids
-the cell-split but isn't wired up on the wikilink side either (it ends up
-inside the resolved target instead of being stripped), so there's no clean
-workaround today beyond avoiding `|Display` text inside table cells. Fixing
-this properly means making the wikilink inline plugin aware of table-cell
-boundaries, which mistune's architecture doesn't offer a clean hook for —
-disproportionate effort for a POC; revisit if it turns out to matter.
+regression guard: an unescaped content pipe in a cell is GFM behaving as
+specified, not a defect).
+
+**GFM's own escape now works, and this paragraph said the opposite until
+2026-08-28.** What it said was that a backslash before the pipe "avoids the
+cell-split but isn't wired up on the wikilink side either (it ends up inside
+the resolved target instead of being stripped), so there's no clean
+workaround today beyond avoiding `|Display` text inside table cells" — true
+when written, and the reason `mcp_server.INSTRUCTIONS` deployed a
+work-around to every agent. `markup.link_parts()` is where it is wired up:
+the wikilink rule was the ONE inline construct in this pipeline that ignored
+a backslash escape mistune's own `escape` rule honours everywhere else
+(measured: `a \\| b` renders `<p>a | b</p>`, and `| x \\| y |` is one cell
+reading `x | y`), because a wikilink match claims its whole span raw before
+that rule can act. `[[Page.md\\|shown]]`, `[[Page.md#H\\|shown]]`,
+`[[Page.md#^blk\\|shown]]` and `![[logo.png\\|label]]` now each keep the table
+AND address what they say. It needed no table-cell hook — see
+`link_parts()`'s docstring for why the unescape is correct outside a table
+too, and for the residual it therefore carries.
 """
 
 from __future__ import annotations
@@ -62,6 +73,7 @@ from wiki_api.markup import (
     blockquote_depth,
     build_target_index,
     extend_past_combining_marks,
+    link_parts,
     mask_fenced_blocks,
     normalize_wikilink_target,
     resolve_asset_path,
@@ -511,12 +523,24 @@ def _make_heading_id_hook(heading_id):
 #: entirely, so the link silently stops navigating to the intended
 #: heading/block at all (found auditing this in round 12, same bug class,
 #: two files over from where it was already fixed twice).
+#:
+#: This constant now strips `display` only. `target` and `heading` moved to
+#: `markup.link_parts()` on 2026-08-28, which strips with `markup`'s own
+#: copy of this same set for this same reason -- the two are kept in sync by
+#: the comment on that copy, exactly as they were when this file did the
+#: stripping itself. Nothing above changed; the paragraph is kept whole
+#: because it is the argument for both halves and `display` still lives
+#: here.
 _STRIP_CHARS = " \t\n\r\f\v"
 
 
 def _parse_wikilink(inline, m, state) -> int:
-    target = m.group("wl_target").strip(_STRIP_CHARS)
-    heading = (m.group("wl_heading") or "").strip(_STRIP_CHARS)
+    # `markup.link_parts()`, not two `.strip()` calls on the raw groups: it
+    # is the one body that removes GFM's table-pipe escape, and it is shared
+    # with `markup.extract_wikilinks()` so this renderer and that extractor
+    # cannot disagree about what `[[Page.md\|shown]]` addresses. See its
+    # docstring for the rule and for why it is not scoped to table cells.
+    target, heading = link_parts(m, "wl_")
     if not target and heading:
         # Obsidian's same-note link: `[[#Heading]]` / `[[#^block-id]]`.
         # Deliberately kept as an ordinary "wikilink" token with an empty
@@ -588,8 +612,7 @@ def _parse_wikilink(inline, m, state) -> int:
 
 
 def _parse_embed(inline, m, state) -> int:
-    target = m.group("em_target").strip(_STRIP_CHARS)
-    heading = (m.group("em_heading") or "").strip(_STRIP_CHARS)
+    target, heading = link_parts(m, "em_")
     if not target and not heading:
         # Same fix, same reasoning, as _parse_wikilink's identical guard
         # just above (round 30) -- `![[   ]]` used to produce an
@@ -638,8 +661,7 @@ def _parse_embed_block(block, m, state) -> int:
     the embed is one whole line, exactly like the ATX heading it is modelled
     on, and the next line starts a block.
     """
-    target = (m.group("eb_target") or "").strip(_STRIP_CHARS)
-    heading = (m.group("eb_heading") or "").strip(_STRIP_CHARS)
+    target, heading = link_parts(m, "eb_")
     if not target and not heading:
         # Nothing addressable. Falls through to the inline path (which has
         # its own literal-text guard) rather than being claimed here, so

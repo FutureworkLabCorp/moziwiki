@@ -149,31 +149,33 @@ Markup conventions (this wiki, not generic Markdown):
   paragraph counts, but only in a LOOSE list (a blank line between items).
   In a TIGHT list (no blank line) the item has no paragraph to hang the id
   on, so there the marker renders as literal visible text.
-- In a GFM table cell, escape ANY pipe you mean as content. Unescaped, the
-  table is not recognised at all: the whole block renders as a paragraph of
+- In a GFM table cell, escape any pipe you mean as content -- everywhere but
+  the one place named at the end of this bullet. Unescaped, the table is not
+  recognised at all: the whole block renders as a paragraph of
   literal `|` characters. So the symptom is a missing table, not a split cell
-  -- do not go looking at the header row. The pipe the backslash does not fix
-  is a wikilink's DISPLAY pipe, `[[target|shown]]`. Nothing inside a wikilink
-  ever removes that backslash, so the escape survives into whichever part of
-  the link it landed in, and the only reason any spelling works is that one
-  part is thrown away later. Escaping a display pipe in a table cell is safe
-  in exactly one shape and broken in three:
-    - SAFE: `[[Page.md#H\\|shown]]`. The backslash lands in the HEADING, and a
-      heading is slugified, which drops it. This is the only one.
-    - `[[Page.md\\|shown]]` asks for the page `Page.md\\` -- renders red even
-      though `Page.md` exists, `check_links` and the graph gain a phantom page,
-      and the real page loses the backlink. Drop the alias: `[[Page.md]]`.
-    - `![[logo.png\\|label]]` (any attachment: png jpg pdf mp4 xlsx docx ...)
-      leaves the attachment world entirely -- the name becomes `logo.png\\`,
-      which is not a filename this wiki knows, so it is reported under
-      `unresolved`, NOT under `unresolved_assets`. Do not create a page for it;
-      the repair is `![[logo.png]]`, keeping the `!`.
-    - `[[Page.md#^blk\\|shown]]` is the one with NO symptom. A block id is not
-      slugified, so the link resolves, renders blue, and its anchor points at
-      `#blk\\`, which nothing on the page answers to. `check_links`, `/graph`
-      and the red-link styling all report it as fine. Write `[[Page.md#^blk]]`.
-  The rule underneath all four: in a table cell, write the wikilink WITHOUT an
-  alias unless the pipe you are escaping sits after a `#heading`.
+  -- do not go looking at the header row. A wikilink's DISPLAY pipe is the
+  usual way to hit this, and it is escaped like every other content pipe:
+  `[[Page.md\\|shown]]`, `[[Page.md#Heading\\|shown]]`,
+  `[[Page.md#^blk\\|shown]]` and `![[logo.png\\|label]]` all keep the table AND
+  address exactly what they would outside it. The renderer removes that one
+  backslash before anything reads the link, so it never lands in the page
+  name, the heading, the block id or the attachment filename, and `/graph`,
+  `check_links` and the red-link styling all see the target you wrote. You do
+  not have to drop the alias, and there is no shape that needs a `#heading` to
+  be safe.
+  The one place the escape is NOT removed is inside the ALIAS TEXT -- the
+  part AFTER the display pipe, and the label of an `![[...]]` embed.
+  `[[Page.md\\|a\\|b]]` keeps the table and links to the right page, but the
+  reader is shown `a\\|b`, backslash and all, and `![[logo.png\\|a\\|b]]` puts
+  the same backslash in the image's alt text. Write the pipe live instead and
+  the alias reads `a|b` but the table is gone. No spelling puts a bare `|`
+  inside an alias in a table: put the pipe OUTSIDE the link -- `[[Page.md\\|a]]
+  \\| b`. (This is not a table wart. The backslash is visible in a paragraph
+  too, so it is worth avoiding in an alias anywhere.)
+  Two spellings are still a literal backslash, both deliberately: `\\\\|` is an
+  escaped BACKSLASH followed by a LIVE pipe, so it splits the cell and kills
+  the table -- write `\\|` if you meant the pipe -- and `\\ |` has a space
+  between the two, which escapes nothing.
 
 Attachments:
 

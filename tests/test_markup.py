@@ -1,5 +1,6 @@
 """Tests for wiki_api.markup: frontmatter, wikilink/tag extraction, path resolution."""
 
+import re
 import time
 import unicodedata
 from urllib.parse import unquote
@@ -3984,7 +3985,7 @@ def test_frontmatter_is_only_ever_the_block_the_document_opens_with():
     assert body == "\nbody\n\n---\n\nmore body\n"
 
 
-def test_a_backslash_a_wikilink_claims_is_not_an_escape():
+def test_a_backslash_a_wikilink_claims_reaches_link_parts_intact():
     """Escapes were blanked by one unconditional sub over the whole
     document, ignoring mistune's leftmost rule.
 
@@ -3993,26 +3994,30 @@ def test_a_backslash_a_wikilink_claims_is_not_an_escape():
     when the backslash sat before the closing `]]` -- a link the page
     really renders, missing from `PageRead.links`/backlinks/the graph --
     and silently RENAMED the extracted target otherwise, giving the graph a
-    different node from the one the href points at. The escaped display
-    pipe AGENTS.md recommends inside a table cell is the likeliest shape.
+    different node from the one the href points at.
 
-    That last one is a BUG the extractor faithfully mirrors, not a
-    behaviour worth keeping: `[[Page\\|display]]` resolves to a red
-    `/wiki/Page%5C.md` beside a `Page.md` that exists, because the wikilink
-    rule claims the whole span before mistune's `escape` rule can act.
-    Round 51 measured it and left it, because the fix is not local to this
-    module: `mcp_server.INSTRUCTIONS` deploys "drop the alias in a table
-    cell" as this wiki's markup rule precisely BECAUSE of it, and
-    `tests/test_mcp_server.py::test_the_table_pipe_rule_the_instructions_deploy_is_the_one_the_renderer_implements`
-    pins that pair against the renderer. Whoever unescapes the pipe has to
-    move all three together.
+    `_mask_escapes()` leaving those backslashes alone is what makes
+    `markup.link_parts()` possible at all: the ONE escape that means
+    something inside a wikilink -- GFM's table-pipe escape -- is a character
+    this pass would otherwise have deleted before either side could read it.
+    This test's own name said "is not an escape" until 2026-08-28, and the
+    last two assertions asserted the bug: `[[Page\\|display]]` extracted as
+    `Page\\` and rendered a red `/wiki/Page%5C.md` beside a `Page.md` that
+    exists. Both now name `Page`, which is what the author wrote. Every
+    OTHER backslash in a wikilink is still literal, and those cases are the
+    ones this test keeps.
     """
+    # A backslash no `|` follows is literal text, in every position.
     assert [link.target for link in extract_wikilinks("see [[Backup\\]] here\n")] == ["Backup\\"]
     assert _rendered_link_targets("see [[Backup\\]] here\n", []) == ["/wiki/Backup%5C.md"]
     assert [link.display for link in extract_wikilinks("[[Note|disp\\]]\n")] == ["disp\\"]
-    assert [link.target for link in extract_wikilinks("[[Page\\|display]]\n")] == ["Page\\"]
-    assert [link.heading for link in extract_wikilinks("[[Page#Heading\\|display]]\n")] == ["Heading\\"]
     assert [link.target for link in extract_wikilinks("[[Page\\_name]]\n")] == ["Page\\_name"]
+
+    # ...and the one that IS an escape is removed, by both sides, in
+    # whichever group abuts the pipe.
+    assert [link.target for link in extract_wikilinks("[[Page\\|display]]\n")] == ["Page"]
+    assert _rendered_link_targets("[[Page\\|display]]\n", ["Page.md"]) == ["/wiki/Page.md"]
+    assert [link.heading for link in extract_wikilinks("[[Page#Heading\\|display]]\n")] == ["Heading"]
 
     # An escape NO wikilink claims is still blanked, exactly as rounds
     # 23/29/32 established -- the leftmost rule cuts both ways.
@@ -4656,3 +4661,250 @@ def test_a_footnote_reference_the_masker_over_matched_still_counts_as_a_referenc
     assert render_page_html(orphan, ["Kappa.md"]) == ""
     assert extract_wikilinks(orphan) == []
     assert extract_tags(orphan) == set()
+
+
+# -- round 53: GFM's table-pipe escape inside a wikilink ---------------------
+
+
+#: Every spelling this module and `render.py` have to agree about when a
+#: backslash meets a wikilink's display pipe, as
+#: `(link, expected_target, expected_heading)`.
+#:
+#: The rule is one sentence -- when the match really contains a `|`, one
+#: trailing backslash comes off whichever group ABUTS it -- and the rows
+#: below are the four ways that sentence can be got wrong, which is why they
+#: are a table and not four tests. Strip unconditionally and `[[Backup\]]`
+#: loses a backslash the author typed. Strip after `.strip()` and
+#: `[[Page.md\ |x]]` loses one that escapes nothing. Strip greedily and
+#: `[[Page.md\\|x]]` loses the escaped BACKSLASH as well as the escape.
+#: Strip the target when a heading is present and `[[Page#H\|x]]` renames
+#: the page instead of the anchor.
+_PIPE_ESCAPE_SPELLINGS = [
+    # The escape, in each group that can abut the pipe. `keeps_table` is
+    # the renderer's own verdict, and it is a column rather than something
+    # derived from the spelling because deriving it re-implements
+    # mistune's `_is_escaped_pipe()` in the test that checks it.
+    (r"[[Page.md\|shown]]", "Page.md", None, True),
+    (r"[[Page.md#H\|shown]]", "Page.md", "H", True),
+    (r"[[Page.md#^blk\|shown]]", "Page.md", "^blk", True),
+    # Whitespace inside the brackets is still the author's, and is still
+    # stripped -- the escape comes off first, the strip runs after.
+    (r"[[ Page.md \|shown]]", "Page.md", None, True),
+    (r"[[Page.md# H \|shown]]", "Page.md", "H", True),
+    # NOT an escape: the backslash does not abut the pipe. CommonMark
+    # escapes punctuation and a space is not punctuation, and mistune's
+    # table plugin agrees -- `_is_escaped_pipe()` counts the whole RUN of
+    # backslashes abutting the `|` and returns `count % 2 == 1`, and a space
+    # ends that run at zero, so this pipe is LIVE and takes the table with
+    # it. This said "reads the character immediately before the `|` and
+    # nothing else" for one round, a rule that predicts `keeps_table=True`
+    # for the `\\|` rows just below -- which is exactly why that column is
+    # stated per row instead of derived from the spelling.
+    ("[[Page.md\\ |shown]]", "Page.md\\", None, False),
+    # NOT an escape: `\\` is an escaped BACKSLASH, and the `|` after it is
+    # live (an even backslash count). Exactly one backslash comes off,
+    # leaving the one the author escaped into existence.
+    (r"[[Page.md\\|shown]]", "Page.md\\", None, False),
+    (r"[[Page.md#H\\|shown]]", "Page.md", "H\\", False),
+    # NOT an escape: no `|` in the match at all, so nothing is escaping
+    # anything and a target may legitimately end in a backslash.
+    (r"[[Page.md\]]", "Page.md\\", None, True),
+    (r"[[Page.md#H\]]", "Page.md", "H\\", True),
+    # A display pipe with no backslash at all: unchanged in both
+    # directions, and still the shape that kills a table.
+    (r"[[Page.md|shown]]", "Page.md", None, False),
+    (r"[[Page.md#H|shown]]", "Page.md", "H", False),
+]
+
+
+@pytest.mark.parametrize(("link", "target", "heading", "keeps_table"), _PIPE_ESCAPE_SPELLINGS)
+@pytest.mark.parametrize("context", ["paragraph", "table cell"])
+def test_the_table_pipe_escape_is_honoured_wherever_commonmark_honours_it(
+    link: str, target: str, heading: str | None, keeps_table: bool, context: str
+):
+    """Regression test for a confirmed round-52 audit finding, deferred out
+    of that round because it could not land in one file.
+
+    The wikilink rule was the ONE inline construct in this pipeline that
+    ignored a backslash escape. `[[Page.md\\|shown]]` in a table cell linked
+    to `/wiki/Page.md%5C.md` -- red beside a `Page.md` that exists, a phantom
+    node in `/graph` and `check_links`, and no backlink on the real page;
+    `![[logo.png\\|label]]` stopped ending in an embeddable extension and left
+    the attachment world entirely; and `[[Page.md#^blk\\|shown]]` resolved
+    blue with an anchor (`#blk\\`) nothing on the page answers to, reported as
+    fine by everything. All three are one cause: a wikilink match claims its
+    whole span RAW, so mistune's own `escape` rule never runs inside it.
+
+    **The escape is honoured in both contexts, and the renderer is the
+    oracle for that.** `\\|` is a CommonMark backslash escape of ASCII
+    punctuation, which mistune applies in every inline context -- measured
+    on this pipeline, `a \\| b` renders `<p>a | b</p>` and `| x \\| y |` is
+    one cell reading `x | y` -- and GFM adds one more use for it when it
+    splits a table row. So the fix is not table-scoped, and could not be:
+    `_split_table_cells()` splits without unescaping, so a cell's text
+    reaches the inline parser byte-identical to the same text in a
+    paragraph, and mistune's `InlineState` carries no table-cell flag.
+    Scoping it would mean re-implementing GFM table detection inside
+    `markup.py` -- the hand-copied grammar this module's shared
+    `WIKILINK_TEXT_*` classes exist to prevent.
+
+    **The residual, with its number.** The unescape therefore also fires
+    outside a table, where the backslash was not needed. A wikilink whose
+    target or heading really ends in a backslash AND carries a display alias
+    must now be written `\\\\`. Measured cost on the real vault: 113 pages,
+    ZERO wikilinks with a backslash anywhere in the target or heading before
+    or after, and the rendered HTML of all 113 is byte-identical
+    (SHA-256 per page) across the change. Measured blast radius on an
+    exhaustive 6,000-case sweep of target x heading x display x embed x five
+    block contexts: 1,934 cases change, and every one of them has a display
+    group whose abutting group ends in a backslash -- zero outside the rule.
+    """
+    known = ["Page.md", "Page.md\\.md"]
+    content = f"| c |\n|---|\n| {link} |\n" if context == "table cell" else f"see {link} here\n"
+
+    links = extract_wikilinks(content)
+    assert [(x.target, x.heading) for x in links] == [(target, heading)], content
+
+    # ...and the renderer, which is the half that decides what a reader
+    # clicks, names the same page and the same anchor.
+    from wiki_api.render import _heading_fragment, render_page_html  # noqa: PLC0415
+
+    html = render_page_html(content, known)
+    href = unquote(re.findall(r'<a class="wikilink[^"]*" href="([^"]*)"', html)[0])
+    assert href == "/wiki/" + normalize_wikilink_target(target) + _heading_fragment(heading or ""), html
+    if context == "table cell":
+        # ...and the whole point of the escape: whether the cell survived.
+        # An unescaped or escaped-backslash pipe is LIVE and kills the
+        # entire table, not just the cell (AGENTS.md's gotcha).
+        assert ("<table" in html) is keeps_table, html
+
+
+def test_the_escape_survives_a_move_so_the_table_does_too():
+    """`retarget_wikilinks()` slices the target span out of the ORIGINAL
+    bytes, so the tail it writes back has to be measured as the remainder,
+    not as trailing whitespace.
+
+    The obvious spelling -- `len(raw) - len(raw.rstrip())` -- is zero for
+    `[[Old.md\\|shown]]`, so `move_page()` would rewrite the cell to
+    `[[New.md|shown]]`: an unescaped pipe, which does not split the cell but
+    kills the whole table. A move silently destroying a table on a page it
+    only meant to retarget is the failure this pins.
+    """
+    index = build_target_index(["Old.md", "New.md"])
+    from wiki_api.render import render_page_html  # noqa: PLC0415
+
+    for before, after in (
+        ("| c |\n|---|\n| [[Old.md\\|shown]] |\n", "| c |\n|---|\n| [[New.md\\|shown]] |\n"),
+        ("| c |\n|---|\n| [[ Old.md \\|shown]] |\n", "| c |\n|---|\n| [[ New.md \\|shown]] |\n"),
+        ("| c |\n|---|\n| [[Old.md#H\\|shown]] |\n", "| c |\n|---|\n| [[New.md#H\\|shown]] |\n"),
+        # No escape to preserve: the old expression and the new one agree.
+        ("see [[ Old.md ]] here\n", "see [[ New.md ]] here\n"),
+    ):
+        rewritten, count = markup.retarget_wikilinks(before, old_path="Old.md", new_path="New.md", path_index=index)
+        assert (rewritten, count) == (after, 1), before
+        assert ("<table" in render_page_html(before, ["Old.md"])) == (
+            "<table" in render_page_html(rewritten, ["New.md"])
+        ), rewritten
+
+
+def test_a_move_applies_the_escape_rule_to_the_new_name_and_not_only_to_the_old():
+    """The sibling of the test above, and the half it did not cover.
+
+    Writing the author's own escape BACK (the `trail` remainder) is one
+    thing; applying the rule to the name being written IN is another, and
+    for one round `retarget_wikilinks()` did only the first. A page name may
+    end in a backslash -- `_WIKILINK_HOSTILE_CHARS` is `"#|[]"` and
+    `_normalize_rel_path()` rejects only control characters, so
+    `LocalFileStorage.write_page("New\\\\.md", ...)` succeeds (measured) --
+    and then `shortest_link_target()` returns `New\\\\`. Dropped verbatim in
+    front of a display pipe that is the destination's LAST character, it
+    became the escape: `[[Old|shown]]` -> `[[New\\\\|shown]]`, which
+    `link_parts()` reads as the page `New`. Measured end to end through the
+    real `move_page(..., rewrite_links=True)`: the cell rendered
+    `href="/wiki/New.md" class="wikilink wikilink-new"` -- a red link to a
+    page that does not exist, beside the real one it was supposed to follow.
+
+    The escape a move must not lose and the escape a move must ADD are the
+    same rule read from the two ends, so both are pinned here against
+    `link_parts()` itself rather than against a literal string.
+
+    **The residual, measured, because this fix has a cost and the bug did
+    not appear to.** `link_parts()` removes EXACTLY ONE backslash, and
+    mistune escapes a pipe on an ODD run -- so a name whose last characters
+    are an odd number of backslashes can never sit in front of an ESCAPED
+    pipe: the run that spells the name is one short of odd by construction.
+    `[[Old\\|shown]]` in a table cell therefore becomes `[[New\\\\|shown]]`,
+    which addresses `New\\` correctly and kills the table (an even run is a
+    live pipe). That is the one cell in the sweep below whose table
+    survival changes, and the alternative is the defect this test exists
+    for: a surviving table around a red link to a page that is not there.
+    Every other aliased spelling already had a live pipe before the move.
+    """
+    new_path = "New\\.md"
+    index = build_target_index(["Old.md", new_path])
+
+    for before, target_after in (
+        # The target abuts the pipe: the new name has to arrive doubled.
+        ("[[Old|shown]]", "New\\"),
+        ("[[Old.md|shown]]", "New\\.md"),
+        ("| c |\n|---|\n| [[Old|shown]] |\n", "New\\"),
+        # A heading abuts the pipe instead, so the target group does not --
+        # nothing is doubled and nothing is eaten.
+        ("[[Old#H|shown]]", "New\\"),
+        # No display group at all: a trailing backslash is just a character.
+        ("[[Old]]", "New\\"),
+        ("see [[ Old ]] here\n", "New\\"),
+        # The author's own escape is still written back, and now meets a
+        # destination that ends in a backslash of its own.
+        ("[[Old\\|shown]]", "New\\"),
+    ):
+        rewritten, count = markup.retarget_wikilinks(
+            before, old_path="Old.md", new_path=new_path, path_index=index, link_index=index
+        )
+        assert count == 1, before
+        links = extract_wikilinks(rewritten)
+        assert [link.target for link in links] == [target_after], (before, rewritten)
+        assert markup.resolve_target_path(links[0].target, index) == new_path, rewritten
+
+    # ...and the renderer, which decides what the reader clicks, resolves
+    # every one of them rather than painting a red link -- including in a
+    # cell, where the table's own fate is the residual above and not the
+    # link's.
+    from wiki_api.render import render_page_html  # noqa: PLC0415
+
+    for before, table_before, table_after in (
+        ("| c |\n|---|\n| [[Old|shown]] |\n", False, False),
+        ("| c |\n|---|\n| [[Old]] |\n", True, True),
+        # A heading abuts the pipe, so the target's backslash is not the one
+        # doing the escaping and the table is untouched.
+        ("| c |\n|---|\n| [[Old#H\\|shown]] |\n", True, True),
+        # The one cell whose live table this fix costs, and why.
+        ("| c |\n|---|\n| [[Old\\|shown]] |\n", True, False),
+    ):
+        rewritten, _ = markup.retarget_wikilinks(
+            before, old_path="Old.md", new_path=new_path, path_index=index, link_index=index
+        )
+        assert ("<table" in render_page_html(before, ["Old.md"])) is table_before, before
+        html = render_page_html(rewritten, [new_path])
+        assert ("<table" in html) is table_after, rewritten
+        assert "wikilink-new" not in html, (rewritten, html)
+
+
+def test_an_escaped_display_pipe_does_not_orphan_the_attachment_it_names():
+    """`extract_asset_embed_targets()` is the one extractor whose false
+    negative DELETES a file, and it read the raw target group.
+
+    `![[logo.png\\|label]]` came back as `logo.png\\`, which does not end in
+    an embeddable extension, so the embed vanished from the set entirely --
+    orphan detection then reported a file the page really displays as
+    unreferenced. The renderer is the oracle: it dispatches on the
+    extension, and it draws the image.
+    """
+    from wiki_api.render import render_page_html  # noqa: PLC0415
+
+    content = "| c |\n|---|\n| ![[logo.png\\|label]] |\n"
+    html = render_page_html(content, [], asset_paths=["attachments/logo.png"])
+    assert 'src="/assets/attachments/logo.png"' in html
+    assert "<table" in html
+    assert markup.extract_asset_embed_targets(content) == {"logo.png"}
+    assert [(x.target, x.is_embed) for x in extract_wikilinks(content)] == [("logo.png", True)]

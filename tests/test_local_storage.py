@@ -10185,3 +10185,337 @@ def test_unresolved_links_counts_the_page_being_written_as_existing(
     assert storage.unresolved_links("[[Gamma]] and [[Alpha]]\n") == ["Gamma.md"]
     assert storage.unresolved_links("[[Gamma]] and [[Alpha]]\n", path="notes/Gamma.md") == []
     assert storage.unresolved_links("[[Alpha]]\n", path="notes/Alpha.md") == []
+
+
+# --- The torn read: a producer that is still writing when the capture reads.
+#
+# `cmd > page.md` truncates the page at redirect setup and writes the command's
+# output later, so there is a window in which the path holds a PREFIX of what
+# that program is producing. Round 52 measured what happens when the capture
+# reads inside it -- 4 out of 4 trials committed the transient state as an
+# `(external edit)` version and destroyed the producer's real bytes, with no
+# log record at INFO or above anywhere in the call -- and left it open.
+#
+# Round 53 splits that into the half that can be prevented and the half that
+# cannot. `_refuse_if_the_file_moved_under_the_read()` refuses a file that
+# MOVED between the two `fstat()`s around the read; nothing at all can see one
+# held perfectly still, so `_warn_if_the_capture_looks_torn()` announces it
+# instead. The tests below pin the refusal, the announcement, and -- the
+# one that matters most -- that neither of them fires on ordinary traffic.
+#
+# Round 54 pins the shape that split leaves out, because the split was written
+# as though there were only two. The window those two `fstat()`s bracket is
+# tens of microseconds wide, so the check sees a writer SATURATING it and not
+# a writer that is merely part-way through its output: an importer that writes
+# in bursts is idle at that instant, presents a still and self-consistent
+# prefix, and gets neither the refusal nor the warning. Measured with a real
+# `/bin/sh` importer at a 31.6ms cadence, 10 trials per cell: refused 0/10,
+# output lost 10/10, a half-written `(external edit)` version committed 10/10,
+# on `write_page()` and `delete_page()` alike.
+
+
+def _let_the_producer_write_between_the_captures_two_fstats(
+    monkeypatch: pytest.MonkeyPatch,
+    page_path: Path,
+    rest: str,
+) -> None:
+    """The torn read, injected deterministically at the one instant that
+    defines it: the capture has read the file, and the external producer
+    writes its next chunk before the capture's second `fstat()` observes it.
+
+    Fires on the SECOND `os.fstat()` of this page's inode -- the first is the
+    one taken before the read -- and only once, so nothing else in the call is
+    affected.
+    """
+    real_fstat = os.fstat
+    target = os.stat(page_path)
+    seen: list[int] = []
+
+    def fstat_then_let_the_producer_write(fd: int) -> os.stat_result:
+        result = real_fstat(fd)
+        if (result.st_dev, result.st_ino) != (target.st_dev, target.st_ino):
+            return result
+        seen.append(fd)
+        if len(seen) != 2:
+            return result
+        # BEFORE the observation this call is making, not after it: the whole
+        # point is that the second `fstat()` is the one that sees the file has
+        # moved since the first.
+        with open(page_path, "a", encoding="utf-8") as producer:
+            producer.write(rest)
+        return real_fstat(fd)
+
+    monkeypatch.setattr(local_storage.os, "fstat", fstat_then_let_the_producer_write)
+
+
+def test_a_capture_that_read_a_half_written_file_commits_no_version_for_it(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Round 52's content witness already stopped the producer's bytes being
+    DESTROYED here -- the pre-rename re-read no longer matches a file that has
+    grown since -- but it stopped them after the capture had already committed
+    the prefix it read. The page was left with a permanent `(external edit)`
+    version recording a state that was never a whole file, made by a call that
+    then failed. Measured over 10 trials of a real `cmd > page.md` through
+    `/bin/sh`: 10/10 such versions before this check, 0/10 after.
+    """
+    storage.write_page("p.md", "# Report\n\nlast week's numbers\n", author="alice", message="seed")
+    page = storage._page_fs_path("p.md")
+    # The producer has truncated the page and written its first chunk; the
+    # rest is still in its buffer.
+    prefix = "# Report\n\nTHIS WEEK: the first half of what the impo"
+    rest = "rter is writing, which is still on its way.\n"
+    page.write_text(prefix, encoding="utf-8")
+    _let_the_producer_write_between_the_captures_two_fstats(monkeypatch, page, rest)
+
+    with caplog.at_level(logging.WARNING, logger="wiki_api.storage.local"):
+        with pytest.raises(LiveFileChangedError) as exc_info:
+            storage.write_page("p.md", "bob's browser edit\n", author="bob", message="fix")
+
+    monkeypatch.undo()
+    assert page.read_text(encoding="utf-8") == prefix + rest, "the producer's whole output must survive on disk"
+    assert [(h.author, h.message) for h in storage.get_history("p.md")] == [("alice", "seed")], (
+        "the half-written prefix must not be in this page's history: it was never a whole file, and "
+        "committing it leaves a version nothing on disk or in any log accounts for"
+    )
+    assert "part-way through writing" in str(exc_info.value)
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] != [], (
+        "the refusal has to say so -- silence is the whole finding"
+    )
+    # And the producer's real output is captured whole by the ordinary rule.
+    assert [info.path for info in storage.reconcile().captured] == ["p.md"]
+    assert storage.read_page("p.md").content == prefix + rest
+
+
+def test_a_capture_that_empties_a_page_says_so_even_though_it_cannot_refuse(
+    storage: LocalFileStorage,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The residual, and the only thing that can be done about it.
+
+    A producer holding the page truncated across the whole window presents a
+    file that never moves, so the check above sees nothing and neither can
+    anything else: `cmd > page.md` where `cmd` takes 20ms to think is
+    indistinguishable, at that instant, from a page somebody really emptied.
+    Round 52 measured it at 4/4 on `write_page()` and 4/4 on `delete_page()`
+    with ZERO log records at INFO or above; re-measured on this tree it is
+    10/10 and 10/10, announced 10/10 and 10/10.
+
+    So this does not refuse -- refusing every 0-byte capture would refuse
+    honest truncations, which is worse than the bug -- and the wording is a
+    possibility rather than a finding, because it has to be true for the
+    person who really did empty the page too.
+    """
+    storage.write_page("p.md", "# Report\n\nlast week's numbers\n", author="alice", message="seed")
+    page = storage._page_fs_path("p.md")
+    page.write_text("", encoding="utf-8")  # `> page.md`, before the command has written a word
+
+    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+        storage.write_page("p.md", "bob's browser edit\n", author="bob", message="fix")
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1, f"exactly one warning, got {warnings}"
+    assert "'p.md'" in warnings[0] and "is empty while this page's history has" in warnings[0]
+    assert "will not be recoverable" in warnings[0]
+    # Behaviour is deliberately unchanged: the empty state is still captured
+    # and the caller's write still lands.
+    assert [(h.author, len(storage.get_version("p.md", h.version).content)) for h in storage.get_history("p.md")] == [
+        ("bob", 19),
+        (local_storage._CAPTURE_AUTHOR, 0),
+        ("alice", 30),
+    ]
+
+
+def test_a_still_half_written_capture_is_neither_refused_nor_warned_about(
+    storage: LocalFileStorage,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The residual round 53's two-way split left no room for, pinned.
+
+    An importer writing in bursts -- `for ...; do echo ...; sleep 0.02; done >
+    p.md`, the most ordinary external writer there is -- is asleep at the
+    instant the capture reads. Its file is perfectly still AND a prefix of its
+    output at the same time, so `_refuse_if_the_file_moved_under_the_read()`
+    sees nothing (measured 0/10 refusals at a 31.6ms cadence, against 10/10
+    for a producer pouring 4 MB out continuously) and the whole
+    `write_page()` -- 0.5 to 1.9ms -- fits inside one of the producer's
+    pauses, so the pre-rename witness matches too.
+
+    Nothing here asserts this is GOOD. It is the shape the module docstring
+    now carries as its own residual entry, and this test is what fails if the
+    behaviour changes without the prose moving with it.
+    """
+    storage.write_page("p.md", "# Report\n\nlast week's numbers\n", author="alice", message="seed")
+    page = storage._page_fs_path("p.md")
+    # The importer has truncated the page and written 2 of its 40 lines; it is
+    # in `sleep 0.02` right now, so the file does not move under the read.
+    prefix = "imported record 1\nimported record 2\n"
+    page.write_text(prefix, encoding="utf-8")
+
+    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+        storage.write_page("p.md", "bob's browser edit\n", author="bob", message="fix")
+
+    assert [(h.author, storage.get_version("p.md", h.version).content) for h in storage.get_history("p.md")] == [
+        ("bob", "bob's browser edit\n"),
+        (local_storage._CAPTURE_AUTHOR, prefix),
+        ("alice", "# Report\n\nlast week's numbers\n"),
+    ], "the prefix is committed as a version of a state that was never a whole file, and the rest is gone"
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [], (
+        "neither torn-read guard can see this shape: the settle check needs the file to move under "
+        "the read, and the torn-capture warning fires only on an EMPTY capture -- this one is bytes"
+    )
+
+
+def test_a_capture_that_destroys_what_it_read_leaves_a_record_of_having_done_so(
+    storage: LocalFileStorage,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Round 54. The half-written capture above cannot be prevented and cannot
+    be told apart from an honest edit -- but until this record it also left no
+    trace at all: 10/10 trials of the real shell importer lost their whole
+    output with ZERO log records at any level from `wiki_api`.
+
+    INFO, not WARNING, and that is the whole design of it. A warning here
+    would fire on every honest out-of-band edit, which is this storage's
+    first-class supported workflow -- and by construction, since an honest
+    out-of-band edit is exactly what produces a capture. Round 54 measured
+    the nearest alternative, one stat after the rename given 50ms to settle:
+    0/10 on the shell importer it was meant to catch, and 10/10 on an
+    Obsidian-shaped save landing 5ms after the call. A guard that cries wolf
+    on the supported case is worse than the silence it replaces. So the
+    record states a fact -- what was committed, how big it was, and what this
+    call is about to do to the file it came from -- and judges nothing.
+    """
+    storage.write_page("p.md", "# Report\n\nlast week's numbers\n", author="alice", message="seed")
+    storage._page_fs_path("p.md").write_text("imported record 1\n", encoding="utf-8")
+
+    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+        storage.write_page("p.md", "bob's browser edit\n", author="bob", message="fix")
+
+    records = [r for r in caplog.records if r.levelno == logging.INFO]
+    assert len(records) == 1, f"exactly one record for one capture, got {[r.getMessage() for r in records]}"
+    message = records[0].getMessage()
+    assert "write_page: committed 18 characters found at 'p.md'" in message
+    assert f"as an '{local_storage._CAPTURE_AUTHOR}' version" in message
+    assert "overwrites or removes that file" in message and "not recoverable" in message
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    # A caller that destroys nothing gets the same fact without the warning
+    # half of it -- the same split, for the same reason, as the non-UTF-8
+    # branch beside it.
+    storage._page_fs_path("p.md").write_text("imported record 2\n", encoding="utf-8")
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+        storage.reconcile()
+    swept = [r.getMessage() for r in caplog.records if "as an '(external edit)' version" in r.getMessage()]
+    assert len(swept) == 1, f"one record per capture, whatever else the sweep logs, got {swept}"
+    assert "reconcile: committed 18 characters found at 'p.md'" in swept[0]
+    assert "leaves that file where it is" in swept[0]
+    assert "not recoverable" not in swept[0], "reconcile destroys nothing, so that half must not be said"
+
+
+def test_neither_torn_read_guard_fires_on_ordinary_traffic(
+    storage: LocalFileStorage,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A guard that refuses honest traffic is worse than the bug it prevents,
+    so this is the assertion the two above are worth having.
+
+    The settle check's false-positive rate is structurally zero, not merely
+    small: nothing this class does between its two `fstat()`s touches the live
+    file. Measured outside the suite over sustained traffic through the real
+    uvicorn server -- 8 concurrent clients, 3,296 requests, 13,573 executions
+    of the check -- 0 refusals and 0 log lines from either guard. This is that
+    proof in the size the suite can afford, and it includes the shapes most
+    likely to trip a naive version: an ordinary out-of-band edit, a page
+    honestly emptied THROUGH this API, and `reconcile()` sweeping both.
+    """
+    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+        for i in range(10):
+            info = storage.write_page(f"n{i}.md", f"# Note {i}\n\nbody\n", author="alice", if_none_match="*")
+            info = storage.write_page(f"n{i}.md", f"# Note {i}\n\nlonger body\n", author="alice", if_match=info.version)
+            # An out-of-band edit -- the case the capture exists for.
+            storage._page_fs_path(f"n{i}.md").write_text(f"# Note {i}\n\nedited in Obsidian\n", encoding="utf-8")
+            info = storage.write_page(f"n{i}.md", f"# Note {i}\n\nback in the browser\n", author="bob", if_match=None)
+            # A page emptied on purpose, through this API: HEAD becomes empty
+            # too, so the torn-capture warning must stay quiet on the next call.
+            storage.write_page(f"n{i}.md", "", author="alice", if_match=info.version)
+            storage.write_page(f"n{i}.md", "restored\n", author="alice")
+        storage.reconcile()
+        storage.reconcile()
+
+    noisy = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert noisy == [], f"no ordinary write may trip either torn-read guard, got {noisy}"
+    # Round 54's capture record is the third thing in this path that could cry
+    # wolf, so its rate belongs in the same test: exactly one per capture that
+    # really happened -- the 10 out-of-band edits above -- and not one for any
+    # of the 50 ordinary writes, the two `reconcile()` sweeps, or the page
+    # emptied deliberately through this API.
+    captures = [r for r in caplog.records if "as an '(external edit)' version" in r.getMessage()]
+    assert len(captures) == 10, f"one record per real capture and no others, got {len(captures)}"
+    assert all(r.levelno == logging.INFO for r in captures), "a capture is a fact, not a warning"
+
+
+def _stat_like(base: os.stat_result, *, size: int | None = None, mtime_ns: int | None = None) -> os.stat_result:
+    """`base` with one field moved. `os.stat_result` cannot be mutated and its
+    tuple form carries no nanosecond fields at all -- a `st_mtime_ns` of `None`
+    is what a 10-tuple gives you -- so the ns values go in the second (dict)
+    argument, which is the only place the check actually reads them from."""
+    return os.stat_result(
+        (
+            base.st_mode,
+            base.st_ino,
+            base.st_dev,
+            base.st_nlink,
+            base.st_uid,
+            base.st_gid,
+            base.st_size if size is None else size,
+            int(base.st_atime),
+            int(base.st_mtime),
+            int(base.st_ctime),
+        ),
+        {
+            "st_atime_ns": base.st_atime_ns,
+            "st_mtime_ns": base.st_mtime_ns if mtime_ns is None else mtime_ns,
+            "st_ctime_ns": base.st_ctime_ns,
+        },
+    )
+
+
+def test_the_settle_check_sees_a_move_in_size_in_mtime_and_in_the_bytes_read(
+    storage: LocalFileStorage,
+    tmp_path: Path,
+) -> None:
+    """The clauses, one at a time, because each catches a case the other
+    misses and a silently-inverted comparison would leave the suite green.
+
+    The third -- bytes read vs. the size the file claims -- is not redundant
+    with the `fstat()` pair: on the ext4 volume the Dockerfile ships,
+    `st_mtime_ns` moves in whole milliseconds (`_LiveFileWitness` measured
+    it), so a producer whose chunks land inside one tick moves neither
+    observed field, and a short read still says so. It is guarded by
+    `S_ISREG` because `st_size` means nothing for anything else.
+    """
+    page = tmp_path / "p.md"
+    page.write_bytes(b"x" * 100)
+    with open(page, "rb") as handle:
+        still = os.fstat(handle.fileno())
+
+    # Nothing moved: the ordinary case, and it must be silent.
+    storage._refuse_if_the_file_moved_under_the_read(still, still, 100, "p.md", "write_page")
+
+    with pytest.raises(LiveFileChangedError, match="part-way through writing"):
+        storage._refuse_if_the_file_moved_under_the_read(still, _stat_like(still, size=140), 100, "p.md", "write_page")
+    with pytest.raises(LiveFileChangedError):
+        storage._refuse_if_the_file_moved_under_the_read(
+            still, _stat_like(still, mtime_ns=still.st_mtime_ns + 1_000_000), 100, "p.md", "write_page"
+        )
+    with pytest.raises(LiveFileChangedError):
+        storage._refuse_if_the_file_moved_under_the_read(still, still, 60, "p.md", "delete_page")
+
+    # A file type whose `st_size` is not a byte count at all must not be
+    # refused by the third clause alone.
+    directory = os.stat(tmp_path)
+    storage._refuse_if_the_file_moved_under_the_read(directory, directory, 0, "p.md", "write_page")

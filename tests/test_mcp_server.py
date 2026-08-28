@@ -1285,93 +1285,107 @@ def test_the_table_pipe_rule_the_instructions_deploy_is_the_one_the_renderer_imp
     """INSTRUCTIONS is the DEPLOYED copy of this wiki's markup rules, so a
     rule that is wrong there is wrong in every agent's context window.
 
-    Round 47's version said to escape ANY content pipe in a table cell, "a
-    wikilink's display pipe included", and gave `[[Page.md#H\\|shown]]` as the
-    example. That example works for a reason that does not generalise: the
-    backslash lands in the HEADING group, which `slugify_heading()` drops. In
-    the far commoner target-position alias the backslash lands in the TARGET,
-    nothing unescapes it, and the link asks for `Page.md\\` -- a red link even
-    though `Page.md` exists, plus a phantom node in `/graph` and `check_links`
-    and a missing backlink on the real page. There is no spelling of
-    `[[Page.md|shown]]` that survives a table cell, which is why the rule now
-    says to drop the alias.
+    For three rounds this paragraph documented a renderer defect and told
+    agents to route around it. Round 47 said to escape ANY content pipe in a
+    table cell, "a wikilink's display pipe included", with
+    `[[Page.md#H\\|shown]]` as the example -- which worked for a reason that
+    did not generalise (the backslash landed in the HEADING, and
+    `slugify_heading()` dropped it). Round 48 replaced that with "There is
+    ONE pipe the backslash does not fix". Round 52 measured two more shapes
+    with the same cause and different consequences and enumerated all four,
+    ending on "in a table cell, write the wikilink WITHOUT an alias unless
+    the pipe you are escaping sits after a `#heading`".
 
-    Round 48's replacement then said "There is ONE pipe the backslash does
-    not fix" and named that one consequence. Round 52 measured two more
-    shapes with the same cause and DIFFERENT consequences, neither covered by
-    the remedy the paragraph gave:
+    **All of that was symptom management, and it is gone.** The defect was
+    the renderer's: the wikilink rule was the one inline construct in this
+    pipeline that ignored a backslash escape mistune honours everywhere
+    else, because a wikilink match claims its whole span RAW before the
+    `escape` rule can act. `markup.link_parts()` removes it, so every one of
+    the four shapes now works, and this test pins the instruction to that.
 
-      `![[logo.png\\|label]]` leaves the attachment world entirely -- the name
-      becomes `logo.png\\`, so `check_links` reports it under `unresolved`
-      rather than `unresolved_assets`, and "drop the alias and write
-      `[[Page.md]]`" is the WRONG repair for it (that creates a page for a
-      filename, which the same INSTRUCTIONS forbids two paragraphs later).
-      The right one keeps the `!`.
+    **What round 54 added is the other direction.** Having stopped
+    under-claiming, the paragraph then over-claimed: it opened "escape ANY
+    pipe you mean as content", and the ALIAS TEXT is a position where that
+    is false -- `link_parts()` reads the target and the heading, and nothing
+    reads `display`, so the backslash stays on screen. An over-broad rule in
+    INSTRUCTIONS is a false instruction at scale, so the exception is named
+    there and measured here.
 
-      `[[Page.md#^blk\\|shown]]` is the silent one. The paragraph's own
-      reasoning -- the backslash "lands in the HEADING and the heading is
-      slugified away" -- invites a reader to believe every `#`-form is safe.
-      A block id is not slugified: the link RESOLVES, renders blue with no
-      `wikilink-new`, and points at `#blk\\`, which nothing answers to.
-      Nothing reports it -- not `check_links`, not `/graph`, not the red-link
-      styling.
-
-    So the rule is now stated as the property (the backslash survives into
-    whichever part of the link it landed in, and only a heading throws that
-    part away) with the four shapes enumerated under it, rather than as a
-    count of the exceptions.
-
-    Pinned against the real renderer rather than by reading the prose, so the
-    instruction cannot drift from the behaviour it describes.
+    Pinned against the real renderer rather than by reading the prose, so
+    the instruction cannot drift from the behaviour it describes -- and the
+    prose assertions at the end are NEGATIVE plus two positives, so a
+    revival of any of the three retired work-arounds, or of the unqualified
+    opening sentence, fails here.
     """
-    from wiki_api.markup import extract_wikilinks  # noqa: PLC0415
+    from wiki_api.markup import extract_asset_embed_targets, extract_wikilinks  # noqa: PLC0415
     from wiki_api.mcp_server import INSTRUCTIONS  # noqa: PLC0415
     from wiki_api.render import render_page_html  # noqa: PLC0415
 
-    def cell(link: str) -> str:
-        return render_page_html(f"| a | b |\n|---|---|\n| {link} | y |\n", ["Page.md"])
+    def cell(link: str, **kw) -> str:
+        return render_page_html(f"| a | b |\n|---|---|\n| {link} | y |\n", ["Page.md"], **kw)
 
-    # The two spellings INSTRUCTIONS names as correct.
-    heading_form = cell(r"[[Page.md#H\|shown]]")
-    assert "<table" in heading_form
-    assert '<a class="wikilink" href="/wiki/Page.md#h">shown</a>' in heading_form
+    # Every spelling INSTRUCTIONS now names as working, each in a cell.
+    for link, href in (
+        (r"[[Page.md]]", "/wiki/Page.md"),
+        (r"[[Page.md\|shown]]", "/wiki/Page.md"),
+        (r"[[Page.md#Heading\|shown]]", "/wiki/Page.md#heading"),
+        (r"[[Page.md#^blk\|shown]]", "/wiki/Page.md#blk"),
+    ):
+        html = cell(link)
+        assert "<table" in html, link
+        assert f'<a class="wikilink" href="{href}"' in html, html
+        assert "wikilink-new" not in html, link
 
-    no_alias = cell("[[Page.md]]")
-    assert "<table" in no_alias
-    assert 'href="/wiki/Page.md"' in no_alias and "wikilink-new" not in no_alias
+    # ...including the attachment embed, which used to leave the attachment
+    # world entirely and be reported under `unresolved` instead of
+    # `unresolved_assets`.
+    embed = cell(r"![[logo.png\|label]]", asset_paths=["attachments/logo.png"])
+    assert "<table" in embed
+    assert 'src="/assets/attachments/logo.png"' in embed
+    assert extract_asset_embed_targets(r"| ![[logo.png\|label]] |") == {"logo.png"}
 
-    # ...and the one it now warns about, which is why it stopped recommending it.
-    broken = cell(r"[[Page.md\|shown]]")
-    assert "wikilink-new" in broken, "the escaped target-position pipe is a red link"
-    assert "Page.md%5C.md" in broken, "the backslash stayed in the target"
-    assert [link.target for link in extract_wikilinks(r"| [[Page.md\|shown]] |")] == ["Page.md\\"]
+    # The extractor names the same page the href does, which is the half
+    # `/graph`, `check_links` and the backlink list read.
+    assert [link.target for link in extract_wikilinks(r"| [[Page.md\|shown]] |")] == ["Page.md"]
 
-    # The two round-52 shapes, which are the ones with no visible symptom.
-    embed = cell(r"![[logo.png\|label]]")
-    assert "wikilink-new" in embed, "the escaped pipe took the embed out of the attachment world"
-    assert "logo.png%5C.md" in embed, "and turned the filename into a page name"
+    # The two spellings INSTRUCTIONS still warns about, and why: both put a
+    # LIVE pipe in the row, so the whole table falls back to a paragraph.
+    for still_broken in (r"[[Page.md\\|shown]]", "[[Page.md\\ |shown]]", r"[[Page.md|shown]]"):
+        assert "<table" not in cell(still_broken), still_broken
 
-    block_ref = cell(r"[[Page.md#^blk\|shown]]")
-    assert "wikilink-new" not in block_ref, "this one RESOLVES, which is what makes it silent"
-    assert 'href="/wiki/Page.md#blk%5C"' in block_ref, "with an anchor nothing on the page answers to"
+    # The ALIAS TEXT is the one position the escape is not removed, and the
+    # paragraph opened with an unqualified "escape ANY pipe you mean as
+    # content" for one round -- an over-broad rule in a string that is in
+    # every agent's context window. Escaped, the table lives and the target
+    # is right, but the backslash is on screen; live, the alias is right and
+    # the table is gone. Both halves are measured here because the
+    # instruction now names both.
+    escaped_alias = cell(r"[[Page.md\|a\|b]]")
+    assert "<table" in escaped_alias
+    assert '<a class="wikilink" href="/wiki/Page.md">a\\|b</a>' in escaped_alias, escaped_alias
+    assert "<table" not in cell(r"[[Page.md\|a|b]]")
+    assert ">a|b</a>" in cell(r"[[Page.md\|a|b]]")
+    # ...including an embed's label, which lands in the alt text.
+    labelled = cell(r"![[logo.png\|a\|b]]", asset_paths=["attachments/logo.png"])
+    assert "<table" in labelled
+    assert 'alt="a\\|b"' in labelled, labelled
+    # ...and it is not a table wart: the same backslash shows in a paragraph.
+    assert ">a\\|b</a>" in render_page_html(r"see [[Page.md\|a\|b]] here", ["Page.md"])
+    # The remedy the instruction gives, which is the only one that works.
+    outside = cell(r"[[Page.md\|a]] \| b")
+    assert "<table" in outside
+    assert ">a</a> | b" in outside, outside
 
-    # ...and the remedies the rule now gives, each of which has to work.
-    assert 'href="/wiki/Page.md"' in cell("[[Page.md]]")
-    assert 'href="/wiki/Page.md#blk"' in cell("[[Page.md#^blk]]")
-    assert 'src="/assets/attachments/logo.png"' in render_page_html(
-        "| a | b |\n|---|---|\n| ![[logo.png]] | y |\n",
-        ["Page.md"],
-        asset_paths=["attachments/logo.png"],
-    )
-
-    assert "Drop the alias" in INSTRUCTIONS
+    # The three retired work-arounds must not come back, and the properties
+    # the paragraph now states have to be in it.
+    assert "Drop the alias" not in INSTRUCTIONS
     assert "display pipe included" not in INSTRUCTIONS
-    # The count is gone: the rule states the property and enumerates the
-    # shapes under it, so a fourth shape is a row rather than a new number.
     assert "There is ONE pipe" not in INSTRUCTIONS
-    assert "unresolved_assets`" in INSTRUCTIONS
-    assert "![[logo.png]]" in INSTRUCTIONS, "the embed repair keeps the `!`"
-    assert "A block id is not" in INSTRUCTIONS, "the silent shape has to be named outright"
+    assert "WITHOUT an\n  alias" not in INSTRUCTIONS
+    assert "escape ANY pipe" not in INSTRUCTIONS
+    assert "You do\n  not have to drop the alias" in INSTRUCTIONS
+    assert "escaped BACKSLASH followed by a LIVE pipe" in INSTRUCTIONS
+    assert "The one place the escape is NOT removed is inside the ALIAS TEXT" in INSTRUCTIONS
 
 
 # -- round 51 ---------------------------------------------------------------

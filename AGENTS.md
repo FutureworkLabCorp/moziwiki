@@ -88,9 +88,32 @@ docker compose up -d --build                   # containerised; see compose.yaml
   just that cell — the block renders as a paragraph of literal pipes, so the
   symptom you see is "my table disappeared", not "my cell got split"
   (measured; an earlier version of this note said the latter). A wikilink's
-  display pipe is the usual way to hit it: write
-  `[[page#Heading\|display]]`. It is not wikilink-specific — any content
-  pipe does it.
+  display pipe is the usual way to hit it, and since 2026-08-28 it takes the
+  ordinary escape like any other content pipe: `[[page\|display]]`,
+  `[[page#Heading\|display]]`, `[[page#^blk\|display]]` and
+  `![[file.png\|label]]` all keep the table and address exactly what they
+  say. `markup.link_parts()` is the one body that removes that backslash, for
+  both the renderer and the extractors, so `/graph`, `check_links`, backlinks
+  and the red-link styling all see the target the author wrote. This line
+  named `#Heading` as THE spelling for one round, which was an artefact of
+  the bug — the heading was simply the one group whose stray backslash
+  `slugify_heading()` threw away. Two things still put a live pipe in the
+  row: `\\|` (an escaped BACKSLASH, then a real pipe) and `\ |` (a space
+  between the two, so the backslash escapes nothing) — mistune's
+  `_is_escaped_pipe()` counts the whole RUN of backslashes abutting the `|`
+  and escapes on an ODD count, which is the rule behind both. **The escape is
+  removed from the target and the heading, and NOT from the alias text**:
+  `[[page\|a\|b]]` keeps the table and the right page but shows the reader
+  `a\|b`, and `![[file.png\|a\|b]]` puts the backslash in the alt text
+  (measured; it reads the same in a paragraph, so it is not a table wart).
+  There is no spelling of a bare `|` inside an alias in a table — put the
+  pipe outside the link. One consequence of "exactly one backslash comes
+  off" is worth knowing before touching `link_parts()`: a target that
+  really ends in an odd number of backslashes can never sit in front of an
+  ESCAPED pipe, so `move_page(..., rewrite_links=True)` onto such a name
+  writes `[[New\\|shown]]` — the right page, and a dead table — rather than
+  the `[[New\|shown]]` that kept the table by naming a different page.
+  It is not wikilink-specific — any content pipe does it.
 - XSS: any value embedded in an inline `<script>` block must go through
   `templating.json_for_script()`, not `json.dumps()` alone — a raw `</script>`
   substring in user content (e.g. a page path) closes the script tag early
@@ -228,15 +251,20 @@ docker compose up -d --build                   # containerised; see compose.yaml
   identically either way, so this is an overprint, not a replacement, and which
   chrome lands on which page is a function of the dialog's own layout — which
   is why the numbers for the real preview live in one place and not here. The
-  fix is one print-media rule setting `display: none` on
-  the dialog, and it needs **both** halves or it silently does nothing: it must
+  fix is one print-media rule setting `display: none` on the dialog, **and it
+  landed on 2026-08-28**; it needs **both** halves or it silently does
+  nothing: it must
   carry `[open]` to tie on specificity with the `display: flex` rule that opens
   the dialog, and it must come after it to win by order (measured both ways —
   without `[open]` the dialog computes `display: flex` in print media and still
-  prints). `office.css`'s PRINT block is the single site for the numbers and
-  for what still blocks that rule from landing; this entry deliberately keeps
-  none of its own. **Re-measure before trusting any print claim, this one
-  included** — the last one was reproducible right up until it wasn't.
+  prints). `office.css`'s PRINT block is the single site for the numbers — for
+  the overprint, for the article the rule gives back, and for the measured
+  reason the rule HIDES the dialog rather than printing the preview (hiding
+  everything but the dialog prints one page holding 8 of a 120-paragraph
+  document, so print support for the preview is still the `beforeprint`
+  relocation and not CSS); this entry deliberately keeps none of its own.
+  **Re-measure before trusting any print claim, this one included** — the last
+  one was reproducible right up until it wasn't.
 - **`max-width` on paper makes pagination a function of the window.**
   `.office-page` used to be `max-width: 51rem`, so the measure shrank with the
   dialog: the same document paginated to 85, 96 and 281 pages at panel widths

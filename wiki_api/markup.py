@@ -2686,9 +2686,20 @@ def _mask_escapes(segment: str) -> str:
     missing from `PageRead.links`/`get_backlinks()`/the graph; and a
     backslash anywhere else in the span silently RENAMED the extracted
     target (`[[Page\|display]]` came back as `Page  display` while the
-    rendered href was `Page\.md`, i.e. two different graph nodes for one
-    link). The escaped display pipe AGENTS.md recommends inside a table
-    cell (`[[page#Heading\|display]]`) is the shape most likely to hit it.
+    renderer read a different name entirely, i.e. two different graph nodes
+    for one link). The escaped display pipe a table cell needs
+    (`[[page\|display]]`, `[[page#Heading\|display]]`) is the shape most
+    likely to hit it.
+
+    That escape is now MEANINGFUL to both sides rather than merely
+    preserved: `link_parts()` removes it, so `[[Page\|display]]` extracts as
+    `Page` and renders as `/wiki/Page.md`. This function is what lets it --
+    blanking the pair here would delete the one character `link_parts()`
+    reads, and the extractor would go back to naming a page the renderer
+    never linked to. The sentence above said the rendered href was
+    `Page\.md` until 2026-08-28, which was true of the unfixed renderer and
+    is not true of this one; the point it was making -- that the two sides
+    disagreed -- is unchanged.
 
     Per BLOCK, not per document, for the same reason `_mask_code_spans()`
     is: mistune's inline parser runs once per block, so the wikilink that
@@ -4302,6 +4313,92 @@ def _scan_range(text: str, pos: int, endpos: int) -> list[tuple]:
 _STRIP_CHARS = " \t\n\r\f\v"
 
 
+def link_parts(m: re.Match[str], prefix: str = "") -> tuple[str, str]:
+    """The `(target, heading)` a wikilink match really addresses, with GFM's
+    table-pipe escape removed.
+
+    ONE function for both sides of this module's central invariant: render.py
+    calls it from `_parse_wikilink`/`_parse_embed`/`_parse_embed_block` (with
+    the `wl_`/`em_`/`eb_` group prefixes) and this module calls it from
+    `extract_wikilinks()`/`extract_asset_embed_targets()`/
+    `retarget_wikilinks()`. The extractor and the renderer have to produce the
+    same target for every spelling, so the rule lives in one body rather than
+    in six.
+
+    **The rule.** When the `display` group is present -- i.e. the match really
+    contains a `|` -- one trailing backslash is removed from the group that
+    ABUTS that pipe: the heading when the link has one, the target otherwise.
+    Exactly one, so `[[Page\\\\|shown]]` (an escaped backslash, then the
+    display pipe) still addresses `Page\\`, and the group's raw text is
+    tested BEFORE stripping whitespace, so `[[Page\\ |shown]]` -- where the
+    backslash escapes nothing, a space is not CommonMark punctuation -- keeps
+    its backslash.
+
+    **Why the renderer had to change and not the author.** `\\|` is a
+    backslash escape of ASCII punctuation, which CommonMark honours in every
+    inline context and GFM additionally honours when it splits a table row
+    into cells (mistune's `plugins.table._is_escaped_pipe`, an odd-backslash
+    count, is that rule). Measured against `render_page_html()` as the oracle:
+    `a \\| b` renders `<p>a | b</p>`, and `| x \\| y |` is ONE cell reading
+    `x | y`. Every inline construct in this codebase honoured it except this
+    one, because a wikilink match claims its whole span raw before mistune's
+    own `escape` rule can act -- so the backslash the author wrote to keep the
+    table alive landed inside the link instead, and all three spellings broke:
+    `[[Page.md\\|shown]]` asked for the page `Page.md\\` (a red link beside
+    an existing `Page.md`, a phantom node in `/graph` and `check_links`, no
+    backlink on the real page), `![[logo.png\\|label]]` stopped ending in an
+    embeddable extension and left the attachment world entirely, and
+    `[[Page.md#^blk\\|shown]]` resolved blue with an anchor -- `#blk\\` --
+    that nothing on the page answers to.
+
+    **Scope.** The unescape is NOT conditioned on being inside a table cell,
+    and deliberately so. Two reasons, one measured and one structural. The
+    measured one: `\\|` is an escape outside a table too (`a \\| b` above),
+    so a table-only rule would be narrower than CommonMark, not equal to it.
+    The structural one: mistune's `InlineState` carries no table-cell flag and
+    a table cell's text reaches the inline parser byte-identical to the same
+    text in a paragraph (`_split_table_cells()` splits, it does not unescape),
+    so a table-scoped rule could only be built by re-implementing GFM table
+    block detection inside this module -- the hand-copied grammar this file's
+    shared `WIKILINK_TEXT_*` classes exist to prevent. The residual is stated
+    with its number in
+    `tests/test_markup.py::test_the_table_pipe_escape_is_honoured_wherever_commonmark_honours_it`.
+    """
+    raw_target = m.group(prefix + "target") or ""
+    raw_heading = m.group(prefix + "heading")
+    if m.group(prefix + "display") is not None:
+        if raw_heading is not None:
+            raw_heading = _unescaped_pipe_tail(raw_heading)
+        else:
+            raw_target = _unescaped_pipe_tail(raw_target)
+    return raw_target.strip(_STRIP_CHARS), (raw_heading or "").strip(_STRIP_CHARS)
+
+
+def _unescaped_pipe_tail(group: str) -> str:
+    """`group` with the single backslash that escaped the following `|`
+    removed, if it is there.
+
+    Tested on the RAW group, not the stripped one: the backslash has to
+    literally abut the pipe to be escaping it. `\\ |` is a literal backslash
+    followed by an unescaped pipe (CommonMark escapes punctuation, and a space
+    is not punctuation) -- and mistune's table plugin agrees, since
+    `_is_escaped_pipe()` counts the whole RUN of backslashes abutting the `|`
+    and returns `count % 2 == 1`; a space ends that run at zero.
+
+    This paragraph said for one round that the function "only inspects the
+    character immediately before the `|`", which is not merely imprecise --
+    it predicts the OPPOSITE verdict for the next spelling this module has to
+    agree about. `[[Page.md\\\\|shown]]` has a backslash immediately before the
+    pipe, so a character-only rule calls that pipe escaped and the table
+    survives; parity calls it LIVE and the table dies, which is what
+    `_PIPE_ESCAPE_SPELLINGS`' `keeps_table=False` row for that spelling
+    asserts and what the renderer does (measured). Stripping exactly ONE
+    backslash below is the same rule's other half: an even run stays even, so
+    a pipe mistune left live is still live after the strip.
+    """
+    return group[:-1] if group.endswith("\\") else group
+
+
 # Requires the '#' to not be preceded by a non-space character (so "C#" or a
 # URL fragment doesn't count) and to be followed by at least one tag
 # character. ATX headings ("# Heading") are stripped out at the markdown
@@ -4690,7 +4787,7 @@ def extract_wikilinks(content: str) -> list[WikiLink]:
             continue
         m = item[1]
         is_embed = _embed_marker_is_live(body, m)
-        target = m.group("target").strip(_STRIP_CHARS)
+        target, heading = link_parts(m)
         if not target:
             # A whitespace-only target (e.g. `[[   ]]`) -- found auditing
             # this in round 30, the identical bug render.py's
@@ -4712,7 +4809,7 @@ def extract_wikilinks(content: str) -> list[WikiLink]:
         links.append(
             WikiLink(
                 target=target,
-                heading=(m.group("heading") or "").strip(_STRIP_CHARS) or None,
+                heading=heading or None,
                 display=(m.group("display") or "").strip(_STRIP_CHARS) or None,
                 is_embed=is_embed,
             ),
@@ -5308,11 +5405,18 @@ def extract_asset_embed_targets(content: str) -> set[str]:
 
     Extension-filtered by `EMBEDDABLE_EXTENSIONS`, so a note transclusion
     `![[Some Page]]` is not mistaken for an attachment.
+
+    Targets come from `link_parts()`, the same reader the renderer and
+    `extract_wikilinks()` use, so a display pipe escaped for a table cell
+    (`![[logo.png\\|label]]`) is still recognised as the attachment it
+    renders as. Before that was shared, the escape stayed in the name, the
+    name stopped ending in an embeddable extension, and the file this
+    function exists to keep alive was reported orphaned.
     """
     return {
-        match.group("target").strip(_STRIP_CHARS)
+        target
         for match in _WIKILINK_RE.finditer(content)
-        if match.group("embed") and match.group("target").strip(_STRIP_CHARS).lower().endswith(EMBEDDABLE_EXTENSIONS)
+        if match.group("embed") and (target := link_parts(match)[0]).lower().endswith(EMBEDDABLE_EXTENSIONS)
     }
 
 
@@ -5628,6 +5732,13 @@ def retarget_wikilinks(
     rival for its own name and every move between folders needlessly
     qualifies every link.
 
+    This writer honours `link_parts()`' table-pipe escape in BOTH
+    directions -- it preserves the one an author typed and doubles one the
+    destination's own name ends in (see the comment at the edit site). It
+    said only the first for one round, which meant a move onto a page whose
+    name ends in a backslash silently rewrote an aliased link into one that
+    named a different page.
+
     Raises `ValueError` if the new basename contains a character that would
     change how the link parses (see `_WIKILINK_HOSTILE_CHARS`). Writing
     `[[C#.md]]` would silently become a link to `C` with the heading `.md`
@@ -5657,7 +5768,7 @@ def retarget_wikilinks(
             continue
         m = item[1]
         raw = m.group("target")
-        target = raw.strip(_STRIP_CHARS)
+        target = link_parts(m)[0]
         if not target or resolve_target_path(target, path_index) != old_path:
             continue
         if is_asset_embed(WikiLink(target=target, heading=None, display=None, is_embed=_embed_marker_is_live(body, m))):
@@ -5686,13 +5797,42 @@ def retarget_wikilinks(
         # the LENGTHS below, but writing `raw`'s copy back would rewrite an
         # author's `\r` as a space on a page this function only meant to
         # retarget.
+        # `trail_len` is the REMAINDER, not `len(raw) - len(raw.rstrip())`,
+        # and that is what writes GFM's table-pipe escape back. When
+        # `link_parts()` removed the backslash of a `[[Old\\|shown]]` the
+        # target span still ENDS in that backslash, so measuring the tail as
+        # trailing whitespace alone dropped it -- rewriting the cell to
+        # `[[New\|shown]]`, an unescaped pipe, which does not split the cell
+        # but kills the whole table (see AGENTS.md's gotcha). Subtracting the
+        # lead and the target from `raw` keeps whatever is left, escape
+        # included, and is identical to the old expression whenever there is
+        # no escape to keep.
         lead_len = len(raw) - len(raw.lstrip(_STRIP_CHARS))
-        trail_len = len(raw) - len(raw.rstrip(_STRIP_CHARS))
+        trail_len = len(raw) - lead_len - len(target)
         target_start = m.start("target") + offset
         target_end = m.end("target") + offset
         lead = stripped[target_start : target_start + lead_len]
         trail = stripped[target_end - trail_len : target_end]
         replacement = new_name if target.lower().endswith(".md") else new_name_bare
+        # ...and the same rule applied to the name being written IN, which
+        # for one round only the `trail` above honoured -- found auditing
+        # this in round 54. Writing the author's escape back and APPLYING the
+        # escape rule to the destination are the same sentence read from two
+        # ends, and `link_parts()` reads only whichever backslash ends up
+        # abutting the pipe: it cannot tell the destination's own last
+        # character from an escape. A page name may end in one --
+        # `_WIKILINK_HOSTILE_CHARS` is `#|[]` and `_normalize_rel_path()`
+        # rejects only control characters, so `New\` is a page this storage
+        # accepts and `shortest_link_target()` duly returns it -- and dropped
+        # verbatim it BECAME the escape: `[[Old|shown]]` was rewritten to
+        # `[[New\|shown]]`, read back as the page `New`, i.e. a move emitting
+        # a red link beside the very page it was following (measured through
+        # `move_page(..., rewrite_links=True)`). Doubling it is what
+        # `link_parts()`' own "exactly one comes off" leaves intact. Only
+        # when `trail` is EMPTY: a non-empty tail is the author's, it is what
+        # actually abuts the pipe, and it already round-trips.
+        if not trail and replacement.endswith("\\") and m.group("display") is not None and m.group("heading") is None:
+            replacement += "\\"
         edits.append((target_start, target_end, lead + replacement + trail))
 
     # Applied right to left so each span's offsets stay valid as earlier

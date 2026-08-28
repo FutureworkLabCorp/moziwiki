@@ -68,17 +68,72 @@ def test_table_inside_callout():
 
 
 def test_wikilink_pipe_display_breaks_table_cell():
-    # Pinning test, not a regression guard: a [[Target|Display]] wikilink's
-    # own "|" is misread as a GFM table cell separator, since mistune's
-    # table plugin splits cells at the block level before wikilinks are
-    # inline-parsed. Known, documented limitation (see render.py's module
-    # docstring) -- this test exists so a future change to either plugin
-    # doesn't silently swap which failure mode occurs without anyone
+    # Pinning test, not a regression guard: an UNESCAPED [[Target|Display]]
+    # wikilink's own "|" is misread as a GFM table cell separator, since
+    # mistune's table plugin splits cells at the block level before
+    # wikilinks are inline-parsed. That is GFM behaving as specified, not a
+    # defect -- a content pipe in a cell has to be escaped, and the escaped
+    # form is the test below. This one exists so a future change to either
+    # plugin doesn't silently swap which failure mode occurs without anyone
     # noticing. A table with no pipe-display wikilinks (test_table, and
     # test_wikilink_resolves_to_known_page's own [[hello]] without a
     # display) is unaffected.
     html = render("| Col |\n|---|\n| [[Page|Display]] |\n", known_paths=["Page.md"])
     assert "<table>" not in html
+
+
+def test_the_escaped_form_of_that_pipe_keeps_both_the_table_and_the_link():
+    """The other half, and the round-53 fix: `\\|` is GFM's escape for a
+    content pipe, and the wikilink rule was the one inline construct in this
+    pipeline that ignored it.
+
+    The escape kept the table alive even before the fix -- mistune's
+    `_is_escaped_pipe()` is a block-level odd-backslash count and never
+    consulted this plugin -- so the symptom was never a broken table. It was
+    a broken TARGET: the backslash the author wrote for the block parser
+    stayed inside the inline match and became part of the page name, the
+    heading, the block id or the attachment filename. All four are one
+    reader, `markup.link_parts()`; see its docstring.
+    """
+
+    def cell(link: str) -> str:
+        return "| Col |\n|---|\n| " + link + " |\n"
+
+    linked = render(cell(r"[[Page\|Display]]"), known_paths=["Page.md"])
+    assert "<table>" in linked
+    assert '<a class="wikilink" href="/wiki/Page.md">Display</a>' in linked
+
+    anchored = render(cell(r"[[Page#The Section\|Display]]"), known_paths=["Page.md"])
+    assert "<table>" in anchored
+    assert 'href="/wiki/Page.md#the-section"' in anchored
+
+    block = render(cell(r"[[Page#^blk\|Display]]"), known_paths=["Page.md"])
+    assert "<table>" in block
+    assert 'href="/wiki/Page.md#blk"' in block
+
+    embedded = render(
+        cell(r"![[logo.png\|Caption]]"),
+        known_paths=["Page.md"],
+        asset_paths=["attachments/logo.png"],
+    )
+    assert "<table>" in embedded
+    assert 'src="/assets/attachments/logo.png"' in embedded
+    assert 'alt="Caption"' in embedded
+
+    # A same-note anchor takes the same escape: nothing but the heading
+    # group is there to hold it. Asserted as a ROUND TRIP against the id
+    # `_make_heading_id_hook` really mints, because an anchor that merely
+    # looks plausible is the failure mode this whole class has (the
+    # `#^blk\\` case above was blue, resolved and pointed at nothing).
+    same_note = render("## The Section\n\n" + cell(r"[[#The Section\|Display]]"))
+    assert "<table>" in same_note
+    assert '<h2 id="the-section">The Section</h2>' in same_note
+    assert '<a class="wikilink" href="#the-section">Display</a>' in same_note
+
+    # ...and outside a table nothing about the link changed except that the
+    # backslash is gone, which is what makes the extractor and the renderer
+    # able to agree in both places.
+    assert 'href="/wiki/Page.md"' in render("see " + r"[[Page\|Display]]" + " here\n", known_paths=["Page.md"])
 
 
 def test_footnote():

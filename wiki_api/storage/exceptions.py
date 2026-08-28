@@ -149,10 +149,38 @@ class StorageCorruptionError(WikiStorageError):
 
 
 class LiveFileChangedError(StorageCorruptionError):
-    """Raised when a page's LIVE `.md` file was replaced by something outside
-    this API *while* a `write_page()`/`delete_page()` was already in flight,
-    detected in the instant before that call's own rename/unlink would have
-    destroyed it. Round 51.
+    """Raised when a page's LIVE `.md` file was found to be somebody else's --
+    replaced, or still being written -- *while* a `write_page()`/
+    `delete_page()`/`reconcile()`/`move_page()` was already in flight. Round 51.
+
+    That first sentence used to end "detected in the instant before that
+    call's own rename/unlink would have destroyed it", which named the
+    original raise site as though it were the only one. There are three, and
+    the other two are inside the CAPTURE, before anything has been committed
+    at all:
+
+    - the pre-rename check (round 51, the site above) -- the live file no
+      longer holds what the capture read;
+    - `_refuse_if_the_bytes_read_are_not_this_page()` (round 52) -- the bytes
+      just read came from a different file, swapped in under the path;
+    - `_refuse_if_the_file_moved_under_the_read()` (round 53) -- the bytes
+      just read are not a whole file, because another program wrote to it
+      inside the capture's own read window. A page an importer or a
+      `cmd > page.md` is producing spends a real window holding a PREFIX of
+      its output, and committing that prefix records a state that was never
+      a whole file. This bullet said "another program is part-way through
+      writing one" for a round, which is the claim round 54 had to scope:
+      the read window is tens of microseconds, so this fires on a producer
+      SATURATING it (10/10 against one pouring out 4 MB continuously) and
+      not on one that pauses between chunks (0/10 at a 31.6ms cadence,
+      where the half-written version is still committed 10/10). See
+      `storage/local.py`'s module docstring for that table.
+
+    Which one raised matters to the client, because only the first can fire
+    after this call's own commit is already durable. The `detail` says so in
+    each case, and the round-51 message's "your edit was NOT applied ... but
+    this write's commit is already durable" wording belongs to that site
+    alone.
 
     The out-of-band-capture rule (`storage/local.py`'s
     `_capture_out_of_band_content()`) records the live file's content as a
@@ -187,7 +215,30 @@ class LiveFileChangedError(StorageCorruptionError):
     compare-and-rename -- plus a network filesystem
     that can answer the re-read from a client-side cache, plus an external
     writer that still holds the page open and writes its bytes after the
-    rename. `storage/local.py`'s module docstring lists all three.
+    rename. `storage/local.py`'s module docstring is where that list is
+    kept, with a measured number on each entry. This sentence used to say
+    the docstring "lists all three", and a total stated here is the one
+    thing this file cannot keep true: the third entry has since been split
+    into three sub-shapes with different outcomes, so "three" was wrong
+    within a round of being written and nothing failed. Read the list, do
+    not count it from here (`AGENTS.md`'s `office.py` paragraph is entirely
+    about this rot).
+
+    Round 53 replaced "not measured here" with a number: the NFS one loses
+    32/100 and 33/100 of another client's same-length in-place edits against
+    0/100 for the same harness without NFS, and the writer holding the page
+    truncated across the whole window is 10/10 and 10/10 -- announced now
+    (see `_warn_if_the_capture_looks_torn()`) rather than silent, but not
+    prevented. Round 54 added the number that was missing between those two:
+    an external writer that writes in BURSTS -- the ordinary shell importer,
+    `for ...; do echo ...; sleep 0.02; done > page.md` -- is refused 0/10,
+    loses its whole output 10/10 on `write_page()` and 10/10 on
+    `delete_page()`, and leaves a half-written `(external edit)` version in
+    the page's history 10/10. It is not announced by either torn-read guard
+    (the WARNING fires only on an EMPTY capture, and this one is kilobytes);
+    what it does emit, since round 54, is the capture's own INFO record
+    naming the version it just committed and the file the call is about to
+    destroy.
 
     Refusing is the point: nothing is lost, and the client is told its own
     edit did not land ON DISK -- which is the part that was impossible
