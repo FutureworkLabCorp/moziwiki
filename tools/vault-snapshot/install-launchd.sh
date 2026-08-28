@@ -26,10 +26,39 @@ if [ "${1:-}" = "--uninstall" ]; then
 fi
 
 mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG")"
-sed -e "s|__LABEL__|$LABEL|g" \
-    -e "s|__SCRIPT__|$SCRIPT_DIR/snapshot.sh|g" \
-    -e "s|__LOG__|$LOG|g" \
-    "$SCRIPT_DIR/launchd.plist.template" > "$PLIST"
+
+# Filled in with bash's own substitution and not with `sed`, because both of
+# these paths come from the filesystem and a path is allowed to contain sed's
+# metacharacters. In a sed REPLACEMENT `&` means "the text that matched", so a
+# checkout under `R&D/` (legal on APFS, and common) wrote
+# `.../R__SCRIPT__D/.../snapshot.sh` into a plist that is still valid XML --
+# `launchctl bootstrap` accepted it, this script printed `installed`, and
+# launchd then ran a nonexistent path every 15 minutes, exiting 127 forever.
+# That is exactly the 2026-08-25 accident whose documented recovery (README,
+# "옮긴 뒤에 끊기는 것") is to re-run THIS script. A `|` in a path was the same
+# class one step louder: it ended sed's `s` command, and the redirect had
+# already truncated a working plist to zero bytes. `${var//pat/rep}` treats the
+# replacement literally, so neither exists here.
+#
+# The values then go into XML text nodes, where `&`, `<` and `>` are markup:
+# unescaped, `<` alone made the plist unparseable. Escaping order matters --
+# `&` first, or the ampersands of the other two entities get escaped again.
+xml_escape() {
+    _x=$1
+    _x=${_x//&/&amp;}
+    _x=${_x//</&lt;}
+    _x=${_x//>/&gt;}
+    printf '%s' "$_x"
+}
+
+plist=$(cat "$SCRIPT_DIR/launchd.plist.template") || {
+    echo "ERROR: cannot read $SCRIPT_DIR/launchd.plist.template" >&2
+    exit 1
+}
+plist=${plist//__LABEL__/$(xml_escape "$LABEL")}
+plist=${plist//__SCRIPT__/$(xml_escape "$SCRIPT_DIR/snapshot.sh")}
+plist=${plist//__LOG__/$(xml_escape "$LOG")}
+printf '%s\n' "$plist" > "$PLIST"
 
 unload
 if launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null || launchctl load "$PLIST"; then

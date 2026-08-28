@@ -60,40 +60,69 @@ STATUS_ERROR=""
 SKIP_STATUS=""
 HELD_LOCK=""
 LOCK_DIR=""
-VERIFY_EVERY_DAYS=${VERIFY_EVERY_DAYS:-7}
-# Validated here, loudly, because a bad value used to wedge the restore proof
-# PERMANENTLY AND SILENTLY -- the exact failure shape this script's status file
-# exists to prevent. `verify_due` runs its `int()` conversion inside a `python -c`
-# whose stderr goes to /dev/null; a non-numeric value raised there, the non-zero
-# exit read as "not due yet", and every tick from then on skipped verification
-# while the snapshot kept succeeding and the wiki's banner kept reporting `ok`.
-# Nothing anywhere said the weekly proof had stopped.
+# Both numeric settings go through one function, because "a value that is not a
+# number must not quietly become 'never warn'" is the failure shape this script
+# keeps finding in itself, and it has three spellings -- only the first of which
+# an all-digits test catches:
 #
-# `:-` above already substitutes for unset AND empty, so the `''` arm is
-# unreachable today and defensive only -- it is what catches the value if
-# anyone ever changes that default to `-`. (An earlier version of this comment
-# claimed an empty value could still arrive here. It cannot; measured.)
-# `0` is all-digits and passes deliberately: it turns verification off, which
-# is a choice, not a typo.
-case $VERIFY_EVERY_DAYS in
-    '' | *[!0-9]*)
-        log "WARNING: VERIFY_EVERY_DAYS='$VERIFY_EVERY_DAYS' is not a whole number -- falling back to 7"
-        VERIFY_EVERY_DAYS=7
-        ;;
-esac
+#   NOT DIGITS. The shape VERIFY_EVERY_DAYS shipped with: `verify_due` runs its
+#   `int()` inside a `python -c` whose stderr goes to /dev/null, so a raise there
+#   exited non-zero, was read as "not due yet", and every tick from then on
+#   skipped verification while the snapshot kept succeeding and the wiki's banner
+#   kept reporting `ok`. Nothing anywhere said the weekly proof had stopped.
+#
+#   LEADING ZEROS. All-digits, and then `$(( ))` reads them as OCTAL: measured on
+#   a 381.5 MiB vault, `SIZE_WARN_MB=0500` warned at 320 MiB (120 MiB early, and
+#   the warning printed `over the 0500 MiB mark` -- the number it used and the
+#   number it reported were different), and `SIZE_WARN_MB=0800` is not legal
+#   octal at all, so the arithmetic errored to stderr, the `[ ]` around it
+#   returned non-zero and NO warning was ever emitted. `VERIFY_EVERY_DAYS=00` is
+#   the same class one setting over: it passes the digits test, fails the
+#   `= "0"` string comparison that means "off", and `int("00")` makes
+#   `age.days >= 0` always true, so "off" ran a full clone and byte-compare on
+#   every 15-minute tick. `10#` forces base 10, which keeps `0500` meaning the
+#   500 whoever typed it meant.
+#
+#   TOO WIDE. bash arithmetic is 64-bit and wraps in silence:
+#   `SIZE_WARN_MB=99999999999999999999` becomes 7766279631452241919 and never
+#   warns. Nine digits is the bound -- 999999999 MiB is a petabyte of vault, and
+#   `* 1024` still fits -- and it is a REJECTION, not a truncation, because a
+#   clamped threshold is a third number that is neither the operator's nor the
+#   default's.
+#
+# `0` is all-digits and passes deliberately in both: it turns the feature off,
+# which is a choice, not a typo.
+#
+# The answer comes back in a global rather than on stdout: this function LOGS,
+# and `x=$(whole_number ...)` would capture the warning into the setting.
+WHOLE_NUMBER=""
+whole_number() {   # name value fallback -> sets WHOLE_NUMBER
+    case $2 in
+        '' | *[!0-9]*)
+            log "WARNING: $1='$2' is not a whole number -- falling back to $3"
+            WHOLE_NUMBER=$3
+            return 0
+            ;;
+        ??????????*)
+            log "WARNING: $1='$2' has more than 9 digits -- falling back to $3"
+            WHOLE_NUMBER=$3
+            return 0
+            ;;
+    esac
+    WHOLE_NUMBER=$((10#$2))
+}
+
+# `:-` substitutes for unset AND empty, so the `''` arm above is unreachable from
+# here and defensive only -- it is what catches the value if anyone ever changes
+# one of these defaults to `-`. (An earlier version of this comment claimed an
+# empty value could still arrive. It cannot; measured.)
+whole_number VERIFY_EVERY_DAYS "${VERIFY_EVERY_DAYS:-7}" 7
+VERIFY_EVERY_DAYS=$WHOLE_NUMBER
 
 # Hundreds of MB is where SPEC section 9.5 says the git-vs-restic tradeoff
 # starts to tip, so 500 is the middle of "hundreds". `0` turns the warning off.
-# Validated here for the same reason VERIFY_EVERY_DAYS is: a value that is not
-# a number must not quietly become "never warn". That is the failure shape this
-# script keeps finding in itself.
-SIZE_WARN_MB=${SIZE_WARN_MB:-500}
-case $SIZE_WARN_MB in
-    '' | *[!0-9]*)
-        log "WARNING: SIZE_WARN_MB='$SIZE_WARN_MB' is not a whole number -- falling back to 500"
-        SIZE_WARN_MB=500
-        ;;
-esac
+whole_number SIZE_WARN_MB "${SIZE_WARN_MB:-500}" 500
+SIZE_WARN_MB=$WHOLE_NUMBER
 
 python_bin=""
 for candidate in "$REPO_DIR/.venv/bin/python3" /usr/bin/python3 python3; do
@@ -243,8 +272,20 @@ done
 # Best effort by design. The wiki being down is the NORMAL case for a machine
 # where someone edits in Obsidian without running the server, and a snapshot of
 # the files is still worth taking then -- it just carries less history with it.
+#
+# But "down" and "up and answering 500" are OPPOSITE diagnoses, and `$summary` is
+# not just logged: it is the body of every snapshot commit, and README's 운용 메모
+# names `git -C wiki_data log` as the record of what was snapshotted when. `-f`
+# makes curl fail on any status >= 400 exactly as it fails on a refused
+# connection, so filing the second under a phrase that names the first writes a
+# misdiagnosis durably into the backup -- while the state the header's
+# reconcile-first ordering exists to prevent (a live `.md` its `.srcs` does not
+# record) is precisely the state that snapshot froze. curl's exit code tells them
+# apart: 22 is "the server answered, with an error status". Its own message names
+# the status, so stderr goes to a file instead of /dev/null.
+_curl_err=$(mktemp "${TMPDIR:-/tmp}/vault-reconcile.XXXXXX") || _curl_err=/dev/null
 summary="reconcile: skipped (no response from $WIKI_URL)"
-if response=$(curl -fsS --max-time 120 -X POST "$WIKI_URL/reconcile" 2>/dev/null); then
+if response=$(curl -fsS --max-time 120 -X POST "$WIKI_URL/reconcile" 2>"$_curl_err"); then
     if [ -n "$python_bin" ]; then
         parsed=$(printf '%s' "$response" | "$python_bin" -c '
 import json, sys
@@ -267,8 +308,13 @@ for p in failed:
     fi
     log "$(printf '%s' "$summary" | head -n1)"
 else
+    if [ "$?" = 22 ]; then
+        _why=$(head -n1 "$_curl_err" 2>/dev/null)
+        summary="reconcile: FAILED ($WIKI_URL answered${_why:+ -- $_why}) -- out-of-band edits are NOT in history"
+    fi
     log "$summary"
 fi
+[ "$_curl_err" = /dev/null ] || rm -f "$_curl_err"
 
 # --- step 2: which branch ----------------------------------------------------
 # This script NEVER checks out or switches branches. A checkout inside the Vault
@@ -449,9 +495,13 @@ fi
 # day someone needs it. So a clone is made and inspected on a schedule instead
 # of being trusted.
 #
-# This is the part that can catch failure modes nobody enumerated, which is why
+# This is the part that can catch a CORRUPTION nobody enumerated, which is why
 # it exists at all: every other guard in this script closes a hole somebody
-# already thought of.
+# already thought of. The scope of "nobody enumerated" is worth being exact
+# about, because it was overstated here for a round: a comparison sees only what
+# it compares, so a byte that is wrong is caught and a file that is MISSING
+# ENTIRELY is not. That needs a second, opposite enumeration, and it is the last
+# thing `run_verify` does.
 #
 # Runs inside the lock, and its failure does NOT fail the snapshot -- the
 # snapshot did happen, and conflating the two would hide a good backup behind a
@@ -494,15 +544,19 @@ run_verify() {
     [ "$_dirty" = "0" ] || { rm -rf "$_tmp"; echo "a fresh clone is already dirty ($_dirty paths)"; return 1; }
     [ -z "$_fsck" ] || { rm -rf "$_tmp"; echo "git fsck reported: $(printf '%s' "$_fsck" | head -n1)"; return 1; }
 
-    # The one check that is not self-referential: compare the RESTORED bytes
-    # against the bytes in the live vault.
+    # The first of the two checks that are not self-referential: compare the
+    # RESTORED bytes against the bytes in the live vault. (This comment said
+    # "the one check" for a round, and that was the whole trouble -- it reads
+    # clone->live, so it can only ever compare files the clone HAS. The second
+    # one, below, is the other direction.)
     #
     # `git status` cannot do this. It applies the same filters to both sides, so
     # a vault carrying `text=auto` instead of `* -text` commits LF, checks out
     # LF, compares equal -- and reports a clean tree while the CRLF the pages
     # actually had is gone. Measured: that vault passed every other check here.
     # Byte comparison is what makes this step able to catch a corruption nobody
-    # predicted, which is the only reason it earns its cost.
+    # predicted, which is the only reason it earns its cost. A corruption: not
+    # an absence, which no comparison of compared files can reach.
     #
     # A page written by the wiki between the commit and this read would look
     # like a mismatch, so a differing file is read a SECOND time: if the live
@@ -548,7 +602,37 @@ else:
         MISMATCH*) echo "restored bytes differ from the live vault -- $_cmp"; return 1 ;;
     esac
 
-    echo "$_files files byte-identical, HEAD $_clone_head ${_cmp#OK}"
+    # The one direction none of the clauses above can see. Every one of them
+    # enumerates the CLONE -- `_files -gt 0` only asks whether it has any files
+    # at all, `_dirty` and `fsck` are internal to it, and the byte comparison
+    # walks its `ls-files` -- so the most basic backup failure there is, a file
+    # that is in the VAULT and in no snapshot, is structurally outside them.
+    # Absence is not a corruption of a compared byte, so "byte comparison catches
+    # what nobody predicted" was never true of it, predicted or not.
+    #
+    # The realistic route in is an ignore rule this tool did not write:
+    # `init-vault-repo.sh` deliberately leaves a pre-existing `.gitignore` in
+    # place (printing a NOTE), and a global `core.excludesFile` never passes
+    # through that script at all. Measured -- a vault whose `.gitignore` already
+    # said `attachments/` logged `restore verified: 4 files byte-identical` with
+    # an unreplaceable attachment in no commit anywhere, and the wiki's banner
+    # read `ok`.
+    #
+    # `--exclude-standard` is everything this vault actually excludes; the same
+    # question asked against the tool's OWN `vault.gitignore` is everything it is
+    # SUPPOSED to exclude (the status file, Obsidian's window state, .DS_Store).
+    # The difference is vault content that is not backed up.
+    _ignored=$(git_v ls-files --others --ignored --exclude-standard 2>/dev/null | sort)
+    _declared=$(git_v ls-files --others --ignored --exclude-from="$SCRIPT_DIR/vault.gitignore" 2>/dev/null | sort)
+    _unsaved=$(comm -23 <(printf '%s\n' "$_ignored") <(printf '%s\n' "$_declared"))
+    if [ -n "$_unsaved" ]; then
+        echo "$(printf '%s\n' "$_unsaved" | wc -l | tr -d ' ') vault file(s) are in NO snapshot --" \
+             "excluded by an ignore rule this tool did not write:" \
+             "$(printf '%s' "$_unsaved" | head -n3 | tr '\n' ' ')"
+        return 1
+    fi
+
+    echo "$_files files byte-identical and nothing in the vault outside them, HEAD $_clone_head ${_cmp#OK}"
 }
 
 if [ -z "$python_bin" ] || [ "$VERIFY_EVERY_DAYS" = "0" ]; then

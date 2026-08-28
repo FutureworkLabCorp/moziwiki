@@ -51,7 +51,7 @@ from mcp.server.mcpserver import MCPServer
 from wiki_api.config import get_settings
 from wiki_api.dependencies import _local_storage
 from wiki_api.storage.base import WikiStorage
-from wiki_api.storage.exceptions import WikiStorageError
+from wiki_api.storage.exceptions import PageConflictError, WikiStorageError
 from wiki_api.storage.local import LocalFileStorage
 
 #: The same bounds `routers/wiki.py` declares as `Query(ge=1, le=200)` /
@@ -90,9 +90,15 @@ Markup conventions (this wiki, not generic Markdown):
   a third one is added ahead of it in sort order. `ambiguous_targets` is the
   one thing that sees this; check it when a name feels common.
 - `[[Page.md#Heading]]`, `[[#Heading]]` (same page), `[[#^block-id]]`.
-- `![[Page.md]]` embeds and actually pulls the content in (transclusion),
-  so it is not a cheap cross-reference -- use a plain `[[link]]` unless
-  you mean for the text to appear inline.
+- `![[Page.md]]` ON A LINE OF ITS OWN embeds and actually pulls the content
+  in (transclusion), so it is not a cheap cross-reference -- use a plain
+  `[[link]]` unless you mean for the text to appear inline. ONLY that block
+  position transcludes. The same `![[Page.md]]` written inside a list item, a
+  table cell, a blockquote, a heading, a callout body, inside emphasis or
+  anywhere mid-sentence renders as a labelled LINK (`↳ embeds Page.md`) and
+  pulls in nothing -- so a table whose cells are `![[...]]` is a column of
+  links, not of content. Put the embed on its own line, or write `[[Page.md]]`
+  and mean it.
 - `![[diagram.png]]` with a media extension is an ATTACHMENT, not a page. The
   extension has to be one of: png jpg jpeg gif svg webp avif pdf mp4 webm ogv
   mp3 wav m4a ogg flac xlsx docx. Anything else -- `.heic`, `.mov`, `.zip`,
@@ -248,18 +254,104 @@ def _checked_limit(limit: int, *, maximum: int | None = None) -> int:
     return limit
 
 
+def _checked_if_match(base_version: str, *, header: str | None = None) -> str:
+    """The `If-Match` header value for a write, refused if anything in it
+    reads as RFC 7232 §3.1's wildcard.
+
+    `If-Match: *` means "matches any current representation", so a
+    wildcard that reaches storage turns an optimistic-concurrency check
+    into a last-write-wins overwrite -- the one thing AGENTS.md makes a
+    hard rule against for this surface, and the thing `update_page`'s own
+    docstring tells the agent is impossible ("there is no way to force the
+    write past this check from here, by design"). A model that reads that
+    and reaches for a wildcard is doing the ordinary thing; the surface
+    has to be what refuses. It stays legal on the HTTP API, where a caller
+    sends the header deliberately and owns the decision.
+
+    Checked per COMMA PART, not on the whole string: round 47 wrote the
+    check as `base_version.strip() == "*"` and round 48 found it one comma
+    short. `_if_match_satisfied` (storage/local.py) implements the RFC's
+    `"*" / 1#entity-tag` LIST as written -- it splits on `,` and any part
+    that strips to `*` satisfies the precondition -- so `"1.0,*"`, `"*,*"`,
+    `"*,"` and `' *,"9.9"'` each cleared a whole-string check and then
+    overwrote whatever the page said now. A guard that parses its argument
+    differently from the code it is guarding is not a guard; this one uses
+    the consumer's unit, the part. Blank segments need no filtering
+    (storage drops them as formatting artifacts) because a blank part is
+    never `*`.
+
+    `header` is the string that will actually be SENT when the caller
+    builds one rather than passing `base_version` through -- which is what
+    round 50 found: `move_page` sent `f'"{base_version}"'` and was never
+    checked at all, so a value containing `", *, "` became the header
+    `"", *, ""`, whose middle part is a bare wildcard, and the move applied
+    against whatever the page said now. The quoting is what both hid the
+    hole (a bare `*` becomes the ordinary tag `"*"`, so a casual probe
+    passes) and opened it (nothing else could get a comma-separated
+    wildcard into that header). BOTH the raw value and the built header
+    are checked, so the same `_WILDCARD_BASE_VERSIONS` list refuses on
+    both tools and neither the argument nor the wrapper can smuggle one
+    past on its own.
+
+    Returns the value to hand to storage.
+    """
+    for candidate in (base_version, base_version if header is None else header):
+        if any(part.strip() == "*" for part in candidate.split(",")):
+            raise RuntimeError(
+                "base_version must be a real version from read_page, not '*' "
+                "(nor a list containing one, such as '1.0,*', nor a value whose "
+                "quotes and commas assemble one). A '*' would overwrite whatever "
+                "the page says now, discarding any edit made since your read. "
+                "Re-read the page and use its version."
+            )
+    return base_version if header is None else header
+
+
 def _as_tool_error(exc: WikiStorageError) -> RuntimeError:
     """Maps a storage exception to the error an agent actually sees.
 
     `errors.py` already does this for HTTP, but its output is a status code
     plus a `{"detail": ...}` body -- an agent reading a tool result gets
     neither, so the reason has to be in the message text itself or the
-    model is left guessing what to do differently on the retry. Deliberately
-    keeps the exception's own message rather than replacing it: those are
-    already written for a human reading an API response ("this page was
-    modified by someone else", not "412").
+    model is left guessing what to do differently on the retry. Keeps the
+    exception's own message rather than replacing it: most of them are
+    already written for a human reading an API response, and several carry
+    their own remedy outright (`DestinationExistsError: Cannot move to
+    'Q.md': a page already exists there.`, `InvalidPagePathError: ... a
+    page cannot be moved onto itself`).
+
+    This docstring used to argue that point by quoting "this page was
+    modified by someone else" as the shape storage produces, "not \"412\"".
+    Round 50 grepped for it: that string existed nowhere but in this
+    docstring. `PageConflictError`'s real message is
+    `f"Version conflict on {path!r}: expected {expected_version!r}, found
+    {current_version!r}"`, and for the two commonest mistakes on a surface
+    whose whole write API is a create/update split it renders a bare
+    Python `None` with no remedy at all -- exactly the terse shape the
+    paragraph above says it avoids:
+
+        create_page on a page that exists    -> expected None, found '1.0'
+        update_page on a page that does not  -> expected '1.0', found None
+
+    So those two get a sentence appended, and only those two. A conflict
+    between two REAL versions is an ordinary stale read, which the
+    existing message already describes and whose remedy (`update_page`'s
+    own docstring: re-read, re-apply, call again) is not this function's
+    to restate. The sentences are keyed off the version PAIR rather than
+    off which tool raised, because the pair is what says which mistake it
+    was regardless of the caller.
     """
-    return RuntimeError(f"{type(exc).__name__}: {exc}")
+    message = f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, PageConflictError):
+        if exc.expected_version is None and exc.current_version is not None:
+            message += (
+                f" -- the page already exists (version {exc.current_version!r}) and this write "
+                "required it NOT to. Use update_page with that version to change it, or choose "
+                "a different path."
+            )
+        elif exc.current_version is None and exc.expected_version is not None:
+            message += " -- no page exists at that path, so there is no version to match. Use create_page to make it."
+    return RuntimeError(message)
 
 
 @mcp.tool()
@@ -418,9 +510,22 @@ async def move_page(
     Use this instead of `create_page` at the new name followed by a delete
     of the old one. That sequence looks equivalent and is not: it restarts
     the page's history at version 1.0 and strands everything the page used
-    to be under a name nothing points to. This carries the history across
-    and leaves a `[moved to ...]` marker at the old path so an old link
-    still leads somewhere.
+    to be under a name nothing points to. This carries the history across,
+    and records a `[moved to ...]` marker in the OLD path's history.
+
+    That marker is a history entry and nothing else, so do not report it
+    to anyone as a forwarding address. The old path itself is gone: from
+    here `read_page` on it raises `PageNotFoundError` naming only the old
+    name, `check_links` lists it as unresolved, `list_pages` and
+    `get_recent_changes` show only the new name, and a reader who follows
+    an old link in a browser gets "This page doesn't exist yet. Create
+    this page". There is no history tool on this surface at all, so the
+    marker is not reachable from any tool here -- it is read via
+    `GET /pages/<old-path>/history` on the HTTP API, by a person. This
+    sentence used to say the marker meant "an old link still leads
+    somewhere"; round 50 drove every tool here and found nothing on this
+    surface, and nothing a reader sees, that ever shows it. Set
+    `rewrite_links` if you need existing links to keep working.
 
     Fails rather than overwrites if `new_path` is taken -- including by a
     DELETED page whose history still lives there. Read that error rather
@@ -450,7 +555,16 @@ async def move_page(
                 path,
                 new_path,
                 author=author,
-                if_match=f'"{base_version}"' if base_version else None,
+                # `_checked_if_match`, not the bare f-string this used to
+                # be -- round 50. `update_page` has refused a wildcard
+                # `base_version` since round 47 (and every comma spelling
+                # of one since round 48); this tool takes the same argument
+                # name, feeds the same `_if_match_satisfied`, and was never
+                # checked, so `base_version='", *, "'` built the header
+                # `"", *, ""` and moved the page against whatever it said
+                # now -- the precise outcome the paragraph above promises
+                # the precondition prevents. See that helper's docstring.
+                if_match=_checked_if_match(base_version, header=f'"{base_version}"') if base_version else None,
                 rewrite_links=rewrite_links,
             )
         except WikiStorageError as exc:
@@ -759,39 +873,12 @@ async def update_page(path: str, content: str, base_version: str, author: str, m
 
     def _update() -> dict[str, Any]:
         # `"*"` refused here, not in storage -- found auditing this in
-        # round 47. `base_version` is handed straight to `if_match`, and
-        # RFC 7232 §3.1 defines `If-Match: *` as "matches any current
-        # representation", so `base_version="*"` satisfied the
-        # precondition against WHATEVER the page says now: a plain
-        # last-write-wins overwrite, reachable from this surface, which
-        # the docstring above tells the agent is impossible ("there is no
-        # way to force the write past this check from here, by design")
-        # and which AGENTS.md makes a hard rule for the whole MCP module.
-        # A model that reads "there is no way" and then guesses a wildcard
-        # is doing the ordinary thing; the surface has to be the one that
-        # refuses. It stays legal on the HTTP API, where a caller sends
-        # the header deliberately and owns the decision -- which is why
-        # this belongs in the adapter and not in `write_page`.
-        #
-        # Checked per COMMA PART, not on the whole string -- round 47 wrote
-        # this guard as `base_version.strip() == "*"` and round 48 found it
-        # one comma short. `If-Match` is RFC 7232 §3.1's `"*" / 1#entity-tag`
-        # LIST, and `_if_match_satisfied` (storage/local.py) implements it as
-        # written: it splits on `,` and any part that strips to `*` satisfies
-        # the precondition. So `"1.0,*"`, `"*,*"`, `"*,"` and `' *,"9.9"'`
-        # each cleared a whole-string check and then overwrote whatever the
-        # page said now (measured). A guard that parses its argument
-        # differently from the code it is guarding is not a guard; this one
-        # has to use the consumer's unit, which is the part and not the
-        # string. Blank segments need no filtering here (storage drops them
-        # as formatting artifacts) because a blank part is never `*`.
-        if any(part.strip() == "*" for part in base_version.split(",")):
-            raise RuntimeError(
-                "base_version must be a real version from read_page, not '*' "
-                "(nor a list containing one, such as '1.0,*'). A '*' would "
-                "overwrite whatever the page says now, discarding any edit made "
-                "since your read. Re-read the page and use its version."
-            )
+        # round 47, widened to every comma spelling in round 48, and moved
+        # into `_checked_if_match` in round 50 when `move_page` turned out
+        # to have the same argument, the same consumer and no check at all.
+        # The whole argument, and why this belongs in the adapter rather
+        # than in `write_page`, now lives in that helper's docstring.
+        checked = _checked_if_match(base_version)
         try:
             page = _storage().write_page(
                 path,
@@ -803,7 +890,7 @@ async def update_page(path: str, content: str, base_version: str, author: str, m
                 # this surface refuses to make reachable. A caller who
                 # genuinely wants that can use the HTTP API and own the
                 # decision explicitly.
-                if_match=base_version,
+                if_match=checked,
             )
         except WikiStorageError as exc:
             raise _as_tool_error(exc) from exc

@@ -942,15 +942,64 @@ def test_graph_script_hide_orphans_exempts_the_focus_node():
 
 
 def test_graph_page_view_escapes_page_path_for_script_embedding(client):
-    # Same XSS concern json_for_script exists for on the edit page (see its
-    # docstring): a page path is otherwise-unrestricted text that could
-    # contain "</script>" and break out of the inline <script> block this
-    # view embeds GRAPH_DATA in.
+    """Same XSS concern json_for_script exists for on the edit page (see its
+    docstring): a page path is otherwise-unrestricted text that could contain
+    "</script>" and break out of the inline <script> block this view embeds
+    GRAPH_DATA in.
+
+    For rounds this test wrote the payload page, fetched the view and then
+    asserted nothing but `resp.status_code == 200` -- which is what the route
+    returns whether the path is escaped or emitted raw, so the test named for
+    the escaping never looked at it. The one binding assertion in this family
+    (`"</script><img" not in resp.text`) sat at the end of the depth-clamp test
+    below, whose wiki contains only `hello.md`; the payload string was not in
+    that response for any implementation of json_for_script, so it could not
+    fail either. It moved here, where the payload really is on the page.
+    """
     path = "weird</script><img src=x onerror=alert(1)>.md"
     client.put(f"/pages/{quote(path)}", json={"content": "hi\n"})
 
     resp = client.get("/graph-page")
     assert resp.status_code == 200
+    assert "</script><img" not in resp.text
+    graph_data = resp.text.split("const GRAPH_DATA = ", 1)[1].split(";\n", 1)[0]
+    # Escaped, and still the same path once JS parses the literal back out --
+    # the escaping has to neutralize the tokenizer without changing the value.
+    assert "\\u003c/script\\u003e" in graph_data
+    assert path in json.loads(graph_data)["nodes"]
+
+
+def test_json_for_script_escapes_the_three_characters_a_script_block_ends_on():
+    """The escaping itself, pinned as an exact string.
+
+    `json_for_script()` is this codebase's declared script-block trust boundary
+    -- AGENTS.md, `views.py`'s module docstring, `edit_page.html` and
+    `graph.html` all name it as the single audited definition -- and it returns
+    `Markup`, so autoescape is deliberately off and its `.replace()` calls are
+    the only thing between an attacker-controlled page path and a breakout.
+
+    Nothing asserted them. Replacing all three of `<`/`>`/`&` with no-ops left
+    the entire suite green (measured, round 50) while `/graph-page` and
+    `/wiki/{path}/edit` both emitted the payload raw. The two views are covered
+    end-to-end above and in the edit-page tests; this is the definition itself,
+    written out rather than derived from the replacements, so a "simplification"
+    to `Markup(json.dumps(value))` fails here first.
+    """
+    from wiki_api.templating import json_for_script
+
+    assert str(json_for_script("</script><img src=x onerror=alert(1)>")) == (
+        '"\\u003c/script\\u003e\\u003cimg src=x onerror=alert(1)\\u003e"'
+    )
+    # `&` is the third: `&lt;/script&gt;` is a raw `<` again the moment the
+    # value passes through anything that unescapes HTML entities.
+    assert str(json_for_script("&amp;")) == '"\\u0026amp;"'
+    # `<!--` opens an HTML comment the tokenizer honours inside `<script>`.
+    assert str(json_for_script("<!--")) == '"\\u003c!--"'
+    # U+2028/U+2029 end a JS line even inside a string literal.
+    assert str(json_for_script("a\u2028b\u2029c")) == '"a\\u2028b\\u2029c"'
+    # And every one of them parses back out as the value that went in.
+    for value in ("</script><img src=x onerror=alert(1)>", "&amp;", "<!--", "a\u2028b\u2029c"):
+        assert json.loads(str(json_for_script(value))) == value
 
 
 # -- graph-page interactive controls (Cytoscape.js toolbar) --------------------
@@ -1026,7 +1075,9 @@ def test_graph_page_view_depth_is_clamped_to_1_through_6(client):
         resp = client.get("/graph-page", params={"focus": "hello.md", "depth": requested})
         graph_data = resp.text.split("const GRAPH_DATA = ", 1)[1].split(";\n", 1)[0]
         assert f'"depth":{expected}' in graph_data.replace(" ", ""), requested
-    assert "</script><img" not in resp.text
+    # No breakout assertion here: this fixture's wiki holds only `hello.md`, so
+    # one could not fail. It lives in the escaping test above, on a response
+    # that really carries the payload.
 
 
 def test_graph_page_view_non_integer_depth_renders_html_not_raw_422_json(client):
@@ -2973,6 +3024,89 @@ def test_no_phone_rule_repaints_the_desk_in_the_paged_state():
             f"@media {query} {{ {selector} {{{body}}} }} repaints the desk in every state, "
             "so a dialog paginated wide and then narrowed loses every page boundary"
         )
+
+
+#: Every paper `office.py` can name, in PIXELS at 96dpi, written out. This is
+#: the only place the two halves of the page geometry meet: `office.py` holds
+#: the paper in TWIPS and picks a class name, `office.css` holds the number the
+#: browser lays out with and never sees a twip. `_PAPERS` is guarded on the
+#: Python side and the class NAMES are compared on the CSS side, and neither
+#: guard reads a value -- so `.office-pg-a4 { --page-w: 84rem }` shipped an A4
+#: document on a 1344px sheet, with a page count computed from it and "The page
+#: size is the file's own" underneath, and the suite stayed green (round 50).
+#:
+#: Absolute, not `_px(_PAPERS[name])`: a table derived from the constant it
+#: pins cannot fail when the constant moves, and `_TWIPS_PER_PX` is the second
+#: half of the same bridge -- setting it to 16 shifts every `_px()` result and
+#: the margin step with it, after which the pair check divides by a measure the
+#: stylesheet does not have.
+_PAPER_PIXELS = {
+    "letter": (816, 1056),
+    "letter-land": (1056, 816),
+    "legal": (816, 1344),
+    "legal-land": (1344, 816),
+    "a4": (794, 1123),
+    "a4-land": (1123, 794),
+    "a5": (559, 794),
+    "a5-land": (794, 559),
+    "b5": (688, 971),
+    "b5-land": (971, 688),
+}
+
+
+def test_every_office_paper_is_the_same_sheet_in_office_py_and_in_office_css():
+    """The pixel geometry, on both sides of the bridge and against a written-out
+    table.
+
+    `test_the_paper_classes_office_py_can_emit_all_have_a_rule_in_office_css`
+    already fails when the two SETS of class names drift. Sizes were the gap:
+    every other test that opens `office.css` checks structure
+    (`"width: var(--page-w)" in page`), so a rule could carry any number at all.
+    """
+    from wiki_api import office
+    from wiki_api.templating import _OFFICE_CSS
+
+    # 96dpi, integrally: 1440 twips to the inch and 96 pixels to it, so the
+    # quarter-inch margin step is exactly 24px. Absolute, because everything
+    # below is `_px()` output and would move with it in silence.
+    assert office._px(1440) == 96
+    assert office._MARGIN_STEP_PX == 24
+    rem = 16  # `office.css` writes the geometry in rem at 16px to the rem.
+
+    assert set(_PAPER_PIXELS) == set(office._PAPERS), "a paper was added or renamed without its pixels"
+    css = re.sub(r"/\*.*?\*/", "", _OFFICE_CSS, flags=re.S)
+    declared = {
+        name: (float(w), float(h))
+        for name, w, h in re.findall(
+            r"\.office-pg-([a-z0-9-]+)\s*\{\s*--page-w:\s*([0-9.]+)rem;\s*--page-h:\s*([0-9.]+)rem;\s*\}", css
+        )
+    }
+    assert set(declared) == set(_PAPER_PIXELS), f"office.css declares {sorted(declared)}"
+
+    for name, (width, height) in _PAPER_PIXELS.items():
+        twips_w, twips_h = office._PAPERS[name]
+        assert (office._px(twips_w), office._px(twips_h)) == (width, height), name
+        assert declared[name] == (width / rem, height / rem), (
+            f"office.css lays {name} out at {declared[name]}rem, office.py quantizes it to {width}x{height}px"
+        )
+
+    # The margin steps are the same bridge in the other dimension, and the
+    # default block is the fallback paper: US Letter portrait, 1in margins,
+    # which is 4 steps. A document whose page setup could not be read gets it.
+    for steps in range(office._MIN_MARGIN_STEPS, office._MAX_MARGIN_STEPS + 1):
+        for axis in ("mv", "mh"):
+            found = re.search(rf"\.office-p{axis}-{steps}\s*\{{\s*--page-{axis}:\s*([0-9.]+)rem;\s*\}}", css)
+            assert found, f"office-p{axis}-{steps} has no rule"
+            assert float(found.group(1)) == steps * office._MARGIN_STEP_PX / rem, f"office-p{axis}-{steps}"
+    fallback = re.search(
+        r"\.office-doc\s*\{\s*--page-w:\s*([0-9.]+)rem;\s*--page-h:\s*([0-9.]+)rem;"
+        r"\s*--page-mv:\s*([0-9.]+)rem;\s*--page-mh:\s*([0-9.]+)rem;\s*\}",
+        css,
+    )
+    assert fallback, "the default page block is gone from office.css"
+    assert [float(v) for v in fallback.groups()] == [51.0, 66.0, 6.0, 6.0]
+    assert (float(fallback.group(1)) * rem, float(fallback.group(2)) * rem) == _PAPER_PIXELS["letter"]
+    assert float(fallback.group(3)) * rem == 4 * office._MARGIN_STEP_PX
 
 
 def test_no_office_paper_is_squeezed_in_a_window_that_is_wider_than_it_is():

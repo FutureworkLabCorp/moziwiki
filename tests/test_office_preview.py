@@ -2535,6 +2535,13 @@ def test_a_workbook_index_a_preview_could_not_read_whole_says_so(tmp_path):
     "Showing the first 4 of N sheets" is counted off the list this reader
     already shortened -- so nothing on screen could describe the cut, in the
     note list that is this feature's honesty mechanism.
+
+    The TOTAL cut -- every readable `<sheet>` entry past the limit -- is the
+    half that reached the reader as a false statement about the file for a
+    round: the flag is never consulted on the `_no_content_error` path, so a
+    workbook whose sheet list this reader could not get to was told "No sheets
+    could be found in this file." The two messages are asserted apart here,
+    since the whole point is that they are different facts.
     """
     padding = "".join(f'<definedName name="n{index}">Sheet1!$A$1</definedName>' for index in range(20000))
     workbook = (
@@ -2544,8 +2551,21 @@ def test_a_workbook_index_a_preview_could_not_read_whole_says_so(tmp_path):
     assert len(workbook) > office._INDEX_BYTE_LIMIT
     body = _rows('<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row>')
 
-    with pytest.raises(office.OfficePreviewError, match="No sheets"):
+    with pytest.raises(office.OfficePreviewError) as raised:
         office.preview(_workbook_with_index(tmp_path / "fat-index.xlsx", workbook, body))
+
+    assert str(raised.value) == (
+        "This workbook's own sheet list is larger than a preview reads, so no sheets could be read."
+    )
+    # The claim about the FILE is reserved for a file that really has none.
+    with pytest.raises(office.OfficePreviewError, match="No sheets could be found"):
+        office.preview(
+            _workbook_with_index(
+                tmp_path / "no-sheets.xlsx",
+                f"<workbook {_SHEET_NS}><sheets/></workbook>",
+                body,
+            )
+        )
 
     # And with the `<sheets>` element inside the cut, the workbook still
     # previews -- and says the list it read may be short.
@@ -2811,6 +2831,46 @@ _HOSTILE_DOCUMENTS = {
         "<w:p><w:r><w:t>AFTERINNER</w:t></w:r></w:p>"
         "</w:tc></w:tr></w:tbl>"
     ),
+    # An ordinary table with TEXT in its cells, which no fixture above had:
+    # every table here used empty `<w:tc/>`, and an empty cell holds no `<w:p>`
+    # -- the one element `_document_blocks()` charges to `_MAX_BLOCKS`. So the
+    # table cell paragraphs never reached `pending` and the table that dissolves
+    # under the block cap could not be expressed. 51 x 8 is 408 cell paragraphs
+    # in 1,738 bytes: it came out as 400 loose one-column paragraphs, no
+    # `<table>` at all, and the paragraph AFTER the table was gone, under "This
+    # document is longer than 400 paragraphs".
+    "a table whose cells hold more paragraphs than the block cap": (
+        _paragraph("INTRO")
+        + "<w:tbl>"
+        + ("<w:tr>" + "<w:tc><w:p><w:r><w:t>c</w:t></w:r></w:p></w:tc>" * 8 + "</w:tr>") * 51
+        + "</w:tbl>"
+        + _paragraph("AFTERWORD")
+    ),
+    # A `<w:sectPr>`-bearing paragraph produces NO block, so `_MAX_BLOCKS`
+    # cannot see it, and `_Sections` holds every offer a container might still
+    # take back. `office.py`'s own `_Sections` docstring records the cost
+    # ("28,000 sections in a 16,642-byte attachment: 0.676 s and 39.7 MB") --
+    # 6.3x what `_DOCUMENT_COST_CEILING` called the limit, in a file the
+    # module describes and the suite had never rendered.
+    "sections a preview never stops counting": _paragraph("the one paragraph this document has")
+    + (
+        "<w:p><w:pPr><w:sectPr>"
+        '<w:pgSz w:w="12240" w:h="15840"/>'
+        '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>'
+        "</w:sectPr></w:pPr></w:p>"
+    )
+    * 28000,
+    # RUNS. `_macros.html`'s `office_runs` emits `<strong><em>...</em></strong>`
+    # per run and nothing counted runs: `_MAX_PARAGRAPH_TEXT` charges a run its
+    # own `len(text)`, so 51 bytes of markup holding two apostrophes cost 2 of
+    # the text budget and bought 35 characters of fragment. Measured, 9
+    # paragraphs x 10,000 such runs is 16,062 bytes and answered 2,881,101
+    # characters -- 1.56x `_DOCUMENT_FRAGMENT_CEILING` -- at 46.9 MB of heap,
+    # with `notes` reporting the document shown whole.
+    "paragraphs made of tens of thousands of runs": (
+        "<w:p>" + "<w:r><w:rPr><w:b/><w:i/></w:rPr><w:t>&#39;&#39;</w:t></w:r>" * 10000 + "</w:p>"
+    )
+    * 9,
 }
 
 #: Every attribute the document fragment is allowed to emit, and what makes it
@@ -2900,18 +2960,36 @@ _DOCUMENT_FIXED_ATTRIBUTES = {
 #: ceiling is not a performance assertion about this machine.
 _OUTLINE_COST_CEILING = 100 * office._MAX_OUTLINE_ROWS * (office._MAX_OUTLINE_TEXT + 1)
 
-#: What reading a whole `.docx` is allowed to allocate, stated as a multiple of
-#: the ONLY input bound this path has: `_MEMBER_BYTE_LIMIT`, 4 MiB of
-#: `word/document.xml`. A reader may hold the part it is reading and the
-#: structures it builds over it -- measured, the worst shape in the table below
-#: is 4.89 MB, about 1.2x -- and 1.5x is that with room. What it may NOT do is
-#: materialise ANOTHER whole copy of a member-limited part in order to keep
-#: 80 or 2,000 characters of it, which is what the third shape of this
-#: module's bug class looks like from the outside and what every clause above
-#: is blind to. Both instances of it clear this ceiling by a wide margin
-#: (measured against the same 9.8 KB fixtures): the heading built before it was
-#: clipped, 42.9 MB; the table cell joined before it was clipped, 8.50 MB.
-_DOCUMENT_COST_CEILING = 3 * office._MEMBER_BYTE_LIMIT // 2
+#: What reading a whole `.docx` is allowed to allocate. An ABSOLUTE number of
+#: bytes, and it was `3 * office._MEMBER_BYTE_LIMIT // 2` -- 6,291,456, "1.5x
+#: the only input bound this path has" -- for several rounds. Two things were
+#: wrong with that, and only the second is about the arithmetic.
+#:
+#: The first is that it was not true. It is asserted over `_HOSTILE_DOCUMENTS`
+#: alone, and `office.py`'s own prose described shapes that are not in that
+#: table and blew straight through it: `_Sections`' docstring records "28,000
+#: sections in a 16,642-byte attachment: 0.676 s and 39.7 MB of traced heap" --
+#: 6.3x the number the same repository called the limit -- and the run-count
+#: shape reached 46.9 MB. Both are in the table now, and what closed them is
+#: `office._MAX_DOCUMENT_ELEMENTS`: bytes read and elements built are different
+#: quantities, and nothing was bounding the second.
+#:
+#: The second is that a ceiling derived from `_MEMBER_BYTE_LIMIT` cannot see
+#: `_MEMBER_BYTE_LIMIT` change, which is round 48's finding in the guard that
+#: was supposed to answer it. So this is a literal, re-measured 2026-08-28
+#: across every entry below: the worst is 7.51 MB (the sections shape) and the
+#: next is 7.09 MB (100 rows x 4,000 `<w:tc/>`), so 8 MB is those with room and
+#: still an order of magnitude under what any of them used to cost.
+_DOCUMENT_COST_CEILING = 8_000_000
+
+#: The same for a whole `.xlsx`, and it did not exist: `_GRID_COST_CEILING`
+#: above prices the FRAGMENT, so nothing on the spreadsheet half priced the
+#: read at all -- which is how a worksheet holding no `<row>` reached 138 MB of
+#: live `ElementTree` out of 9,109 bytes with every clause of the grid
+#: invariant green. `office._MAX_LIVE_ELEMENTS` is the bound; this is the
+#: absolute number over it. Measured 2026-08-28: that shape is now 9.40 MB and
+#: the vault's largest workbook is 2.73 MB.
+_SHEET_COST_CEILING = 12_000_000
 
 
 def _peak_bytes(work) -> int:
@@ -3242,8 +3320,14 @@ def test_a_byte_capped_document_is_not_told_it_has_too_many_paragraphs(tmp_path)
     document is longer than 400 paragraphs; only the beginning is shown." The
     spreadsheet half split exactly these two apart already (`Sheet.truncated`
     vs `Sheet.capped`).
+
+    The bytes are spent in FEW runs on purpose. This built 40,000 tiny runs a
+    paragraph, which is now `_MAX_DOCUMENT_ELEMENTS`' shape rather than this
+    one -- and that cap fires first, so the fixture stopped testing the cap it
+    is named for. Long `<w:t>` text buys the same 4 MiB in ~2,000 elements, and
+    which sentence a reader gets is the whole point of the test.
     """
-    runs = "".join(f"<w:r><w:t>word{index} </w:t></w:r>" for index in range(40000))
+    runs = "".join(f"<w:r><w:t>{'word ' * 5000}{index}</w:t></w:r>" for index in range(100))
     source = _docx(tmp_path / "heavy.docx", ("<w:p>" + runs + "</w:p>") * 8)
 
     preview = office.preview(source)
@@ -4889,3 +4973,442 @@ def test_no_global_rule_colours_anything_on_the_light_locked_surface(tmp_path):
             assert "var(--paper" in body, (
                 f"<{tag}> is coloured by wiki.css and {selector} does not restate a paper token"
             )
+
+
+# -- round 50 ------------------------------------------------------------------
+
+
+def test_excels_own_largest_number_under_a_percent_or_elapsed_format_still_previews(tmp_path):
+    """`_format_number()`'s finiteness guard ran BEFORE the two multiplications
+    that manufacture a fresh infinity.
+
+    The guard's own comment names the exception it exists to stop
+    (`_plain_number()`'s `int(value)` raising `OverflowError`) and then two
+    branches below build a NEW float: `value * 100` for a percentage and
+    `abs(value) * 86400` inside `_elapsed()`. `9.99999999999999E+307` is
+    Excel's documented maximum cell value and `numFmtId="9"` is one toolbar
+    click, so this was reachable through a workbook Excel itself writes: the
+    backstop caught it, the whole workbook -- every other sheet and cell
+    included -- was replaced by "This file could not be previewed", and every
+    request logged a traceback.
+    """
+    assert office._format_number("9.99999999999999e307", "percent") == "9.99999999999999e307"
+    assert office._format_number("2.1e303", "duration") == "2.1e303"
+    # The edge is the ARITHMETIC and not the parse: just under it still converts.
+    assert office._format_number("2.08e303", "duration").endswith(":37:04")
+    assert office._format_number("0.5", "percent") == "50%"
+    assert office._format_number("1.25", "duration") == "30:00:00"
+
+    body = _rows(
+        '<row r="1"><c r="A1" s="2"><v>9.99999999999999E+307</v></c>'
+        '<c r="B1" t="inlineStr"><is><t>the rest of the sheet</t></is></c></row>'
+    )
+    preview = office.preview(_xlsx(tmp_path / "huge-percent.xlsx", [("S", body)], styles=_STYLES))
+
+    (row,) = preview.sheets[0].rows
+    assert [cell.text for cell in row.cells] == ["9.99999999999999E+307", "the rest of the sheet"]
+
+
+def test_a_boolean_cell_shows_the_boolean_the_file_stores(tmp_path):
+    """`t="b"` with `<v>true</v>` rendered **FALSE** -- the negation of the
+    cell's value, not an approximation of it.
+
+    XML Schema's boolean lexical space is `{1, 0, true, false}` and the branch
+    recognised one of the two true spellings. The three-way split is what made
+    it invisible: the FALSE cells were right and only the TRUE ones were
+    wrong, so the column looked plausible.
+    """
+    shown = {}
+    for stored in ("1", "0", "true", "TRUE", "false", "", "X"):
+        body = _rows(f'<row r="1"><c r="A1" t="b"><v>{stored}</v></c></row>')
+        (row,) = office.preview(_xlsx(tmp_path / "bool.xlsx", [("S", body)])).sheets[0].rows
+        shown[stored] = row.cells[0].text
+
+    assert shown == {
+        "1": "TRUE",
+        "true": "TRUE",
+        "TRUE": "TRUE",
+        "0": "FALSE",
+        "false": "FALSE",
+        # Not a boolean at all: blank, which is where every other unreadable
+        # value on this path already lands. A confident wrong answer is the one
+        # outcome `notes` cannot cover, since no note says booleans may invert.
+        "": "",
+        "X": "",
+    }
+
+
+def test_every_count_a_workbook_declares_goes_through_a_regex_first(tmp_path):
+    """`int(raw)` for a shared-string index and `int(node.get("s"))` for a style
+    were the last file-declared counts with no pattern in front of them.
+
+    `_ROW_REF_RE`'s comment states the rule for the whole module -- "a bare
+    `int()` is not a bound" -- and `_TWIPS_RE`'s states both consequences.
+    Measured against a table of 13 shared strings: `1_0` (PEP 515), `" 10 "`,
+    `+10`, `１２` (fullwidth) and `١٢` (Arabic-Indic) each selected a real
+    shared string, and none of them is an index in any spreadsheet reader's
+    terms.
+    """
+    shared = [f"SS{index}" for index in range(13)]
+    shown = {}
+    for stored in ("10", "1_0", " 10 ", "+10", "１２", "١٢", "12345678"):
+        body = _rows(f'<row r="1"><c r="A1" t="s"><v>{stored}</v></c></row>')
+        source = _xlsx(tmp_path / "index.xlsx", [("S", body)], shared=shared)
+        (row,) = office.preview(source).sheets[0].rows
+        shown[stored] = row.cells[0].text
+
+    assert shown == {
+        "10": "SS10",
+        "1_0": "",
+        " 10 ": "",
+        "+10": "",
+        "１２": "",
+        "١٢": "",
+        # Longer than a reference, refused by the width rather than by `int()`.
+        "12345678": "",
+    }
+    # The `s` attribute takes the same route: a style index that is not digits
+    # is no style, and the bold font behind index 3 is not applied.
+    body = _rows('<row r="1"><c r="A1" s="+3" t="inlineStr"><is><t>x</t></is></c></row>')
+    (row,) = office.preview(_xlsx(tmp_path / "style.xlsx", [("S", body)], styles=_STYLES)).sheets[0].rows
+    assert row.cells[0].bold is False
+
+
+def test_a_cells_reference_decides_its_column_and_the_rows_own_r_decides_its_row(tmp_path):
+    """`_read_row()` reads `_CELL_REF_RE`'s letters and nothing else.
+
+    The docstring claimed "every cell lands at its own ADDRESS" and an address
+    has two halves; `match.group(2)` is parsed and then discarded by every
+    caller on this path. That is deliberate -- the row half of a `<c r>` is
+    redundant with the `<row r>` that contains it -- and it is pinned here so
+    the claim in the code stays stated per axis.
+    """
+    body = _rows(
+        '<row r="1"><c r="C1" t="inlineStr"><is><t>C</t></is></c><c r="A7" t="inlineStr"><is><t>A</t></is></c></row>'
+    )
+
+    (row,) = office.preview(_xlsx(tmp_path / "addr.xlsx", [("S", body)])).sheets[0].rows
+
+    # The column half is honoured -- `A7` goes back to column A, not to D.
+    assert [cell.text for cell in row.cells] == ["A", "", "C"]
+    # The row half is not read at all: the gutter is the `<row r>`.
+    assert row.number == 1
+
+
+def test_a_table_with_more_cell_paragraphs_than_the_block_cap_is_still_a_table(tmp_path):
+    """`pending` held every `<w:p>` a table contains until the `</w:tbl>` that
+    claims them, and the block cap counted them.
+
+    So a table with more than `_MAX_BLOCKS` cell paragraphs tripped the cap
+    before its own close and the return path hoisted exactly what
+    `_drop_inside()` exists to prevent: measured, 51 x 8 in 1,738 bytes came
+    out as 400 loose paragraphs in one column, `fragment.count("<table")` == 0,
+    `_table_block()` never called -- so `_MAX_TABLE_ROWS`/`_MAX_COLUMNS` never
+    bound either -- and the paragraph after the table unread.
+    """
+    body = (
+        _paragraph("INTRO")
+        + "<w:tbl>"
+        + ("<w:tr>" + "<w:tc><w:p><w:r><w:t>c</w:t></w:r></w:p></w:tc>" * 8 + "</w:tr>") * 51
+        + "</w:tbl>"
+        + _paragraph("AFTERWORD")
+    )
+
+    preview = office.preview(_docx(tmp_path / "real-table.docx", body))
+
+    assert [block.kind for block in preview.blocks] == ["paragraph", "table", "paragraph"]
+    assert [run.text for run in preview.blocks[-1].runs] == ["AFTERWORD"]
+    assert len(preview.blocks[1].rows) == 51
+    assert "<table" in _fragment(preview)
+    assert not any("longer than" in note for note in preview.notes)
+
+
+def test_one_paragraph_in_a_surplus_cell_does_not_turn_the_row_trim_off(tmp_path):
+    """`_trim_row()` skipped the free ENTIRELY when any surplus cell held a
+    `<w:p>` or a `<w:tbl>`.
+
+    A Word cell ALWAYS holds a `<w:p>` -- it is the required content of
+    `CT_Tc`, and both `.docx` files in the vault have one in every cell -- so
+    the guard was live only against `<w:tc/>`, the spelling Word never writes
+    and the one the fixture above uses. 122 bytes of paragraph in the last cell
+    of each row put the peak back to 33,014,550, the number `_trim_row()`'s own
+    docstring credits to the unfixed code.
+    """
+    poisoned = (
+        "<w:tbl>"
+        + ("<w:tr>" + "<w:tc/>" * 3999 + "<w:tc><w:p><w:r><w:t>z</w:t></w:r></w:p></w:tc></w:tr>")
+        * office._MAX_TABLE_ROWS
+        + "</w:tbl>"
+    )
+    source = _docx(tmp_path / "poisoned-wide-table.docx", poisoned)
+
+    preview = None
+
+    def read():
+        nonlocal preview
+        preview = office.preview(source)
+
+    peak = _peak_bytes(read)
+
+    assert sum(len(row) for row in preview.blocks[0].rows) == office._MAX_TABLE_ROWS * office._MAX_COLUMNS
+    assert peak <= _DOCUMENT_COST_CEILING, f"{peak} bytes of heap out of a {source.stat().st_size}-byte attachment"
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "body"),
+    [
+        ("a content control", "<w:sdt><w:sdtContent>{inner}</w:sdtContent></w:sdt>"),
+        ("a customXml wrapper", "<w:customXml>{inner}</w:customXml>"),
+        (
+            "a text box",
+            '<w:p><w:r><w:pict><v:textbox xmlns:v="urn:schemas-microsoft-com:vml">'
+            "<w:txbxContent>{inner}</w:txbxContent></v:textbox></w:pict></w:r></w:p>",
+        ),
+    ],
+)
+def test_a_paragraph_one_level_below_a_table_cell_is_still_that_cells_text(tmp_path, wrapper, body):
+    """Two functions disagreed about what a `<w:tc>` owns.
+
+    `_drop_inside()` forgets every DESCENDANT `<w:p>` of the closing table on
+    the ground that the table "read them myself"; `_cell_pieces()` kept only
+    DIRECT children. A paragraph one level deeper was therefore dropped by the
+    first and never read by the second -- absent from the fragment, absent from
+    `notes`. The wrappers are ordinary cell content, not exotica: every form
+    and template built in Word puts a content control in a table cell. The SAME
+    wrappers in the body render correctly, which is what made this a
+    cell-specific defect rather than a policy.
+    """
+    inner = "<w:p><w:r><w:t>INNER</w:t></w:r></w:p>"
+    cell = "<w:p><w:r><w:t>CELL</w:t></w:r></w:p>" + body.format(inner=inner)
+    source = _docx(tmp_path / "wrapped.docx", f"<w:tbl><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>")
+
+    preview = office.preview(source)
+
+    (row,) = preview.blocks[0].rows
+    assert row[0].text == "CELL\nINNER", f"{wrapper} hid its paragraph from the cell that holds it"
+
+
+def test_a_table_cell_does_not_read_the_fallback_copy_of_a_text_box(tmp_path):
+    """`<mc:AlternateContent>` carries the SAME `<w:txbxContent>` twice.
+
+    The body path drops `<mc:Fallback>` (`_close_element()`); the cell path had
+    to learn the same rule the moment it started looking below its direct
+    children, or a text box in a cell would render its text twice.
+    """
+    box = "<w:txbxContent><w:p><w:r><w:t>BOX</w:t></w:r></w:p></w:txbxContent>"
+    cell = (
+        '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+        f"<mc:Choice>{box}</mc:Choice><mc:Fallback>{box}</mc:Fallback></mc:AlternateContent>"
+    )
+    source = _docx(tmp_path / "alt-cell.docx", f"<w:tbl><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>")
+
+    (row,) = office.preview(source).blocks[0].rows
+
+    assert row[0].text == "BOX"
+
+
+def test_a_table_this_preview_cut_down_says_so(tmp_path):
+    """The per-row, per-column and per-depth cuts were the only truncations
+    left in this module with no sentence.
+
+    `office.py`'s docstring states the policy three times ("the gaps are *said
+    out loud* in `Preview.notes`"), `_stopped_note()` has one sentence per
+    reason and the spreadsheet half has carried `Sheet.truncated`/`Sheet.wide`
+    for the same cuts since it was written. Measured before this: a 150-row
+    table showed 100 rows, a 60-column table showed 40 and eight levels of
+    nesting lost four of the file's nine text tokens -- each under the
+    unchanged four-sentence baseline.
+    """
+    long_table = "<w:tbl>" + "<w:tr><w:tc><w:p><w:r><w:t>r</w:t></w:r></w:p></w:tc></w:tr>" * 150 + "</w:tbl>"
+    preview = office.preview(_docx(tmp_path / "long.docx", long_table))
+    assert len(preview.blocks[0].rows) == office._MAX_TABLE_ROWS
+    assert f"A table longer than {office._MAX_TABLE_ROWS} rows shows its first {office._MAX_TABLE_ROWS}." in (
+        preview.notes
+    )
+
+    wide = "<w:tbl><w:tr>" + "<w:tc><w:p><w:r><w:t>c</w:t></w:r></w:p></w:tc>" * 60 + "</w:tr></w:tbl>"
+    preview = office.preview(_docx(tmp_path / "wide.docx", wide))
+    assert len(preview.blocks[0].rows[0]) == office._MAX_COLUMNS
+    assert f"A table wider than {office._MAX_COLUMNS} columns shows its first {office._MAX_COLUMNS}." in preview.notes
+
+    deep = "<w:p><w:r><w:t>DEEPEST</w:t></w:r></w:p>"
+    for level in range(8, 0, -1):
+        deep = f"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>L{level}</w:t></w:r></w:p>{deep}</w:tc></w:tr></w:tbl>"
+    preview = office.preview(_docx(tmp_path / "deep.docx", deep))
+    assert "DEEPEST" not in _fragment(preview)
+    assert (
+        f"A table nested more than {office._MAX_TABLE_DEPTH} deep inside another table's cell is not read that far."
+    ) in preview.notes
+
+
+def test_how_deeply_a_cell_nests_tables_is_not_the_files_decision():
+    """`_MAX_TABLE_DEPTH` was the one cap in `office.py` with ZERO references
+    anywhere in `tests/`.
+
+    No test named it, no fixture was built from it, and raising it 4 -> 400
+    left the whole suite green while taking a 635-byte `.docx` from 54 ms to
+    1,599 ms. `test_tables_nested_one_inside_the_next_still_reach_a_cap` looks
+    like it covers this and does not: it builds top-level `<w:tbl>` chains and
+    asserts the `_MAX_BLOCKS` sentence, and it passes identically at either
+    depth cap. The number is pinned ABSOLUTELY -- a bound checked against a
+    fixture computed from itself is the round-48 shape this suite exists to
+    refuse.
+    """
+    assert office._MAX_TABLE_DEPTH == 4
+
+
+def test_the_row_number_gutter_is_bounded_by_excels_last_row_and_not_by_itself():
+    """Clause (4) of the grid invariant reads `office._MAX_ROW_NUMBER`, and the
+    `_HOSTILE_SHEETS` entry that exercises it is written as
+    `_MAX_ROW_NUMBER + 1`.
+
+    Both move when the constant moves, which is round 48's finding verbatim --
+    "a guard derived from the constant it pins cannot see that constant
+    loosen" -- sitting inside the invariant built to end that class. With
+    `_MAX_ROW_NUMBER = 10**300` the entire suite stayed green while a workbook
+    printed row 9,999,999 in a gutter whose own note calls these "the sheet's
+    own addresses". Excel's last row is a fixed external fact, so the guard is
+    the fact.
+    """
+    assert office._MAX_ROW_NUMBER == 1_048_576, "XFD1048576 is the last cell Excel has"
+
+
+def test_the_read_bounds_are_pinned_absolutely() -> None:
+    """The four survivors of the round-50 mutation survey, in absolute values.
+
+    `test_the_display_budgets_are_small_enough_to_be_budgets` pins seven of
+    `office.py`'s display budgets against one absolute ceiling; a 20-constant
+    survey (each loosened 10x, oracle `test_office_preview.py` +
+    `test_wiki_views.py`) left seven survivors, and three of them survived
+    absurd values -- `_MAX_ROW_NUMBER` at `10**300`, `_MAX_SECTIONS_COMPARED`
+    at `10**9`, `_MAX_TABLE_DEPTH` at `10**6`. Everything a guard derived from
+    itself is the only thing checking belongs here, stated as the number and
+    not as an expression over the constant.
+
+    The three parse bounds are new in round 50 and are the reason the ceilings
+    below hold at all, so they are pinned the same way: they are what stands
+    between `_MEMBER_BYTE_LIMIT` bytes READ and the 138 MB, 46.9 MB and 72.3 MB
+    of live `ElementTree` those bytes used to become.
+    """
+    assert office._MAX_LIVE_ELEMENTS == 24_000
+    assert office._MAX_DOCUMENT_ELEMENTS == 24_000
+    assert office._MAX_ELEMENT_DEPTH == 64
+    assert office._MAX_SECTIONS_COMPARED == 64
+    assert office._MAX_ROWS == 1000
+    assert office._MIN_SHEET_CELLS == 2_000
+    assert office._MAX_GRID_TEXT == 200_000
+
+
+def test_a_worksheet_of_elements_no_reader_wants_still_stops_being_read(tmp_path):
+    """`_stream_sheet()` cleared `<row>` and left everything else standing.
+
+    `truncated` is set by the ARRIVAL of a `<row>`, so a part holding NO row at
+    all met no display cap and the walker fed the parser every byte up to
+    `_MEMBER_BYTE_LIMIT`. Measured: 419,430 `<a b="1"/>` inside `<sheetData>`
+    is a 9,109-byte attachment, 138,381,127 bytes of traced heap and 5.7 s of
+    one unauthenticated GET, answering a fragment that says the sheet is empty
+    -- the module docstring's guard 1 ("nothing is ever *expanded* whole
+    either") false in the one case no cap could see.
+    """
+    body = "<sheetData>" + '<a b="1"/>' * 419430 + "</sheetData>"
+    source = _xlsx(tmp_path / "junk-sheet.xlsx", [("S", body)])
+    assert source.stat().st_size < 20_000
+
+    preview = None
+
+    def read():
+        nonlocal preview
+        preview = office.preview(source)
+
+    peak = _peak_bytes(read)
+
+    assert peak <= _SHEET_COST_CEILING, f"{peak} bytes of heap out of a {source.stat().st_size}-byte attachment"
+    assert preview.sheets[0].capped
+    assert any("reading stopped" in note for note in preview.notes)
+
+
+def test_a_document_that_closes_nothing_is_bounded_while_it_is_still_open(tmp_path):
+    """End events arrive innermost-first, so a nesting chain closes NOTHING
+    until it ends.
+
+    Every cap `_document_blocks()` had was tested against what had closed, so
+    90,000 levels of `<w:tbl><w:tr><w:tc>` -- a 9,458-byte attachment -- drained
+    8,086 elements while holding 72,283,740 bytes. Round 49's `tables >
+    _MAX_BLOCKS` fixed the clock and could not fix the read, because the cap is
+    applied after its cost is paid. `_XmlPart(track_depth=True)` counts start
+    events, so the chain is bounded while it is still open.
+    """
+    depth = 90000
+    source = _docx(tmp_path / "deep-chain.docx", "<w:tbl><w:tr><w:tc>" * depth + "</w:tc></w:tr></w:tbl>" * depth)
+    assert source.stat().st_size < 20_000
+
+    preview = None
+
+    def read():
+        nonlocal preview
+        preview = office.preview(source)
+
+    peak = _peak_bytes(read)
+
+    assert peak <= _DOCUMENT_COST_CEILING, f"{peak} bytes of heap out of a {source.stat().st_size}-byte attachment"
+    assert preview.notes[0].startswith("This document nests its markup deeper than a preview reads")
+
+
+def test_a_document_whose_only_block_never_closes_is_still_shown(tmp_path):
+    """A cap that lands INSIDE a block used to drop the whole block.
+
+    A 5,000-row table is 36,423 bytes and passes `_MEMBER_BYTE_LIMIT` before
+    its `</w:tbl>` arrives, so nothing was ever appended and the reader was
+    told "No readable text could be found in this document" about a file made
+    of nothing but text. The rows past `_MAX_TABLE_ROWS` were never going to be
+    drawn, so the table this reader already has is what it shows.
+    """
+    body = (
+        "<w:tbl>" + ("<w:tr>" + "<w:tc><w:p><w:r><w:t>c</w:t></w:r></w:p></w:tc>" * 40 + "</w:tr>") * 5000 + "</w:tbl>"
+    )
+
+    preview = office.preview(_docx(tmp_path / "endless-table.docx", body))
+
+    assert [block.kind for block in preview.blocks] == ["table"]
+    assert len(preview.blocks[0].rows) == office._MAX_TABLE_ROWS
+    assert preview.notes[0].startswith("This document stores more data than a preview reads")
+
+
+def test_a_document_a_preview_stopped_reading_before_any_text_says_which(tmp_path):
+    """ "No readable text could be found in this document" is a claim about the
+    FILE.
+
+    It is false when the walk stopped at one of this reader's own caps before
+    reaching any block, which is the `_read_spreadsheet()` distinction (a total
+    sheet-list cut) arriving on the document half.
+    """
+    section = (
+        "<w:p><w:pPr><w:sectPr>"
+        '<w:pgSz w:w="12240" w:h="15840"/>'
+        '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>'
+        "</w:sectPr></w:pPr></w:p>"
+    )
+    source = _docx(tmp_path / "all-sections.docx", section * 28000 + _paragraph("the last word"))
+
+    with pytest.raises(office.OfficePreviewError) as raised:
+        office.preview(source)
+
+    assert str(raised.value) == (
+        "This document stores more markup than a preview reads, so reading stopped after 0 blocks."
+    )
+
+
+def test_one_endless_table_row_is_bounded_before_the_row_ends(tmp_path):
+    """`_trim_row()` runs at `</w:tr>`, so it cannot bound ONE row.
+
+    A single row of 200,000 `<w:tc/>` is a 2,550-byte attachment and was
+    17,885,670 bytes of heap -- the same shape the per-row trim was written for
+    with the split it happens not to use. `_MAX_DOCUMENT_ELEMENTS` is checked
+    once per 64 KiB chunk and waits for nothing to close.
+    """
+    source = _docx(tmp_path / "endless-row.docx", "<w:tbl><w:tr>" + "<w:tc/>" * 200000 + "</w:tr></w:tbl>")
+    assert source.stat().st_size < 5_000
+
+    peak = _peak_bytes(lambda: office.preview(source))
+
+    assert peak <= _DOCUMENT_COST_CEILING, f"{peak} bytes of heap out of a {source.stat().st_size}-byte attachment"

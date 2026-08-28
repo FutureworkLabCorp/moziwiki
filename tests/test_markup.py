@@ -4111,3 +4111,276 @@ def test_an_unreferenced_footnote_definition_renders_nothing_and_yields_nothing(
         assert _rendered_link_targets(body, ["Kappa.md"]) == ["/wiki/Kappa.md"], name
         assert [link.target for link in extract_wikilinks(body)] == ["Kappa"], name
         assert extract_tags(body) == {"kt"}, name
+
+
+# -- regression tests for confirmed round-50 audit findings: seven more ways
+# the extractors disagreed with the renderer about where a BLOCK begins and
+# ends, and about which characters the block parser had already eaten. Same
+# invariant as every section above -- `render_page_html()` is the oracle.
+
+
+def test_a_raw_html_block_that_ends_before_its_chunk_does_not_blank_the_rest():
+    """`_mask_code()` blanked a whole chunk whose first line opened a raw
+    HTML block. That is right for a type-6 block, which ends at the blank
+    line every chunk already ends at; it is wrong for the CommonMark
+    type-1..5 blocks that end at an explicit CLOSING MARKER, where the
+    renderer starts a fresh block on the very next line and parses its
+    markdown.
+
+    Two shapes reach it. Two `<pre>` blocks back to back defeat
+    `_raw_html_block_lines()`'s own coverage (the first is declined by the
+    stranding check, so the second's "straight after another such block"
+    test -- membership in `covered` -- says no), leaving the whole document
+    as one chunk headed by an opener. And a `PRE_TAG` inside a quote is not
+    in mistune's `BLOCK_HTML` break set at all, so the quote stays OPEN and
+    the following unprefixed line is a lazy continuation rendered as
+    markdown inside it.
+    """
+    two_blocks = "<pre>\n</pre>\n<pre>\n</pre>\n[[Delta]] #dtag\n"
+    assert _rendered_link_targets(two_blocks, ["Delta.md"]) == ["/wiki/Delta.md"]
+    assert [link.target for link in extract_wikilinks(two_blocks)] == ["Delta"]
+    assert extract_tags(two_blocks) == {"dtag"}
+
+    quoted = "> <pre>x</pre>\n#realtag [[Alpha]]\n"
+    assert _rendered_link_targets(quoted, ["Alpha.md"]) == ["/wiki/Alpha.md"]
+    assert [link.target for link in extract_wikilinks(quoted)] == ["Alpha"]
+    assert extract_tags(quoted) == {"realtag"}
+
+    # The other half: a block's own interior is raw HTML at any length, and
+    # one with NO closer really does run to the end of the document.
+    for inside in (
+        "<pre>\n[[Kappa]] #alpha\n</pre>\n",
+        "<pre>\n[[Kappa]] #alpha\n",
+        "<div>\n[[Kappa]] #alpha\n",
+        "<!--\n[[Kappa]] #alpha\n-->\n",
+    ):
+        assert _rendered_link_targets(inside, ["Kappa.md"]) == [], inside
+        assert extract_wikilinks(inside) == [], inside
+        assert extract_tags(inside) == set(), inside
+
+
+#: Lines that open a CommonMark type-7 raw HTML block in mistune -- a
+#: complete open or close tag alone on its line, at a block start. Every one
+#: renders its next line as escaped literal text.
+_TYPE7_OPENERS = (
+    "<br>",
+    "<span>",
+    "</span>",
+    '<span class="hl">',
+    "<span class='y'>",
+    "<span attr>",
+    "<span >",
+    "<span> ",
+    '<img src="d.png" width="300">',
+    "<img src=d.png>",
+    "<kbd>",
+    "</kbd>",
+    "<my-tag>",
+    "<x1>",
+    "  <span>",
+)
+
+#: Lines that look close but are NOT type-7 openers, so the markdown after
+#: them is live. `<br/>`/`<span/>` are in this half because mistune's own
+#: `_OPEN_TAG_END` has no `/` before its `>` -- CommonMark says otherwise
+#: and the renderer is the authority here. Four leading spaces make the
+#: line indented code instead.
+_NOT_TYPE7_OPENERS = (
+    "<br/>",
+    "<br />",
+    "<span/>",
+    "<kbd>Ctrl</kbd>",
+    "<span>x",
+    "x<span>",
+    "< span>",
+    "    <span>",
+)
+
+
+@pytest.mark.parametrize("opener", _TYPE7_OPENERS)
+def test_a_type_7_html_block_opener_makes_the_lines_under_it_phantoms(opener):
+    """`_HTML_BLOCK_OPEN_RE` is built from `BLOCK_TAGS`/`PRE_TAGS`, i.e.
+    CommonMark type 6 only, and its own comment claimed that markdown
+    inside `<span>`/`<br>` IS parsed. It is not, when they open a block:
+    `parse_raw_html`'s rule-7 branch takes any other tag name alone on a
+    line and runs a raw-HTML block to the next blank line.
+
+    So every `[[Link]]` and `#tag` under one was counted while the reader
+    was shown escaped literal text -- a `/graph` edge nobody wrote, a
+    `/check-links` "missing page" invented out of it, and
+    `retarget_wikilinks()` rewriting the literal text a reader can see.
+    """
+    content = f"{opener}\nSee [[Alpha]] and #realtag\n"
+    assert _rendered_link_targets(content, ["Alpha.md"]) == [], opener
+    assert extract_wikilinks(content) == [], opener
+    assert extract_tags(content) == set(), opener
+
+
+@pytest.mark.parametrize("opener", _TYPE7_OPENERS + _NOT_TYPE7_OPENERS)
+def test_a_type_7_opener_may_not_interrupt_a_paragraph(opener):
+    """Type 7 is the one HTML block kind CommonMark forbids from
+    interrupting a paragraph, and `parse_raw_html` enforces it with
+    `state.append_paragraph()`. With a paragraph open above it, every
+    spelling above is ordinary inline text and its link and tag are live --
+    which is what makes asking this only of a line that STARTS a chunk the
+    whole of the fix.
+    """
+    content = f"Intro para.\n{opener}\nSee [[Alpha]] and #realtag\n"
+    assert _rendered_link_targets(content, ["Alpha.md"]) == ["/wiki/Alpha.md"], opener
+    assert [link.target for link in extract_wikilinks(content)] == ["Alpha"], opener
+    assert extract_tags(content) == {"realtag"}, opener
+
+
+@pytest.mark.parametrize("opener", _NOT_TYPE7_OPENERS)
+def test_a_line_that_is_not_a_type_7_opener_leaves_the_next_line_live(opener):
+    """The other half of the same table, and the one that makes the fix a
+    fix rather than a wider mask: none of these opens a block, so the
+    markdown under them is parsed and must still be extracted."""
+    content = f"{opener}\nSee [[Alpha]] and #realtag\n"
+    assert _rendered_link_targets(content, ["Alpha.md"]) == ["/wiki/Alpha.md"], opener
+    assert [link.target for link in extract_wikilinks(content)] == ["Alpha"], opener
+    assert extract_tags(content) == {"realtag"}, opener
+
+
+def test_a_tag_at_the_head_of_a_cell_or_a_quote_line_is_still_a_tag():
+    """`_TAG_RE`'s `(?<!\\S)` lookbehind was applied to the RAW body, so it
+    read a character mistune's block parser had already eaten -- a table
+    cell's `|`, a quote line's `>`. mistune runs its own identical
+    lookbehind against the cell's or the quote's extracted content, where
+    that position really is start-of-string, so it emits a live tag chip
+    and `extract_tags()` returned nothing. Padding the cell or the marker
+    was the only difference between agreeing and not.
+    """
+    for name, body in {
+        "unpadded table cell": "| Page | Tags |\n|---|---|\n|Home|#realtag|\n",
+        "quote line": "> note\n>#realtag\n",
+        "twice-nested quote line": ">>#realtag\n",
+        "callout body line": "> [!note] T\n>#realtag\n",
+        "quote inside a list": "- x\n\n  >#realtag\n",
+    }.items():
+        assert extract_tags(body) == {"realtag"}, name
+
+    # The lookbehind's original job is untouched: a `>` or a `|` that is
+    # ordinary INLINE text still refuses the tag, exactly as mistune does.
+    for name, body in {
+        "a greater-than in prose": "a>#realtag\n",
+        "a pipe in prose": "a|#realtag\n",
+        "a ragged table is not a table": "| a |\n|---|\n|#realtag|#other|\n",
+    }.items():
+        assert extract_tags(body) == set(), name
+
+
+def test_a_whole_line_embed_is_a_block_boundary_for_the_scan_too():
+    """A whole-line `![[...]]` has been a real mistune BLOCK rule since
+    round 47, and `_split_into_scan_chunks()` had no boundary at one. A
+    `%%` above and a `%%` below therefore paired inside one chunk and the
+    embed between them was scanned as hidden comment text -- while the
+    renderer, which cannot pair them across the block, shows the embed and
+    two literal `%%` lines.
+    """
+    from wiki_api.render import render_page_html  # noqa: PLC0415
+
+    content = "%%\n![[Note]]\n%%\n"
+    assert '<a href="/wiki/Note.md">Note</a>' in render_page_html(content, ["Note.md"])
+    assert [link.target for link in extract_wikilinks(content)] == ["Note"]
+
+    # The rule is registered on the DOCUMENT's block parser only, so inside
+    # an open list item or quote the same line renders INLINE, one
+    # paragraph with the text around it -- and there the two `%%` really do
+    # pair, so the embed really is hidden.
+    for name, body in {
+        "list item": "- item\n%%\n![[Note]]\n%%\n",
+        "blockquote": "> quote\n%%\n![[Note]]\n%%\n",
+    }.items():
+        assert extract_wikilinks(body) == [], name
+
+
+def test_a_link_reference_definition_renders_nothing_and_yields_nothing():
+    """mistune's `ref_link` rule consumes `[label]: /url "title"` into
+    `state.env` and emits NOTHING -- the destination and the title only
+    ever reappear inside some OTHER link's attributes. Both extractors read
+    the line as prose, so `#anchor` (the standard reference-style in-page
+    idiom) became a tag on `/tags/<anchor>` and a `[[Wikilink]]` in a title
+    became a `check_links` "missing page" for text the renderer never
+    shows. Same phantom class `_mask_code()` exists for, one construct over
+    from the footnote definition already masked for exactly this reason.
+    """
+    for name, body in {
+        "anchor destination": "See [the intro][intro].\n\n[intro]: #introduction\n",
+        "wikilink in the title": 'See [docs][d].\n\n[d]: /wiki/Guide "[[Guide]] overview"\n',
+        "unreferenced label": 'Body.\n\n[label]: /x "[[Missing.md]]"\n',
+        "no space after the colon": "[2]:[[Alpha]]",
+        "a run of definitions": '[a]: /x\n[b]: /y "[[Guide]] t"\n',
+        "a title on its own line": '[a]: /x\n   "[[Guide]] title"\n',
+    }.items():
+        assert _rendered_link_targets(body, ["Guide.md", "Alpha.md"]) == [], name
+        assert extract_wikilinks(body) == [], name
+        assert extract_tags(body) == set(), name
+
+    # A definition may not interrupt a paragraph (`parse_ref_link` calls
+    # `state.append_paragraph()` first), so this one is ordinary text and
+    # its link is live -- the direction the mask must never take.
+    live = 'Intro\n[a]: /x "[[Guide]]"\n'
+    assert _rendered_link_targets(live, ["Guide.md"]) == ["/wiki/Guide.md"]
+    assert [link.target for link in extract_wikilinks(live)] == ["Guide"]
+
+
+def test_a_blanked_footnote_definition_is_not_a_blank_line_for_the_code_mask():
+    """`_scan_real_content()` hands `_mask_code()` a footnote-MASKED copy,
+    and `_mask_code()` had no way to be told otherwise, so it passed that
+    same copy on as `_mask_indented_code_blocks()`'s `source`. A definition
+    blanked to spaces reads there as a BLANK LINE -- the one shape that
+    opens an indented-code run -- so the line under it was masked as code
+    even though indented code cannot interrupt an open paragraph and
+    mistune renders it as a lazy continuation.
+
+    Two claims in the module were measurably false while it did:
+    "it masks less than CommonMark would, never more", and "decisions come
+    from `source` (the original text)". The tag half is what makes it
+    visible: `extract_tags()` re-scans without the footnote mask, so the
+    two extractors contradicted each other about one paragraph.
+    """
+    for name, indent in {"five spaces": "     ", "a tab": "\t"}.items():
+        content = f"Some claim.[^1]\n[^1]: the source\n{indent}[[Alpha]] #realtag\n"
+        assert _rendered_link_targets(content, ["Alpha.md"]) == ["/wiki/Alpha.md"], name
+        assert [link.target for link in extract_wikilinks(content)] == ["Alpha"], name
+        assert extract_tags(content) == {"realtag"}, name
+
+    # Real indented code after a real blank line is still masked.
+    still_code = "para\n\n     [[Alpha]] #realtag\n"
+    assert _rendered_link_targets(still_code, ["Alpha.md"]) == []
+    assert extract_wikilinks(still_code) == []
+
+
+def test_a_footnote_reference_the_masker_over_matched_still_counts_as_a_reference():
+    """`_footnote_definitions_that_render()` decides a definition "renders
+    nothing" when no inline `[^key]` references it, and computed that set
+    over the footnote-MASKED copy -- a mask that is deliberately an
+    OVER-matcher on a LINE SHAPE. So a `[^key]` mistune parses as INLINE
+    content, but which happens to sit at column 0 on a definition-shaped
+    line, was blanked before the reference scan could see it, and the real
+    definition of that key above was judged unreferenced and deleted.
+
+    Round 49 taught `_footnote_definition_is_standalone()` about a
+    definition inside a list item, a quote or a callout body and did not
+    teach this scan. The second shape is the same check's own chaining:
+    "immediately after another definition" was believed even when that
+    other one had itself been judged NOT standalone, so standalone-ness
+    propagated into a list item.
+    """
+    from wiki_api.render import render_page_html  # noqa: PLC0415
+
+    reference_in_a_list = "[^1]: [[Gamma]]\n- i\n[^1]: x"
+    assert 'href="/wiki/Gamma.md"' in render_page_html(reference_in_a_list, ["Gamma.md"])
+    assert [link.target for link in extract_wikilinks(reference_in_a_list)] == ["Gamma"]
+
+    chained_into_a_list = "1.\n[^a]: \n[^1]: [[a]]"
+    assert 'href="/wiki/a.md"' in render_page_html(chained_into_a_list, ["a.md"])
+    assert [link.target for link in extract_wikilinks(chained_into_a_list)] == ["a"]
+
+    # Round 49's own case is untouched: a definition nothing references
+    # renders literally nothing and must still yield nothing.
+    orphan = "[^1]: note [[Kappa]] #kt\n"
+    assert render_page_html(orphan, ["Kappa.md"]) == ""
+    assert extract_wikilinks(orphan) == []
+    assert extract_tags(orphan) == set()

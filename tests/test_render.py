@@ -2018,3 +2018,38 @@ def test_a_block_embed_does_not_swallow_the_block_that_abuts_its_paragraph():
         "first line\nsecond line of the same one."
     )
     assert _extract_block("> quote\nThe referenced paragraph. ^blk\n", "blk") == ("> quote\nThe referenced paragraph.")
+
+
+def test_an_inline_embed_of_a_missing_page_says_so():
+    """Regression test for a confirmed round-50 audit finding.
+    `render_embed` resolved the target, branched on it, and then discarded
+    the answer: both arms returned the same `wiki-embed-note` span and
+    differed only in the href, so `- ![[Real.md]]` and `- ![[Missing.md]]`
+    rendered as two visually identical italic "↳ embeds" links.
+
+    Nothing was red, nothing carried `wikilink-new`'s `+` cue, nothing had
+    the tooltip, and there was no empty gap to notice either -- while
+    `render_wikilink`, the BLOCK embed path and the missing-ATTACHMENT path
+    (called one branch up in this same function) all state what happened in
+    place. This is the path that runs for an embed in a list item, a table
+    cell, a heading, a callout body or mid-sentence.
+    """
+    html = render_page_html("- ![[Real.md]]\n- ![[Missing.md]]\n", ["Real.md"])
+    assert '<a class="wikilink wikilink-new" href="/wiki/Missing.md" title="Page not created yet">' in html
+    # The resolved sibling stays an ordinary link -- the two must not look
+    # the same, which is the whole finding.
+    assert '<a href="/wiki/Real.md">Real.md</a>' in html
+    assert html.count("wikilink-new") == 1
+
+    # Every inline position, not just the list item.
+    for name, source in {
+        "table cell": "| a |\n|---|\n| ![[Missing.md]] |\n",
+        "blockquote": "> ![[Missing.md]]\n",
+        "heading": "# ![[Missing.md]]\n",
+        "mid-sentence": "See ![[Missing.md]] here.\n",
+        "inside emphasis": "**![[Missing.md]]**\n",
+    }.items():
+        assert 'class="wikilink wikilink-new"' in render_page_html(source, ["Real.md"]), name
+
+    # A same-note section embed can never be "not created yet".
+    assert "wikilink-new" not in render_page_html("See ![[#Heading]] here.\n", [])

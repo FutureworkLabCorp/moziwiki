@@ -30,8 +30,16 @@ What actually has to change, and why:
    derived from Home.md's own table of contents rather than guessed, so a
    page is tagged with the section its authors filed it under.
 
-Nothing else about the prose is touched. Mermaid blocks are left as-is
-(this wiki renders them as source, not diagrams -- see the report).
+Nothing else about the prose is touched, and CODE is not prose: a fenced block
+and a backtick span are copied through byte for byte, which is what makes the
+"mermaid blocks are left as-is" half of this sentence true. It was false for a
+while, in both halves. Pass 2's `link_anchors()` had no notion of block context,
+so a `§4` written inside a ```mermaid fence was rewritten into
+`[[#4. Full Heading|§4]]` -- and this wiki does not render mermaid as source, it
+ships `mermaid_init.js` and renders the diagram (`render.py`'s
+`MERMAID_BLOCK_MARKER`), so the injected markup came out as the visible label of
+a flowchart node, inert because `markup._mask_code()` correctly refuses to treat
+anything in a fence as a link. It shipped into 7 live vault pages.
 
 Usage:  python convert_wiki.py <source-wiki-checkout> <output-dir>
 """
@@ -202,6 +210,15 @@ _REF_RE = re.compile(r"§[0-9][0-9.\-]*|\bD[0-9]+\b")
 # A summary/index row: a list item or table cell whose first element is a page
 # link. Used only when the line carries exactly ONE link.
 _SUMMARY_LINE_RE = re.compile(r"^\s*(?:[-*]|\|)\s*\[\[")
+# The converter has to agree with the renderer about code, for the same reason
+# `markup._mask_code()` exists on the engine side (AGENTS.md, "The extractors
+# must agree with the renderer about code"). A CommonMark fence: up to three
+# spaces of indent, then three or more backticks or tildes; the closing fence is
+# the same character, at least as long, and carries no info string.
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+# A backtick code span: N backticks, the shortest run of text with no run of N
+# backticks in it, N backticks.
+_CODE_SPAN_RE = re.compile(r"(`+)(?:(?!\1).)+?\1")
 # re.M matters: these rows sit mid-document, so without it `^` would only ever
 # match at the very start of the file and the substitution silently does
 # nothing (it did, on the first run).
@@ -246,6 +263,12 @@ def link_anchors(text: str, stem: str, headings: dict[str, dict[str, str]], stat
          candidate owner, and a §4 on a page with no section 4 stays prose
          (`_link_refs_in_line`, RULE 3).
 
+    All three ask what came BEFORE a reference, so none of them can see a
+    reference that is INSIDE something. Two places are therefore not candidates
+    at all, ahead of the rules: a fenced block or backtick span (this loop skips
+    fences; `_link_refs_in_line` skips spans) and the interior of an existing
+    wikilink. Both are described where they are enforced.
+
     Rule 3 emits the same-note form, `[[#Full Heading|§3]]`, which this wiki
     renders as an in-page anchor (`<a class="wikilink" href="#full-heading">`;
     tests/test_render.py pins it) -- NOT `[[ThisPage#Heading]]`, which would
@@ -257,7 +280,25 @@ def link_anchors(text: str, stem: str, headings: dict[str, dict[str, str]], stat
     same-note form resolves against the page's own heading ids; measured.)
     """
     out_lines = []
+    fence = ""
     for line in text.splitlines():
+        opening = _FENCE_RE.match(line)
+        if fence:
+            # A closing fence is the same character, at least as long, and has
+            # nothing after it.
+            if (
+                opening
+                and opening.group(1)[0] == fence[0]
+                and len(opening.group(1)) >= len(fence)
+                and not opening.group(2).strip()
+            ):
+                fence = ""
+            out_lines.append(line)
+            continue
+        if opening:
+            fence = opening.group(1)
+            out_lines.append(line)
+            continue
         # No early-exit when the line has no link: a line with none at all is
         # precisely the same-page-reference shape rule 3 handles.
         if _REF_RE.search(line):
@@ -289,9 +330,29 @@ def _link_refs_in_line(line: str, stem: str, headings: dict[str, dict[str, str]]
     """
     links = list(_LINK_RE.finditer(line))
     summary_owner = links[0].group(1).strip() if (len(links) == 1 and _SUMMARY_LINE_RE.match(line)) else None
+    # Two spans a reference must be left exactly as it is inside. Both are the
+    # same shape of bug -- the classifier below asks only what came BEFORE a
+    # reference, and a reference INSIDE something has nothing before it:
+    #
+    #   a code span. `` `§3` `` is code in the renderer, so rewriting it injects
+    #   wikilink markup as visible text into a link that cannot resolve.
+    #   a wikilink. `[[Other-Page|D10]]` and `[[D10-Something]]` both contain a
+    #   `_REF_RE` match (`-` is a word boundary, so `\bD[0-9]+\b` fires on the
+    #   stem too), and no link ENDS before it, so `preceding` came out empty and
+    #   the same-page branch spliced a second wikilink into the middle of the
+    #   first: `[[Other-Page|[[#D10. …|D10]]]]`. mistune resolves the inner
+    #   brackets and the outer link is destroyed.
+    code_spans = [m.span() for m in _CODE_SPAN_RE.finditer(line)]
+    link_spans = [m.span() for m in links]
 
     def replace(m: re.Match) -> str:
         ref = m.group(0)
+        if any(start <= m.start() < end for start, end in code_spans):
+            stats["anchor_skip_code_span"] += 1
+            return ref
+        if any(start <= m.start() < end for start, end in link_spans):
+            stats["anchor_skip_inside_link"] += 1
+            return ref
         preceding = [x for x in links if x.end() <= m.start()]
         if not preceding:
             # RULE 3 -- same-page reference. Applied ONLY when there is no page

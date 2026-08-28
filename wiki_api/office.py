@@ -49,7 +49,13 @@ guards, each with a test:
    `_MEMBER_BYTE_LIMIT` -- `_INDEX_BYTE_LIMIT` for `xl/sharedStrings.xml`,
    which streams rather than being read whole -- and the sheet/document
    walkers stop *feeding* the parser once their row/block/table caps are met
-   -- so a 30,000-row export costs the first 200 rows, not all of it. Measured on a zip bomb (2,094,003 bytes on disk
+   -- so a 30,000-row export costs the first 200 rows, not all of it. Bytes
+   read are not the tree they become, which is the half this paragraph rested
+   on the display caps for: those all count an element KIND (a `<row>`, a
+   `<w:p>`, a `<w:tc>`), so a part built out of anything else met no cap at
+   all -- a worksheet of 419,430 junk elements held 138 MB out of 9,109 bytes.
+   `_MAX_LIVE_ELEMENTS`, `_MAX_DOCUMENT_ELEMENTS` and `_MAX_ELEMENT_DEPTH` are
+   the same rule stated in the unit the parser produces. Measured on a zip bomb (2,094,003 bytes on disk
    declaring 2,147,503,226 uncompressed): `openpyxl` returns after 23.6 s and
    2.36 GB of RSS; this module answers in milliseconds because it stops
    reading. Bytes are only half of it: a cap on what is READ does not bound
@@ -102,6 +108,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from itertools import chain
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -177,6 +184,64 @@ _INDEX_BYTE_LIMIT = 512 * 1024
 #: How much of a part is decompressed per turn of the streaming walkers. Also
 #: the unit the DTD scan has to survive: see `_XmlPart`.
 _CHUNK_BYTES = 64 * 1024
+
+#: -- what the PARSE may build --------------------------------------------------
+#:
+#: `_MEMBER_BYTE_LIMIT` bounds bytes READ and these three bound the tree those
+#: bytes become, which is a different quantity by a factor this module measured
+#: at 15x-35x. Its own docstring already claims both ("nothing is ever `read()`
+#: whole, and nothing is ever *expanded* whole either"), and for several rounds
+#: the second half rested entirely on the display caps -- which cannot fire on
+#: a part that contains none of the elements they count:
+#:
+#: * a worksheet of 419,430 `<a b="1"/>` elements inside `<sheetData>` is a
+#:   **9,109-byte** attachment. `truncated` is set by the ARRIVAL of a `<row>`,
+#:   so a part with no `<row>` in it meets no cap at all: measured, 138,381,127
+#:   bytes of traced heap and 5.7 s of one unauthenticated GET, answering a
+#:   fragment that says the sheet is empty;
+#: * 28,000 `<w:sectPr>`-bearing paragraphs are **16,653 bytes** and 39,584,679
+#:   bytes of heap -- 6.3x `_DOCUMENT_COST_CEILING`, and the `.docx` half of the
+#:   same hole: `_MAX_BLOCKS` counts BLOCKS and such a paragraph produces none;
+#: * 9 paragraphs x 10,000 bold-italic runs are **16,062 bytes** and 46,927,101
+#:   bytes; the run COUNT was bounded by nothing but the byte limit.
+#:
+#: The unit is the element, because the element is what the peak is made of:
+#: measured across those three shapes, an `ElementTree` node costs 270-330
+#: bytes here, so these numbers ARE the heap ceiling this module claims,
+#: stated in the quantity the parser produces.
+#:
+#: `_MAX_LIVE_ELEMENTS` is what one worksheet may leave STANDING -- drained and
+#: not yet freed. Standing and not drained, because `_stream_sheet()` clears
+#: every `<row>` the moment it has read it, so a 1,000-row sheet holds its rows'
+#: shells and one row's cells rather than the whole sheet; what it cannot free
+#: is the `<mergeCell>` list `_collect_merge()` keeps for `_merge_map()`, and
+#: that is what sets the number. 24,000 is `_MAX_CELLS`, the most merges a
+#: window this size could ever honour, and it leaves every real and hostile
+#: shape untouched: measured, the busiest sheet in the vault drains 6,924
+#: elements, a 600-row x 40-column sheet carrying 12,000 merges stands well
+#: under it, and the junk sheet above stops at 9,401,656 bytes instead of
+#: 138,381,127.
+#:
+#: `_MAX_DOCUMENT_ELEMENTS` is the same count on the document walk, which frees
+#: only what `_trim_row()` frees: a `<w:tbl>` stays reachable from `pending`
+#: until the walk ends, since an outer table may still claim it. 24,000 admits
+#: the biggest table this preview DRAWS -- `_MAX_TABLE_ROWS` x `_MAX_COLUMNS`
+#: cells of `<w:tc><w:p><w:r><w:t>`, four elements apiece, which is why
+#: `_trim_row()` frees the rows past the row cap as well as the cells past the
+#: column one -- plus `_MAX_BLOCKS` paragraphs of prose at ~40 elements each.
+#: It is ~11x the vault's largest real document (2,096 elements).
+#:
+#: `_MAX_ELEMENT_DEPTH` is the one an element COUNT cannot express, and the
+#: nested-table shape above is why: end events arrive innermost-first, so
+#: 90,000 levels of `<w:tbl><w:tr><w:tc>` drained 8,086 elements while holding
+#: 72,283,740 bytes. `_XmlPart(track_depth=True)` counts start events so the
+#: chain is bounded while it is still open. 64 is 7x the deepest real document
+#: in the vault (9) and comfortably past the ~17 levels `_MAX_TABLE_DEPTH`'s
+#: own nesting reaches; it is checked once per 64 KiB chunk like every other
+#: cap here, so what it actually admits is one chunk more.
+_MAX_LIVE_ELEMENTS = 24_000
+_MAX_DOCUMENT_ELEMENTS = 24_000
+_MAX_ELEMENT_DEPTH = 64
 
 #: What `zipfile` raises while decompressing a member, in one place because
 #: three call sites need the same list and one of them was missing `zlib.error`
@@ -257,11 +322,13 @@ _MAX_TABLE_ROWS = 100
 #: tables at the biggest one this preview will draw -- and 50x the vault's
 #: most table-heavy real document (`2026-상반기-운영보고서.docx`, ten tables,
 #: 240 cells). It is picked at three and not at the grid's 24,000 because the
-#: READ has to fit under `_DOCUMENT_COST_CEILING` too: measured on the 125-
-#: table shape, 24,000 cells peaks at **6,770,726** bytes of traced heap
-#: against that 6,291,456-byte ceiling and 12,000 at **3,331,274**, and a
-#: ceiling clause the code cannot pass is the kind of guard round 49 found
-#: decorative.
+#: READ has to fit under `_DOCUMENT_COST_CEILING` too, and a ceiling clause the
+#: code cannot pass is the kind of guard round 49 found decorative. This line
+#: carried the 2026-08-27 pair (6,770,726 against a then-6,291,456 ceiling, and
+#: 3,331,274) and both numbers moved when the parse bounds above landed;
+#: re-measured 2026-08-28 on the same 18,703-byte 125-table shape, 24,000 cells
+#: peaks at **6,274,702** bytes of traced heap and 12,000 at **4,630,744**,
+#: against a ceiling that is now an absolute 8,000,000.
 _MAX_TABLE_CELLS = 12_000
 #: How far `_cell_pieces()` descends into tables nested inside table cells.
 #: A bound in front of the work, because how deeply a `.docx` nests its tables
@@ -419,6 +486,21 @@ _ROW_REF_RE = re.compile(r"^[0-9]{1,7}$")
 #: ECMA-376's last row (`XFD1048576` is the last cell Excel has). What makes
 #: `_row_number()`'s output a real address rather than whatever the file said.
 _MAX_ROW_NUMBER = 1_048_576
+
+#: Every remaining count a workbook DECLARES -- a shared-string index, a
+#: cell's `s`, a `numFmtId`, a `fontId` -- read through `_declared_count()`.
+#: The rule is `_ROW_REF_RE`'s, stated there and left unapplied here for
+#: several rounds: a bare `int()` is not a bound. It refuses only above
+#: CPython's 4,300-digit int/str limit, which is not a number anyone here
+#: chose, and on the way there it accepts three spellings no schema admits --
+#: PEP 515 underscores (`int("1_0") == 10`), surrounding whitespace, a leading
+#: sign -- plus every Unicode decimal digit, so `<v>１２</v>` (U+FF11 U+FF12)
+#: and `<v>١٢</v>` (Arabic-Indic) both selected shared string 12 (measured).
+#: None of those is an index in any spreadsheet reader's terms, and each one
+#: put a real value from elsewhere in the workbook into a cell that does not
+#: name it. Seven digits is `_ROW_REF_RE`'s own width: past a million entries
+#: no index here can be reached anyway.
+_COUNT_RE = re.compile(r"^[0-9]{1,7}$")
 
 #: `Heading3` -> level 3, anchored, ASCII-only and length-bounded. The gate
 #: this replaces was `lowered.startswith("heading") and lowered[7:].isdigit()`
@@ -1009,12 +1091,33 @@ class _XmlPart:
     the limit does fire, but a 37,895-byte billion-laughs `.docx` peaked at
     197.2 MB of RSS before it did, in the one process that serves the whole
     wiki (AGENTS.md's "one worker, one process, per `WIKI_ROOT`").
+
+    **Depth is state too, and it is the one quantity an END-event reader
+    cannot see.** End events arrive innermost-first, so nothing at all is
+    reported until the deepest element of an opening chain closes: a
+    `word/document.xml` of 90,000 `<w:tbl><w:tr><w:tc>` levels drained EIGHT
+    THOUSAND elements and peaked at 72,283,740 bytes (measured, from a
+    9,458-byte attachment), because every cap its caller has is tested against
+    what has closed. `track_depth=True` asks the parser for start events as
+    well and counts them, so `max_depth` is known while the chain is still
+    open and a caller can stop feeding on it -- the bound in front of the work
+    rather than after it. Off by default: it doubles the event volume, and the
+    sheet walkers have no depth to bound.
     """
 
-    def __init__(self) -> None:
-        self._parser = ET.XMLPullParser(("end",))
+    def __init__(self, *, track_depth: bool = False) -> None:
+        self._parser = ET.XMLPullParser(("start", "end") if track_depth else ("end",))
         self._carry = b""
         self._started = False
+        self._track_depth = track_depth
+        #: How deep the parser has been at its deepest. Meaningful only with
+        #: `track_depth`; `0` otherwise, since no start event is ever seen.
+        self.max_depth = 0
+        #: The elements currently open, outermost first. Only start events can
+        #: build it, so it is empty without `track_depth` -- and `drain_pairs()`
+        #: then reports every parent as `None`, which is what a caller that did
+        #: not ask for them expects.
+        self._open: list[ET.Element] = []
 
     def feed(self, data: bytes) -> None:
         if not data:
@@ -1031,12 +1134,34 @@ class _XmlPart:
         except ET.ParseError as exc:
             raise OfficePreviewError("This file's contents could not be read -- it may be corrupt.") from exc
 
+    def open_elements(self) -> list[ET.Element]:
+        """The elements still open, outermost first. Empty without `track_depth`."""
+        return list(self._open)
+
     def drain(self) -> list[ET.Element]:
         """Every element that has closed since the last call."""
+        return [element for element, _parent in self.drain_pairs()]
+
+    def drain_pairs(self) -> list[tuple[ET.Element, ET.Element | None]]:
+        """The same, each paired with the element it closed INSIDE.
+
+        The parent is what an end-event reader otherwise cannot have --
+        `ElementTree` keeps no upward link -- and it is what lets a caller free
+        a child its caps have already refused. `None` without `track_depth`.
+        """
+        closed: list[tuple[ET.Element, ET.Element | None]] = []
         try:
-            return [element for _event, element in self._parser.read_events()]
+            for event, element in self._parser.read_events():
+                if event == "start":
+                    self._open.append(element)
+                    self.max_depth = max(self.max_depth, len(self._open))
+                    continue
+                if self._open:
+                    self._open.pop()
+                closed.append((element, self._open[-1] if self._open else None))
         except ET.ParseError as exc:
             raise OfficePreviewError("This file's contents could not be read -- it may be corrupt.") from exc
+        return closed
 
 
 def _elements(data: bytes) -> list[ET.Element]:
@@ -1132,6 +1257,29 @@ class _Budget:
 
     left: int
     overflowed: bool = False
+    #: The three per-TABLE refusals, which `overflowed` cannot carry because
+    #: they are not about this budget: `_MAX_TABLE_ROWS` cuts a table's rows,
+    #: `_MAX_COLUMNS` cuts a row's cells, and `_MAX_TABLE_DEPTH` stops
+    #: `_cell_pieces()` descending into a table nested in a cell. All three
+    #: `break`/`continue`d in silence for several rounds, which made them the
+    #: only truncations left in this module with no sentence -- measured, a
+    #: 150-row table showed 100 rows and a 60-column one showed 40 under the
+    #: unchanged four-sentence baseline, and eight levels of nesting lost four
+    #: of the file's nine text tokens. The module docstring states the policy
+    #: three times ("the gaps are *said out loud* in `Preview.notes`") and the
+    #: spreadsheet half has carried `Sheet.truncated`/`Sheet.wide` for the same
+    #: cuts since it was written.
+    rows_cut: bool = False
+    columns_cut: bool = False
+    depth_cut: bool = False
+    #: `id(<w:tbl>) -> how many of its `<w:tr>` have closed`. State, because
+    #: the tree cannot answer it: `feed()` parses a whole 64 KiB chunk before
+    #: anything is drained, so a `<w:tbl>` already holds rows this walk has not
+    #: reached and neither `len(table)` nor `table[-1] is row` says which row
+    #: just closed. It is what lets `_trim_row()` free the rows past
+    #: `_MAX_TABLE_ROWS` as they arrive, the way it already frees the cells
+    #: past `_MAX_COLUMNS`.
+    rows_seen: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -1239,6 +1387,17 @@ def _column_index(ref: str | None, previous: int) -> int:
     return index - 1
 
 
+def _declared_count(raw: str | None, default: int) -> int:
+    """A count the FILE declares -> an `int`, or `default`. See `_COUNT_RE`.
+
+    The one place the "a regex FIRST, then use it" rule is spelled, so the
+    four call sites that used a bare `int()` cannot drift apart from the five
+    that already had a pattern in front of them (`_CELL_REF_RE`,
+    `_ROW_REF_RE`, `_HEADING_STYLE_RE`, `_LIST_LEVEL_RE`, `_TWIPS_RE`).
+    """
+    return int(raw) if raw is not None and _COUNT_RE.match(raw) else default
+
+
 #: The column-letter alphabet. A constant, and the header row's ONLY source.
 _COLUMN_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
@@ -1283,10 +1442,7 @@ def _format_kinds(data: bytes) -> tuple[dict[int, str], set[int]]:
     for element in _elements(data):
         name = _local(element, _SPREADSHEET_NS)
         if name == "numFmt":
-            try:
-                custom[int(element.get("numFmtId", "-1"))] = element.get("formatCode", "")
-            except ValueError:
-                continue
+            custom[_declared_count(element.get("numFmtId"), -1)] = element.get("formatCode", "")
         elif name == "font":
             # Counted by document order, which IS the index a `cellXfs` entry's
             # `fontId` refers to. `numFmt` elements are read the same way but
@@ -1309,18 +1465,12 @@ def _read_cell_xfs(element, custom, bold_fonts, number_formats, bold_styles) -> 
     other list -- silently, since both lists are full of plausible values.
     """
     for index, xf in enumerate(element):
-        try:
-            format_id = int(xf.get("numFmtId", "0"))
-        except ValueError:
-            format_id = 0
+        format_id = _declared_count(xf.get("numFmtId"), 0)
         kind = _format_kind(format_id, custom.get(format_id))
         if kind is not None:
             number_formats[index] = kind
-        try:
-            if int(xf.get("fontId", "0")) in bold_fonts:
-                bold_styles.add(index)
-        except ValueError:
-            continue
+        if _declared_count(xf.get("fontId"), 0) in bold_fonts:
+            bold_styles.add(index)
 
 
 def _format_kind(format_id: int, code: str | None) -> str | None:
@@ -1359,7 +1509,17 @@ def _format_number(raw: str, kind: str | None) -> str:
         # value is not a number anything downstream can render.
         return raw
     if kind == "duration":
-        return _elapsed(value)
+        # The SAME refusal, over the value the arithmetic below produces
+        # rather than over the one `float()` parsed -- this module's third bug
+        # shape, the bound applied before the work that breaks it. The guard
+        # above is true of `value` and `_elapsed()`'s `abs(value) * 86400`
+        # manufactures a fresh infinity out of it above 2.0806e303, which
+        # `round()` then refuses with the exact `OverflowError` that comment
+        # exists to stop. Not a 500 (`preview()`'s backstop catches it) but
+        # the whole workbook was replaced by "this file could not be
+        # previewed", which is false about the file, and every request logged
+        # a traceback.
+        return _elapsed(value) if math.isfinite(value * 86400) else raw
     if kind in ("date", "time"):
         try:
             moment = _EXCEL_EPOCH + timedelta(days=value)
@@ -1371,7 +1531,12 @@ def _format_number(raw: str, kind: str | None) -> str:
             return moment.strftime("%Y-%m-%d %H:%M:%S")
         return moment.strftime("%Y-%m-%d")
     if kind == "percent":
-        return _plain_number(value * 100) + "%"
+        # And the same one more time: `value * 100` is infinite above
+        # 1.7977e306, and 9.99999999999999E+307 is Excel's OWN documented
+        # maximum cell value, so this was reachable through a file Excel
+        # itself writes with `numFmtId="9"` -- one toolbar click.
+        scaled = value * 100
+        return _plain_number(scaled) + "%" if math.isfinite(scaled) else raw
     return _plain_number(value)
 
 
@@ -1384,7 +1549,11 @@ def _elapsed(value: float) -> str:
     1.25 as `30:00:00` and the clock path showed `06:00:00`, which is a
     different number rather than a rougher one. Arithmetic on seconds rather
     than on `timedelta`, so a value outside `datetime`'s range is a long
-    string and not an `OverflowError`.
+    string and not an `OverflowError` -- true of every value `datetime` cannot
+    hold and NOT of every finite `float`, which is what this sentence claimed
+    for one round: `abs(value) * 86400` is itself infinite above 2.0806e303
+    and `round(inf)` raises. `_format_number()` is where that is refused,
+    because only it has the file's own text to fall back to.
     """
     sign = "-" if value < 0 else ""
     total = round(abs(value) * 86400)
@@ -1728,6 +1897,11 @@ def _stream_sheet(handle, strings: list[str], styles, budget: int, text: _TextBu
     consumed = 0
     widest = 0
     row_number = -1
+    #: Elements drained and not yet freed -- see `_MAX_LIVE_ELEMENTS`. The
+    #: display caps here are all counted in `<row>` elements, so a part that
+    #: holds none of them met no cap at all and expanded to whatever
+    #: `_MEMBER_BYTE_LIMIT` bytes of junk decompress to.
+    standing = 0
     with handle:
         part = _XmlPart()
         while True:
@@ -1736,7 +1910,9 @@ def _stream_sheet(handle, strings: list[str], styles, budget: int, text: _TextBu
                 break
             consumed += len(chunk)
             part.feed(chunk)
-            for element in part.drain():
+            drained = part.drain()
+            standing += len(drained)
+            for element in drained:
                 tag = _local(element, _SPREADSHEET_NS)
                 if tag == "row":
                     row_number = _row_number(element, row_number)
@@ -1756,6 +1932,10 @@ def _stream_sheet(handle, strings: list[str], styles, budget: int, text: _TextBu
                         # a longer one, and told the first that it was the
                         # second.
                         truncated = True
+                    # Counted BEFORE the clear, because what the clear frees
+                    # is exactly the row's own subtree; the shell itself stays
+                    # a child of `<sheetData>` and goes on standing.
+                    standing -= sum(1 for _node in element.iter()) - 1
                     element.clear()
                 elif tag == "sheetData":
                     # The row window is final HERE and nowhere earlier, which
@@ -1766,8 +1946,13 @@ def _stream_sheet(handle, strings: list[str], styles, budget: int, text: _TextBu
                     # not reached yet, silently.
                     rows_final = True
                 elif tag == "mergeCell":
-                    merges_full = not _collect_merge(tail, rows, element, rows_final=rows_final)
-            capped = consumed > _MEMBER_BYTE_LIMIT
+                    kept = _collect_merge(tail, rows, element, rows_final=rows_final)
+                    merges_full = not kept
+                    if not kept:
+                        # `_collect_merge()` cleared it; the element itself is
+                        # still a child of `<mergeCells>`.
+                        standing -= len(element)
+            capped = consumed > _MEMBER_BYTE_LIMIT or standing > _MAX_LIVE_ELEMENTS
             if truncated or merges_full or capped:
                 # Stop DECOMPRESSING, not just stop collecting: this is what
                 # makes a huge sheet cost the same as a small one, and it is
@@ -1844,9 +2029,18 @@ def _read_row(
     sheet are shown." `notes` is this feature's honesty mechanism, so a false
     entry in it costs more than the same off-by-one would anywhere else.
 
-    **Every cell lands at its own address**, which is the column twin of the
-    rule `_read_sheet()` enforces on rows by sorting them. `r` on a `<c>` is
-    an ADDRESS, and this used to pad forward and then append unconditionally:
+    **Every cell lands at its own COLUMN**, which is the column twin of the
+    rule `_read_sheet()` enforces on rows by sorting them. This said "its own
+    address" for a round, and an address has two halves: `_column_index()`
+    reads `_CELL_REF_RE`'s `group(1)`, the letters, and no caller on this path
+    reads `group(2)` at all. A cell's row is the enclosing `<row r>` and
+    nothing compares the two, so `<row r="1"><c r="A7">` renders in gutter row
+    1 (measured). That is deliberate and it is the reason the claim is stated
+    per axis rather than dropped: the row half of a `<c r>` is redundant with
+    the `<row r>` that contains it, Excel never writes the two disagreeing,
+    and the gutter's number is the file's own either way -- while the COLUMN
+    half has no such backstop, which is why it is enforced here.
+    `r` on a `<c>` is an ADDRESS, and this used to pad forward and then append unconditionally:
     a reference that goes backwards or repeats -- `<c r="C1"/><c r="A1"/>`,
     which Excel does not write and a hostile file does -- landed at the next
     free slot instead of its own, so `A1`'s value rendered under column header
@@ -1884,19 +2078,13 @@ def _read_row(
 
 
 def _read_cell(node: ET.Element, strings: list[str], number_formats: dict[int, str], bold_styles: set[int]) -> Cell:
-    try:
-        style = int(node.get("s", "-1"))
-    except ValueError:
-        style = -1
+    style = _declared_count(node.get("s"), -1)
     bold = style in bold_styles
     cell_type = node.get("t", "n")
     value = node.find(f"{_SPREADSHEET_NS}v")
     raw = (value.text or "") if value is not None else ""
     if cell_type == "s":
-        try:
-            index = int(raw)
-        except ValueError:
-            return Cell(text="", bold=bold)
+        index = _declared_count(raw, -1)
         if not 0 <= index < len(strings):
             # `>= 0` is not redundant: `strings[-1]` is not an error in Python,
             # it is the LAST shared string. `<c t="s"><v>-1</v></c>` showed a
@@ -1910,7 +2098,20 @@ def _read_cell(node: ET.Element, strings: list[str], number_formats: dict[int, s
         inline = node.find(f"{_SPREADSHEET_NS}is")
         return Cell(text=_clip(_si_text(inline)) if inline is not None else "", bold=bold)
     if cell_type == "b":
-        return Cell(text="TRUE" if raw == "1" else "FALSE", bold=bold)
+        # `t="b"` says "this cell's value is a boolean" (ECMA-376 §18.18.11),
+        # and a boolean's lexical space is `{1, 0, true, false}` -- all four
+        # are legal spellings of the same two values. This read `raw == "1"`
+        # and mapped everything else to FALSE, so `<v>true</v>` rendered
+        # **FALSE**: not a rougher account of the cell's value but the
+        # negation of it, which is the distinction `_format_kinds()`' docstring
+        # uses to justify converting anything at all. The three-way split is
+        # what made it invisible -- the FALSE cells were right and only the
+        # TRUE ones were wrong, so the column looked plausible. Case-folded
+        # because it costs nothing and `TRUE` is what a hand-written file
+        # says; a value that is not a boolean at all is blank, which is where
+        # every other unreadable value on this path already lands.
+        lexical = {"1": "TRUE", "true": "TRUE", "0": "FALSE", "false": "FALSE"}
+        return Cell(text=lexical.get(raw.strip().lower(), ""), bold=bold)
     if cell_type in ("str", "e"):
         # `str` is a formula that produced text and `e` one that produced an
         # error (`#DIV/0!`); both already read as text and neither is a
@@ -2164,7 +2365,19 @@ def _sheet_list_notes(targets: list[tuple[str, str]], index_capped: bool) -> lis
 def _read_spreadsheet(archive: zipfile.ZipFile) -> Preview:
     targets, index_capped = _sheet_targets(archive)
     if not targets:
-        raise _no_content_error(archive, "xl/media/", "No sheets could be found in this file.")
+        # WHICH of the two, because "no sheets could be found in this file" is
+        # a statement about the FILE and it is false when the cut is this
+        # reader's own: `xl/workbook.xml` (or its `.rels`) running past
+        # `_INDEX_BYTE_LIMIT` before the first readable `<sheet>` entry lands
+        # here rather than on the note `_sheet_list_notes()` prints, so the
+        # flag existed and was simply unreachable on the total-cut path.
+        raise _no_content_error(
+            archive,
+            "xl/media/",
+            "This workbook's own sheet list is larger than a preview reads, so no sheets could be read."
+            if index_capped
+            else "No sheets could be found in this file.",
+        )
     strings, strings_capped = _shared_strings(archive)
     styles = ({}, set())
     styles_capped = False
@@ -2576,7 +2789,17 @@ def _paragraph_block(paragraph: ET.Element, text_budget: _TextBudget) -> Block |
     return Block(kind="paragraph", runs=runs)
 
 
-def _cell_pieces(cell: ET.Element, depth: int = 0) -> Iterator[str]:
+def _holds_block(node: ET.Element) -> bool:
+    """Whether anything BELOW `node` is a `<w:p>` or a `<w:tbl>`.
+
+    The gate on `_cell_pieces()`' descent, and the reason it can descend at
+    all: without it the loop would emit its `"\n"` separator for every
+    `<w:rPr>` and `<w:tcPr>` it walked into and found nothing in.
+    """
+    return any(candidate is not node and _local(candidate, _DOCUMENT_NS) in ("p", "tbl") for candidate in node.iter())
+
+
+def _cell_pieces(cell: ET.Element, grid: _Budget, depth: int = 0) -> Iterator[str]:
     """One `<w:tc>`'s text, run by run, with `"\n"` between its paragraphs.
 
     A generator so `_take()` can stop it: every piece it yields is a
@@ -2598,17 +2821,49 @@ def _cell_pieces(cell: ET.Element, depth: int = 0) -> Iterator[str]:
         name = _local(child, _DOCUMENT_NS)
         if name == "p":
             pieces: Iterable[str] = (run.text for run in _paragraph_runs(child))
-        elif name == "tbl" and depth < _MAX_TABLE_DEPTH:
-            pieces = _nested_table_pieces(child, depth)
-        else:
+            if _holds_block(child):
+                # A `<w:p>` nested inside this one -- a text box is
+                # `<w:pict><v:textbox><w:txbxContent><w:p>` -- is where
+                # `_own_runs()` deliberately stops, because in the BODY that
+                # paragraph becomes a block of its own. Inside a cell there is
+                # no such block: `_drop_inside()` gave it to the table and the
+                # table only ever looked at direct children, so the box's text
+                # was in neither place.
+                pieces = chain(pieces, _cell_pieces(child, grid, depth))
+        elif name == "tbl":
+            if depth >= _MAX_TABLE_DEPTH:
+                grid.depth_cut = True
+                continue
+            pieces = _nested_table_pieces(child, grid, depth)
+        elif _local(child, _MC_NS) == "Fallback" or not _holds_block(child):
+            # `<mc:Fallback>` is the second copy of what `<mc:Choice>` already
+            # gave, dropped here for the reason `_close_element()` drops it in
+            # the body; a child with no `<w:p>`/`<w:tbl>` under it holds
+            # nothing this loop is looking for, and the test is what keeps the
+            # `"\n"` separator from being emitted for a run that yields
+            # nothing.
             continue
+        else:
+            # A `<w:p>` ONE LEVEL DOWN is still this cell's text, and it used
+            # to be dropped twice over: `_drop_inside()` forgets every
+            # DESCENDANT `<w:p>` of the closing table on the ground that the
+            # table "read them myself", and this loop only ever looked at
+            # DIRECT children. The wrappers that put one there are ordinary
+            # cell content -- `<w:sdt><w:sdtContent>` (the content control
+            # every Word form and template uses), `<w:customXml>`, a text box
+            # -- and the same wrappers in the BODY render fine, so this was a
+            # cell-specific hole rather than a policy. Measured: a 602-byte
+            # `.docx` whose cell held `<w:sdt>` around one paragraph rendered
+            # the cell's other text and not a character of that one, with the
+            # unchanged four-sentence `notes`.
+            pieces = _cell_pieces(child, grid, depth)
         if not first:
             yield "\n"
         first = False
         yield from pieces
 
 
-def _nested_table_pieces(table: ET.Element, depth: int) -> Iterator[str]:
+def _nested_table_pieces(table: ET.Element, grid: _Budget, depth: int) -> Iterator[str]:
     """Every cell of a table nested inside a cell, in reading order.
 
     Flattened with the same `"\n"` separator `_cell_pieces()` puts between
@@ -2624,10 +2879,10 @@ def _nested_table_pieces(table: ET.Element, depth: int) -> Iterator[str]:
             if not first:
                 yield "\n"
             first = False
-            yield from _cell_pieces(cell, depth + 1)
+            yield from _cell_pieces(cell, grid, depth + 1)
 
 
-def _table_cell(cell: ET.Element, text_budget: _TextBudget) -> Cell:
+def _table_cell(cell: ET.Element, grid: _Budget, text_budget: _TextBudget) -> Cell:
     """One `<w:tc>` -> a `Cell`, charged against the document's text budget.
 
     `_take` and not `"\n".join(...)`: a cell shows `_MAX_TEXT` characters, and
@@ -2645,7 +2900,7 @@ def _table_cell(cell: ET.Element, text_budget: _TextBudget) -> Cell:
     cuts the result to what is left -- the identical call the grid makes per
     cell, ellipsis and `exhausted` included.
     """
-    raw = _take(_cell_pieces(cell), min(_MAX_TEXT, text_budget.left))
+    raw = _take(_cell_pieces(cell, grid), min(_MAX_TEXT, text_budget.left))
     return Cell(text=text_budget.take(_clip(raw.strip())), colspan=_grid_span(cell))
 
 
@@ -2672,18 +2927,20 @@ def _table_block(table: ET.Element, grid: _Budget, text_budget: _TextBudget) -> 
         if _local(row, _DOCUMENT_NS) != "tr":
             continue
         if len(rows) >= _MAX_TABLE_ROWS:
+            grid.rows_cut = True
             break
         cells: list[Cell] = []
         for cell in row:
             if _local(cell, _DOCUMENT_NS) != "tc":
                 continue
             if len(cells) >= _MAX_COLUMNS:
+                grid.columns_cut = True
                 break
             if grid.left <= 0:
                 grid.overflowed = True
                 break
             grid.left -= 1
-            cells.append(_table_cell(cell, text_budget))
+            cells.append(_table_cell(cell, grid, text_budget))
         if cells:
             rows.append(cells)
         if grid.overflowed:
@@ -2729,16 +2986,35 @@ def _drop_inside(container: ET.Element, pending: list[tuple[ET.Element, Block]],
     it is the same question asked about a different held thing -- see
     `_Sections`, and note that building the set twice would double the cost
     this walk already pays for the block half.
+
+    **What a container owns is a contiguous SUFFIX of `pending`**, which is
+    what makes this affordable per `<w:tc>` rather than only per `<w:tbl>`.
+    Entries are appended in close order and nothing inside the container can
+    have closed before it opened, so the entries to forget are the trailing
+    ones -- and the cost is the number forgotten, not `len(pending)`. Rebuilding
+    the whole list instead is fine once per table and quadratic once per cell,
+    which is the call `_close_element()` now also makes.
     """
+    if not len(container):
+        # An empty container owns nothing, and this is the hot path: a wide
+        # table is hundreds of thousands of `<w:tc/>`, each of which now asks
+        # this question as it closes.
+        return
     inside = {id(node) for node in container.iter(f"{_DOCUMENT_NS}p")}
     inside |= {id(node) for node in container.iter(f"{_DOCUMENT_NS}tbl")}
     inside.discard(id(container))
-    pending[:] = [entry for entry in pending if id(entry[0]) not in inside]
+    keep = len(pending)
+    while keep and id(pending[keep - 1][0]) in inside:
+        keep -= 1
+    del pending[keep:]
     sections.drop(inside)
 
 
-def _trim_row(row: ET.Element) -> None:
+def _trim_row(row: ET.Element, table: ET.Element | None, grid: _Budget) -> int:
     """Frees the `<w:tc>` elements past `_MAX_COLUMNS` the moment their row closes.
+
+    Returns how many elements that freed, which is what `_document_blocks()`
+    subtracts from the standing count `_MAX_DOCUMENT_ELEMENTS` bounds.
 
     `_table_block()` reads the first `_MAX_COLUMNS` cells of a row and ignores
     the rest, but the rest were still PARSED and still held for the whole walk
@@ -2749,26 +3025,65 @@ def _trim_row(row: ET.Element) -> None:
     **32,956,408 bytes** of traced heap to emit 4,000 `<td>`, and at
     **5,364,098** with this.
 
-    Skipped outright when any surplus cell contains a `<w:p>` or a `<w:tbl>`:
-    those are elements `_drop_inside()` finds by walking the table when it
-    closes, and deleting the cell they live in would ORPHAN them into
-    top-level blocks -- the inner table hoisted above the table that holds it,
-    which is the exact bug `_close_table()` was written to fix. The scan is
-    one pass over the surplus and allocates nothing.
+    This used to be skipped outright whenever any surplus cell contained a
+    `<w:p>` or a `<w:tbl>`, on the ground that deleting such a cell would
+    ORPHAN it into a top-level block -- `_drop_inside()` finds a held block by
+    walking the closing `<w:tbl>`, and an element detached from that tree is
+    not found. The reason was real and the bypass made the guard decorative,
+    because a Word cell ALWAYS holds a `<w:p>` (it is the required content of
+    `CT_Tc`; both `.docx` files in the vault have one in every cell and no
+    self-closing `<w:tc/>` at all). So the free never fired on a file Word
+    wrote, and one 122-byte paragraph in the last cell of each row turned it
+    off for a file anything else wrote: measured, the same 100 x 4,000 table
+    went back to **33,014,550 bytes** of traced heap, the number this
+    docstring credits to the unfixed code.
+
+    What closed it is that nothing inside a `<w:tc>` is held any more:
+    `_close_element()` calls `_drop_inside()` on the cell itself, so by the
+    time its row ends there is no pending entry left to orphan and the delete
+    is unconditional.
+
+    This runs at `</w:tr>` and therefore cannot bound ONE row: a single row of
+    200,000 `<w:tc/>` is a 2,550-byte attachment and was 17,885,670 bytes of
+    heap. That half is `_MAX_DOCUMENT_ELEMENTS`', which is checked per chunk
+    and does not wait for anything to close -- 4,317,433 bytes now, measured on
+    the same file.
     """
+    freed = 0
     kept = 0
     for index, child in enumerate(row):
         if _local(child, _DOCUMENT_NS) != "tc":
             continue
         kept += 1
-        if kept <= _MAX_COLUMNS:
-            continue
-        for position in range(index, len(row)):
-            for node in row[position].iter():
-                if _local(node, _DOCUMENT_NS) in ("p", "tbl"):
-                    return
-        del row[index:]
-        return
+        if kept > _MAX_COLUMNS:
+            # Said out loud here and not only in `_table_block()`, which never
+            # sees these cells again: the row reaches it already trimmed, so
+            # its own `len(cells) >= _MAX_COLUMNS` break cannot fire and the
+            # note would go missing exactly where the cut is biggest.
+            grid.columns_cut = True
+            freed = sum(1 for node in row[index:] for _descendant in node.iter())
+            del row[index:]
+            break
+    if table is None or _local(table, _DOCUMENT_NS) != "tbl":
+        return freed
+    # And the ROW's own contents, when its table already holds every row
+    # `_table_block()` will draw: the same argument one axis up. A 300 x 40
+    # table is 48,301 elements and 200 of its rows are ones nothing will ever
+    # read -- measured, 7,389,718 bytes of traced heap out of a 2,730-byte
+    # attachment, against 4,798,008 with this.
+    #
+    # `clear()` and not a `remove()`, because the surplus row's POSITION is not
+    # knowable here: `feed()` parses a whole chunk before `drain_pairs()` hands
+    # any of it back, so the table already holds rows this walk has not reached
+    # and `table[-1]` is one of those. What is left behind is an empty `<w:tr>`,
+    # which `_table_block()` skips (`if cells:`) and never reaches anyway.
+    seen = grid.rows_seen.get(id(table), 0) + 1
+    grid.rows_seen[id(table)] = seen
+    if seen > _MAX_TABLE_ROWS:
+        grid.rows_cut = True
+        freed += sum(1 for _node in row.iter()) - 1
+        row.clear()
+    return freed
 
 
 def _close_table(
@@ -2816,6 +3131,10 @@ class _Walk:
     #: `_read_spreadsheet()`: a truncation a reader cannot see is the failure
     #: this module's notes policy exists to refuse.
     text_cut: bool = False
+    #: And the three per-table refusals, for the same reason -- see `_Budget`.
+    rows_cut: bool = False
+    columns_cut: bool = False
+    depth_cut: bool = False
 
     def __getitem__(self, index: int):
         return (self.blocks, self.stopped, self.page, self.sections, self.varies)[index]
@@ -2922,26 +3241,56 @@ class _Sections:
                 self.varies = _page_setup(section) != self.page
         self._offered = {}
 
-    def walk(self, blocks: list[Block], *, stopped: str, text_cut: bool = False) -> _Walk:
+    def walk(self, blocks: list[Block], grid: _Budget, *, stopped: str, text_cut: bool = False) -> _Walk:
         self.close()
-        return _Walk(blocks, stopped, self.page, self.count, self.varies, text_cut)
+        return _Walk(
+            blocks,
+            stopped,
+            self.page,
+            self.count,
+            self.varies,
+            text_cut,
+            grid.rows_cut,
+            grid.columns_cut,
+            grid.depth_cut,
+        )
 
 
 def _close_element(
     element: ET.Element,
+    parent: ET.Element | None,
     pending: list[tuple[ET.Element, Block]],
     sections: _Sections,
     grid: _Budget,
     text_budget: _TextBudget,
-) -> None:
+) -> int:
     """One element that has just closed, dispatched. Six kinds matter.
 
+    Returns how many elements it FREED, for `_MAX_DOCUMENT_ELEMENTS`: only
+    `_trim_row()` frees any, and a wide table is where nearly all of them are.
+
     A `<w:body>`/`<w:p>` may OWN a section; a `<w:p>` may be a block; a
-    `<w:tr>` frees the cells no table will draw; a `<w:tbl>` is a block and
-    reconciles what it contains; an `<mc:Fallback>` is the second copy of
-    whatever `<mc:Choice>` already contributed and drops it the same way; a
+    `<w:tc>` claims everything in it the moment it closes; a `<w:tr>` frees
+    the cells no table will draw; a `<w:tbl>` is a block and reconciles what
+    it contains; an `<mc:Fallback>` is the second copy of whatever
+    `<mc:Choice>` already contributed and drops it the same way; a
     `<w:txbxContent>` is body text this preview renders but is NOT body flow
     for a section. Everything else is a container this reader does not read.
+
+    **The `<w:tc>` arm is what keeps a table's own paragraphs out of the block
+    cap**, and its absence dissolved ordinary tables. `pending` held every
+    `<w:p>` a table contains until the `</w:tbl>` that claims them, and
+    `_document_blocks()` tests `len(blocks) + len(pending) > _MAX_BLOCKS`
+    after every element -- so a table with more than 400 cell paragraphs
+    tripped the cap BEFORE its own close, and the return path hoisted exactly
+    what `_drop_inside()` exists to prevent: measured, a 51 x 8 table in a
+    1,738-byte `.docx` came out as 400 loose paragraphs in one column, no
+    `<table>` at all, `_table_block()` never called, and everything after the
+    table unread -- under "This document is longer than 400 paragraphs", which
+    describes a different document. A cell's paragraphs were never going to be
+    blocks (`_table_block()` re-reads them off the tree through
+    `_cell_pieces()`), so the cell claims them as soon as it closes and the
+    cap counts the blocks the fragment will actually hold.
     """
     name = _local(element, _DOCUMENT_NS)
     if name in _SECTION_OWNERS:
@@ -2950,14 +3299,53 @@ def _close_element(
         block = _paragraph_block(element, text_budget)
         if block is not None:
             pending.append((element, block))
+    elif name == "tc":
+        _drop_inside(element, pending, sections)
     elif name == "tr":
-        _trim_row(element)
+        return _trim_row(element, parent, grid)
     elif name == "tbl":
         _close_table(element, pending, sections, grid, text_budget)
     elif name == "txbxContent":
         sections.drop_inside(element)
     elif _local(element, _MC_NS) == "Fallback":
         _drop_inside(element, pending, sections)
+    return 0
+
+
+def _stop_walk(
+    part: _XmlPart,
+    blocks: list[Block],
+    pending: list[tuple[ET.Element, Block]],
+    sections: _Sections,
+    grid: _Budget,
+    text_budget: _TextBudget,
+    reason: str,
+) -> _Walk:
+    """Every cap's return, so the flush below cannot be forgotten by one.
+
+    **A cap that lands INSIDE a block emits that block anyway.** Every stop
+    here is a cap this reader hit, and the element it hit it inside has not
+    closed -- so the whole of it was dropped, which for a document that is
+    one big table is the entire preview: a 5,000-row table is 36,423 bytes,
+    passes `_MEMBER_BYTE_LIMIT` before its `</w:tbl>` arrives, and answered
+    "No readable text could be found in this document" about a file made of
+    nothing but text. The outermost `<w:p>`/`<w:tbl>` still open is read
+    with what it has -- the rows past `_MAX_TABLE_ROWS` were never going to
+    be drawn anyway -- and it goes last, because a stop is where the
+    document ends and nothing after it was read.
+    """
+    for element in part.open_elements():
+        name = _local(element, _DOCUMENT_NS)
+        if name == "tbl":
+            _close_table(element, pending, sections, grid, text_budget)
+            break
+        if name == "p":
+            block = _paragraph_block(element, text_budget)
+            if block is not None:
+                pending.append((element, block))
+            break
+    blocks.extend(block for _paragraph, block in pending)
+    return sections.walk(blocks, grid, stopped=reason, text_cut=text_budget.exhausted)
 
 
 def _document_blocks(handle) -> _Walk:
@@ -2984,7 +3372,7 @@ def _document_blocks(handle) -> _Walk:
       332,225 -- a cap deciding a paper size, keyed on how well the file
       happened to compress. Per-element, the rule is the one stated below and
       nothing else.
-    - **Three caps stop it, and each one is a different sentence to a reader.**
+    - **Six caps stop it, and each one is a different sentence to a reader.**
       `_MAX_BLOCKS` counts paragraphs, `_MEMBER_BYTE_LIMIT` counts bytes read,
       and the pair `tables`/`_MAX_TABLE_CELLS` counts what the document's
       TABLES cost -- `tables` monotonically, because `len(pending)` is not:
@@ -2992,6 +3380,13 @@ def _document_blocks(handle) -> _Walk:
       `_drop_inside()` takes it back, so a chain of nested tables oscillated
       0 -> 1 and the block cap never fired. `_Walk.stopped` carries which,
       because one flag printed the paragraph sentence for all of them.
+      The last two, `_MAX_DOCUMENT_ELEMENTS` and `_MAX_ELEMENT_DEPTH`, count
+      what the PARSE built rather than what this walk collected, and every one
+      of the first four is blind to a document made of something else: a
+      `<w:sectPr>`-only paragraph is no block, a nesting chain closes nothing
+      until it ends, and a run is neither. See those constants for the three
+      attachments -- 16,653, 16,062 and 9,458 bytes -- that were shown whole
+      at 39.6 MB, 46.9 MB and 72.3 MB of heap.
     - **A `<w:sectPr>` is a section only where a section may legally live:
       as a child of `<w:body>` or under a paragraph's own `<w:pPr>`.** This is a rule about the
       OWNER, not about the element, and it has to be, because `<w:sectPr>`
@@ -3027,19 +3422,23 @@ def _document_blocks(handle) -> _Walk:
     pending: list[tuple[ET.Element, Block]] = []
     consumed = 0
     tables = 0
+    elements = 0
     sections = _Sections()
     grid = _Budget(_MAX_TABLE_CELLS)
     text_budget = _TextBudget(_MAX_DOCUMENT_TEXT)
+
     with handle:
-        part = _XmlPart()
+        part = _XmlPart(track_depth=True)
         while True:
             chunk = _next_chunk(handle)
             if not chunk:
                 break
             consumed += len(chunk)
             part.feed(chunk)
-            for element in part.drain():
-                _close_element(element, pending, sections, grid, text_budget)
+            drained = part.drain_pairs()
+            elements += len(drained)
+            for element, parent in drained:
+                elements -= _close_element(element, parent, pending, sections, grid, text_budget)
                 if _local(element, _DOCUMENT_NS) == "tbl":
                     tables += 1
                 # PAST the cap, not AT it. `>=` fired on the element that
@@ -3054,8 +3453,7 @@ def _document_blocks(handle) -> _Walk:
                 # this module: the ARRIVAL of a block this reader will not
                 # render is what makes the note true.
                 if len(blocks) + len(pending) > _MAX_BLOCKS:
-                    blocks.extend(block for _paragraph, block in pending)
-                    return sections.walk(blocks, stopped="blocks", text_cut=text_budget.exhausted)
+                    return _stop_walk(part, blocks, pending, sections, grid, text_budget, "blocks")
                 # `tables` is MONOTONIC and `len(pending)` is not, which is the
                 # whole of this clause. A `<w:tbl>` that closes is a block this
                 # walk produced; when it is itself inside another table, the
@@ -3068,18 +3466,29 @@ def _document_blocks(handle) -> _Walk:
                 # closing table's whole subtree and the depth is quadratic in
                 # it; `_MEMBER_BYTE_LIMIT` allows ~102,000 levels in ~10 KB.
                 if tables > _MAX_BLOCKS or grid.overflowed:
-                    blocks.extend(block for _paragraph, block in pending)
                     # Two caps, two sentences: `_stopped_note()` cannot tell a
                     # reader "more cells than a preview draws" about a file
                     # whose tables hold one cell each and are nested 16,000
                     # deep.
-                    reason = "cells" if grid.overflowed else "tables"
-                    return sections.walk(blocks, stopped=reason, text_cut=text_budget.exhausted)
+                    return _stop_walk(
+                        part, blocks, pending, sections, grid, text_budget, "cells" if grid.overflowed else "tables"
+                    )
+            # The three per-CHUNK caps, and the two new ones bound what the
+            # parse BUILT rather than what it collected -- see
+            # `_MAX_DOCUMENT_ELEMENTS`. Every cap above this line counts an
+            # element kind (`_MAX_BLOCKS` paragraphs, `_MAX_TABLE_CELLS`
+            # cells, `tables`), so a document that holds none of them meets
+            # none of them: 28,000 sections and 90,000 `<w:tbl>` levels were
+            # both shown whole, at 39.6 MB and 72.3 MB of heap out of 16 KB
+            # and 9 KB.
             if consumed > _MEMBER_BYTE_LIMIT:
-                blocks.extend(block for _paragraph, block in pending)
-                return sections.walk(blocks, stopped="bytes", text_cut=text_budget.exhausted)
+                return _stop_walk(part, blocks, pending, sections, grid, text_budget, "bytes")
+            if elements > _MAX_DOCUMENT_ELEMENTS:
+                return _stop_walk(part, blocks, pending, sections, grid, text_budget, "elements")
+            if part.max_depth > _MAX_ELEMENT_DEPTH:
+                return _stop_walk(part, blocks, pending, sections, grid, text_budget, "depth")
     blocks.extend(block for _paragraph, block in pending)
-    return sections.walk(blocks, stopped="", text_cut=text_budget.exhausted)
+    return sections.walk(blocks, grid, stopped="", text_cut=text_budget.exhausted)
 
 
 def _list_tree(items: list[Block]) -> list[Item]:
@@ -3264,7 +3673,34 @@ def _stopped_note(walk: _Walk, blocks: int) -> str | None:
         return f"This document holds more than {_MAX_BLOCKS} tables; only the beginning is shown."
     if walk.stopped == "bytes":
         return f"This document stores more data than a preview reads, so reading stopped after {blocks} blocks."
+    if walk.stopped == "elements":
+        return f"This document stores more markup than a preview reads, so reading stopped after {blocks} blocks."
+    if walk.stopped == "depth":
+        return f"This document nests its markup deeper than a preview reads, so reading stopped after {blocks} blocks."
     return None
+
+
+def _table_cut_notes(walk: _Walk) -> list[str]:
+    """The three per-table refusals, ONE SENTENCE PER REASON.
+
+    The rule `_stopped_note()` states, applied to the three cuts that had no
+    sentence at all: `_MAX_TABLE_ROWS` drops a table's rows, `_MAX_COLUMNS`
+    drops a row's cells and `_MAX_TABLE_DEPTH` stops the descent into a table
+    nested in a cell. Separate sentences because they are separate facts about
+    possibly separate tables -- a document can lose rows off one and columns
+    off another, and one merged sentence would not tell a reader which. See
+    `_Budget` for what each of them measured before it spoke.
+    """
+    notes: list[str] = []
+    if walk.rows_cut:
+        notes.append(f"A table longer than {_MAX_TABLE_ROWS} rows shows its first {_MAX_TABLE_ROWS}.")
+    if walk.columns_cut:
+        notes.append(f"A table wider than {_MAX_COLUMNS} columns shows its first {_MAX_COLUMNS}.")
+    if walk.depth_cut:
+        notes.append(
+            f"A table nested more than {_MAX_TABLE_DEPTH} deep inside another table's cell is not read that far."
+        )
+    return notes
 
 
 def _document_notes(archive: zipfile.ZipFile, blocks: list[Block], walk: _Walk, outline_clipped: bool) -> _Notes:
@@ -3333,6 +3769,7 @@ def _document_notes(archive: zipfile.ZipFile, blocks: list[Block], walk: _Walk, 
         # The document twin of `_text_budget_notes()`' last line, and it says
         # "cut short" rather than "shown whole" for the same reason.
         notes.append("This document holds more text than a preview shows, so some of it is cut short.")
+    notes.extend(_table_cut_notes(walk))
     # Last of the notes about the document, and in the same place whichever of
     # the three states applies, so the geometry claim does not move around the
     # list depending on whether it could be read.
@@ -3361,7 +3798,17 @@ def _read_document(archive: zipfile.ZipFile) -> Preview:
     blocks, page = walk.blocks, walk.page
     del blocks[_MAX_BLOCKS:]
     if not blocks:
-        raise _no_content_error(archive, "word/media/", "No readable text could be found in this document.")
+        # WHICH of the two, the same distinction `_read_spreadsheet()` draws
+        # over an empty sheet list: "no readable text could be found in this
+        # document" is a claim about the FILE, and it is false when the walk
+        # stopped at one of its own caps before reaching any. A `.docx` of
+        # 28,000 `<w:sectPr>`-bearing paragraphs and one sentence at the end
+        # is exactly that shape.
+        raise _no_content_error(
+            archive,
+            "word/media/",
+            _stopped_note(walk, 0) or "No readable text could be found in this document.",
+        )
     blocks = _with_anchors(_group_lists(blocks))
     outline, outline_clipped = _outline(blocks)
     caveats = _document_notes(archive, blocks, walk, outline_clipped)

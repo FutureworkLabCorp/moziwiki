@@ -276,6 +276,16 @@ class CompositionTwinError(WikiStorageError):
     `f"{type(exc).__name__}: {exc}"`, so the type name is the first thing an
     agent reads and has to name the actual condition.
 
+    The remedy names BOTH surfaces -- `GET /pages` and the MCP `list_pages`
+    tool -- because this error is raised by the storage layer and reaches
+    both, and round 50 found it naming only the HTTP one. That mattered here
+    more than it would anywhere else on this surface: the exact byte spelling
+    of the existing twin is deliberately kept OUT of the message (see
+    `existing` below), so the pointer to where to find it IS the remedy, and
+    an agent has no HTTP client to follow it with. Sending an agent after a
+    route it does not have leaves it reporting the operation as impossible
+    when one `list_pages` call would have handed it the spelling.
+
     Deliberately NOT in `PAGE_LEVEL_READ_ERRORS` below. That tuple classifies
     failures READING one page which a wiki-wide sweep may shrug off, and its
     own comment says an unclassified new subclass is a bug; this one is
@@ -314,7 +324,7 @@ class CompositionTwinError(WikiStorageError):
         # false at once (a name whose combining marks are in non-canonical
         # order, or one built from a singleton like U+212A KELVIN SIGN), in
         # which case there is no short name for it and "another" is the
-        # honest answer -- `GET /pages` still lists the exact bytes.
+        # honest answer -- the page listing still gives the exact bytes.
         name = existing.rsplit("/", 1)[-1]
         if unicodedata.is_normalized("NFC", name):
             form = "NFC"
@@ -325,13 +335,15 @@ class CompositionTwinError(WikiStorageError):
         verb = "move to" if operation == "move" else "create"
         if segment is None:
             collision = "a page whose name looks identical already exists here"
-            remedy = "Use that page's exact spelling (GET /pages lists it)"
+            remedy = "Use that page's exact spelling (GET /pages, or the MCP list_pages tool, lists it)"
         else:
             collision = (
                 f"its {segment!r} path segment would be a second folder whose name looks "
                 "identical to a folder that already exists here"
             )
-            remedy = "Use that folder's exact spelling (GET /pages lists the pages inside it)"
+            remedy = (
+                "Use that folder's exact spelling (GET /pages, or the MCP list_pages tool, lists the pages inside it)"
+            )
         super().__init__(
             f"Cannot {verb} {path!r}: {collision}, "
             f"stored in {form} Unicode form -- the two names differ only in Unicode composition, "

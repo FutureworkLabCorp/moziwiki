@@ -861,11 +861,32 @@
       flows = kept;
       if (!flows.length) throw new Error("nothing was laid out");
       doc.classList.add("office-paged");
-      // One pass over the finished sheets. Anything still over its paper holds
-      // a unit that could not be cut; its sheet grows rather than spilling
-      // text onto the desk. This sweep is also the backstop that turns every
-      // off-by-one in the arithmetic above into a visibly tall sheet instead
-      // of text over the edge, which is how three of them were found.
+      // One pass over the finished sheets. TWO things put one over its paper,
+      // and for a round this comment named only the first.
+      //
+      // (1) A unit that could not be cut -- a table row, a bullet or a line
+      // taller than the page itself. Its sheet grows rather than spilling text
+      // onto the desk.
+      //
+      // (2) A HEADING AND THE BLOCK UNDER IT, never rechecked as a pair. When
+      // the block's first unit does not fit in what is left, `pushHeading`
+      // moves the heading onto the next page and charges `carried`; if the
+      // split is then refused -- by the orphan rule, or because the block has
+      // one unit and there was nothing to cut -- the block goes whole onto
+      // that same page as `cur = carried + own[i]`, and nothing tests that sum
+      // against `H`. Every block on such a sheet would have fitted alone,
+      // which is exactly the case (1) says cannot arise. Measured over 260
+      // generated documents (795 finished sheets, Chromium at 1600x1000): 228
+      // sheets over their paper, 3 of them this shape. The worst is 44px over
+      // a 1,056px Letter sheet whose measure is 864px, carrying a 19px heading
+      // and an 849px two-row table. The overflow is small, this sweep grows
+      // the sheet and no text spills -- so what was wrong is the stated
+      // REASON, and with it a reader's ability to tell an uncuttable unit from
+      // an arithmetic slip.
+      //
+      // This sweep is also the backstop that turns every off-by-one in the
+      // arithmetic above into a visibly tall sheet instead of text over the
+      // edge, which is how three of them were found.
       for (i = 0; i < flows.length; i++) {
         if (flows[i].offsetHeight > H + 1) flows[i].parentNode.classList.add("office-sheet-tall");
       }

@@ -36,6 +36,7 @@ from wiki_api.mcp_server import (
     external_changes,
     get_backlinks,
     get_recent_changes,
+    list_pages,
     mcp,
     move_page,
     orphan_assets,
@@ -1054,7 +1055,26 @@ def test_move_page_tool_honours_an_optional_base_version(wiki: Path):
 #: is the parametrized list because the property is "no spelling the consumer
 #: reads as a wildcard gets through", not "the literal `*` is rejected"; a new
 #: spelling goes here rather than into a second test.
-_WILDCARD_BASE_VERSIONS = ["*", " * ", "*,*", "1.0,*", "*,", ',"9.9", *', '\t*,"9.9"']
+#:
+#: The last three arrived in round 50, from `move_page`. That tool builds its
+#: header as `f'"{base_version}"'` rather than passing the value through, so a
+#: value carrying its own quote and comma ASSEMBLES a wildcard the raw string
+#: does not contain: `'", *, "'` becomes the header `"", *, ""`, whose middle
+#: part is a bare `*`. Every entry is exercised against BOTH write tools below,
+#: which is the point of one list -- `move_page` took the same argument name,
+#: fed the same `_if_match_satisfied`, and had no check at all until round 50.
+_WILDCARD_BASE_VERSIONS = [
+    "*",
+    " * ",
+    "*,*",
+    "1.0,*",
+    "*,",
+    ',"9.9", *',
+    '\t*,"9.9"',
+    '", *, "',
+    'x", *, "y',
+    'a",*,"b',
+]
 
 
 @pytest.mark.parametrize("wildcard", _WILDCARD_BASE_VERSIONS)
@@ -1088,6 +1108,174 @@ def test_update_page_refuses_the_wildcard_base_version(wiki: Path, wildcard: str
     base = run(read_page(path="Alpha.md"))["version"]
     run(update_page(path="Alpha.md", content="bob's edit\n", base_version=base, author="bob"))
     assert run(read_page(path="Alpha.md"))["content"] == "bob's edit\n"
+
+
+@pytest.mark.parametrize("wildcard", _WILDCARD_BASE_VERSIONS)
+def test_move_page_refuses_the_wildcard_base_version(wiki: Path, wildcard: str):
+    """Regression test for a confirmed round-50 audit finding: `move_page`
+    sent `if_match=f'"{base_version}"'` -- the model's string interpolated
+    into an RFC 7232 entity-tag list with no validation -- while
+    `update_page`, which takes the same argument name and feeds the same
+    `_if_match_satisfied`, had refused every wildcard spelling since round
+    48. So `base_version='", *, "'` became the header `"", *, ""`, whose
+    middle part is a bare wildcard, and the move applied against WHATEVER
+    the page said now. Measured before the fix: `'x", *, "y'`, `'", *, "'`
+    and `'a",*,"b'` each moved a page that had been rewritten to 1.1 since
+    the agent's 1.0 read, and reported `version: 1.1` as success.
+
+    The quoting is what both hid the hole -- a bare `*` becomes the
+    ordinary tag `"*"`, so a casual probe is refused by accident rather
+    than by any check -- and opened it, since nothing else could get a
+    comma-separated wildcard into that header. Hence the shared
+    `_WILDCARD_BASE_VERSIONS` list and one guard (`_checked_if_match`)
+    that inspects the raw value AND the header built from it, rather than
+    a second point check that could drift from the first the way this one
+    did.
+
+    `move_page`'s docstring makes the precondition a promise: pass it "when
+    the RENAME ITSELF depends on what the page currently says ... and want
+    the move to fail rather than apply if someone rewrote it in the
+    meantime."
+    """
+    run(create_page(path="Alpha.md", content="alice's work\n", author="alice"))
+    run(update_page(path="Alpha.md", content="alice's second edit\n", base_version="1.0", author="alice"))
+
+    with pytest.raises(RuntimeError, match=r"base_version"):
+        run(move_page(path="Alpha.md", new_path="Renamed.md", author="bob", base_version=wildcard))
+
+    assert run(read_page(path="Alpha.md"))["content"] == "alice's second edit\n"
+
+    # ...and a real version still moves, so this did not just break moves.
+    base = run(read_page(path="Alpha.md"))["version"]
+    run(move_page(path="Alpha.md", new_path="Renamed.md", author="bob", base_version=base))
+    assert run(read_page(path="Renamed.md"))["content"] == "alice's second edit\n"
+
+
+def test_a_conflict_that_is_really_a_wrong_tool_choice_says_which_tool(wiki: Path):
+    """Regression test for a confirmed round-50 audit finding.
+
+    `_as_tool_error`'s docstring argues for keeping storage's own message
+    on the ground that those messages are written for a human -- and
+    quoted "this page was modified by someone else" as the example. That
+    string exists nowhere in the codebase. What an agent really got for
+    the two commonest mistakes on a create/update-split write API was a
+    bare Python `None` repr and no remedy:
+
+        create_page on a page that exists   -> "expected None, found '1.0'"
+        update_page on a page that does not -> "expected '1.0', found None"
+
+    which is the terse-status-code shape the same docstring holds up as
+    the thing it avoids ("the reason has to be in the message text itself
+    or the model is left guessing what to do differently on the retry").
+    A model reading the first as an ordinary version conflict retries
+    `create_page` with `base_version`-shaped guesses, an argument
+    `create_page` does not accept.
+
+    Pins the remedy, and pins that an ORDINARY stale read did NOT get one
+    -- the sentence is keyed off the version pair, not bolted onto every
+    conflict.
+    """
+    run(create_page(path="E.md", content="a\n", author="m"))
+
+    with pytest.raises(RuntimeError) as created_twice:
+        run(create_page(path="E.md", content="x\n", author="m"))
+    assert "update_page" in str(created_twice.value)
+
+    with pytest.raises(RuntimeError) as updated_missing:
+        run(update_page(path="Nope.md", content="x\n", base_version="1.0", author="m"))
+    assert "create_page" in str(updated_missing.value)
+
+    # An ordinary stale read is left alone: both versions are real, the
+    # existing message already describes it, and the remedy is the one
+    # `update_page`'s own docstring gives.
+    with pytest.raises(RuntimeError) as stale:
+        run(update_page(path="E.md", content="x\n", base_version="9.9", author="m"))
+    assert "create_page" not in str(stale.value)
+    assert "update_page" not in str(stale.value)
+
+
+def test_the_move_marker_is_described_as_what_this_surface_can_actually_see(wiki: Path):
+    """Regression test for a confirmed round-50 audit finding: `move_page`'s
+    docstring told every agent the move "leaves a `[moved to ...]` marker
+    at the old path so an old link still leads somewhere". The marker is a
+    history-only commit with empty content, and there is no history tool on
+    this surface at all -- so an agent could not reach it by any route, and
+    a reader following an old link got "This page doesn't exist yet. Create
+    this page", not a forwarding address. `docs/SPEC.md` §4.7 and
+    `routers/pages.py` are careful and scope it to `GET .../history`; this
+    docstring dropped the qualification, to the one audience with no
+    `/history`.
+
+    Drives every tool here after a move and pins both halves: the marker
+    really is written (so the corrected sentence stays true), and nothing
+    on this surface shows it.
+    """
+    run(create_page(path="P.md", content="body\n", author="m"))
+    run(create_page(path="Linker.md", content="go [[P.md]]\n", author="m"))
+    run(move_page(path="P.md", new_path="Q.md", author="m"))
+
+    # The marker exists -- in history, which is not on this surface.
+    assert [entry.message for entry in mcp_storage().get_history("P.md")] == ["[moved to Q.md]"]
+
+    with pytest.raises(RuntimeError, match=r"Page not found: 'P.md'") as missing:
+        run(read_page(path="P.md"))
+    assert "Q.md" not in str(missing.value), "the old path does not forward"
+
+    assert run(check_links(content="see [[P.md]]"))["unresolved"] == ["P.md"]
+    assert run(list_pages())["paths"] == ["Linker.md", "Q.md"]
+    assert [c["path"] for c in run(get_recent_changes())["changes"]] == ["Linker.md", "Q.md"]
+
+    doc = move_page.__doc__ or ""
+    assert "still leads somewhere" not in doc
+    assert "rewrite_links" in doc
+
+
+def test_the_embed_rule_the_instructions_deploy_is_the_one_the_renderer_implements():
+    """Regression test for a confirmed round-50 audit finding: INSTRUCTIONS
+    told every agent that `![[Page.md]]` "embeds and actually pulls the
+    content in ... so it is not a cheap cross-reference", unconditionally.
+    Only the BLOCK rule transcludes -- `render.py`'s inline embed renderer
+    says so in its own comment, because it is registered on the inline
+    parser and can only emit inline-safe markup. In a list item, a table
+    cell, a blockquote, a heading, a callout body, inside emphasis or
+    mid-sentence, the same syntax renders `↳ embeds <a>Page.md</a>`: a
+    link. INSTRUCTIONS' own callout and table sections teach agents to
+    write inside exactly those constructs, and its warning ("use a plain
+    `[[link]]` unless you mean for the text to appear inline") is the kind
+    that makes a model AVOID the syntax rather than predict it.
+
+    Pinned against the real renderer rather than by reading the prose, so
+    the deployed instruction cannot drift from the behaviour it describes.
+    """
+    from wiki_api.mcp_server import INSTRUCTIONS  # noqa: PLC0415
+    from wiki_api.render import embed_context, render_page_html  # noqa: PLC0415
+
+    def html(markdown: str) -> str:
+        return render_page_html(
+            markdown,
+            ["Real.md"],
+            embed=embed_context(lambda path: "# Real\n\nTHE BODY OF REAL\n"),
+        )
+
+    assert "THE BODY OF REAL" in html("![[Real.md]]\n"), "the block form still transcludes"
+
+    inline_positions = {
+        "list item": "- ![[Real.md]]\n",
+        "table cell": "| a |\n|---|\n| ![[Real.md]] |\n",
+        "blockquote": "> ![[Real.md]]\n",
+        "heading": "# ![[Real.md]]\n",
+        "mid-sentence": "before ![[Real.md]] after\n",
+        "emphasis": "**![[Real.md]]**\n",
+    }
+    for label, markdown in inline_positions.items():
+        rendered = html(markdown)
+        assert "THE BODY OF REAL" not in rendered, f"{label} does not transclude"
+        assert "wiki-embed-note" in rendered, f"{label} renders the labeled link"
+
+    # ...and the deployed rule says so, rather than promising transclusion
+    # everywhere.
+    assert "ON A LINE OF ITS OWN" in INSTRUCTIONS
+    assert "ONLY that block\n  position transcludes" in INSTRUCTIONS
 
 
 # -- round 48 ---------------------------------------------------------------

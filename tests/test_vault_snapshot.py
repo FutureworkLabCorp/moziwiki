@@ -252,3 +252,216 @@ def test_a_branch_that_already_has_commits_is_never_switched_away_from(tmp_path:
     assert result.returncode == 0, result.stdout + result.stderr
     assert "NOTE: on branch 'main', expected 'snapshot/testhost'" in result.stdout, result.stdout
     assert _git("symbolic-ref", "--short", "HEAD", cwd=root).stdout.strip() == "main"
+
+
+def test_the_restore_proof_passes_on_a_vault_this_tool_set_up(vault: Path) -> None:
+    """The other side of the test below: the second, opposite enumeration must
+    not fire on a vault whose only excluded paths are the ones
+    `vault.gitignore` declares (the status file, Obsidian's window state,
+    `.DS_Store`), or the weekly proof cries wolf on every correct install."""
+    (vault / ".obsidian").mkdir()
+    (vault / ".obsidian" / "workspace.json").write_text("{}\n", encoding="utf-8")
+    (vault / ".DS_Store").write_bytes(b"\x00")
+
+    result = _run("snapshot.sh", vault, VERIFY_EVERY_DAYS="7")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "restore verified:" in result.stdout, result.stdout
+    assert "in NO snapshot" not in result.stdout, result.stdout
+
+
+def test_the_restore_proof_fails_when_vault_content_is_in_no_snapshot(tmp_path: Path) -> None:
+    """Absence is the one failure the byte comparison is structurally blind to.
+
+    Every other clause of `run_verify` enumerates the CLONE, so a file that is
+    in the vault and in no commit anywhere cannot appear in any of them --
+    "byte comparison catches what nobody predicted" was never true of it.
+
+    The route in is real and documented: `init-vault-repo.sh` deliberately
+    leaves a pre-existing `.gitignore` alone (it only prints a NOTE), so a
+    vault that already hid `attachments/` before it was ever a snapshot repo
+    hides it forever. Measured before the fix: `restore verified: 4 files
+    byte-identical`, with `attachments/report.md` in no commit and the wiki's
+    banner reading `ok`.
+    """
+    root = tmp_path / "vault"
+    (root / ".srcs").mkdir(parents=True)
+    (root / "note.md").write_text("hello\n", encoding="utf-8")
+    (root / ".srcs" / "note.md.srcs").write_text("history\n", encoding="utf-8")
+    (root / ".gitignore").write_text("attachments/\n", encoding="utf-8")
+
+    init = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+        ["/bin/bash", str(TOOL_DIR / "init-vault-repo.sh"), str(root), str(tmp_path / "vault.git")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig")},
+    )
+    assert init.returncode == 0, init.stdout + init.stderr
+    assert "already exists and differs -- leaving it alone" in init.stdout, init.stdout
+
+    (root / "attachments").mkdir()
+    (root / "attachments" / "report.md").write_text("IRREPLACEABLE\n", encoding="utf-8")
+
+    result = _run("snapshot.sh", root, VERIFY_EVERY_DAYS="7")
+
+    assert result.returncode == 0, "the snapshot itself succeeded -- verification is not allowed to fail it"
+    assert "RESTORE VERIFICATION FAILED" in result.stdout, result.stdout
+    assert "1 vault file(s) are in NO snapshot" in result.stdout, result.stdout
+    assert "attachments/report.md" in result.stdout, result.stdout
+
+
+def test_a_zero_padded_threshold_is_read_in_base_ten_and_not_as_octal(vault: Path) -> None:
+    """`$(( ))` reads a leading zero as OCTAL, and the size guard is the one
+    place a bash arithmetic expansion touches an operator's value.
+
+    Measured on a 381.5 MiB vault before the fix: `SIZE_WARN_MB=0500` warned at
+    320 MiB -- 120 MiB early -- and printed `over the 0500 MiB mark`, so the
+    number the guard compared against and the number it reported to a person
+    were different. That is the wrong-unit shape one file over from
+    `office.py`, and it fails toward warning about the wrong thing.
+    """
+    (vault / "big.md").write_text("x" * 9_500_000, encoding="utf-8")  # ~9.1 MiB
+
+    # Octal 010 is 8, decimal 010 is 10. A ~9 MiB vault is between them, so this
+    # run warns if and only if the value was read as octal.
+    padded = _run("snapshot.sh", vault, SIZE_WARN_MB="010")
+    assert "over the" not in padded.stdout, padded.stdout
+
+    (vault / "big.md").write_text("x" * 13_000_000, encoding="utf-8")  # ~12.4 MiB
+    over = _run("snapshot.sh", vault, SIZE_WARN_MB="010")
+    assert "over the 10 MiB mark" in over.stdout, "and it reports the number it actually used"
+
+
+def test_a_zero_padded_threshold_that_is_not_legal_octal_still_guards(vault: Path) -> None:
+    """The louder half of the same defect, which was still silent where it
+    counts: `0800` is not a legal octal literal, so `$((SIZE_WARN_MB * 1024))`
+    printed `value too great for base` to stderr, the `[ ]` around it returned
+    non-zero, and NO warning could ever be emitted at any vault size."""
+    (vault / "big.md").write_text("x" * 2_000_000, encoding="utf-8")
+
+    result = _run("snapshot.sh", vault, SIZE_WARN_MB="0800")
+
+    assert "value too great for base" not in result.stderr, result.stderr
+    assert "over the" not in result.stdout, "2 MiB is under 800 MiB"
+
+    (vault / "big.md").write_text("x" * 2_000_000, encoding="utf-8")
+    live = _run("snapshot.sh", vault, SIZE_WARN_MB="01")
+    assert "over the 1 MiB mark" in live.stdout, "and the guard is live, not merely quiet"
+
+
+def test_a_threshold_wider_than_nine_digits_is_refused_instead_of_wrapping(vault: Path) -> None:
+    """bash arithmetic is 64-bit and wraps in silence: `99999999999999999999`
+    became 7766279631452241919 and the vault could never be over the mark
+    again. Nine digits is the bound -- 999999999 MiB is a petabyte of vault and
+    `* 1024` still fits -- and both of its sides are written out here rather
+    than derived, because a test that recomputes the bound cannot see it move.
+    """
+    (vault / "big.md").write_text("x" * 2_000_000, encoding="utf-8")
+
+    accepted = _run("snapshot.sh", vault, SIZE_WARN_MB="999999999")
+    refused = _run("snapshot.sh", vault, SIZE_WARN_MB="1000000000")
+    wrapped = _run("snapshot.sh", vault, SIZE_WARN_MB="99999999999999999999")
+
+    assert "999999999" not in accepted.stdout, "nine digits is accepted in silence"
+    assert "SIZE_WARN_MB='1000000000' has more than 9 digits -- falling back to 500" in refused.stdout
+    assert "has more than 9 digits -- falling back to 500" in wrapped.stdout
+
+
+def test_a_zero_padded_verify_interval_still_means_off(vault: Path) -> None:
+    """`VERIFY_EVERY_DAYS=00` is the same class one setting over: all digits, so
+    it passed validation; not the string `0`, so it never matched the test that
+    means "off"; and `int("00")` made `age.days >= 0` true forever, so "off"
+    ran a full clone and byte-compare on every 15-minute tick."""
+    result = _run("snapshot.sh", vault, VERIFY_EVERY_DAYS="00")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "verifying that this backup restores" not in result.stdout, result.stdout
+
+
+def test_a_wiki_that_answers_with_an_error_is_not_filed_as_no_response(vault: Path) -> None:
+    """ "Nothing is listening" and "the wiki answered 500" are opposite
+    diagnoses, and `curl -f` fails identically on both.
+
+    `$summary` is not only logged: it is the body of every snapshot commit, so
+    filing an erroring wiki under the phrase that names the normal
+    Obsidian-only case wrote the misdiagnosis permanently into the backup --
+    while the state the reconcile-first ordering exists to prevent (a live
+    `.md` no `.srcs` records) was exactly the state that snapshot froze.
+    """
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 -- BaseHTTPRequestHandler's own spelling
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        (vault / "note.md").write_text("edited out of band\n", encoding="utf-8")
+        result = _run("snapshot.sh", vault, WIKI_URL=f"http://127.0.0.1:{server.server_port}")
+    finally:
+        server.shutdown()
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "no response from" not in result.stdout, result.stdout
+    assert "reconcile: FAILED" in result.stdout, result.stdout
+    assert "out-of-band edits are NOT in history" in result.stdout, result.stdout
+    body = _git("-C", str(vault), "log", "-1", "--format=%B").stdout
+    assert "reconcile: FAILED" in body, body
+    assert "no response from" not in body, "and the commit does not carry the wrong diagnosis either"
+
+
+@pytest.mark.parametrize(
+    ("directory", "why"),
+    [
+        ("R&D", "`&` in a sed replacement means 'the text that matched'"),
+        ("a<b", "`<` is XML markup in the plist's own text nodes"),
+        ("a|b", "`|` ended sed's own s/// command"),
+    ],
+)
+def test_the_plist_names_a_script_that_exists_whatever_the_checkout_is_called(
+    tmp_path: Path, directory: str, why: str
+) -> None:
+    """The installer's paths come off the filesystem, and a path may contain
+    any of these.
+
+    Only the first was silent, which makes it the dangerous one: measured, a
+    checkout under `R&D/` produced `.../R__SCRIPT__D/.../snapshot.sh` in a
+    plist that is still valid XML, `launchctl bootstrap` accepted it, the
+    script printed `installed`, and launchd ran a nonexistent path every 15
+    minutes, exiting 127 forever -- reproducing the very accident whose
+    documented recovery is to re-run this script.
+    """
+    import plistlib
+
+    checkout = tmp_path / directory / "simplercs-wiki" / "tools"
+    checkout.mkdir(parents=True)
+    shutil.copytree(TOOL_DIR, checkout / "vault-snapshot")
+    home = tmp_path / "home"
+    home.mkdir()
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    (stub_bin / "launchctl").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    (stub_bin / "launchctl").chmod(0o755)
+
+    result = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+        ["/bin/bash", str(checkout / "vault-snapshot" / "install-launchd.sh")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "HOME": str(home), "PATH": f"{stub_bin}:{os.environ['PATH']}"},
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    plist = home / "Library" / "LaunchAgents" / "com.futureworklab.simplercs-wiki.vault-snapshot.plist"
+    parsed = plistlib.loads(plist.read_bytes())
+    named = Path(parsed["ProgramArguments"][1])
+    assert named == checkout / "vault-snapshot" / "snapshot.sh", why
+    assert named.is_file(), "the timer would exit 127 every 15 minutes and say nothing"

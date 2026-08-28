@@ -1254,6 +1254,22 @@ def recent_changes_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -
     )
 
 
+#: The HTML search page's result ceiling, named once because it is read
+#: twice: `storage.search(q, limit=...)` and the `truncated` flag the
+#: template turns into "(stopped at the limit -- there may be more)". Round
+#: 50 found the number written out as a bare `100` in BOTH places, forty
+#: lines apart -- so raising only the `search()` call left `truncated` as
+#: `len(hits) >= 100`, true for every full-ish page of results and firing
+#: the banner when nothing was cut, while raising only the flag stopped it
+#: firing when everything was. Either edit is the natural one to make
+#: alone, and the whole suite stayed green through both. `routers/wiki.py`
+#: (the JSON half) already had the correct shape -- `limit=limit` and
+#: `len(hits) >= limit` -- so this was the one copy that duplicated the
+#: literal instead of reusing the value. Not shared with `storage.search`'s
+#: own default of 20: that is a different number for a different caller.
+_SEARCH_VIEW_LIMIT = 100
+
+
 @router.get("/search-page")
 def search_view(
     storage: Annotated[WikiStorage, Depends(get_storage)],
@@ -1274,7 +1290,7 @@ def search_view(
     `search()` answers `[]` to one by contract.
     """
     try:
-        hits = storage.search(q, limit=100) if q.strip() else []
+        hits = storage.search(q, limit=_SEARCH_VIEW_LIMIT) if q.strip() else []
         sidebar = _sidebar_model(storage)
     except (StorageMisconfiguredError, StorageAccessError) as exc:
         # Same "HTML shell, not raw JSON" handling every other route in
@@ -1292,7 +1308,7 @@ def search_view(
         # `>=`, matching the JSON endpoint's own `truncated` -- scanning
         # STOPS at the limit, so a full result set means "there may be
         # more", not "there are exactly this many".
-        truncated=len(hits) >= 100,
+        truncated=len(hits) >= _SEARCH_VIEW_LIMIT,
         sidebar=sidebar,
     )
 

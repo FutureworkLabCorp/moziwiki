@@ -63,6 +63,32 @@ logger = logging.getLogger(__name__)
 # why the default schema was actively wrong here, not just incomplete.
 router = APIRouter(prefix="/pages", tags=["pages"], responses={422: {"model": ErrorDetail}})
 
+# Round 50 drove every route/method pair on this router and diffed the real
+# status against the published spec: seven of the eight were short one or two
+# reachable codes, while `routers/assets.py`'s own comment was telling readers
+# that keeping the spec exhaustive is this codebase's practice. Two shapes
+# account for all of them, so they are named once here rather than respelled
+# per route.
+#
+# 400: every route with a `{path}` parameter can produce it --
+# `_normalize_rel_path()` raises `InvalidPagePathError` for an empty, `.` or
+# `..` segment and `errors.py`'s app-wide handler answers 400 `ErrorDetail`.
+# `POST /{path}/move` can raise it for the DESTINATION too.
+#
+# 404: every route that has to find an existing page (or an existing version
+# of one). `GET /{path}/backlinks` deliberately does not -- see its own
+# comment -- and `GET ""` has no path parameter, so those two are the only
+# routes here that keep the bare router-level block.
+_BAD_PATH_RESPONSE = {
+    "model": ErrorDetail,
+    "description": "The page path has an empty, `.` or `..` segment.",
+}
+_NO_SUCH_PAGE_RESPONSE = {"model": ErrorDetail, "description": "No such page."}
+_NO_SUCH_PAGE_OR_VERSION_RESPONSE = {
+    "model": ErrorDetail,
+    "description": "No such page, or no such version of it.",
+}
+
 # Documents the `ETag` header `read_page`/`write_page` both set imperatively
 # on the injected `Response` object (`response.headers["ETag"] = ...`
 # below) -- found auditing this in round 29: FastAPI can only include a
@@ -285,7 +311,10 @@ def list_pages(storage: Annotated[WikiStorage, Depends(get_storage)]) -> list[Pa
 # -- suffixed routes: must come before the bare "/{path:path}" read below --
 
 
-@router.get("/{path:path}/history")
+@router.get(
+    "/{path:path}/history",
+    responses={400: _BAD_PATH_RESPONSE, 404: _NO_SUCH_PAGE_RESPONSE},
+)
 def get_history(
     path: str,
     storage: Annotated[WikiStorage, Depends(get_storage)],
@@ -309,7 +338,14 @@ def get_history(
     return [HistoryEntryRead(**asdict(entry)) for entry in storage.get_history(path, limit=limit)]
 
 
-@router.get("/{path:path}/versions/{version:version}", responses={200: {"headers": _VERSION_ETAG_RESPONSE_HEADER}})
+@router.get(
+    "/{path:path}/versions/{version:version}",
+    responses={
+        200: {"headers": _VERSION_ETAG_RESPONSE_HEADER},
+        400: _BAD_PATH_RESPONSE,
+        404: _NO_SUCH_PAGE_OR_VERSION_RESPONSE,
+    },
+)
 def get_version(
     path: str,
     version: str,
@@ -344,7 +380,10 @@ def get_version(
     return _page_read(storage, page)
 
 
-@router.get("/{path:path}/diff")
+@router.get(
+    "/{path:path}/diff",
+    responses={400: _BAD_PATH_RESPONSE, 404: _NO_SUCH_PAGE_OR_VERSION_RESPONSE},
+)
 def diff_versions(
     path: str,
     a: str,
@@ -379,7 +418,7 @@ def diff_versions(
     return DiffRead(path=result.path, version_a=a, version_b=b, diff=result.diff)
 
 
-@router.get("/{path:path}/backlinks")
+@router.get("/{path:path}/backlinks", responses={400: _BAD_PATH_RESPONSE})
 def get_backlinks(
     path: str,
     storage: Annotated[WikiStorage, Depends(get_storage)],
@@ -397,7 +436,9 @@ def get_backlinks(
 @router.post(
     "/{path:path}/move",
     responses={
-        404: {"model": ErrorDetail, "description": "No such page."},
+        400: _BAD_PATH_RESPONSE
+        | {"description": "The SOURCE or the DESTINATION path has an empty, `.` or `..` segment."},
+        404: _NO_SUCH_PAGE_RESPONSE,
         409: {
             "model": ErrorDetail,
             "description": (
@@ -464,7 +505,14 @@ def move_page(
     return MoveRead(**asdict(result))
 
 
-@router.get("/{path:path}", responses={200: {"headers": _ETAG_RESPONSE_HEADER}})
+@router.get(
+    "/{path:path}",
+    responses={
+        200: {"headers": _ETAG_RESPONSE_HEADER},
+        400: _BAD_PATH_RESPONSE,
+        404: _NO_SUCH_PAGE_RESPONSE,
+    },
+)
 def read_page(
     path: str,
     response: Response,
@@ -517,14 +565,26 @@ def read_page(
     # the handler for why), and the read `write_page()` does do instead --
     # capturing an out-of-band edit before overwriting it -- deliberately
     # SKIPS a non-UTF-8 live file rather than raising `PageEncodingError`
-    # (see `_capture_out_of_band_edit`'s docstring). Both are left
+    # (see `_capture_out_of_band_edit`'s docstring). 412 is still the one
+    # that's genuinely unique to this route's own advertised feature
+    # (If-Match/If-None-Match) rather than generic path validation.
+    #
+    # What this comment used to conclude from that -- "Both are left
     # undocumented same as every other route in this file that can
-    # 400/404 -- 412 is the one that's genuinely unique to this route's
-    # own advertised feature (If-Match/If-None-Match), not a generic
-    # path-validation failure already implied by every route accepting a
-    # `{path:path}` parameter.
+    # 400/404 ... already implied by every route accepting a `{path:path}`
+    # parameter" -- was revisited in round 50 and is no longer what the
+    # file does. "Implied" is not something a generated client can read:
+    # an openapi-generator/orval consumer builds its typed union from
+    # `responses` alone, so an undeclared 400 arrives as a protocol
+    # violation, not as a branch. And the claim did not hold across the
+    # app either -- `routers/assets.py`'s own `304` comment states
+    # exhaustiveness for "every genuinely reachable status code" as this
+    # codebase's practice, and its `/preview` sibling already declared its
+    # 404. Round 50 drove all ten short route/method pairs and closed
+    # them; see `_BAD_PATH_RESPONSE` at the top of this module.
     responses={
         200: {"headers": _ETAG_RESPONSE_HEADER},
+        400: _BAD_PATH_RESPONSE,
         201: {"model": PageRead, "description": "Page created", "headers": _ETAG_RESPONSE_HEADER},
         # 409 added in round 47's second pass, alongside the storage-layer
         # gate that produces it. This is the only 409 this route can return
@@ -672,6 +732,7 @@ def write_page(
     # other route built around RFC 7232 If-Match semantics (round 19/21),
     # and routinely returns this same richer ConflictErrorDetail body.
     responses={
+        400: _BAD_PATH_RESPONSE,
         412: {"model": ConflictErrorDetail, "description": "Precondition Failed (If-Match)"},
         428: {
             "model": ErrorDetail,

@@ -170,10 +170,21 @@ def _if_modified_since_matches(if_modified_since: str, mtime: float) -> bool:
     Since` from a client is the client's own problem, not something worth
     rejecting the request over when the correct, safe fallback (serve the
     file normally) costs nothing.
+
+    `OverflowError` is in that tuple because on CPython 3.13.0-3.13.14
+    (the repo's own venv is 3.13.5; `pyproject.toml` allows anything
+    `>=3.13`) `parsedate_to_datetime()` builds its `datetime` with no
+    guard of its own, so a year or a timezone offset that overflows the
+    C int escapes as a bare `OverflowError` -- NOT the `ValueError`
+    3.13.15+ re-raises it as. `If-Modified-Since: Thu, 01 Jan
+    999999999999 00:00:00 GMT` (and `... +99999999999999999999`) turned
+    every asset URL into a 500 on those interpreters. The paragraph above
+    is written as a property of THIS function, so it has to hold on every
+    interpreter this project supports, not just the newest one.
     """
     try:
         since = parsedate_to_datetime(if_modified_since)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     if since.tzinfo is None:
         # Legacy (pre-RFC-7231, e.g. asctime-style) HTTP-date formats
@@ -237,7 +248,14 @@ def _resolved_office_path(path: str, storage: WikiStorage):
     # entry from being added alongside; the `$ref` is built from the class so
     # it cannot be typo'd, and `test_preview_documents_its_error_bodies_as_
     # json_because_that_is_what_it_sends` fails if it ever dangles.
-    responses={404: _JSON_ERROR_RESPONSE, 422: _JSON_ERROR_RESPONSE},
+    #
+    # `400` joined them in round 50: `resolve_readable_path()` raises
+    # `InvalidPagePathError` here exactly as it does on the sibling route
+    # (`GET /assets/../etc/x.docx/preview` -> 400 `{"detail": "Invalid page
+    # path ..."}`), and the app-wide handler in `errors.py` turns it into
+    # the same JSON shape. Same media-type reasoning as 404 and 422, so it
+    # gets the same literal block rather than a `model` key.
+    responses={400: _JSON_ERROR_RESPONSE, 404: _JSON_ERROR_RESPONSE, 422: _JSON_ERROR_RESPONSE},
 )
 def preview_asset(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
     """The readable contents of one `.xlsx`/`.docx`, as an HTML fragment.
@@ -314,7 +332,40 @@ def preview_asset(path: str, storage: Annotated[WikiStorage, Depends(get_storage
     # round 29's ETag headers, etc.) rather than letting a real response
     # shape go undocumented. No body/model on this one at all -- RFC 7232
     # §4.1: a 304 MUST NOT carry a message body.
-    responses={304: {"description": "Not Modified (conditional GET via If-None-Match/If-Modified-Since)"}},
+    #
+    # Round 50 found that sentence sitting on the one route that did not
+    # follow it: `{304}` was the whole block, while this function raises
+    # 404 twice (missing / not-allowlisted / unreadable), lets
+    # `InvalidPagePathError` out as 400, and hands Starlette's
+    # `FileResponse` the `Range` header, which answers 206, 416 or its own
+    # plain-text 400. All five were driven and are listed here now.
+    #
+    # 400 and 416 carry NO `model`: this is the one route where a status
+    # has two different body shapes -- an invalid path is `errors.py`'s
+    # JSON `ErrorDetail`, a malformed `Range` is Starlette's own
+    # `text/plain` "Range header: range must be requested" -- and a 416 is
+    # sent with an empty body and a `Content-Range: bytes */<size>`.
+    # Declaring one schema for either would publish a contract the route
+    # breaks half the time, which is the failure this block exists to
+    # avoid; a description-only entry says "reachable, shape varies",
+    # which is true.
+    responses={
+        206: {"description": "Partial Content (a satisfiable `Range` request)."},
+        304: {"description": "Not Modified (conditional GET via If-None-Match/If-Modified-Since)"},
+        400: {
+            "description": (
+                "Invalid asset path (JSON `ErrorDetail`), or a malformed `Range` header "
+                "(`text/plain`, from Starlette's own `FileResponse`)."
+            )
+        },
+        # A plain `model` key here, not `_JSON_ERROR_RESPONSE`: that literal
+        # block exists for `/preview` alone, whose `HTMLResponse` class would
+        # otherwise file `ErrorDetail` under `text/html`. `FileResponse.
+        # media_type` is None, so this route's errors already fall back to
+        # `application/json` on their own -- see that route's own comment.
+        404: {"model": ErrorDetail, "description": "No such readable, allowlisted asset."},
+        416: {"description": "Range Not Satisfiable -- empty body, `Content-Range: bytes */<size>`."},
+    },
 )
 def get_asset(path: str, request: Request, storage: Annotated[WikiStorage, Depends(get_storage)]) -> Response:
     if not isinstance(storage, LocalFileStorage):

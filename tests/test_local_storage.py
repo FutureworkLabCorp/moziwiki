@@ -6,6 +6,7 @@ prove `_normalize_rel_path` itself rejects a raw ".." segment is to call
 the storage layer directly, bypassing the HTTP client entirely.
 """
 
+import errno
 import logging
 import os
 import shutil
@@ -9091,3 +9092,252 @@ def test_canonicalizing_a_folder_one_page_at_a_time_is_the_trade_this_takes(
     assert sorted(storage.list_page_paths()) == [_TWIN_DIR_NFC + "/a.md", _TWIN_DIR_NFC + "/b.md"]
     assert len(storage.get_history(_TWIN_DIR_NFC + "/a.md")) == 1, "the rename carried the history with it"
     assert storage.write_page(_TWIN_DIR_NFC + "/c.md", "c\n", author="alice").path == _TWIN_DIR_NFC + "/c.md"
+
+
+# -- regression tests for round-50 audit findings ---------------------------
+
+
+def _vault_fingerprint(root: Path) -> list[str]:
+    """Every path under the vault, directories included.
+
+    The directories are the point: the round-35 guards below use a FLAT page
+    path, for which `history_path.parent` is `.srcs` itself, so the directory
+    half of a rejected DELETE's side effect is structurally invisible to them.
+    """
+    return sorted(p.relative_to(root).as_posix() + ("/" if p.is_dir() else "") for p in root.rglob("*"))
+
+
+def test_a_rejected_delete_of_a_nested_page_leaves_the_vault_byte_identical(
+    storage: LocalFileStorage,
+) -> None:
+    """Round 35 removed the stray zero-commit `.srcs` FILE from delete_page()'s
+    404 and 412 branches. The same `history_path.parent.mkdir(parents=True,
+    exist_ok=True)` one line above created the whole PARENT DIRECTORY CHAIN
+    too, and nothing removed that -- so a request answering `404 Page not
+    found` permanently mutated the vault, in directories named entirely by the
+    caller. This POC has no auth (`dependencies.get_author`), which made a
+    loop of 404ing DELETEs unauthenticated, unbounded directory and inode
+    creation under WIKI_ROOT: 500 requests measured 5,564 leftover
+    directories, none of which any operation this app exposes ever reclaimed.
+
+    Asserted as a whole-vault fingerprint rather than as "that one directory
+    is gone", because the property is the one every other failure path in
+    `local.py` goes to lengths to hold: a request that answered 4xx left the
+    store exactly as it found it."""
+    storage.write_page("keep.md", "x\n", author="alice")
+    before = _vault_fingerprint(storage.root)
+
+    with pytest.raises(PageNotFoundError):
+        storage.delete_page("never/existed/at/all.md", author="alice")
+
+    assert _vault_fingerprint(storage.root) == before, "a 404 DELETE created directories under .srcs"
+
+    with pytest.raises(PageConflictError):
+        storage.delete_page("also/never/here.md", author="alice", if_match='"9.9"')
+
+    assert _vault_fingerprint(storage.root) == before, "a 412 DELETE created directories under .srcs"
+
+
+def test_the_stray_history_cleanup_keeps_a_directory_another_page_still_needs(
+    storage: LocalFileStorage,
+) -> None:
+    """The constraint the walk-up must not break. `rmdir()` per level, first
+    non-empty one wins, and the floor is `.srcs` itself -- a fixture of the
+    vault, not debris."""
+    storage.write_page("sub/Note.md", "y\n", author="alice")
+    before = _vault_fingerprint(storage.root)
+
+    with pytest.raises(PageNotFoundError):
+        storage.delete_page("sub/deep/other.md", author="alice")
+
+    assert _vault_fingerprint(storage.root) == before
+    assert (storage.root / ".srcs" / "sub" / "Note.md.srcs").is_file(), "the sibling's real history survived"
+    assert (storage.root / ".srcs").is_dir(), ".srcs itself is never the debris"
+    assert storage.get_history("sub/Note.md")
+
+
+def _scandir_that_deletes(victim: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Makes `os.scandir(victim)` race a real `rmtree(victim)` and lose.
+
+    The ENOENT the walk then sees comes from the real filesystem, not from a
+    fabricated exception: this is exactly what `_remove_empty_ancestor_directories()`
+    does to a page directory on every `delete_page()`/`move_page()` of a
+    nested page, landing inside the window `Path.walk()` leaves between
+    listing a parent and `scandir()`-ing its child.
+    """
+    real_scandir = os.scandir
+
+    def scandir_racing_a_delete(path=".", *args, **kwargs):  # type: ignore[no-untyped-def]
+        # `shutil.rmtree` scans by FILE DESCRIPTOR on this platform, so the
+        # type check is not defensive padding -- without it the cleanup this
+        # hook triggers re-enters the hook with an int.
+        if isinstance(path, (str, os.PathLike)) and Path(path) == victim:
+            shutil.rmtree(victim)
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", scandir_racing_a_delete)
+
+
+def test_the_vault_walk_treats_a_directory_that_vanished_mid_walk_as_gone_not_as_denied(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 40 gave the vault walk an `on_error` that re-raises EVERY OSError
+    `os.scandir()` raises, reasoning entirely about permissions. ENOENT is not
+    a permission problem and it is not exotic: `Path.walk()` `scandir()`s a
+    directory after its parent already listed it, and this very class
+    `rmdir()`s page directories inside that window on every `delete_page()`/
+    `move_page()` of a nested page. Two ordinary requests -- one deleting
+    `folder/sub/page.md`, one loading any wiki page -- collided, and the
+    listing 500'd: measured at 124 `StorageAccessError` out of 705
+    `list_page_paths()` calls under a create/delete loop, which is `GET
+    /pages`, `/recent-changes`, `/graph`, `/search`, backlinks AND the sidebar
+    rendered on every HTML page.
+
+    `rglob()` skipped a vanished directory silently and was RIGHT to: it is
+    the same "deleted between the snapshot and now" race `_safe_exists()`,
+    `list_pages()`, `get_link_graph()`, `orphaned_assets()` and
+    `_reconcile_one()` each already document as ordinary and continue past.
+    `StorageAccessError` is also the wrong answer on its own terms -- its
+    docstring promises "the path is fine, the OS just won't let this process
+    touch it" and "a different request input wouldn't avoid it", and the
+    identical request retried immediately succeeds."""
+    storage.write_page("keep.md", "x\n", author="alice")
+    storage.write_page("folder/sub/page.md", "y\n", author="alice")
+    _scandir_that_deletes(storage.root / "folder" / "sub", monkeypatch)
+
+    assert storage.list_page_paths() == ["keep.md"]
+
+
+def test_the_history_walk_treats_a_directory_that_vanished_mid_walk_as_gone_not_as_denied(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same shape, reported and fixed separately because the reachability
+    argument differs: nothing in this class ever `rmdir()`s under `.srcs`, so
+    the trigger is the out-of-band mutation this module's own docstring calls
+    first class -- a folder deleted in Obsidian, a `git checkout`, a
+    Dropbox/JuiceFS sync reconciling a removed subtree. `GET /external-changes`
+    is the surface, and it answered 500 while telling the operator to go look
+    for a permission problem that does not exist."""
+    storage.write_page("keep.md", "x\n", author="alice")
+    storage.write_page("folder/sub/page.md", "y\n", author="alice")
+    _scandir_that_deletes(storage.root / ".srcs" / "folder" / "sub", monkeypatch)
+
+    assert storage.list_history_paths() == ["keep.md"]
+
+
+def test_both_walks_still_raise_for_a_directory_that_is_there_but_unreadable(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The half of `on_error` that must NOT have been widened. EACCES is the
+    failure round 40 added it for -- a `chmod 000` subtree silently shrinking
+    the answer, so a page went invisible from every listing while staying
+    readable by direct path -- and skipping ENOENT must not reach it."""
+    storage.write_page("keep.md", "x\n", author="alice")
+    storage.write_page("folder/sub/page.md", "y\n", author="alice")
+    real_scandir = os.scandir
+
+    def scandir_denying(path=".", *args, **kwargs):  # type: ignore[no-untyped-def]
+        if isinstance(path, (str, os.PathLike)) and Path(path).name == "sub":
+            raise PermissionError(errno.EACCES, "simulated locked-down subtree", str(path))
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", scandir_denying)
+
+    with pytest.raises(StorageAccessError):
+        storage.list_page_paths()
+    with pytest.raises(StorageAccessError):
+        storage.list_history_paths()
+
+
+def test_unresolved_assets_reports_a_target_that_is_ambiguous_by_unicode_composition(
+    storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`unresolved_assets`' docstring said composition-twin ambiguity is NOT
+    caught, "the exact-path rung takes the first match". The resolver it
+    documents does the opposite and says so in its own comment: returning the
+    first of two exact matches was "the SILENT PICK D4 exists to forbid".
+    Pinned here because that sentence is the only place a reader is told what
+    `check_links` does not catch, and acting on it means either building a
+    second detector for a case already covered or discounting a clean answer
+    on a twin-bearing vault.
+
+    The listing is substituted rather than written to disk: APFS FOLDS the two
+    compositions, so the pair cannot be created on the dev box at all, and
+    this assertion has to hold on the machine the suite actually runs on. The
+    on-disk half is `composition_preserving_fs`'s job."""
+    nfc = unicodedata.normalize("NFC", "회의.png")
+    nfd = unicodedata.normalize("NFD", "회의.png")
+    assert nfc != nfd
+    monkeypatch.setattr(storage, "list_asset_paths", lambda: [f"attachments/{nfc}", f"attachments/{nfd}"])
+
+    assert storage.unresolved_assets(f"![[attachments/{nfc}]]") == [f"attachments/{nfc}"], (
+        "the exact-path rung picked one of the two twins"
+    )
+    assert storage.unresolved_assets(f"![[{nfd}]]") == [nfc], "the bare-name rung picked one of the two twins"
+
+
+def test_the_storage_scan_budgets_are_small_enough_to_be_budgets() -> None:
+    """Every bound in this module is pinned in ABSOLUTE units, not only
+    against a fixture derived from itself.
+
+    Round 50 raised all four 100x with the suite green. Every test around them
+    either monkeypatches the constant DOWN (`_MAX_AGGREGATE_SCAN_BYTES` at
+    10_000, `_MAX_ORPHAN_EMBED_BYTES` at 100) or builds its fixture FROM it
+    (`_MAX_ORPHAN_RENDER_BYTES + 1`, `_MAX_ORPHAN_EMBED_EXPANSIONS + 50`), so
+    raising the constant raises the fixture with it. The one test that touches
+    a shipped value, `test_get_link_graph_and_get_backlinks_never_scan_content
+    _beyond_the_default_budget`, asserts the default does NOT bite on a
+    two-page fixture -- which constrains it from BELOW. Nothing constrained
+    any of them from above. This is `test_office_preview.py`'s
+    `test_the_display_budgets_are_small_enough_to_be_budgets` applied to the
+    module that holds the bounds that matter most.
+
+    `_MAX_AGGREGATE_SCAN_BYTES` IS the per-request heap ceiling, and the
+    relationship is linear. Measured on this dev box over a 12-page corpus of
+    975,008-byte pages (11,700,096 bytes on disk), `tracemalloc` peak of ONE
+    `get_link_graph()`: 9.5 MB at a 2 MB cap, 11.4 MB at 4 MB, 15.3 MB at
+    8 MB, 19.2 MB at 12 MB, and 19.2 MB again at the shipped 500 MB -- the
+    corpus runs out first. Peak is cap + ~7.4 MB until the corpus is
+    exhausted, so at 500 MB one unauthenticated `GET /graph` is bounded near
+    half a gigabyte and at 50 GB it is bounded by nothing a machine has.
+
+    The numbers below are deliberately loose. They are not performance
+    budgets; they are tripwires that make loosening one a decision somebody
+    writes down rather than a constant somebody edits."""
+    assert local_storage._MAX_AGGREGATE_SCAN_BYTES <= 1_000_000_000, (
+        "this is the heap one unauthenticated GET /graph or /backlinks may buffer; "
+        "past a gigabyte it is a deployment decision, not a constant edit"
+    )
+    assert local_storage._MAX_ORPHAN_EMBED_BYTES <= 32_000_000, (
+        "transclusion pulled into ONE orphan scan, which the aggregate budget above cannot see"
+    )
+    assert local_storage._MAX_ORPHAN_EMBED_EXPANSIONS <= 1_000, (
+        "same-document expansion is QUADRATIC in this count -- 200 already measured 4s and 198MB "
+        "on a 21KB page with the byte budget untouched"
+    )
+    assert local_storage._MAX_ORPHAN_RENDER_BYTES <= 4_000_000, (
+        "rendering is unbounded work driven by page content -- 2MB of pathological markup "
+        "measured 86 seconds inside an unauthenticated GET"
+    )
+
+
+def test_the_composition_twin_remedy_names_a_surface_an_mcp_agent_actually_has() -> None:
+    """`CompositionTwinError`'s remedy said "GET /pages lists it" -- a route
+    that does not exist on the MCP surface, in the one exception class whose
+    docstring reasons about an agent reading its text. An agent has
+    `list_pages` and no HTTP client.
+
+    It matters more here than it would on any sibling error because the exact
+    byte spelling of the existing twin is deliberately kept OUT of the message
+    (printing it produces "'회의.md' collides with '회의.md'"), so the pointer
+    to where to find that spelling IS the whole remedy. Following it to a
+    route that isn't there leaves the agent reporting the create as impossible
+    when one `list_pages` call would have answered it."""
+    leaf = str(CompositionTwinError("회의.md", "회의.md"))
+    directory = str(CompositionTwinError("폴더/y.md", "폴더/x.md", segment="폴더"))
+    moved = str(CompositionTwinError("회의.md", "회의.md", operation="move"))
+
+    for message in (leaf, directory, moved):
+        assert "list_pages" in message, f"the remedy names no surface an agent has: {message}"
+        assert "GET /pages" in message, "and the HTTP client that also reads this must keep its own"
+    assert "exact spelling" in leaf and "exact spelling" in directory

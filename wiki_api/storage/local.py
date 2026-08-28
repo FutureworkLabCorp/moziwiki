@@ -75,6 +75,7 @@ Known, deliberately-not-fixed-here limitations (proportionate to POC scope):
 """
 
 import contextlib
+import errno
 import functools
 import hashlib
 import logging
@@ -408,6 +409,54 @@ _MAX_ORPHAN_EMBED_EXPANSIONS = 200
 #: same to VIEW, so this is not a new class of exposure -- only one paid on
 #: every scan whether or not anybody opens that page.
 _MAX_ORPHAN_RENDER_BYTES = 1_000_000
+
+
+def _reraise_scandir_error(exc: OSError) -> None:
+    """`on_error` for both of this module's `Path.walk()` calls: re-raise, so
+    an unlistable directory fails the listing loudly instead of silently
+    shrinking it -- EXCEPT for a directory that simply is not there any more.
+
+    Shared by `_list_vault_paths()` and `list_history_paths()` rather than
+    copied into each: the two carried byte-identical nested copies, and a
+    second copy is how the two answers drift apart.
+
+    The re-raise is the whole point of `on_error` and is covered at length by
+    `_list_vault_paths()`'s own comment: `rglob()` swallowed a `scandir()`
+    failure and reported fewer paths than exist, so a page under an
+    admin-`chmod 000`'d or half-restored subtree went invisible from
+    `GET /pages`, the sidebar, `/recent-changes`, backlinks and `/graph`
+    while staying perfectly readable by direct path.
+
+    ENOENT/ENOTDIR is the one shape that must NOT become a failure, found
+    auditing this in round 50. `Path.walk()` `scandir()`s each directory
+    AFTER its parent already listed it, so a directory removed inside that
+    window raises `FileNotFoundError` -- and this class removes directories
+    itself: `_remove_empty_ancestor_directories()` runs on every
+    `delete_page()`/`move_page()` of a nested page, and `.srcs` subtrees go
+    away out of band (Obsidian, a `git checkout`, a Dropbox/JuiceFS sync --
+    cases this module's own docstring treats as first-class). Measured on the
+    dev box: 2 threads listing while 3 threads created and deleted
+    `folderN/sub/page.md` produced 124 `StorageAccessError` out of 705
+    `list_page_paths()` calls (18%), and every listing-backed surface --
+    including the sidebar rendered on every HTML page -- answered 500.
+
+    Skipping it is not a new leniency, it is the rule the rest of this class
+    already follows: `_safe_exists()` exists to swallow ENOENT, and
+    `list_pages()`, `get_link_graph()`, `get_backlinks()`, `orphaned_assets()`
+    and `_reconcile_one()` each carry their own comment calling "deleted
+    between the snapshot and now" an ordinary race and continuing. It is also
+    what `rglob()` did here before round 40, correctly. `StorageAccessError`
+    would be the wrong answer besides: its own docstring promises "the path is
+    fine, the OS just won't let this process touch it" and "a different
+    request input wouldn't avoid it", and the immediately-retried identical
+    request succeeds.
+
+    EACCES and everything else still raise -- that is the failure round 40
+    added this for, and it is the one this must keep catching.
+    """
+    if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+        return
+    raise exc
 
 
 def _unquote_etag(value: str) -> str:
@@ -1765,14 +1814,22 @@ class LocalFileStorage(WikiStorage):
             logger.error("Permission/OS error checking %r: %s", rel_path, exc)
             raise StorageAccessError(rel_path) from exc
 
-    def _remove_empty_ancestor_directories(self, start: Path) -> None:
+    def _remove_empty_ancestor_directories(self, start: Path, *, stop_at: Path | None = None) -> None:
         """Best-effort cleanup, called after `delete_page()` unlinks a
         nested page's live `.md` file and after `move_page()` renames one
         away (round 47 -- the same directory is emptied the same way, and
         only `delete_page()` was undoing it): removes `start` (the
         departed page's own parent directory) and any FURTHER-UP ancestor
         directories that are also now empty, stopping at the first
-        non-empty one or at `self.root` itself (never removed).
+        non-empty one or at `stop_at` itself (never removed), which
+        defaults to `self.root`.
+
+        `stop_at` exists for the HISTORY tree, whose floor is
+        `<root>/<history_dirname>` rather than `<root>`: round 50 found
+        `_remove_stray_zero_commit_history_file()` needing exactly this
+        walk-up over the directory chain SimpleRCS's constructor made it
+        create. `.srcs` itself is a fixture of the vault, not debris, so it
+        is the floor there for the same reason `self.root` is here.
 
         Found auditing this in round 35: `write_page()`'s own directory
         creation (`page_path.parent.mkdir(parents=True, exist_ok=True)`)
@@ -1805,8 +1862,9 @@ class LocalFileStorage(WikiStorage):
         durable by the time this runs, so a failure here must never turn an
         already-successful delete or move into a reported failure.
         """
+        floor = self.root if stop_at is None else stop_at
         current = start
-        while current != self.root:
+        while current != floor:
             try:
                 current.rmdir()
             except OSError:
@@ -2476,8 +2534,7 @@ class LocalFileStorage(WikiStorage):
             else:
                 raise
 
-    @staticmethod
-    def _remove_stray_zero_commit_history_file(rcs: SimpleRCS, history_path: Path, rel_path: str) -> None:
+    def _remove_stray_zero_commit_history_file(self, rcs: SimpleRCS, history_path: Path, rel_path: str) -> None:
         """Cleans up after aborting write_page()/delete_page()'s seed-read
         OSError branch: SimpleRCS's own constructor physically creates
         `history_path` on disk (a real file, with a v2 header written to
@@ -2523,6 +2580,27 @@ class LocalFileStorage(WikiStorage):
         BOTH the unlink cleanup below AND the caller's own pending
         `raise StorageAccessError(...)` this whole cleanup exists to run
         ahead of.
+
+        The now-empty DIRECTORY chain goes too, found auditing this in round
+        50. Every caller reaches this method only just after
+        `history_path.parent.mkdir(parents=True, exist_ok=True)`, and that
+        one line creates a directory PER SEGMENT of a nested page path -- so
+        unlinking the file alone undid half of its own statement. On
+        `delete_page()`'s 404 and 412 branches that made a REJECTED request
+        a permanent write: `DELETE /pages/never/existed/at/all.md` answered
+        `404 Page not found` and left `.srcs/never/existed/at/` behind for
+        good (measured; nothing in this class ever removed it -- not a later
+        legitimate create-then-delete of the same page, not `reconcile()`).
+        The segment names are entirely client-chosen and this POC has no
+        auth (`dependencies.get_author`), so a loop of 404ing DELETEs was
+        unauthenticated, unbounded directory and inode creation under
+        `WIKI_ROOT`: measured at 5,564 directories from 500 requests in 6.1s
+        on the dev box, all of them named by the caller.
+
+        `rmdir()` per level, stopping at the first non-empty one, so a
+        directory another page's history still needs is never touched -- and
+        the floor is `<root>/<history_dirname>` itself, which is a fixture
+        of the vault rather than debris.
         """
         try:
             LocalFileStorage._close(rcs, rel_path)
@@ -2540,6 +2618,8 @@ class LocalFileStorage(WikiStorage):
                 rel_path,
                 cleanup_exc,
             )
+            return
+        self._remove_empty_ancestor_directories(history_path.parent, stop_at=self.root / self.history_dirname)
 
     def _capture_out_of_band_content(
         self,
@@ -3239,9 +3319,20 @@ class LocalFileStorage(WikiStorage):
         refuse to pick between two same-named attachments, so the embed
         renders broken and saying so is the honest description of what the
         reader gets. Ambiguity between two paths that differ only in Unicode
-        composition is NOT caught -- the exact-path rung takes the first
-        match -- which is a real hole on a composition-preserving filesystem
-        and an unreachable one on macOS/APFS.
+        COMPOSITION is reported the same way, for the same reason. This
+        paragraph said the opposite -- "NOT caught, the exact-path rung takes
+        the first match" -- until round 50 re-read the resolver it documents:
+        `build_target_index()` NFC-normalizes its keys, so an NFC and an NFD
+        spelling of one filename land under ONE key with TWO candidates, and
+        `resolve_asset_path()` now returns None for an exact-path match with
+        more than one candidate rather than the first of them (its own
+        comment calls returning the first "the SILENT PICK D4 exists to
+        forbid, reached through a spelling rather than through two folders").
+        Both rungs refuse, so both spellings are reported here. The gap this
+        sentence used to name -- live on a composition-preserving filesystem
+        such as the ext4 deployment target, unreachable on macOS/APFS, which
+        folds the pair -- is closed, and a reader must not go build a second
+        detector for it or discount a clean answer on a twin-bearing vault.
 
         Targets are NFC-normalized and deduplicated, matching the graph's
         handling of unresolved page targets -- two spellings of one filename
@@ -3612,9 +3703,6 @@ class LocalFileStorage(WikiStorage):
         except OSError as exc:
             logger.error("list_history_paths: OS error checking %s: %s", history_root, exc)
             raise StorageMisconfiguredError from exc
-
-        def _reraise_scandir_error(exc: OSError) -> None:
-            raise exc
 
         found: list[Path] = []
         try:
@@ -4167,14 +4255,18 @@ class LocalFileStorage(WikiStorage):
         # failure class `check_usable()`'s own docstring says round 39
         # was added specifically to eliminate, just reached through a
         # permission combination `exists()`/`is_dir()` alone can never
-        # detect. `on_error` re-raises the SAME `OSError` `os.scandir()`
-        # itself raised, unchanged, letting the `except OSError` block
-        # below map it to `StorageAccessError` the same way every OTHER
-        # permission failure on this class already is -- not a new error
-        # shape, just finally catching one that used to vanish silently.
-        def _reraise_scandir_error(exc: OSError) -> None:
-            raise exc
-
+        # detect. `_reraise_scandir_error` (module level, shared with
+        # `list_history_paths()`) re-raises the SAME `OSError`
+        # `os.scandir()` itself raised, unchanged, letting the `except
+        # OSError` block below map it to `StorageAccessError` the same way
+        # every OTHER permission failure on this class already is -- not a
+        # new error shape, just finally catching one that used to vanish
+        # silently. With ONE exception, added in round 50: a directory that
+        # is simply GONE by the time the walk reaches it (ENOENT/ENOTDIR)
+        # is skipped rather than re-raised, because `rglob()` skipped it too
+        # and was right to -- see that function's own docstring for the
+        # measurement and for why `StorageAccessError` is the wrong answer
+        # to a page directory this very class just `rmdir()`'d.
         found_paths: list[Path] = []
         try:
             for dir_path, dirnames, filenames in self.root.walk(on_error=_reraise_scandir_error):

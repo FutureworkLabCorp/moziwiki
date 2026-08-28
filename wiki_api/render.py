@@ -52,6 +52,7 @@ from wiki_api.markup import (
 )
 from wiki_api.markup import (
     COMBINING_MARK_CHAR_CLASS_RANGES,
+    EMBED_BLOCK_PATTERN,
     WIKILINK_TEXT_DISPLAY,
     WIKILINK_TEXT_HEADING,
     AliasIndex,
@@ -1172,9 +1173,26 @@ def _make_embed_renderer(
             )
         resolved = resolve_target_path(target, path_index, alias_index)
         if resolved is None:
+            # The same anchor `render_wikilink` emits for the same
+            # condition, and round 50 found this branch resolving the
+            # target, branching on it, and then DISCARDING the answer:
+            # both arms differed only in the href, so `- ![[Real.md]]` and
+            # `- ![[Missing.md]]` rendered as two visually identical
+            # italic "↳ embeds" links. Nothing red, no `+` cue, no tooltip
+            # -- and no empty gap to notice either, which is the whole
+            # reason wiki.css's own "a missing embed states what happened
+            # in place" rule exists. The block path already said so
+            # (`wiki-embed-missing`), and so did the missing-ATTACHMENT
+            # path one branch up; this is the inline note path, which is
+            # what runs for an embed in a list item, a table cell, a
+            # heading, a callout body or mid-sentence.
             href = unresolved_page_href(target)
-        else:
-            href = f"/wiki/{quote(resolved)}{_heading_fragment(heading)}"
+            return (
+                f'<span class="wiki-embed-note">↳ embeds '
+                f'<a class="wikilink wikilink-new" href="{escape(href)}" '
+                f'title="Page not created yet">{label}</a></span>'
+            )
+        href = f"/wiki/{quote(resolved)}{_heading_fragment(heading)}"
         return f'<span class="wiki-embed-note">↳ embeds <a href="{escape(href)}">{label}</a></span>'
 
     return render_embed
@@ -1363,12 +1381,12 @@ MAX_EMBED_DEPTH = 3
 #: `_EMBED_PATTERN` above -- a block embed has to accept exactly the link
 #: shapes the inline forms do, or `![[Page#a [b] c]]` alone on its line
 #: silently stops transcluding and falls through as literal text.
-_EMBED_BLOCK_RE = re.compile(
-    r"^ {0,3}!\[\[(?P<eb_target>[^\]|#\[]*)"
-    r"(?:#(?P<eb_heading>" + WIKILINK_TEXT_HEADING + r"*))?"
-    r"(?:\|(?P<eb_display>" + WIKILINK_TEXT_DISPLAY + r"*))?\]\][ \t]*$",
-    re.M,
-)
+#:
+#: The pattern itself is `markup.EMBED_BLOCK_PATTERN`, not a copy: round 50
+#: gave `markup._split_into_scan_chunks()` a chunk boundary here, and the
+#: extractors can only agree with this rule about where a block starts if
+#: they are asking the same question with the same regex.
+_EMBED_BLOCK_RE = re.compile(EMBED_BLOCK_PATTERN, re.M)
 
 
 class _EmbedContext:

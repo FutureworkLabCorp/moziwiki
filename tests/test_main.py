@@ -667,3 +667,205 @@ def test_the_image_pins_one_worker_rather_than_inheriting_web_concurrency() -> N
     # compose.yaml's belt-and-braces pin stays, and stays at 1.
     compose = (root / "compose.yaml").read_text(encoding="utf-8")
     assert "WEB_CONCURRENCY: 1" in compose
+
+
+def test_no_malformed_conditional_request_header_can_500_a_route_that_reads_one(client, tmp_path: Path) -> None:
+    """Regression test for a confirmed HIGH round-50 audit finding: the
+    asset route's `_if_modified_since_matches()` caught `(TypeError,
+    ValueError)` around `email.utils.parsedate_to_datetime()`, but on
+    CPython 3.13.0-3.13.14 that function builds its `datetime` with no
+    guard of its own, so a year or a timezone offset too large for the C
+    int escapes as a bare `OverflowError`. `If-Modified-Since: Thu, 01 Jan
+    999999999999 00:00:00 GMT` on any existing attachment therefore
+    answered 500 (measured on this repo's venv, 3.13.5, on GET and on HEAD
+    alike); 3.13.15+ re-raises the same overflow as `ValueError` and
+    answered 200, so the function's docstring promise -- a header that
+    fails to parse "falls through to an ordinary 200" and "costs nothing"
+    -- was a property of whichever stdlib happened to be installed rather
+    than of the code. `pyproject.toml` allows any `>=3.13`.
+
+    Written as the general invariant rather than as the single header
+    value, because the class is "a client-supplied conditional-request
+    header is parsed, and the parser has failure modes the caller did not
+    enumerate": every route that reads one is swept, with values that are
+    hostile in different ways (unparseable, arithmetic overflow in the
+    year, overflow in the tz offset, empty, non-ASCII-adjacent junk).
+    Nothing here may be a 5xx -- these are all client input.
+
+    Fails rather than hangs without the fix: the two overflow rows return
+    500 immediately (and, under `TestClient`'s default
+    `raise_server_exceptions=True`, surface as the raw `OverflowError`)."""
+    root = tmp_path / "wiki"
+    (root / "attachments").mkdir(parents=True, exist_ok=True)
+    (root / "attachments" / "a.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (root / "P.md").write_text("body\n", encoding="utf-8")
+
+    hostile_dates = [
+        "Thu, 01 Jan 999999999999 00:00:00 GMT",  # year overflows the C int
+        "Thu, 01 Jan 2020 00:00:00 +99999999999999999999",  # tz offset does
+        "Mon, 32 Foo 20x0 99:99:99 XYZ",
+        "not-a-date",
+        "",
+        "0",
+    ]
+    hostile_tags = ['"', "W/", ",,,", "", '"a", *, "b"']
+
+    failures = []
+    for value in hostile_dates:
+        for method in ("GET", "HEAD"):
+            response = client.request(method, "/assets/attachments/a.png", headers={"If-Modified-Since": value})
+            if response.status_code >= 500:
+                failures.append((method, "If-Modified-Since", value, response.status_code))
+    for value in hostile_tags:
+        for method in ("GET", "HEAD"):
+            response = client.request(method, "/assets/attachments/a.png", headers={"If-None-Match": value})
+            if response.status_code >= 500:
+                failures.append((method, "If-None-Match", value, response.status_code))
+        for header in ("If-Match", "If-None-Match"):
+            response = client.put(
+                "/pages/P.md",
+                json={"content": "x", "author": "a"},
+                headers={header: value},
+            )
+            if response.status_code >= 500:
+                failures.append(("PUT", header, value, response.status_code))
+        response = client.delete("/pages/P.md", headers={"If-Match": value})
+        if response.status_code >= 500:
+            failures.append(("DELETE", "If-Match", value, response.status_code))
+
+    assert not failures, failures
+
+
+def test_every_status_these_routes_really_answer_is_in_the_generated_spec(client, tmp_path: Path) -> None:
+    """Regression test for a confirmed round-50 audit finding: ten
+    route/method pairs answered a status the published OpenAPI did not
+    declare -- `GET /assets/{path}` alone was short 206, 400, 404 and 416,
+    on the very route whose own `304` comment tells the next reader that
+    keeping the spec accurate "for every genuinely reachable status code"
+    is this codebase's practice. Its `/preview` sibling, sixty lines above,
+    already declared its 404, and `routers/pages.py`'s
+    `_clarify_error_for_malformed_version` docstring asserts a 404 the
+    spec said `GET /pages/{path}/versions/{version}` could not produce.
+
+    A generated client (openapi-generator, orval -- the consumers
+    `routers/pages.py`'s comments reason about) builds its typed union
+    from `responses` alone, so an undeclared status is not a branch it
+    lacks, it is a protocol violation it raises on.
+
+    The check is the audit's own method, not a restatement of the
+    decorators: every row below is DRIVEN against the running app and the
+    status it actually returns is looked up in the live
+    `/openapi.json`. A row whose real status changes therefore has to be
+    re-declared or the test goes red -- it cannot pass by being edited to
+    agree with the code."""
+    root = tmp_path / "wiki"
+    (root / "attachments").mkdir(parents=True, exist_ok=True)
+    (root / "attachments" / "a.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 100)
+
+    client.put("/pages/P.md", json={"content": "hi", "author": "a"}, headers={"If-None-Match": "*"})
+    client.put("/pages/P.md", json={"content": "hi2", "author": "a"}, headers={"If-Match": '"1.0"'})
+    etag = client.get("/assets/attachments/a.png").headers["etag"]
+
+    bad = "..%2Fx.md"
+    probes = [
+        # (spec path template, method, request kwargs)
+        ("/assets/{path}", "get", {"url": "/assets/attachments/a.png"}),
+        ("/assets/{path}", "get", {"url": "/assets/attachments/a.png", "headers": {"If-None-Match": etag}}),
+        ("/assets/{path}", "get", {"url": "/assets/attachments/a.png", "headers": {"Range": "bytes=0-9"}}),
+        ("/assets/{path}", "get", {"url": "/assets/attachments/a.png", "headers": {"Range": "bytes=500-600"}}),
+        ("/assets/{path}", "get", {"url": "/assets/attachments/a.png", "headers": {"Range": "bytes=zzz"}}),
+        ("/assets/{path}", "get", {"url": "/assets/attachments/nope.png"}),
+        ("/assets/{path}", "get", {"url": "/assets/../etc/passwd"}),
+        ("/assets/{path}/preview", "get", {"url": "/assets/attachments/nope.docx/preview"}),
+        ("/assets/{path}/preview", "get", {"url": f"/assets/{bad}/preview"}),
+        ("/pages/{path}", "get", {"url": "/pages/P.md"}),
+        ("/pages/{path}", "get", {"url": "/pages/Nope.md"}),
+        ("/pages/{path}", "get", {"url": f"/pages/{bad}"}),
+        ("/pages/{path}/history", "get", {"url": "/pages/P.md/history"}),
+        ("/pages/{path}/history", "get", {"url": "/pages/Nope.md/history"}),
+        ("/pages/{path}/history", "get", {"url": f"/pages/{bad}/history"}),
+        ("/pages/{path}/versions/{version}", "get", {"url": "/pages/P.md/versions/1.0"}),
+        ("/pages/{path}/versions/{version}", "get", {"url": "/pages/P.md/versions/9.9"}),
+        ("/pages/{path}/versions/{version}", "get", {"url": "/pages/Nope.md/versions/1.0"}),
+        ("/pages/{path}/versions/{version}", "get", {"url": f"/pages/{bad}/versions/1.0"}),
+        ("/pages/{path}/diff", "get", {"url": "/pages/P.md/diff?a=1.0&b=1.1"}),
+        ("/pages/{path}/diff", "get", {"url": "/pages/P.md/diff?a=9.9&b=1.1"}),
+        ("/pages/{path}/diff", "get", {"url": "/pages/Nope.md/diff?a=1.0&b=1.1"}),
+        ("/pages/{path}/diff", "get", {"url": f"/pages/{bad}/diff?a=1.0&b=1.1"}),
+        ("/pages/{path}/backlinks", "get", {"url": "/pages/P.md/backlinks"}),
+        ("/pages/{path}/backlinks", "get", {"url": f"/pages/{bad}/backlinks"}),
+        ("/pages", "get", {"url": "/pages"}),
+        (
+            "/pages/{path}",
+            "put",
+            {"url": f"/pages/{bad}", "json": {"content": "x", "author": "a"}, "headers": {"If-None-Match": "*"}},
+        ),
+        (
+            "/pages/{path}",
+            "put",
+            {"url": "/pages/New.md", "json": {"content": "x", "author": "a"}, "headers": {"If-None-Match": "*"}},
+        ),
+        (
+            "/pages/{path}",
+            "put",
+            {"url": "/pages/P.md", "json": {"content": "x", "author": "a"}, "headers": {"If-Match": '"1.1"'}},
+        ),
+        ("/pages/{path}/move", "post", {"url": "/pages/P.md/move", "json": {"to": "../x.md", "author": "a"}}),
+        ("/pages/{path}/move", "post", {"url": f"/pages/{bad}/move", "json": {"to": "Q.md", "author": "a"}}),
+        ("/pages/{path}/move", "post", {"url": "/pages/Nope.md/move", "json": {"to": "Q.md", "author": "a"}}),
+        ("/pages/{path}", "delete", {"url": f"/pages/{bad}", "headers": {"If-Match": '"1.0"'}}),
+        ("/pages/{path}", "delete", {"url": "/pages/New.md", "headers": {"If-Match": '"1.0"'}}),
+    ]
+
+    spec = client.get("/openapi.json").json()
+    undocumented = []
+    for template, method, kwargs in probes:
+        response = client.request(method.upper(), **kwargs)
+        assert response.status_code < 500, (template, method, kwargs, response.status_code)
+        declared = {int(code) for code in spec["paths"][template][method]["responses"]}
+        if response.status_code not in declared:
+            undocumented.append((method.upper(), kwargs["url"], response.status_code, sorted(declared)))
+
+    assert not undocumented, undocumented
+
+
+def test_the_html_search_pages_cut_banner_is_tied_to_the_limit_it_reports_on(client, tmp_path: Path) -> None:
+    """Regression test for a confirmed round-50 audit finding: `search_view()`
+    wrote the number 100 twice, forty lines apart -- `storage.search(q,
+    limit=100)` and `truncated=len(hits) >= 100`. Changing only the second
+    to 10000 left the whole suite green, after which a query that really
+    did stop at the limit rendered with `truncated` false and
+    `search.html`'s "(stopped at the limit -- there may be more)" state
+    never appeared; changing only the first fires the banner when nothing
+    was cut. `routers/wiki.py`, the JSON half, already had the correct
+    shape (`limit=limit` / `len(hits) >= limit`), so this was the one copy
+    that duplicated the literal instead of reusing the value.
+
+    Both sides of the ceiling are driven, and the ceiling is pinned as an
+    ABSOLUTE number rather than one derived from the constant it pins --
+    the vault below is built from the literal 100, so moving
+    `_SEARCH_VIEW_LIMIT` without meaning to fails here instead of passing
+    by arithmetic."""
+    from wiki_api.routers import views
+
+    assert views._SEARCH_VIEW_LIMIT == 100
+
+    root = tmp_path / "wiki"
+    root.mkdir(parents=True, exist_ok=True)
+    banner = "(stopped at the limit"
+
+    # 99 matches: under the ceiling, nothing was cut, no banner.
+    for i in range(99):
+        (root / f"N{i:03d}.md").write_text("needle\n", encoding="utf-8")
+    under = client.get("/search-page", params={"q": "needle"})
+    assert under.status_code == 200
+    assert banner not in under.text
+    assert "99 pages matching" in under.text
+
+    # 101 matches: the scan stops at 100, so the reader must be told.
+    for i in range(99, 101):
+        (root / f"N{i:03d}.md").write_text("needle\n", encoding="utf-8")
+    over = client.get("/search-page", params={"q": "needle"})
+    assert over.status_code == 200
+    assert banner in over.text
+    assert "100 pages matching" in over.text
