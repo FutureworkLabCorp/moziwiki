@@ -367,9 +367,16 @@ def _textarea_source_text(html: str) -> str:
     # Everything between the opening `<textarea ...>` tag and `</textarea>`,
     # exactly as served -- i.e. what a real browser's HTML parser would
     # feed to its own leading-LF-stripping rule before exposing `.value`.
-    start = html.index('<textarea id="wiki-editor" class="wiki-editor">') + len(
-        '<textarea id="wiki-editor" class="wiki-editor">'
-    )
+    #
+    # Found by the opening tag and the END of it, not by a literal copy of
+    # the whole tag: this used to spell out `<textarea id="wiki-editor"
+    # class="wiki-editor">` in full, so adding `spellcheck`/`aria-*` to the
+    # control -- which cannot affect the leading-newline rule this test is
+    # about -- raised `ValueError: substring not found` here instead of
+    # failing on the property. The id is what identifies the control; the
+    # rest of the tag is not this test's business.
+    open_tag = html.index('<textarea id="wiki-editor"')
+    start = html.index(">", open_tag) + 1
     end = html.index("</textarea>", start)
     return html[start:end]
 
@@ -2857,6 +2864,13 @@ def test_form_control_borders_clear_wcag_non_text_contrast_in_both_themes():
     # form-control selectors, leaving --rule's other, genuinely-decorative
     # use sites untouched. Computed against the actual shipped CSS values
     # (extracted from templates._CSS via regex), not hardcoded duplicates.
+    #
+    # `.editor-toolbar button` is deliberately NOT in the list below, and the
+    # omission is the finding's own distinction rather than an oversight:
+    # those rest at `border: 1px solid transparent` on a filled toolbar
+    # strip, so their border is not what tells a reader they are there -- the
+    # strip is. What is listed is every control whose own boundary is the
+    # only cue.
     from wiki_api.templating import _CSS
 
     for selector in (
@@ -2866,6 +2880,11 @@ def test_form_control_borders_clear_wcag_non_text_contrast_in_both_themes():
         '.wiki-toolbar input[type="text"]',
         '.graph-toolbar input[type="text"]',
         ".graph-toolbar button",
+        # The editor's own chrome, added with the live preview.
+        ".editor-toolbar",
+        ".editor-preview-head",
+        ".editor-preview",
+        ".editor-complete",
     ):
         assert f"{selector} {{" in _CSS, f"selector {selector!r} not found in _CSS"
         rule_body = _CSS.split(f"{selector} {{", 1)[1].split("}", 1)[0]
@@ -3712,7 +3731,15 @@ def test_mermaid_run_is_scoped_to_page_content_not_the_whole_document(client):
     resp = client.get("/wiki/scoped.md")
     # The selector the init script actually queries with, and the fact that
     # run() is handed that scoped node set rather than left to auto-scan.
-    assert 'querySelectorAll("#page-content pre.mermaid")' in resp.text
+    #
+    # Two lines, not the one literal this was, because the scope became an
+    # ARGUMENT when the editor's live preview grew a second caller (the
+    # preview pane is a different element holding the same fragment). The
+    # scoping property is unchanged and is what these pin: the query is run
+    # against an element, `#page-content` is what it falls back to when no
+    # caller names one, and the whole document is still never scanned.
+    assert 'document.getElementById("page-content")' in resp.text
+    assert 'scope.querySelectorAll("pre.mermaid")' in resp.text
     assert "mermaid.run({ nodes: nodes" in resp.text
     assert "startOnLoad: false" in resp.text
     # `(document.body` -- the call-site shape -- not a bare "document.body"

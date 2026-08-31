@@ -21,6 +21,7 @@
 - 옵시디언 마크다운: `[[위키링크]]`(프론트매터 `aliases:`로 선언한 별칭으로도 해석 — 스펙 문서 §8), `[[페이지#헤딩]]`, `[[#헤딩]]`(같은 문서), `![[임베드]]`(실제 트랜스클루전), `#태그`, `%%코멘트%%`, YAML 프론트매터, `> [!type]` 콜아웃(`-`로 기본 접힘), `^블록참조`, 인라인/블록 수식(KaTeX), ` ```mermaid ` 다이어그램
 - 첨부: `![[diagram.png]]` 임베드(이미지·PDF·비디오·오디오), 그리고 **`![[report.xlsx]]` / `![[report.docx]]`는 클릭하면 파일 내용을 보여주는 다이얼로그가 열린다** — 다운로드 버튼과 함께. 미리보기는 서버가 표준 라이브러리만으로 읽고(`wiki_api/office.py`, 새 의존성 0개) 무엇이 빠졌는지 스스로 말한다. 못 읽는 파일이어도 다운로드는 언제나 된다 (스펙 문서 §4.10 D5 개정)
 - 백링크, 최근 변경, 태그 인덱스, 링크 그래프 뷰, **전문 검색** — 전부 인덱스 없이 온더플라이로 계산 (설계 근거는 스펙 문서 §4 참고)
+- **마크다운 에디터** — 서식 툴바(굵게/기울임/헤딩/목록/표/콜아웃), 단축키(`Ctrl+B/I/K/S`), 목록 자동 이어쓰기, `[[` 입력 시 실제 페이지·첨부 이름 자동완성, 그리고 **좌우 분할 실시간 미리보기**. 미리보기는 `POST /preview`가 **이 앱 자신의 렌더러**로 그린다 — 브라우저 쪽 마크다운 라이브러리는 이 Vault의 위키링크·트랜스클루전·콜아웃·블록참조·태그를 하나도 모르므로, 저장할 문서와 다른 것을 보여주게 된다. textarea는 그대로 두고 그 위에 얹었다(빌드 스텝·JS 프레임워크 0개, 스펙 문서 §5.3 결정 변경)
 - **저장 전 링크 검사** — 편집기가 저장 직전에 `POST /check-links`로 해석 안 되는 `[[링크]]`를 확인하고 경고한다(막지는 않음)
 - **이름 변경/이동에 히스토리가 따라온다** — `POST /pages/{path}/move`. 옛 경로엔 `[moved to ...]` 툼스톤이 남고, `rewrite_links`로 `[[링크]]`까지 같이 옮길 수 있다 ([아래](#페이지-이름을-바꾸거나-옮길-때))
 - **위키 밖에서 한 편집도 히스토리에 남는다** — 옵시디언/에디터/동기화로 직접 고친 내용을 별도 버전(`(external edit)`)으로 캡처한다. 쓰기·삭제 시 자동으로, 그 외에는 `POST /reconcile` 스윕으로 ([아래](#위키-밖에서-편집했을-때))
@@ -168,9 +169,9 @@ wiki_api/
     office.css                        # 오피스 미리보기 전용 시트 — wiki.css에 없는 유일한 시트,
                                       #  view_page.html이 {% if needs_office %} 게이트에서만 인라인
     office_preview.html               # /assets/{path}/preview 응답 — 페이지가 아니라 조각(fragment)
-    js/edit_save.js, js/graph.js,      # 인라인 <script> 본문 — 보간 없는 순수 JS
-      js/mermaid_init.js, js/sidebar.js,
-      js/office_preview.js
+    js/edit_save.js, js/editor.js,     # 인라인 <script> 본문 — 보간 없는 순수 JS
+      js/graph.js, js/mermaid_init.js,
+      js/sidebar.js, js/office_preview.js
   storage/
     base.py                          # WikiStorage 추상 인터페이스
     local.py                          # SimpleRCS 기반 로컬 파일시스템 구현
@@ -178,7 +179,8 @@ wiki_api/
   routers/
     pages.py                            # JSON API (/pages)
     wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /search, /check-links,
-                                         #  /orphan-assets, /ambiguous-targets, /external-changes, /reconcile)
+                                         #  /preview, /orphan-assets, /ambiguous-targets,
+                                         #  /external-changes, /reconcile)
     views.py                              # 서버렌더 HTML 뷰 (/wiki/*, /search-page, /graph-page,
                                           #  /recent-changes-page, /tags/{tag})
     assets.py                              # /assets/* — WIKI_ROOT 아래 첨부 서빙(이미지·PDF·비디오·오디오·오피스),

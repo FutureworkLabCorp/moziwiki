@@ -337,10 +337,29 @@ def test_the_page_view_bounds_transclusion_fan_out(client, tmp_path: Path) -> No
 
     The ceiling is pinned as an ABSOLUTE number, not as one derived from the
     constant it pins, and both sides of it are exercised: a page just under it
-    must still render whole."""
-    from wiki_api.routers import views
+    must still render whole.
 
-    assert views._MAX_VIEW_EMBED_EXPANSIONS == 1000
+    The constant moved to `render_inputs` when the editor's live preview
+    became a second renderer, and the assertion below grew a second half with
+    it: **both routes must spend the same budget.** They now do so by reading
+    one name, which is the point -- two caps, however carefully chosen, make a
+    preview that can succeed on a document the page view then refuses (or the
+    reverse), and a preview that disagrees with the page is the one failure
+    the whole endpoint exists to rule out. `POST /preview` is exercised
+    against the same fan-out below, and has to answer 422 as well."""
+    from wiki_api import render_inputs
+    from wiki_api.routers import views, wiki
+
+    assert render_inputs.MAX_EMBED_EXPANSIONS == 1000
+
+    # Read out of the two functions' own source, not called with a stub: what
+    # has to hold is that neither route reaches for a number of its own.
+    import inspect as _inspect
+
+    for module, function in ((views, views.view_page), (wiki, wiki.preview)):
+        source = _inspect.getsource(function)
+        assert "MAX_EMBED_EXPANSIONS" in source, f"{function.__name__} does not spend the shared budget"
+        assert module.MAX_EMBED_EXPANSIONS is render_inputs.MAX_EMBED_EXPANSIONS
 
     root = tmp_path / "wiki"
     root.mkdir(parents=True, exist_ok=True)
@@ -361,6 +380,14 @@ def test_the_page_view_bounds_transclusion_fan_out(client, tmp_path: Path) -> No
     allowed = client.get("/wiki/Index.md")
     assert allowed.status_code == 200
     assert allowed.text.count("leaf text") >= 999
+
+    # The same two documents through the editor's preview, which renders
+    # unsaved content and must therefore reach the identical verdict.
+    fanned_out = "![[A]]\n"
+    assert client.post("/preview", json={"content": fanned_out, "path": "Draft.md"}).status_code == 422
+    under = client.post("/preview", json={"content": "![[Leaf]]\n" * 999, "path": "Draft.md"})
+    assert under.status_code == 200
+    assert under.json()["html"].count("leaf text") >= 999
 
 
 def test_no_endpoint_accepts_an_upload(client) -> None:

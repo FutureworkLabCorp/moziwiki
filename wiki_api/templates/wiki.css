@@ -701,11 +701,113 @@ text-on-tinted-background pairing needs its own darkened values. */
 token's own :root comment above for why this backdrop needs its own value. */
 .diff-hunk { display: block; color: var(--diff-hunk-text); }
 
+/* -- the edit screen ---------------------------------------------------------
+
+Two panes side by side, collapsing to one column under 60rem. `min-width: 0`
+on both children is the load-bearing part: a grid item's default `min-width`
+is `auto`, which refuses to shrink below its content -- and the preview can
+hold an unbreakable 200-character path or a wide table, which without this
+pushes the whole page into a horizontal scroll instead of scrolling inside
+its own pane. `align-items: start` keeps a short preview from stretching to
+the editor's height and drawing a mostly-empty box. */
+.editor-split {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 1rem; align-items: start; margin: 0.9rem 0;
+}
+.editor-source, .editor-preview-pane { min-width: 0; }
+/* position: relative because the completion list and the caret mirror are
+absolutely positioned against this box, not the viewport. */
+.editor-source { position: relative; }
+@media (max-width: 60rem) {
+  .editor-split { grid-template-columns: minmax(0, 1fr); }
+}
+
+.editor-toolbar {
+  display: flex; flex-wrap: wrap; gap: 0.25rem; align-items: center;
+  padding: 0.35rem; margin-bottom: -1px;
+  border: 1px solid var(--control-border); border-radius: 5px 5px 0 0;
+  background: var(--bg-raised);
+}
+/* Not .wiki-toolbar's accent-filled Save button: these are secondary
+controls sitting on the editor's own chrome, and fifteen filled buttons in a
+row would read as fifteen primary actions. */
+.editor-toolbar button {
+  min-width: 2rem; padding: 0.3em 0.5em; border: 1px solid transparent; border-radius: 4px;
+  background: none; color: var(--ink-dim); cursor: pointer;
+  font-family: inherit; font-size: 0.85rem; line-height: 1.2;
+}
+.editor-toolbar button:hover { background: var(--bg); color: var(--accent); border-color: var(--control-border); }
+.editor-toolbar button code { font-size: 0.9em; background: none; padding: 0; }
+.editor-toolbar-gap { width: 1px; align-self: stretch; margin: 0.15rem 0.35rem; background: var(--rule); }
+
+.editor-preview-head {
+  display: flex; align-items: baseline; gap: 0.6rem;
+  padding: 0.5rem 0.75rem; border: 1px solid var(--control-border); border-bottom: none;
+  border-radius: 5px 5px 0 0; background: var(--bg-raised);
+}
+.editor-preview-label {
+  font-size: 0.78rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-dim);
+}
+/* Wraps rather than clipping: the strings that land here are whole sentences
+(the 422 transclusion message, a network failure) and a truncated warning is
+a warning nobody acts on. */
+.editor-preview-status { font-size: 0.78rem; color: var(--ink-dim); overflow-wrap: anywhere; }
+
+/* Its own scroll container, not the page's -- this is what the editor's
+scroll handler drives, and what keeps a long preview from stretching the
+document while the source pane stays put. */
+.editor-preview {
+  height: calc(62vh + 2.9rem); overflow: auto; padding: 1rem 1.15rem;
+  border: 1px solid var(--control-border); border-radius: 0 0 5px 5px; background: var(--bg);
+}
+/* The first block inside the pane must not push it down with its own top
+margin -- an article's opening heading or paragraph would otherwise leave a
+gap that looks like the render started late. (Spelled in words, not as a tag:
+this stylesheet is inlined into every page, so a tag name written literally in
+a comment here becomes a substring of every response -- which is exactly how
+this comment first broke the page view's own "exactly one h1" assertion.) */
+.editor-preview > :first-child { margin-top: 0; }
+
+/* The `[[` completion list. `position: absolute` against .editor-source, at
+coordinates the caret mirror measures. z-index above the textarea only --
+this must never cover the site header or the Office dialog. */
+.editor-complete {
+  position: absolute; z-index: 5; min-width: 14rem; max-width: min(28rem, 90%);
+  max-height: 15rem; overflow-y: auto;
+  border: 1px solid var(--control-border); border-radius: 5px; background: var(--bg-raised);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 18%); padding: 0.25rem;
+}
+.editor-complete-row {
+  padding: 0.35em 0.6em; border-radius: 4px; cursor: pointer;
+  font-family: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
+  font-size: 0.82rem; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.editor-complete-row.is-active { background: var(--accent-solid); color: var(--accent-ink); }
+
+/* The hidden twin of the textarea that editor.js lays the text out in to find
+the caret's pixel position -- there is no API that reports it. It has to wrap
+exactly as the textarea does, which is why the script copies the font, padding,
+border and width onto it at measure time and why nothing here may set any of
+those. `visibility: hidden` rather than `display: none`: a display-none element
+has no layout at all, so it would report every offset as zero. */
+.editor-caret-mirror {
+  position: absolute; top: 0; left: 0; visibility: hidden; pointer-events: none;
+  white-space: pre-wrap; overflow-wrap: break-word;
+}
+
 textarea.wiki-editor {
   width: 100%; min-height: 60vh; box-sizing: border-box; font-family: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 0.92rem;
   line-height: 1.6; padding: 1rem; border: 1px solid var(--control-border); border-radius: 5px;
   background: var(--bg-raised); color: var(--ink); resize: vertical;
 }
+
+/* Square top corners so the textarea reads as one control with the toolbar
+sitting on it, and `display: block` to drop the inline baseline gap that
+would otherwise show as a hairline between the two. */
+.editor-split textarea.wiki-editor {
+  display: block; border-radius: 0 0 5px 5px; min-height: 62vh; resize: none;
+}
+
 .wiki-toolbar { margin: 0.9rem 0; display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
 .wiki-toolbar input[type="text"] {
   flex: 1; min-width: 12rem; padding: 0.5em 0.7em; border: 1px solid var(--control-border); border-radius: 4px;

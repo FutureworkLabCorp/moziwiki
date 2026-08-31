@@ -272,7 +272,7 @@ def test_every_html_sink_in_the_page_scripts_is_declared():
     in silence -- the exact hole it exists to close, one method name over.
     """
     scripts = Path(__file__).resolve().parent.parent / "wiki_api" / "templates" / "js"
-    declared = {("office_preview.js", "innerHTML")}
+    declared = {("office_preview.js", "innerHTML"), ("editor.js", "innerHTML")}
 
     found = set()
     for script in sorted(scripts.glob("*.js")):

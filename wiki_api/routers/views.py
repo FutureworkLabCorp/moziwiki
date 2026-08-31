@@ -62,7 +62,11 @@ and never opens a template looking for a `<script>` body -- which is exactly
 why the four literal snippets above are named in prose here instead.
 
 sidebar.js ships on EVERY screen here that renders a sidebar (base.html),
-mermaid_init.js on any page view whose content needs it, and
+mermaid_init.js on any page view whose content needs it -- and, since the
+editor gained a live preview, on the edit screen unconditionally, where it
+is inert until editor.js hands it a pane (the file is a function on
+`window` now, called by both, so its mermaid configuration has one home)
+-- editor.js on the edit screen beside edit_save.js, and
 office_preview.js — the largest of them, and the only script
 here that assigns `innerHTML` (AGENTS.md's
 `test_every_html_sink_in_the_page_scripts_is_declared` is that boundary's
@@ -109,6 +113,7 @@ from wiki_api import (
     render,
 )
 from wiki_api.dependencies import get_storage
+from wiki_api.render_inputs import MAX_EMBED_EXPANSIONS, asset_paths, embed_source
 from wiki_api.routers.pages import _clarify_error_for_malformed_version
 from wiki_api.storage.base import LinkGraph, WikiStorage
 from wiki_api.storage.exceptions import (
@@ -121,53 +126,9 @@ from wiki_api.storage.exceptions import (
     StorageMisconfiguredError,
     VersionNotFoundError,
 )
-from wiki_api.storage.local import LocalFileStorage
 from wiki_api.templating import error_response, html_response
 
 router = APIRouter(include_in_schema=False)
-
-#: How many `![[Note]]` embeds ONE page view will expand before it refuses to
-#: render the page at all. `render.MAX_EMBED_DEPTH` bounds DEPTH and
-#: `_EmbedContext.stack` rules out a cycle; neither bounds BREADTH, and that
-#: gap was reader-facing until round 49 -- `storage/local.py` has passed
-#: `_MAX_ORPHAN_EMBED_EXPANSIONS` on the orphan-scan render since round 46,
-#: and this route, the most-hit one in the app, passed nothing.
-#:
-#: The shape is a fan-out, not a cycle, so nothing already here could see it:
-#: A embeds B n times, B embeds C n times, C embeds D n times is n**3 distinct
-#: expansions with no key ever repeating. Measured through the real app on a
-#: four-file vault of 678 BYTES with n=32: 5.8 s of CPU and a 1.5 MB response,
-#: 200 OK, nothing logged. It is cubic in n, so n=64 is eight times that, and
-#: anyone who can put four sub-300-byte files in the vault (`PUT /pages`, an
-#: MCP write tool, or Obsidian/Dropbox dropping them in -- all of which this
-#: app treats as the normal way content arrives) can aim it at the one process
-#: that serves every page (AGENTS.md: "One worker, one process, per
-#: WIKI_ROOT").
-#:
-#: 1000 rather than the orphan scan's 200: that budget is spent on EVERY page
-#: of the vault in one request, and `storage/local.py`'s own comment already
-#: flags 200 as possibly cramped for a legitimate MOC page transcluding many
-#: DISTINCT notes -- which is exactly the page a reader opens here. Measured
-#: with this ceiling in place: the n=32 shape above answers 422 in 0.17 s
-#: instead of 200 in 5.8 s, and n=64 costs the same 0.17 s.
-#:
-#: It bounds the COUNT, not the bytes, and that is the honest limit of it:
-#: 1000 expansions of an 18,320-byte note is a 0.94 s, 18.6 MB response
-#: (measured), still a 200. The orphan scan pairs its count with
-#: `_MAX_ORPHAN_EMBED_BYTES`; this path has no byte budget, and a single
-#: enormous page has never had one here either.
-#:
-#: An absolute number, pinned as one (not derived from the constant) by
-#: tests/test_main.py::test_the_page_view_bounds_transclusion_fan_out.
-#:
-#: `render.py` still describes THIS caller as the unbounded one, in three
-#: places written when it was: `embed_context`'s "Omit it for ordinary page
-#: rendering", `_EmbedContext`'s "None means unbounded, which is what ordinary
-#: page rendering uses", and `_embed_source_body`'s "Only a caller that set a
-#: cap can reach this, and the page view sets none". All three were true until
-#: this round and this line is the counterexample; correcting them is a
-#: render.py change, not one this file can make.
-_MAX_VIEW_EMBED_EXPANSIONS = 1000
 
 
 def _diff_pieces(diff_text: str) -> list[dict]:
@@ -532,57 +493,6 @@ def _toc_items(content_html: str) -> list[dict]:
 # -- page list ----------------------------------------------------------------
 
 
-def _asset_paths(storage: WikiStorage) -> list[str] | None:
-    """The attachment list `render_page_html()` resolves `![[image.png]]` against.
-
-    `list_asset_paths()` is deliberately not on the `WikiStorage` ABC (see its
-    own docstring), so this asks the same way `routers/assets.py` does. It
-    differs in what it does with the answer: serving an asset from a backend
-    that has none is a 501, but RENDERING against one is not an error at all
-    -- it is exactly the pre-attachment behaviour, embeds using their target
-    text verbatim. Degrading beats failing on the most-hit route in the app.
-
-    A storage error degrades the same way. An attachment that renders at its
-    literal path is a possibly-broken image; a raised exception here would be
-    a 500 error page for an article whose prose is perfectly fine.
-    """
-    if not isinstance(storage, LocalFileStorage):
-        return None
-    try:
-        return storage.list_asset_paths()
-    except (StorageAccessError, StorageMisconfiguredError):
-        return None
-
-
-def _embed_source(storage: WikiStorage):
-    """The page reader `render.embed_context()` needs to transclude `![[Note]]`.
-
-    Every storage failure degrades to `None`, which the renderer turns into an
-    in-place "could not be read" notice for that one embed. That is the right
-    blast radius: an unreadable embedded page is a problem with a fragment of
-    the article, not a reason to fail the whole request the way letting these
-    propagate would (the caller's own try/except wraps the top-level read and
-    would turn any of these into a full 500 error page).
-    """
-
-    def read(path: str) -> str | None:
-        try:
-            return storage.read_page(path).content
-        except (*PAGE_LEVEL_READ_ERRORS, StorageMisconfiguredError):
-            # Deliberately WIDER than `PAGE_LEVEL_READ_ERRORS` alone (round
-            # 46) -- expressed as an extension of it, not a fully independent
-            # literal tuple, so a future addition to that shared constant
-            # reaches this except too instead of needing separate, easy-to-
-            # forget upkeep here. `StorageMisconfiguredError` is added on top
-            # deliberately: this is a single-embed, view-time degrade-
-            # everything policy (this function's own docstring above), unlike
-            # the orphan scan's page-level/deployment-level split that
-            # `PAGE_LEVEL_READ_ERRORS` itself exists to draw.
-            return None
-
-    return read
-
-
 def _unused_new_page_path(existing_paths: set[str]) -> str:
     """Picks a page path for the "New page" button to link to that doesn't
     collide with a real page.
@@ -703,12 +613,40 @@ def edit_page_view(path: str, storage: Annotated[WikiStorage, Depends(get_storag
         # itself had before round 10 fixed it here.
         return error_response(500, str(exc), sidebar=_sidebar_model(storage))
 
+    # The completion list's data, sent with the page rather than fetched:
+    # `GET /pages` would answer this, but it reads every page's SimpleRCS
+    # HEAD metadata to do it, and the editor needs nothing but the names.
+    # These two listings are the same walks the sidebar on this very
+    # response already pays for, and the JSON is strictly smaller than the
+    # sidebar tree rendered from it. Degrading to an empty list on a storage
+    # failure is deliberate and matches `asset_paths()`: completion is
+    # advisory, and an editor that refuses to open because a directory walk
+    # failed would be a much worse answer than one that cannot suggest names.
+    try:
+        page_paths = storage.list_page_paths()
+    except (StorageAccessError, StorageMisconfiguredError):
+        page_paths = []
+
     return html_response(
         "edit_page.html",
         title=f"Editing {path}",
         path=path,
         content=content,
         version=version,
+        page_paths=page_paths,
+        asset_paths=asset_paths(storage) or [],
+        # Gated exactly as `view_page` gates it, on the content this editor
+        # OPENED with -- the assets are inlined into the response, so there is
+        # no later moment to fetch them at. An author who types a brand-new
+        # `![[report.xlsx]]` mid-session sees the chip render and resolve, and
+        # it stays the plain link it already is until they reload; the
+        # preview's own `needs_office` is what tells the editor to say so.
+        # Decided by the same test render.py makes (`_asset_embed_element`),
+        # against the same shared extension tuple -- not by a substring scan
+        # of the markdown, which would fire on prose that merely names a file.
+        needs_office=any(
+            target.lower().endswith(markup.OFFICE_EXTENSIONS) for target in markup.extract_asset_embed_targets(content)
+        ),
         sidebar=_sidebar_model(storage, path),
     )
 
@@ -994,9 +932,9 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
         content_html = render.render_page_html(
             body_md,
             known_paths,
-            embed=render.embed_context(_embed_source(storage), _MAX_VIEW_EMBED_EXPANSIONS),
+            embed=render.embed_context(embed_source(storage), MAX_EMBED_EXPANSIONS),
             alias_index=storage.alias_index(),
-            asset_paths=_asset_paths(storage),
+            asset_paths=asset_paths(storage),
         )
         backlinks = storage.get_backlinks(path)
     except render.EmbedExpansionsExhausted:
@@ -1012,7 +950,7 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
         # transclusions.
         return error_response(
             422,
-            f"This page expands more than {_MAX_VIEW_EMBED_EXPANSIONS} transclusions "
+            f"This page expands more than {MAX_EMBED_EXPANSIONS} transclusions "
             "(`![[...]]` embeds, counted through every level of nesting) and was not rendered. "
             "Reduce the number of embeds, or the number of embeds on the pages it embeds.",
             sidebar=_sidebar_model(storage, path),

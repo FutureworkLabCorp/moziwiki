@@ -5,7 +5,9 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from wiki_api import markup, render
 from wiki_api.dependencies import get_storage
+from wiki_api.render_inputs import MAX_EMBED_EXPANSIONS, asset_paths, embed_source
 from wiki_api.schemas import (
     AmbiguousTargetRead,
     AmbiguousTargetsRead,
@@ -18,6 +20,8 @@ from wiki_api.schemas import (
     GraphRead,
     OrphanAssetsRead,
     PageSummary,
+    PreviewRead,
+    PreviewRequest,
     ReconcileFailureRead,
     ReconcileRead,
     SearchHitRead,
@@ -143,6 +147,87 @@ def check_links(
         unresolved=unresolved,
         unresolved_assets=unresolved_assets,
         ok=not unresolved and not unresolved_assets,
+    )
+
+
+@router.post(
+    "/preview",
+    responses={422: {"model": ErrorDetail, "description": "The content could not be rendered."}},
+)
+def preview(
+    body: PreviewRequest,
+    storage: Annotated[WikiStorage, Depends(get_storage)],
+) -> PreviewRead:
+    """Renders markdown that has not been saved yet, for the browser editor's
+    live preview pane.
+
+    POST, and content-in-body rather than a page path, for the same reason
+    `POST /check-links` above is shaped that way: the point is markdown that
+    does not exist on disk. The two are the editor's pair -- one says what the
+    document will LINK to, this one says what it will LOOK like.
+
+    **It renders through the identical path `GET /wiki/{path}` does**, and
+    that is the entire justification for the endpoint existing. This vault's
+    markdown is `[[wikilinks]]`, `![[transclusion]]`, callouts, block refs,
+    `#tags`, mermaid and Office embeds; a client-side markdown library knows
+    none of it, so an editor previewing with its own renderer would show the
+    author a document that is not the one they are about to save -- silently,
+    and most confidently on exactly the syntax that makes this a wiki. Every
+    input the page view gathers, this gathers the same way and from the same
+    helpers (`render_inputs`), including the transclusion budget: rendering
+    unsaved content is the ONLY difference between the two calls.
+
+    `path` is not required and not read from any route parameter, because a
+    draft may have no page yet. Given one, it does the same work it does for
+    `check-links`: `known_paths` is what a `[[link]]` resolves against, and
+    the page being edited is in that list already if it exists -- what the
+    path adds is that a same-note `![[#Heading]]` slices out of THIS body,
+    which `render_page_html` handles by seeding the embed context with it.
+
+    The response is HTML, and the caller injects it. That is safe for the one
+    reason `view_page.html` may render `content_html` unescaped: it is this
+    server's own output from a renderer built with `escape=True`, so raw HTML
+    typed into the editor comes back as escaped text rather than markup. See
+    `PreviewRead.html`.
+    """
+    _meta, body_md = markup.split_frontmatter(body.content)
+    try:
+        html = render.render_page_html(
+            body_md,
+            storage.list_page_paths(),
+            embed=render.embed_context(embed_source(storage), MAX_EMBED_EXPANSIONS),
+            alias_index=storage.alias_index(),
+            asset_paths=asset_paths(storage),
+        )
+    except render.EmbedExpansionsExhausted:
+        # 422 and the same sentence the page view answers with, deliberately:
+        # this is the one error where the preview's job is to tell the author
+        # something BEFORE they hit Save, and telling them in different words
+        # than the page will use afterwards would read as two problems.
+        #
+        # Not a partial render. Whatever the page view refuses to show a
+        # reader, the preview must refuse to show the author -- a preview that
+        # succeeds on a document the page view then rejects is the failure
+        # mode this whole endpoint exists to rule out.
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"This page expands more than {MAX_EMBED_EXPANSIONS} transclusions "
+                "(`![[...]]` embeds, counted through every level of nesting) and was not rendered. "
+                "Reduce the number of embeds, or the number of embeds on the pages it embeds."
+            ),
+        ) from None
+    # The same three markers `view_page` reads off its own rendered HTML, for
+    # the same reason and with the same forgery argument: each is an exact
+    # opening tag this renderer emits, and `escape=True` escapes the `"` on
+    # every text-bearing path, so no page content can spell one. Reported
+    # rather than acted on -- this route sends no assets, and a caller that
+    # already has mermaid loaded must not be told to load it twice.
+    return PreviewRead(
+        html=html,
+        needs_katex='class="math"' in html,
+        needs_mermaid=render.MERMAID_BLOCK_MARKER in html,
+        needs_office=render.OFFICE_ATTACHMENT_MARKER in html,
     )
 
 

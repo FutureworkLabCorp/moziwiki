@@ -363,6 +363,91 @@ class CheckLinksRead(BaseModel):
     )
 
 
+class PreviewRequest(BaseModel):
+    """Body for `POST /preview` — content that has not been written yet.
+
+    The same shape as `CheckLinksRequest` above, deliberately: both exist so
+    the browser editor can ask about markdown that has no page behind it yet,
+    and an editor that had to describe its draft two different ways to two
+    routes on the same keystroke would be the smell, not the symmetry.
+    """
+
+    content: str = Field(
+        description=(
+            f"The markdown to render. Need not correspond to any saved page. Capped at "
+            f"{_MAX_CONTENT_BYTES} UTF-8 bytes, the same cap `PUT /pages/{{path}}` applies to the "
+            f"field of the same name."
+        ),
+    )
+    path: str = Field(
+        default="",
+        description=(
+            "The page this content is destined for. It is what makes a same-note `![[#Heading]]` "
+            "and a self-link resolve the way they will once the page is saved. Pass it when "
+            "editing an existing page; omit it for a draft that has no home yet."
+        ),
+    )
+
+    @field_validator("content")
+    @classmethod
+    def _content_must_not_exceed_byte_cap(cls, value: str) -> str:
+        # The same cap, for the same reason, as `CheckLinksRequest.content`
+        # just above -- read its comment; every sentence of it applies here.
+        # If anything this route is the more expensive of the two per byte:
+        # `unresolved_links()` masks and extracts, while this runs the whole
+        # mistune pipeline (wikilink resolution against every page path,
+        # transclusion expansion, heading-id assignment) and then BUILDS AN
+        # HTML STRING several times the size of what it was given.
+        #
+        # And it is the same cap rather than a tighter one for the same
+        # reason as well: the editor previews exactly what it is about to
+        # PUT. A bound that bit before the write bound would blank the
+        # preview pane on a page the author can still save, which teaches
+        # the reader to distrust the preview rather than the page.
+        size = len(value.encode("utf-8"))
+        if size > _MAX_CONTENT_BYTES:
+            raise ValueError(
+                f"content is too large ({size} UTF-8 bytes) -- the cap is {_MAX_CONTENT_BYTES} bytes",
+            )
+        return value
+
+
+class PreviewRead(BaseModel):
+    html: str = Field(
+        description=(
+            "The rendered article fragment, byte-identical to what `GET /wiki/{path}` puts inside "
+            'its `<article id="page-content">` for the same content. Produced by this app\'s own '
+            "renderer with `escape=True`, so raw HTML typed into the page arrives here as escaped "
+            "text -- the same output `view_page.html` already renders unescaped, which is what "
+            "makes it safe for a client to inject. Rendering markdown in the BROWSER instead is "
+            "the thing this endpoint exists to avoid: no third-party renderer knows this vault's "
+            "wikilinks, transclusion, callouts, block refs or tags, so its preview would disagree "
+            "with the page the author is about to save."
+        ),
+    )
+    needs_katex: bool = Field(
+        description=(
+            "The fragment contains math this app renders client-side (docs/SPEC.md §5.3.2 Tier 3). "
+            "A caller displaying the HTML has to load KaTeX for it to become math, exactly as "
+            "`view_page` does -- see `templates/katex_head.html`."
+        ),
+    )
+    needs_mermaid: bool = Field(
+        description=(
+            'The fragment contains a `<pre class="mermaid">` diagram source. Reported '
+            "separately from the other two because the bundle behind it is by far the largest "
+            "asset this app can send a browser, and a caller must not load it speculatively."
+        ),
+    )
+    needs_office: bool = Field(
+        description=(
+            "The fragment contains an Office attachment chip (`![[report.xlsx]]`). Its dialog is "
+            "driven by a delegated document-level click handler, so a caller that has already "
+            "loaded that script once does not need to load it again when this flips back on."
+        ),
+    )
+
+
 class AmbiguousTargetRead(BaseModel):
     """One wikilink spelling that names more than one page."""
 
