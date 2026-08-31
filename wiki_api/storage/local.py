@@ -2794,6 +2794,113 @@ class LocalFileStorage(WikiStorage):
         rel_path = self._normalize_rel_path(path, require_md_suffix=False)
         return self._page_fs_path(rel_path)
 
+    #: Where an uploaded attachment lands. One directory, at the vault root,
+    #: because docs/SPEC.md §4.10 D7 says attachments are not split per
+    #: corpus -- and because the caller does NOT get to choose: a filename
+    #: that could name a directory is a filename that could name someone
+    #: else's directory, and this method owns the destination so that
+    #: question never has to be answered per request.
+    ASSET_DIRNAME = "attachments"
+
+    def store_asset(self, filename: str, data: bytes) -> str:
+        """Writes an uploaded attachment into the vault and returns its path.
+
+        **It never overwrites.** That is the one property this method exists
+        to guarantee, and it is not politeness: attachments have no version
+        history at all (docs/SPEC.md §4.10 D10 -- SimpleRCS stores text
+        deltas and the history path calculation only looks at `.md`), so
+        writing over `report.xlsx` destroys the previous one outright. The
+        only trace left would be the §9.5 git snapshot, at 15-minute
+        granularity. A page write can afford last-write-wins because a page
+        can be recovered; this cannot, so a colliding upload becomes
+        `report-1.xlsx` instead -- the same numeric de-duplication Obsidian
+        itself performs, which D4 notes is what keeps basename collisions
+        rare in practice.
+
+        Path safety is `_normalize_rel_path`'s, not a second implementation
+        of it: the name is joined to `ASSET_DIRNAME` and run through the same
+        validation every page path gets (control characters, `.`/`..`
+        segments, dot-prefixed segments, byte lengths) with the `.md`
+        requirement lifted, exactly as `resolve_readable_path()` does. What
+        is checked HERE is only what is specific to a name arriving from a
+        browser rather than from a route parameter: that it names a file and
+        not a path. A separator in an upload's filename is not a directory
+        the uploader may pick -- it is the uploader picking a directory.
+
+        NFC on the way in, matching every other free text this app durably
+        stores. Two uploads whose names differ only by Unicode composition
+        would otherwise become two files that D4 then has to refuse as an
+        ambiguous embed -- a collision this app created for itself, on a
+        normalization-preserving filesystem, out of two names a person would
+        call identical.
+
+        Raises `InvalidPagePathError` for a name that cannot be stored and
+        `StorageAccessError` if the write fails. The extension allowlist is
+        deliberately NOT here: `routers/assets.py` holds the single
+        definition this app checks against (`EMBEDDABLE_EXTENSIONS`, D5), and
+        a second copy in the storage layer is the way those two silently
+        diverge.
+        """
+        if not filename or filename in (".", ".."):
+            raise InvalidPagePathError(filename, "an upload needs a filename")
+        # Both separators, not just the platform's: this name came off a
+        # multipart part, so it is whatever the client chose to send.
+        if "/" in filename or "\\" in filename:
+            raise InvalidPagePathError(filename, "an upload filename must not contain a path separator")
+
+        stem, dot, suffix = unicodedata.normalize("NFC", filename).rpartition(".")
+        if not dot:
+            stem, suffix = filename, ""
+        base = self._page_fs_path(self._normalize_rel_path(self.ASSET_DIRNAME, require_md_suffix=False))
+
+        # Bounded, and the bound is the point rather than the number: an
+        # unbounded search is one an uploader can make expensive by uploading
+        # the same name over and over. 1,000 is far past any real collision
+        # (Obsidian's own de-duplication rarely passes single digits) and
+        # refusing beyond it is honest -- a directory with a thousand
+        # `report-N.xlsx` in it is a problem to be told about, not to grow.
+        for n in range(0, 1000):
+            candidate = f"{stem}{dot}{suffix}" if n == 0 else f"{stem}-{n}{dot}{suffix}"
+            rel_path = self._normalize_rel_path(f"{self.ASSET_DIRNAME}/{candidate}", require_md_suffix=False)
+            fs_path = self._page_fs_path(rel_path)
+            # `_page_fs_path` resolves symlinks and refuses to leave the
+            # root, so reaching here means `fs_path` is inside it. Asserted
+            # against `base` as well, because that guarantee is about the
+            # ROOT and this method also promises the attachments directory
+            # specifically -- a symlinked `attachments` pointing elsewhere
+            # inside the vault would satisfy the first and not the second.
+            if fs_path.parent != base:
+                raise InvalidPagePathError(filename, "an upload must land directly in the attachments directory")
+            try:
+                base.mkdir(parents=True, exist_ok=True)
+                # "x" -- create-or-fail, in one syscall. The loop's whole
+                # correctness rests on this rather than on an `exists()`
+                # check above it: two uploads of the same name racing each
+                # other both see "no such file", and only an exclusive
+                # create makes one of them lose and try `-1`.
+                #
+                # Written under a temporary name and renamed, so a reader
+                # (or Obsidian, or the orphan sweep) never sees a partial
+                # file under the real one. The exclusive create is what
+                # RESERVES the name; the rename is what fills it.
+                tmp_path = fs_path.with_name(f"{fs_path.name}.tmp-{uuid.uuid4().hex}")
+                with fs_path.open("xb"):
+                    pass
+                try:
+                    tmp_path.write_bytes(data)
+                    os.replace(tmp_path, fs_path)
+                except BaseException:
+                    tmp_path.unlink(missing_ok=True)
+                    fs_path.unlink(missing_ok=True)
+                    raise
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise StorageAccessError(f"could not store the attachment: {exc}") from exc
+            return rel_path
+
+        raise InvalidPagePathError(filename, "too many attachments already share this name")
+
     # -- SimpleRCS helpers ------------------------------------------------
 
     @staticmethod

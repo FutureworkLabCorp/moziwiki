@@ -482,6 +482,32 @@ class PreviewRead(BaseModel):
     )
 
 
+class AssetUploadRead(BaseModel):
+    path: str = Field(
+        description=(
+            "Where the attachment was stored, relative to the vault root — always under "
+            "`attachments/` (docs/SPEC.md §4.10 D7). NOT necessarily built from the name that was "
+            "uploaded: an upload never overwrites, so a colliding name is stored with a numeric "
+            "suffix and this is where it actually went."
+        ),
+    )
+    embed: str = Field(
+        description=(
+            "The markdown that embeds it — `![[name.ext]]`. Given rather than left to the caller "
+            "to assemble, because the shortest form that RESOLVES is not a property of the "
+            "filename: it depends on whether another attachment shares the basename."
+        ),
+    )
+    renamed: bool = Field(
+        description=(
+            "The stored name differs from the uploaded one, because something was already there. "
+            "Worth telling a person about — they asked for `report.xlsx` and got `report-1.xlsx`, "
+            "and the file they may have meant to replace is still the one every existing "
+            "`![[report.xlsx]]` points at."
+        ),
+    )
+
+
 class AmbiguousTargetRead(BaseModel):
     """One wikilink spelling that names more than one page."""
 

@@ -370,6 +370,44 @@ class Settings(BaseSettings):
         return value
 
     require_write_preconditions: bool = True
+
+    #: Whether `POST /assets` accepts attachment uploads from the browser.
+    #:
+    #: On, which REVERSES docs/SPEC.md §4.10 D11 ("v1에는 업로드를 넣지
+    #: 않는다"). D11's stated reason was never tidiness -- it was that this
+    #: HTTP surface has no authentication, so an upload route on it is an
+    #: unauthenticated byte sink. That is still true and is why this setting
+    #: exists at all.
+    #:
+    #: What changed is the comparison. `PUT /pages/{path}` has always been
+    #: anonymous and takes up to `_MAX_CONTENT_BYTES`, so "anyone who can
+    #: reach this app can put bytes in the vault" was already the posture; an
+    #: upload bounded by `max_upload_bytes` and by the SERVING allowlist
+    #: (`EMBEDDABLE_EXTENSIONS`, D5) is that same exposure in another content
+    #: type, not a new one. The genuinely new risk was D10's -- an upload
+    #: that overwrites an attachment destroys it with no history -- and that
+    #: is designed out rather than accepted: `store_asset()` never
+    #: overwrites.
+    #:
+    #: Turn it off (`WIKI_ALLOW_UPLOAD=false`) for a deployment where the
+    #: port is reachable by anyone the vault is not meant to be writable by.
+    #: The route then answers 403 and the editor does not offer the affordance
+    #: at all, rather than offering one that fails.
+    allow_upload: bool = True
+
+    #: The largest attachment `POST /assets` will accept, in bytes.
+    #:
+    #: 25 MB, matching what GitHub accepts on an issue or PR attachment --
+    #: chosen as a number people already have an intuition for rather than
+    #: derived from anything here. For scale, every attachment in this
+    #: project's own vault is tens of kilobytes.
+    #:
+    #: It bounds what one request can make this process hold, and unlike the
+    #: preview cap it is honest about its unit: the body IS the file, so
+    #: input bytes and stored bytes are the same quantity. What it does NOT
+    #: bound is the vault's total size -- nothing here does, and §9.2's
+    #: inventory measurement is the only thing watching that.
+    max_upload_bytes: int = 25_000_000
     """Reject an unconditional PUT/DELETE that would destroy an existing page.
 
     On (the default), a write to a page that ALREADY EXISTS must carry

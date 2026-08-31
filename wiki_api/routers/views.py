@@ -112,6 +112,7 @@ from wiki_api import (
     markup,
     render,
 )
+from wiki_api.config import Settings, get_settings
 from wiki_api.dependencies import get_storage
 from wiki_api.render_inputs import MAX_EMBED_EXPANSIONS, asset_paths, embed_source
 from wiki_api.routers.pages import _clarify_error_for_malformed_version
@@ -549,7 +550,11 @@ def list_pages_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -> HT
 
 
 @router.get("/wiki/{path:path}/edit")
-def edit_page_view(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
+def edit_page_view(
+    path: str,
+    storage: Annotated[WikiStorage, Depends(get_storage)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> HTMLResponse:
     # `version`, alongside `content` -- found auditing this in round 31:
     # this was the ONLY thing `storage.read_page()`'s return value was
     # ever used for below (`content`), even though `page.version` was
@@ -639,6 +644,17 @@ def edit_page_view(path: str, storage: Annotated[WikiStorage, Depends(get_storag
         page_paths=page_paths,
         asset_paths=attachments,
         preview_byte_cap=MAX_PREVIEW_BYTES,
+        # The editor offers the upload affordance only where the route would
+        # accept one. A button that always 403s is worse than no button: it
+        # tells the author the wiki can do something it has been configured
+        # not to do, and they find out by losing a drag.
+        upload_enabled=settings.allow_upload,
+        upload_max_bytes=settings.max_upload_bytes,
+        # Sorted, and the SERVING allowlist rather than a list of its own --
+        # the same `EMBEDDABLE_EXTENSIONS` object `routers/assets.py` checks
+        # against (docs/SPEC.md §4.10 D5). A second copy here is how the
+        # picker starts offering a type the route rejects.
+        upload_extensions=sorted(markup.EMBEDDABLE_EXTENSIONS),
         # Gated on THE VAULT, not on the content this editor opened with --
         # which is not the looser answer it sounds like but the exact one.
         #

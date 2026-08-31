@@ -43,17 +43,24 @@ images") was never actually enforced by the code.
 import stat as stat_module
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
 from wiki_api import office
+from wiki_api.config import Settings, get_settings
 from wiki_api.dependencies import get_storage
 from wiki_api.render import EMBEDDABLE_EXTENSIONS, OFFICE_EXTENSIONS
-from wiki_api.schemas import ErrorDetail
+from wiki_api.schemas import AssetUploadRead, ErrorDetail
 from wiki_api.storage.base import WikiStorage
+from wiki_api.storage.exceptions import (
+    InvalidPagePathError,
+    StorageAccessError,
+    StorageMisconfiguredError,
+)
 from wiki_api.storage.local import LocalFileStorage
 from wiki_api.templating import html_response
 
@@ -75,6 +82,12 @@ _JSON_ERROR_RESPONSE = {
 # offers. Serving a superset would mean handing out files no page can show;
 # serving a subset means a page renders an element pointing at a 404.
 _ALLOWED_EXTENSIONS = frozenset(EMBEDDABLE_EXTENSIONS)
+
+#: How much of an upload is read per iteration while its size is checked.
+#: 64 KiB is the size of the read, not a bound on anything -- the bound is
+#: `Settings.max_upload_bytes`, and this only decides how far past it a
+#: request can get before being told (at most one chunk).
+_UPLOAD_CHUNK_BYTES = 64 * 1024
 
 # Content-Type is normally left to `FileResponse`, which asks `mimetypes`.
 # That is correct for every image, and WRONG for three of the audio formats
@@ -237,6 +250,117 @@ def _resolved_office_path(path: str, storage: WikiStorage):
 # `{path:path}` would otherwise swallow `.../preview` as part of the filename.
 # routers/views.py's module docstring records the same rule for the same
 # reason -- suffix routes before the greedy bare route.
+# Declared before the two greedy `{path:path}` GETs below for the same reason
+# they are ordered among themselves -- and unlike them this one is a
+# COLLECTION, not a member: an upload has no path yet, since where it lands is
+# exactly what this route decides (see `store_asset`, which never overwrites).
+@router.post(
+    "/assets",
+    status_code=201,
+    responses={
+        403: {"model": ErrorDetail, "description": "Uploads are disabled for this deployment."},
+        413: {"model": ErrorDetail, "description": "The file is larger than the configured cap."},
+        415: {"model": ErrorDetail, "description": "This app cannot display that kind of file."},
+    },
+)
+async def upload_asset(
+    storage: Annotated[WikiStorage, Depends(get_storage)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    file: Annotated[UploadFile, File(description="The attachment to store.")],
+) -> AssetUploadRead:
+    """Stores an uploaded attachment under `attachments/` and says how to embed it.
+
+    **This reverses docs/SPEC.md §4.10 D11**, which said v1 would have no
+    upload. See `Settings.allow_upload` for the argument, including why the
+    comparison that changed is `PUT /pages/{path}` having been anonymous all
+    along -- and why the risk that was genuinely new (D10: an attachment has
+    no history, so an overwrite is destruction) is designed out in
+    `store_asset()` rather than accepted.
+
+    Three bounds, in the order a hostile request meets them:
+
+    * the deployment's own switch, first, so a wiki that does not want an
+      anonymous byte sink never reaches the rest of this;
+    * the extension, against the SERVING allowlist -- the same
+      `EMBEDDABLE_EXTENSIONS` object `_ALLOWED_EXTENSIONS` is built from, so
+      this route cannot accept a file the other two routes would then refuse
+      to serve. That symmetry is the point: storing a `.zip` here would put a
+      permanent 404 in the vault, and D5's amendment is explicit that "can
+      this app show it" is the test;
+    * the size, read as it streams rather than after the fact.
+
+    The size check is a LOOP over chunks, not `len(await file.read())`, and
+    that is the difference between a bound and a comment: reading the part
+    whole means the process has already held the whole thing by the time
+    anything can object, which for an unauthenticated endpoint is the
+    failure being guarded against. Starlette has already spilled the part to
+    a temporary file on disk by then either way, so this bounds what is read
+    back into memory and what is written into the vault.
+    """
+    if not settings.allow_upload:
+        # 403, not 404: the route exists and the refusal is policy, which is
+        # what an operator needs to see in a log to know the switch is doing
+        # its job rather than that a client is calling something misspelled.
+        raise HTTPException(
+            status_code=403,
+            detail="Uploads are disabled for this wiki (WIKI_ALLOW_UPLOAD).",
+        )
+    if not isinstance(storage, LocalFileStorage):
+        raise HTTPException(status_code=501, detail="this storage backend cannot store attachments")
+
+    filename = file.filename or ""
+    suffix = Path(filename).suffix.lower()
+    if suffix not in _ALLOWED_EXTENSIONS:
+        # Named in the message, sorted, because "unsupported file type" sends
+        # the reader to the source to find out what IS supported.
+        allowed = " ".join(sorted(_ALLOWED_EXTENSIONS))
+        raise HTTPException(
+            status_code=415,
+            detail=f"this wiki cannot display '{suffix or filename}' files. Accepted: {allowed}",
+        )
+
+    cap = settings.max_upload_bytes
+    chunks: list[bytes] = []
+    size = 0
+    while chunk := await file.read(_UPLOAD_CHUNK_BYTES):
+        size += len(chunk)
+        if size > cap:
+            # Nothing has been written to the vault at this point -- the
+            # store happens below, after the whole part has been accepted --
+            # so abandoning here leaves no partial file to clean up.
+            raise HTTPException(
+                status_code=413,
+                detail=f"'{filename}' is larger than the {cap} byte upload cap for this wiki.",
+            )
+        chunks.append(chunk)
+
+    try:
+        stored = storage.store_asset(filename, b"".join(chunks))
+    except InvalidPagePathError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (StorageAccessError, StorageMisconfiguredError) as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    # The shortest embed that RESOLVES, decided here rather than by the
+    # client: `render.py` indexes path suffixes, so a bare basename is a
+    # valid target only while exactly one attachment carries it -- and D4
+    # refuses to guess when two do, which would leave the caller holding
+    # markdown that renders as a broken embed. Asking the vault is the only
+    # way to know, and this route has just changed the answer.
+    name = stored.rpartition("/")[2]
+    try:
+        twins = sum(1 for path in storage.list_asset_paths() if path.rpartition("/")[2] == name)
+    except (StorageAccessError, StorageMisconfiguredError):
+        # The file is stored; failing the response now would tell the caller
+        # the upload did not happen. The full path always resolves.
+        twins = 2
+    return AssetUploadRead(
+        path=stored,
+        embed=f"![[{name if twins == 1 else stored}]]",
+        renamed=name != filename,
+    )
+
+
 @router.get(
     "/assets/{path:path}/preview",
     # An HTML FRAGMENT, not a page: no `<html>`, no shell, no sidebar. It is

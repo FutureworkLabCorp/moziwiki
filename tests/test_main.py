@@ -390,16 +390,28 @@ def test_the_page_view_bounds_transclusion_fan_out(client, tmp_path: Path) -> No
     assert under.json()["html"].count("leaf text") >= 999
 
 
-def test_no_endpoint_accepts_an_upload(client) -> None:
-    """SPEC section 4.10 D11, which had nothing enforcing it.
+def test_exactly_one_endpoint_accepts_an_upload(client) -> None:
+    """SPEC section 4.10 D11 said "v1 has no upload", and this test used to
+    assert that nothing anywhere took a file. **D11 was reversed on
+    2026-08-31** and this became its opposite -- with the same job.
 
-    "v1 has no upload" is a decision, and its stated point is not tidiness:
-    this HTTP surface has no authentication at all, so an upload route on it
-    is an unauthenticated byte sink. The decision also says where an upload
-    WOULD go first if it were added -- an MCP tool, which inherits
-    `main.mount_mcp`'s token gate for free.
+    The reason D11 gave was never tidiness: this HTTP surface has no
+    authentication, so an upload route on it is an unauthenticated byte sink.
+    That is still true, which is why the reversal did not delete this guard.
+    What changed was the comparison -- `PUT /pages/{path}` has always been
+    anonymous, so "anyone who can reach this app can put bytes in the vault"
+    was already the posture -- and the one genuinely new risk (D10: an
+    attachment has no history, so an overwrite destroys it) is designed out
+    in `store_asset`, not accepted. See `Settings.allow_upload`.
 
-    Pinned the way this repo pins other structural absences (see
+    So what has to be pinned is no longer an absence but a SHAPE: exactly one
+    route takes bytes, it is the one that was argued for, and the three
+    bounds it was given are all still on it. A second upload appearing
+    somewhere else -- the views surface, say, where an upload FORM would
+    naturally land -- is exactly as much of a decision as the first one was,
+    and must fail here rather than pass unnoticed.
+
+    Pinned the way this repo pins other structural facts (see
     `test_tool_surface_exposes_no_unconditional_write`): a decision nothing
     asserts is a decision the next person re-litigates by accident.
 
@@ -453,18 +465,40 @@ def test_no_endpoint_accepts_an_upload(client) -> None:
     assert {"/pages/{path:path}", "/wiki/{path:path}", "/assets/{path:path}"} <= {path for path, _ in table}
 
     uploads = [(path, name) for path, route in table for name in upload_params(route)]
-    assert uploads == [], "an upload route takes a file/form parameter"
+    assert uploads == [("/assets", "file")], "exactly one route takes bytes, and it is POST /assets"
 
     asset_routes = {path: sorted(route.methods) for path, route in table if path.startswith("/assets")}
-    # Enumerated, not just "every method is GET": the point of D11 is that
-    # nothing on this surface accepts bytes, and a new route appearing here
-    # should have to be looked at even when it is a GET. `/preview` was added
-    # on 2026-08-26 and is read-only in the strongest sense -- it takes a path
-    # and returns HTML, and the file it reads is one that was already on disk.
+    # Enumerated, not just "the methods look right": a new route appearing on
+    # this surface should have to be looked at even when it is a GET. The two
+    # reads take a path and return what is already on disk; the one write is
+    # the collection, because where an upload lands is what it decides.
     assert asset_routes == {
+        "/assets": ["POST"],
         "/assets/{path:path}": ["GET"],
         "/assets/{path:path}/preview": ["GET"],
-    }, "the attachment surface stays read-only"
+    }, "the attachment surface is two reads and one argued-for write"
+
+    # The three bounds, each checked by making the request that should hit it
+    # -- a route whose guards were dropped would still satisfy every
+    # structural assertion above.
+    from tests.test_editor import _settings_patched, _test_settings
+
+    settings = _test_settings(client)
+    png = b"\x89PNG\r\n\x1a\n" + b"\0" * 32
+
+    refused_type = client.post("/assets", files={"file": ("payload.zip", b"PK\x03\x04", "application/zip")})
+    assert refused_type.status_code == 415, "the extension allowlist is the serving allowlist"
+
+    too_big = b"\0" * (settings.max_upload_bytes + 1)
+    refused_size = client.post("/assets", files={"file": ("huge.png", too_big, "image/png")})
+    assert refused_size.status_code == 413, "the size cap is enforced"
+
+    accepted = client.post("/assets", files={"file": ("ok.png", png, "image/png")})
+    assert accepted.status_code == 201, accepted.text
+
+    # And the deployment switch, which is the bound D11's reasoning survives as.
+    with _settings_patched(client, allow_upload=False):
+        assert client.post("/assets", files={"file": ("no.png", png, "image/png")}).status_code == 403
 
     # The schema half of the old guard, kept: a declarative multipart body
     # (`Body(media_type=...)`) carries no file/form parameter to find above.
@@ -475,7 +509,7 @@ def test_no_endpoint_accepts_an_upload(client) -> None:
         for method, operation in methods.items()
         if any("multipart" in media for media in (operation.get("requestBody") or {}).get("content", {}))
     ]
-    assert multipart == [], "an upload route would arrive as a multipart request body"
+    assert multipart == [("/assets", "post")], "the upload is the only multipart request body"
 
 
 def test_every_markup_call_is_a_declared_trust_boundary() -> None:

@@ -76,6 +76,18 @@
   <button type="button" data-md="fence" aria-label="Code block" title="Code block">&#123;&#125;</button>
   <button type="button" data-md="table" aria-label="Table" title="Table">&#8862;</button>
   <button type="button" data-md="callout" aria-label="Callout" title="Callout">&#9432;</button>
+{%- if upload_enabled %}
+  <span class="editor-toolbar-gap" aria-hidden="true"></span>
+  {#- A real `<input type="file">`, hidden and driven by the button beside it,
+      rather than a styled label: the button belongs in this toolbar's own tab
+      order and looks like its siblings, and the input carries `accept` so the
+      OS picker filters to what this wiki can actually show. `multiple`
+      because dropping three screenshots at once is the case this exists for. -#}
+  <button type="button" data-md="attach" aria-label="Attach a file"
+          title="Attach a file — or just drop one on the editor, or paste it">&#128206;</button>
+  <input id="wiki-upload-input" class="sr-only" type="file" multiple tabindex="-1"
+         aria-hidden="true" accept="{{ upload_extensions|join(',') }}">
+{%- endif %}
 </div>
 <label class="sr-only" for="wiki-editor">Page content</label>
 {#- `aria-autocomplete`/`aria-controls` rather than `role="combobox"` on the
@@ -175,6 +187,14 @@ const WIKI_ASSET_PATHS = {{ json_for_script(asset_paths) }};
 // the copy that goes stale here would be the one that decides whether a
 // request is worth making.
 const WIKI_PREVIEW_BYTE_CAP = {{ json_for_script(preview_byte_cap) }};
+// Uploads: whether the route is open for this deployment
+// (`WIKI_ALLOW_UPLOAD`), and the two bounds it enforces. Sent rather than
+// spelled again in JavaScript, for the same reason as the preview cap above
+// -- and the extension list is the SERVING allowlist, so the editor cannot
+// offer to attach something the wiki would then refuse to show.
+const WIKI_UPLOAD_ENABLED = {{ json_for_script(upload_enabled) }};
+const WIKI_UPLOAD_MAX_BYTES = {{ json_for_script(upload_max_bytes) }};
+const WIKI_UPLOAD_EXTENSIONS = {{ json_for_script(upload_extensions) }};
 // True when this response carries the Office dialog -- see the gate above.
 // editor.js reads it to know whether a chip the PREVIEW renders can actually
 // be opened, so it can say so instead of leaving a button that does nothing.

@@ -9,11 +9,47 @@ that is not the one they are about to save. That argument is only worth
 anything if the two really do agree, and nothing but a test can say so.
 """
 
+import contextlib
 import re
 
 import pytest
 
 _ARTICLE = re.compile(r'<article id="page-content">(.*)</article>', re.DOTALL)
+
+
+def _test_settings(client):
+    """The settings the `client` fixture actually installed, not `get_settings()`.
+
+    Calling `get_settings()` directly BYPASSES `app.dependency_overrides` and
+    returns the process's real configuration -- whose `root` is `./wiki_data`,
+    the developer's own vault. A test that then re-overrides the dependency
+    with a copy of THAT is a test that writes into it: this happened while
+    the upload tests below were being written, and it left a `Note.md` and
+    its `.srcs` history in a real repository. Reading the installed override
+    is the only way to ask "what storage is THIS test using".
+
+    `tests/conftest.py::_the_suite_must_not_touch_the_real_vault` is the
+    tripwire that now catches the same mistake made another way.
+    """
+    from wiki_api.config import get_settings
+
+    return client.app.dependency_overrides[get_settings]()
+
+
+@contextlib.contextmanager
+def _settings_patched(client, **changes):
+    """Swaps in modified settings for the duration, then RESTORES the
+    fixture's override rather than popping it -- popping leaves the app
+    pointed at the real vault for whatever runs next inside the same test."""
+    from wiki_api.config import get_settings
+
+    original = client.app.dependency_overrides[get_settings]
+    patched = _test_settings(client).model_copy(update=changes)
+    client.app.dependency_overrides[get_settings] = lambda: patched
+    try:
+        yield patched
+    finally:
+        client.app.dependency_overrides[get_settings] = original
 
 
 def _rendered_article(html: str) -> str:
@@ -407,3 +443,175 @@ def test_arrowing_through_the_completion_list_does_not_reset_the_highlight():
 
     assert "completionOpen()" in body, "the keyup handler reopens the list without asking if it is already open"
     assert "ArrowUp" in body and "ArrowDown" in body
+
+
+# -- attachment upload ---------------------------------------------------------
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 32
+
+
+def _upload(client, name, data=PNG, content_type="image/png"):
+    return client.post("/assets", files={"file": (name, data, content_type)})
+
+
+def test_an_upload_lands_under_attachments_and_says_how_to_embed_it(client):
+    """`POST /assets` reverses docs/SPEC.md §4.10 D11 -- see
+    `Settings.allow_upload` for the argument. The response carries the embed
+    rather than leaving the caller to build it, because the shortest form
+    that RESOLVES is not a property of the filename."""
+    resp = _upload(client, "diagram.png")
+
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["path"] == "attachments/diagram.png"
+    assert body["embed"] == "![[diagram.png]]"
+    assert body["renamed"] is False
+
+    # Immediately servable and immediately embeddable -- there is no index to
+    # rebuild (docs/SPEC.md §4.1).
+    assert client.get("/assets/attachments/diagram.png").status_code == 200
+    embedded = client.post("/preview", json={"content": "![[diagram.png]]\n"}).json()["html"]
+    assert 'src="/assets/attachments/diagram.png"' in embedded
+    assert 'class="wiki-embed-image"' in embedded
+
+
+def test_an_upload_never_overwrites(client):
+    """The property this feature is built around, and the reason it is not
+    negotiable: attachments have NO version history (§4.10 D10 -- SimpleRCS
+    stores text deltas and only looks at `.md`), so writing over `report.png`
+    destroys it outright. The only trace would be the §9.5 git snapshot, at
+    15-minute granularity.
+
+    A page write can afford last-write-wins because a page can be recovered.
+    This cannot, so the collision is renamed the way Obsidian renames it --
+    and the caller is TOLD, because the file they may have meant to replace
+    is still the one every existing `![[report.png]]` points at.
+    """
+    first = _upload(client, "report.png", b"original-bytes" + PNG)
+    second = _upload(client, "report.png", b"different-bytes" + PNG)
+    third = _upload(client, "report.png", b"third-bytes" + PNG)
+
+    assert [r.json()["path"] for r in (first, second, third)] == [
+        "attachments/report.png",
+        "attachments/report-1.png",
+        "attachments/report-2.png",
+    ]
+    assert second.json()["renamed"] is True
+    # The original is untouched, which is the whole assertion.
+    assert client.get("/assets/attachments/report.png").content.startswith(b"original-bytes")
+
+
+def test_an_upload_whose_basename_is_now_ambiguous_gets_the_full_path(client, tmp_path):
+    """`render.py` resolves embeds by path suffix, and D4 refuses to CHOOSE
+    between two attachments sharing a basename -- it reports a broken embed
+    instead. So handing back `![[logo.png]]` when two exist would hand the
+    caller markdown that renders as an error."""
+    nested = tmp_path / "wiki" / "img"
+    nested.mkdir(parents=True, exist_ok=True)
+    (nested / "logo.png").write_bytes(PNG)
+
+    body = _upload(client, "logo.png").json()
+
+    assert body["path"] == "attachments/logo.png"
+    assert body["embed"] == "![[attachments/logo.png]]"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["../escape.png", "../../etc/passwd.png", "sub/dir.png", "sub\\dir.png", ".", "..", ""],
+)
+def test_an_upload_cannot_choose_where_it_lands(client, name, tmp_path):
+    """The destination is `store_asset`'s to decide, not the uploader's: a
+    filename that can name a directory is a filename that can name someone
+    else's directory. Multipart filenames come off the wire, so both
+    separators are refused, not just the platform's.
+
+    The assertion is "refused, and nothing appeared anywhere", not a
+    particular status: `.` and `..` are turned away by the EXTENSION check
+    first (415) and the rest by the path check (422), which is an ordering
+    detail of two guards that both hold. Pinning the code would pin the order
+    and say nothing more about safety -- and this test's first version did
+    exactly that and failed on a `.` for no reason worth having.
+    """
+    resp = _upload(client, name)
+
+    assert resp.status_code in (415, 422), resp.text
+    root = tmp_path / "wiki"
+    escaped = [p for p in tmp_path.rglob("*") if p.is_file() and root not in p.parents and p != root]
+    assert escaped == [], escaped
+    attachments = root / "attachments"
+    assert not attachments.exists() or list(attachments.iterdir()) == []
+
+
+def test_the_upload_allowlist_is_the_serving_allowlist(client):
+    """Not a list of its own. Accepting a `.zip` would put a permanent 404 in
+    the vault -- the file stored and no route ever serving it -- and D5's
+    amendment is explicit that "can this app show it" is the test.
+
+    Checked against the same OBJECT's contents rather than a copied literal,
+    which is the discipline §4.8 established for exactly this pair.
+    """
+    from wiki_api.render import EMBEDDABLE_EXTENSIONS
+
+    refused = _upload(client, "bundle.zip", b"PK\x03\x04", "application/zip")
+    assert refused.status_code == 415
+    # The message names what IS accepted -- "unsupported file type" sends the
+    # reader to the source to find out.
+    for extension in EMBEDDABLE_EXTENSIONS:
+        assert extension in refused.json()["detail"]
+
+    for extension in sorted(EMBEDDABLE_EXTENSIONS):
+        assert _upload(client, f"ok{extension}").status_code == 201, extension
+
+
+def test_an_upload_over_the_cap_is_refused_and_stores_nothing(client, tmp_path):
+    cap = _test_settings(client).max_upload_bytes
+
+    resp = _upload(client, "huge.png", b"\0" * (cap + 1))
+
+    assert resp.status_code == 413
+    assert not (tmp_path / "wiki" / "attachments" / "huge.png").exists()
+    # And the size just under it is fine, so the bound is the bound.
+    assert _upload(client, "large.png", b"\0" * cap).status_code == 201
+
+
+def test_uploads_can_be_switched_off_for_a_deployment(client, tmp_path):
+    """D11's reasoning survives as this switch: this HTTP surface has no
+    authentication, so a deployment whose port is reachable by anyone the
+    vault is not meant to be writable by turns it off and the route is gone.
+
+    403 rather than 404 -- the route exists and the refusal is policy, which
+    is what an operator needs to see in a log.
+    """
+    with _settings_patched(client, allow_upload=False):
+        assert _upload(client, "blocked.png").status_code == 403
+        assert not (tmp_path / "wiki" / "attachments").exists()
+        # And the editor stops OFFERING the affordance, rather than offering
+        # one that fails: a button that always 403s tells the author the wiki
+        # can do something it has been configured not to do.
+        client.put("/pages/Note.md", json={"content": "# Note\n"})
+        served = client.get("/wiki/Note.md/edit").text
+        assert "const WIKI_UPLOAD_ENABLED = false" in served
+        # The BUTTON, spelled as its opening tag. A bare `data-md="attach"`
+        # substring is also in the inlined `editor.js` (it looks the button up
+        # by that selector), so the naive check passes whether or not the
+        # affordance is rendered -- this repo's own recurring trap: a
+        # substring that matches the code TALKING about the feature.
+        assert '<button type="button" data-md="attach"' not in served
+        assert 'id="wiki-upload-input"' not in served
+
+
+def test_the_edit_screen_offers_the_upload_affordance_and_its_bounds(client):
+    from wiki_api.render import EMBEDDABLE_EXTENSIONS
+
+    client.put("/pages/Note.md", json={"content": "# Note\n"})
+    served = client.get("/wiki/Note.md/edit").text
+
+    assert "const WIKI_UPLOAD_ENABLED = true" in served
+    assert f"const WIKI_UPLOAD_MAX_BYTES = {_test_settings(client).max_upload_bytes}" in served
+    assert '<button type="button" data-md="attach"' in served
+    assert 'id="wiki-upload-input"' in served
+    # The picker filters to what the wiki can show, from the same list the
+    # route checks -- so the OS dialog cannot offer a type the POST rejects.
+    for extension in EMBEDDABLE_EXTENSIONS:
+        assert extension in served

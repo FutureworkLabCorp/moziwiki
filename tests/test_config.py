@@ -396,6 +396,8 @@ def test_explicit_kwargs_skip_actually_fires_even_for_a_near_typo_env_var(
             require_write_preconditions=True,
             reconcile_on_startup=False,
             snapshot_stale_after_hours=24,
+            allow_upload=True,
+            max_upload_bytes=25_000_000,
         )
     assert s.root == tmp_path / "wiki"
     assert caplog.records == [], "skip branch should have prevented any warning for a fully-explicit construction"

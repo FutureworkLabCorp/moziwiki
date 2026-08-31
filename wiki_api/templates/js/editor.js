@@ -438,6 +438,9 @@
   }
 
   var PAGE_TWINS = basenameCounts(WIKI_PAGE_PATHS);
+  // Reassigned when an upload lands (see `uploadOne`), which is why the
+  // completion path reads it through the variable rather than closing over
+  // the object it held at load.
   var ASSET_TWINS = basenameCounts(WIKI_ASSET_PATHS);
 
   // What actually gets typed into the document. The SHORTEST form that still
@@ -625,6 +628,177 @@
     editor.addEventListener("blur", closeCompletion);
   }
 
+  // -- attachment upload ----------------------------------------------------
+
+  // Three ways in, because they are three different habits and a person has
+  // exactly one of them: drop a file on the editor, paste one from the
+  // clipboard (which is how a screenshot arrives -- there is no file on disk
+  // to drop), or press the button and pick. All three land here.
+  var uploadInput = document.getElementById("wiki-upload-input");
+  var uploadSeq = 0;
+
+  function uploadable(file) {
+    var name = file.name || "";
+    var dot = name.lastIndexOf(".");
+    var ext = dot === -1 ? "" : name.slice(dot).toLowerCase();
+    return WIKI_UPLOAD_EXTENSIONS.indexOf(ext) !== -1;
+  }
+
+  // Inserted at the caret and swapped for the embed when the upload lands.
+  // Deliberately NOT `![[uploading name]]`: that is a real embed of a file
+  // that does not exist, so the preview would render a "No such attachment"
+  // notice for every second a file is in flight -- an error the author is
+  // being shown for doing the thing correctly. Square brackets with no
+  // following `(...)` are literal text in markdown, so this renders as
+  // itself and says what it is.
+  function placeholderFor(file) {
+    return "[uploading " + (file.name || "file") + "\u2026 #" + ++uploadSeq + "]";
+  }
+
+  // Swaps `token` for `text` wherever it currently sits. Searched rather
+  // than remembered by offset: uploads are async and the author keeps
+  // typing, so the offset the placeholder was written at is stale by the
+  // time it comes back. Gone entirely (they deleted it) is a normal outcome
+  // and means the upload is simply not referenced -- `/orphan-assets`
+  // reports it, which is that endpoint's job.
+  function swapPlaceholder(token, text) {
+    var at = editor.value.indexOf(token);
+    if (at === -1) return false;
+    replaceRange(at, at + token.length, text, at + text.length, at + text.length);
+    return true;
+  }
+
+  function uploadOne(file) {
+    if (!uploadable(file)) {
+      notify("Cannot attach " + (file.name || "that file") + " — this wiki shows: " + WIKI_UPLOAD_EXTENSIONS.join(" "));
+      return;
+    }
+    if (file.size > WIKI_UPLOAD_MAX_BYTES) {
+      notify(
+        (file.name || "That file") + " is " + Math.round(file.size / 1e6) + " MB; the limit is " +
+          Math.round(WIKI_UPLOAD_MAX_BYTES / 1e6) + " MB."
+      );
+      return;
+    }
+    // Cleared here, so a fresh attempt starts from silence rather than
+    // showing the previous file's complaint next to this file's progress.
+    clearNotice();
+    var token = placeholderFor(file);
+    var caret = editor.selectionStart;
+    replaceRange(caret, editor.selectionEnd, token);
+
+    var form = new FormData();
+    form.append("file", file, file.name);
+    fetch("/assets", { method: "POST", body: form })
+      .then(function (response) {
+        return response.json().then(function (data) {
+          return { ok: response.ok, status: response.status, data: data };
+        });
+      })
+      .then(function (result) {
+        if (!result.ok) {
+          swapPlaceholder(token, "");
+          notify(result.data.detail || "Upload failed (" + result.status + ")");
+          return;
+        }
+        swapPlaceholder(token, result.data.embed);
+        // The completion list is a snapshot taken when this screen loaded,
+        // and this just changed what it is a snapshot OF. Without these two
+        // lines the file the author uploaded a moment ago is the one file
+        // `![[` cannot suggest.
+        WIKI_ASSET_PATHS.push(result.data.path);
+        ASSET_TWINS = basenameCounts(WIKI_ASSET_PATHS);
+        // Said only when it happened, and said plainly: an upload never
+        // overwrites (attachments have no history, so overwriting one
+        // destroys it), so a colliding name comes back renamed -- and the
+        // file the author may have meant to replace is still the one every
+        // existing embed points at.
+        if (result.data.renamed) {
+          notify("Saved as " + result.data.path + " — a file of that name already existed.");
+        } else {
+          clearNotice();
+        }
+      })
+      .catch(function (error) {
+        swapPlaceholder(token, "");
+        notify("Upload failed: " + error.message);
+      });
+  }
+
+  function uploadAll(files) {
+    if (!WIKI_UPLOAD_ENABLED) return;
+    for (var i = 0; i < files.length; i++) uploadOne(files[i]);
+  }
+
+  if (WIKI_UPLOAD_ENABLED) {
+    // `dragover` must preventDefault or the browser navigates away to the
+    // dropped file -- losing the unsaved page, which is the worst outcome
+    // available on this screen.
+    var depth = 0;
+    editor.addEventListener("dragover", function (event) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+    });
+    // Counted, not toggled: dragging across a child element fires `leave`
+    // for the one being left before `enter` for the one being entered, so a
+    // boolean flickers the highlight off mid-drag.
+    editor.addEventListener("dragenter", function (event) {
+      event.preventDefault();
+      depth++;
+      editor.classList.add("is-drop-target");
+    });
+    editor.addEventListener("dragleave", function () {
+      if (--depth <= 0) {
+        depth = 0;
+        editor.classList.remove("is-drop-target");
+      }
+    });
+    editor.addEventListener("drop", function (event) {
+      event.preventDefault();
+      depth = 0;
+      editor.classList.remove("is-drop-target");
+      var files = event.dataTransfer && event.dataTransfer.files;
+      if (!files || !files.length) return;
+      // Drop moves the caret in every browser EXCEPT where it doesn't, and
+      // the embed has to land where the author aimed. `caretRangeFromPoint`
+      // is not available for textareas, so the honest answer is: put it
+      // where the caret already is, which is where they were typing.
+      uploadAll(files);
+    });
+
+    // Paste: a screenshot has no file on disk to drop, so this is the only
+    // way it can arrive. Only intercepted when the clipboard actually
+    // carries files -- pasting TEXT must stay ordinary paste, undo included.
+    editor.addEventListener("paste", function (event) {
+      var data = event.clipboardData;
+      if (!data || !data.files || !data.files.length) return;
+      var files = [];
+      for (var i = 0; i < data.files.length; i++) {
+        if (uploadable(data.files[i])) files.push(data.files[i]);
+      }
+      if (!files.length) return;
+      event.preventDefault();
+      uploadAll(files);
+    });
+
+    if (uploadInput) {
+      uploadInput.addEventListener("change", function () {
+        uploadAll(uploadInput.files);
+        // Cleared, so picking the SAME file twice in a row fires `change`
+        // the second time -- it does not, otherwise, and the button looks
+        // broken exactly when someone is retrying.
+        uploadInput.value = "";
+      });
+      var uploadButton = document.querySelector('button[data-md="attach"]');
+      if (uploadButton) {
+        uploadButton.addEventListener("click", function (event) {
+          event.preventDefault();
+          uploadInput.click();
+        });
+      }
+    }
+  }
+
   // -- live preview ---------------------------------------------------------
 
   var status = document.getElementById("wiki-preview-status");
@@ -656,8 +830,34 @@
     debounce = Math.min(MAX_DEBOUNCE_MS, Math.max(DEBOUNCE_MS, Math.round(elapsedMs * 4)));
   }
 
+  // The status line has two kinds of writer and they are not equals.
+  //
+  // `say` is TRANSIENT -- the render cycle's own "Rendering…" and back to
+  // nothing. `notify` is a message the AUTHOR HAS TO READ: an upload was
+  // refused, or a file was stored under a different name than they asked
+  // for. Before this split they shared one function and the render always
+  // won, because it runs on a 400 ms debounce after the very keystroke (or
+  // the very insertion) that produced the message: dropping a `.zip` showed
+  // "Cannot attach…" for a few hundred milliseconds and then "Rendering…"
+  // wiped it. Measured live -- the refusal was on screen, and gone before it
+  // could be read, which is the same as never having been shown.
+  //
+  // So a notice OUTLIVES renders, and the render's own idle state restores
+  // it instead of clearing it.
+  var notice = "";
+
   function say(message) {
     if (status) status.textContent = message;
+  }
+
+  function notify(message) {
+    notice = message;
+    say(message);
+  }
+
+  function clearNotice() {
+    notice = "";
+    say("");
   }
 
   function afterRender(flags) {
@@ -678,6 +878,11 @@
     // success, so a one-shot notice would flash and be gone by the next
     // keystroke -- which is to say, gone before it was read.
     if (flags.needs_office && !WIKI_OFFICE_READY) {
+      // Derived from this render rather than remembered, which is why it
+      // writes through `say` and not `notify`: it must disappear on its own
+      // the moment the chip leaves the document. It is written after the
+      // idle restore below, so it wins over a standing notice while it
+      // applies -- a chip that cannot open is the more urgent of the two.
       say("Attachment previews open after you save and reopen this page.");
     }
     // KaTeX ships on this page unconditionally (see edit_page.html) but is
@@ -729,6 +934,13 @@
     // told once, the pane keeps its last good render, and SAVING is
     // untouched -- edit_save.js talks to a route with a much larger cap.
     if (tooLargeToPreview(editor.value)) {
+      // `say`, not `notify`, and the difference matters in both directions.
+      // This is DERIVED from the current content, like the Office line: this
+      // branch is reached on every debounced render while the page is over
+      // the cap, so it re-asserts itself; and the moment the author deletes
+      // enough for a render to go through, the idle `say(notice)` below is
+      // what takes it back off the screen. As a sticky notice it would
+      // survive the very fix it asked for.
       say("This page is too large to preview live. Saving still works.");
       return;
     }
@@ -764,7 +976,10 @@
           say(result.data.detail || "Preview failed (" + result.status + ")");
           return;
         }
-        say("");
+        // The standing notice, not blank: an upload refusal written a
+        // moment ago has to survive the render that this keystroke also
+        // triggered. Blank is simply the case where there is no notice.
+        say(notice);
         preview.innerHTML = result.data.html;
         // After the paint, so the notice `afterRender` may write survives
         // the `say("")` above rather than being cleared by it.

@@ -38,6 +38,45 @@ from wiki_api.dependencies import _local_storage
 from wiki_api.main import app
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _the_suite_must_not_touch_the_real_vault() -> Iterator[None]:
+    """Fails the session if anything under `./wiki_data` changed while it ran.
+
+    Every fixture here points storage at a `tmp_path`, so this should be
+    impossible -- and it happened anyway, which is why it is checked rather
+    than assumed. The route in was a test that called `get_settings()`
+    DIRECTLY to read a value: that BYPASSES `app.dependency_overrides` and
+    returns the process's real configuration, whose `root` is `./wiki_data`.
+    Re-overriding the dependency with a copy of that pointed the app at the
+    developer's own vault for the rest of the test, which then wrote a page
+    and its SimpleRCS history into a real repository.
+
+    Nothing else could have caught it. The suite was green, the test asserted
+    what it meant to assert, and the damage was two untracked files in a
+    directory no assertion looks at. See `tests/test_editor.py::_test_settings`
+    for the way to ask "what storage is THIS test using".
+
+    Session-scoped, and a listing rather than a diff of contents: the point
+    is a tripwire that costs one directory walk for the whole run, not a
+    per-test snapshot of a vault this suite has no business reading at all.
+    """
+    vault = Path(__file__).resolve().parent.parent / "wiki_data"
+
+    def inventory() -> set[str]:
+        if not vault.exists():
+            return set()
+        return {str(path.relative_to(vault)) for path in vault.rglob("*")}
+
+    before = inventory()
+    yield
+    added = sorted(inventory() - before)
+    removed = sorted(before - inventory())
+    assert not added and not removed, (
+        f"the test suite modified the real vault at {vault} -- added {added}, removed {removed}. "
+        "A test is reading `get_settings()` directly instead of the fixture's override."
+    )
+
+
 @pytest.fixture(autouse=True)
 def _isolate_snapshot_banner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep `base.html`'s snapshot banner off the developer's real vault.
