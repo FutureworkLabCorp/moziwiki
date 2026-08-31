@@ -363,20 +363,60 @@ class CheckLinksRead(BaseModel):
     )
 
 
+#: The `POST /preview` body cap, and deliberately NOT `_MAX_CONTENT_BYTES`.
+#:
+#: This route first shipped sharing the write cap, on an argument that read
+#: well and was wrong: "the editor previews exactly what it is about to PUT,
+#: so a body the write surface accepts must be previewable." That reasons
+#: about the REQUEST and the two routes really are alike there. The costs are
+#: not, because the RESPONSES are nothing alike: `check_links` answers with a
+#: bounded list of names however large the body is, while this answers with a
+#: rendered document that grows WITH it -- and not one-for-one.
+#:
+#: Measured, worst realistic shape (`[[g]]\n` repeated, an unresolved
+#: wikilink -- the densest of seven shapes tried; `#tag` was 15.3x and a task
+#: item 13.3x): **the HTML is 15.5x the markdown.** At the 20 MB write cap
+#: that is one unauthenticated request costing **23.5 s of CPU, a 310 MB
+#: response and 2.8 GB of peak RSS**, in the single process that serves every
+#: reader (AGENTS.md: "One worker, one process, per WIKI_ROOT"). The same
+#: body through `check-links` is ~8 s and answers with almost nothing.
+#:
+#: So the cap here counts the input but is CHOSEN from the output, which is
+#: the same correction `office.py`'s `_MAX_CELLS` needed: a budget spent in a
+#: different unit than the one the work is emitted in bounds nothing. At 1 MB
+#: the worst case is 1.2 s / 15.5 MB / 171 MB RSS (measured), and the headroom
+#: over real content is ~11x -- this project's own vault is 114 pages whose
+#: largest is 92,234 bytes.
+#:
+#: What this costs, stated plainly rather than argued away: a page above 1 MB
+#: cannot be previewed live. The editor checks the size itself and says so
+#: instead of firing requests that 422 (see templates/js/editor.js), and
+#: SAVING such a page is untouched -- `edit_save.js` talks to `PUT
+#: /pages/{path}`, which still takes the full `_MAX_CONTENT_BYTES`. A preview
+#: that refuses a document the write surface accepts is a real gap; a preview
+#: that lets one anonymous request stall the wiki for 23 seconds is a worse
+#: one, and unlike this gap it is silent.
+_MAX_PREVIEW_BYTES = 1_000_000
+
+
 class PreviewRequest(BaseModel):
     """Body for `POST /preview` — content that has not been written yet.
 
-    The same shape as `CheckLinksRequest` above, deliberately: both exist so
-    the browser editor can ask about markdown that has no page behind it yet,
-    and an editor that had to describe its draft two different ways to two
-    routes on the same keystroke would be the smell, not the symmetry.
+    The same request shape as `CheckLinksRequest` above, deliberately: both
+    exist so the browser editor can ask about markdown that has no page
+    behind it yet, and an editor that had to describe its draft two different
+    ways to two routes on the same keystroke would be the smell, not the
+    symmetry. The two do NOT share a size cap, though — see
+    `_MAX_PREVIEW_BYTES` for why the identical request shape says nothing
+    about the cost of answering.
     """
 
     content: str = Field(
         description=(
             f"The markdown to render. Need not correspond to any saved page. Capped at "
-            f"{_MAX_CONTENT_BYTES} UTF-8 bytes, the same cap `PUT /pages/{{path}}` applies to the "
-            f"field of the same name."
+            f"{_MAX_PREVIEW_BYTES} UTF-8 bytes — LOWER than the {_MAX_CONTENT_BYTES} `PUT "
+            f"/pages/{{path}}` accepts, because the rendered HTML runs to 15.5x the markdown "
+            f"that produced it and the write surface's cap bounds nothing at that ratio."
         ),
     )
     path: str = Field(
@@ -391,23 +431,17 @@ class PreviewRequest(BaseModel):
     @field_validator("content")
     @classmethod
     def _content_must_not_exceed_byte_cap(cls, value: str) -> str:
-        # The same cap, for the same reason, as `CheckLinksRequest.content`
-        # just above -- read its comment; every sentence of it applies here.
-        # If anything this route is the more expensive of the two per byte:
-        # `unresolved_links()` masks and extracts, while this runs the whole
-        # mistune pipeline (wikilink resolution against every page path,
-        # transclusion expansion, heading-id assignment) and then BUILDS AN
-        # HTML STRING several times the size of what it was given.
-        #
-        # And it is the same cap rather than a tighter one for the same
-        # reason as well: the editor previews exactly what it is about to
-        # PUT. A bound that bit before the write bound would blank the
-        # preview pane on a page the author can still save, which teaches
-        # the reader to distrust the preview rather than the page.
+        # UTF-8 BYTES, not `Field(max_length=...)`, for the reason
+        # `_MAX_CONTENT_BYTES` documents: Pydantic's `max_length` counts
+        # Unicode CODE POINTS, so a Korean or emoji body sails past a cap
+        # meant to bound what the server buffers. The size itself is
+        # `_MAX_PREVIEW_BYTES` and is argued there.
         size = len(value.encode("utf-8"))
-        if size > _MAX_CONTENT_BYTES:
+        if size > _MAX_PREVIEW_BYTES:
             raise ValueError(
-                f"content is too large ({size} UTF-8 bytes) -- the cap is {_MAX_CONTENT_BYTES} bytes",
+                f"content is too large to preview ({size} UTF-8 bytes) -- the cap is "
+                f"{_MAX_PREVIEW_BYTES} bytes. The page can still be saved; "
+                f"`PUT /pages/{{path}}` takes up to {_MAX_CONTENT_BYTES}.",
             )
         return value
 

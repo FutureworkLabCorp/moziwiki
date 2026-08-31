@@ -662,10 +662,16 @@
 
   function afterRender(flags) {
     // A chip the preview just rendered can only be OPENED if this response
-    // carried the Office dialog, which it did only if the page already had
-    // an attachment embed when the editor opened (edit_page.html's gate).
-    // Without this the author gets something that looks like a button and
-    // does nothing when clicked, with nothing on screen explaining it.
+    // carried the Office dialog. The gate that decides that asks whether the
+    // VAULT holds any Office attachment (edit_page.html), which for the
+    // backend this app ships is exactly the condition under which a chip can
+    // render at all -- so the two normally agree and this says nothing.
+    //
+    // They can still disagree, on a backend that cannot enumerate
+    // attachments: `asset_paths()` answers None there, and the renderer's
+    // degrade for that embeds the target verbatim, chip and all. That is the
+    // case this exists for. Without it the author gets something that looks
+    // like a button, does nothing when clicked, and explains nothing.
     //
     // Re-asserted on every render that still contains a chip rather than
     // latched after the first one: `render()` clears the status line on each
@@ -703,8 +709,29 @@
     document.head.appendChild(script);
   }
 
+  // Bytes, not `.length`: the server's cap counts UTF-8 and this has to
+  // agree with it, or a Korean page would be refused by a check that thought
+  // it was well under. `TextEncoder` is the only exact way to ask.
+  var encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+
+  function tooLargeToPreview(text) {
+    // Falls back to the byte-count ceiling (UTF-8 is at most 4 bytes per code
+    // unit for anything a textarea holds) where TextEncoder is missing, so
+    // the check degrades to "conservative", never to "off".
+    var bytes = encoder ? encoder.encode(text).length : text.length * 4;
+    return bytes > WIKI_PREVIEW_BYTE_CAP;
+  }
+
   function render() {
     if (!preview) return;
+    // Checked here rather than left to the server's 422: over the cap, every
+    // keystroke would otherwise ship a megabyte to be rejected. The author is
+    // told once, the pane keeps its last good render, and SAVING is
+    // untouched -- edit_save.js talks to a route with a much larger cap.
+    if (tooLargeToPreview(editor.value)) {
+      say("This page is too large to preview live. Saving still works.");
+      return;
+    }
     var mine = ++seq;
     if (inFlight) inFlight.abort();
     var controller = typeof AbortController === "function" ? new AbortController() : null;

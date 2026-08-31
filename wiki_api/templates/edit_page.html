@@ -31,11 +31,21 @@
     CDN requests on a screen one author opens deliberately -- not bytes in
     this response, and not on the read path any anonymous visitor takes.
 
-    The alternative was a second copy of the pinned SRI hashes inside
-    editor.js so it could inject the tags on demand, and a hash kept in two
-    files is a hash re-checked in one. See katex_head.html for the pinning
-    itself, and for why its `renderMathInElement` call is scoped to
-    `#page-content` -- which on THIS screen is the preview pane below. -#}
+    The obvious alternative -- a second copy of the pinned SRI hashes inside
+    editor.js, so it could inject the tags on demand -- is worse, because a
+    hash kept in two files is a hash re-checked in one. But it is NOT the
+    only one, and this comment said it was until that was re-read: the tags
+    could also be emitted here inside a `<template>` (or as data-attributes)
+    and cloned into `<head>` on demand, keeping a single copy of the hashes.
+    That was passed over for a smaller reason than the one first written
+    down -- a script parsed into a template runs on being adopted, which is
+    correct per spec and subtle to rely on, and what it buys is two deferred
+    CDN requests on a screen one author opens deliberately. Worth revisiting
+    if this screen ever gets heavier; it is a trade, not an impossibility.
+
+    See katex_head.html for the pinning itself, and for why its
+    `renderMathInElement` call is scoped to `#page-content` -- which on THIS
+    screen is the preview pane below. -#}
 {% include "katex_head.html" %}
 {% endblock %}
 {% block body %}
@@ -160,6 +170,11 @@ const WIKI_PAGE_VERSION = {{ json_for_script(version) }};
 // belongs to POST /check-links, which edit_save.js already calls on save.
 const WIKI_PAGE_PATHS = {{ json_for_script(page_paths) }};
 const WIKI_ASSET_PATHS = {{ json_for_script(asset_paths) }};
+// The byte cap POST /preview enforces, sent rather than spelled a second
+// time in JavaScript: a limit written in two places is raised in one, and
+// the copy that goes stale here would be the one that decides whether a
+// request is worth making.
+const WIKI_PREVIEW_BYTE_CAP = {{ json_for_script(preview_byte_cap) }};
 // True when this response carries the Office dialog -- see the gate above.
 // editor.js reads it to know whether a chip the PREVIEW renders can actually
 // be opened, so it can say so instead of leaving a button that does nothing.

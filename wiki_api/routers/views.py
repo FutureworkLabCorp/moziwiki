@@ -115,6 +115,7 @@ from wiki_api import (
 from wiki_api.dependencies import get_storage
 from wiki_api.render_inputs import MAX_EMBED_EXPANSIONS, asset_paths, embed_source
 from wiki_api.routers.pages import _clarify_error_for_malformed_version
+from wiki_api.schemas import _MAX_PREVIEW_BYTES as MAX_PREVIEW_BYTES
 from wiki_api.storage.base import LinkGraph, WikiStorage
 from wiki_api.storage.exceptions import (
     PAGE_LEVEL_READ_ERRORS,
@@ -627,6 +628,8 @@ def edit_page_view(path: str, storage: Annotated[WikiStorage, Depends(get_storag
     except (StorageAccessError, StorageMisconfiguredError):
         page_paths = []
 
+    attachments = asset_paths(storage) or []
+
     return html_response(
         "edit_page.html",
         title=f"Editing {path}",
@@ -634,19 +637,42 @@ def edit_page_view(path: str, storage: Annotated[WikiStorage, Depends(get_storag
         content=content,
         version=version,
         page_paths=page_paths,
-        asset_paths=asset_paths(storage) or [],
-        # Gated exactly as `view_page` gates it, on the content this editor
-        # OPENED with -- the assets are inlined into the response, so there is
-        # no later moment to fetch them at. An author who types a brand-new
-        # `![[report.xlsx]]` mid-session sees the chip render and resolve, and
-        # it stays the plain link it already is until they reload; the
-        # preview's own `needs_office` is what tells the editor to say so.
+        asset_paths=attachments,
+        preview_byte_cap=MAX_PREVIEW_BYTES,
+        # Gated on THE VAULT, not on the content this editor opened with --
+        # which is not the looser answer it sounds like but the exact one.
+        #
+        # `view_page` can gate on its own rendered HTML because that page is
+        # finished. An editor's content changes under it, and these assets are
+        # inlined into this response, so there is no later moment to fetch
+        # them at. Gating on the opened content therefore left a real hole:
+        # type a new `![[report.xlsx]]` and the chip renders, resolves, and
+        # then does nothing when clicked until you save and reload.
+        #
+        # The vault-wide question closes it, because a chip is only ever
+        # emitted for an attachment that EXISTS -- `_asset_embed_element`
+        # resolves the target first, and an unresolved `![[report.xlsx]]`
+        # renders a "No such attachment" notice instead (measured, both
+        # directions). A vault with no Office attachment pays nothing,
+        # exactly as before, and cannot reach the hole either.
+        #
+        # ONE case is left, and it is a real one rather than a rounding of
+        # the argument: `asset_paths()` answers None -- not an empty list --
+        # on a backend that cannot enumerate attachments at all, and the
+        # renderer's documented degrade for that is to embed the target text
+        # VERBATIM, which does emit a chip (measured: `asset_paths=None`
+        # renders `<a class="wiki-embed-office" href="/assets/report.xlsx">`
+        # while `asset_paths=[]` renders the notice). So this is necessary
+        # and sufficient for `LocalFileStorage`, the only backend that ships,
+        # and merely necessary in general. `POST /preview`'s own
+        # `needs_office` is what covers the difference: the editor compares
+        # it against `WIKI_OFFICE_READY` and says so when they disagree,
+        # rather than leaving a chip that looks like a button and is not.
+        #
         # Decided by the same test render.py makes (`_asset_embed_element`),
         # against the same shared extension tuple -- not by a substring scan
         # of the markdown, which would fire on prose that merely names a file.
-        needs_office=any(
-            target.lower().endswith(markup.OFFICE_EXTENSIONS) for target in markup.extract_asset_embed_targets(content)
-        ),
+        needs_office=any(attachment.lower().endswith(markup.OFFICE_EXTENSIONS) for attachment in attachments),
         sidebar=_sidebar_model(storage, path),
     )
 

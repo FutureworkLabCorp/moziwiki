@@ -182,24 +182,54 @@ def test_prose_that_spells_a_marker_does_not_set_its_flag(client):
 # -- bounds --------------------------------------------------------------------
 
 
-def test_the_preview_refuses_a_body_over_the_write_cap(client):
-    from wiki_api.schemas import _MAX_CONTENT_BYTES
+def test_the_preview_cap_is_lower_than_the_write_cap(client):
+    """This route shipped sharing `PUT`'s 20 MB cap on an argument about the
+    REQUEST -- "the editor previews what it is about to save" -- while the
+    cost lives in the RESPONSE, and the two are nothing alike: `check_links`
+    answers with a bounded list of names, this answers with a document that
+    grows with the body.
 
-    resp = client.post("/preview", json={"content": "a" * (_MAX_CONTENT_BYTES + 1)})
+    Measured before the fix, worst realistic shape, at the write cap: **23.5 s
+    of CPU, a 310 MB response and 2.8 GB of peak RSS** for one unauthenticated
+    request, in the single process that serves every reader. At 1 MB the same
+    shape is 1.2 s / 15.5 MB / 171 MB.
 
-    assert resp.status_code == 422
+    Both halves are asserted, because a cap that is merely *some* number
+    below the other one is not the property: the preview must refuse what it
+    cannot afford, and the page must still SAVE afterwards. An author whose
+    page outgrows the preview loses the preview, not the page.
+    """
+    from wiki_api.schemas import _MAX_CONTENT_BYTES, _MAX_PREVIEW_BYTES
+
+    assert _MAX_PREVIEW_BYTES < _MAX_CONTENT_BYTES
+
+    over = "x" * (_MAX_PREVIEW_BYTES + 1)
+    refused = client.post("/preview", json={"content": over})
+    assert refused.status_code == 422
+    # And it says which surface refused, so the editor can tell the author
+    # the difference between "too big to preview" and "too big to keep".
+    assert "preview" in refused.text
+
+    assert client.put("/pages/Big.md", json={"content": over}).status_code == 201
+    assert client.post("/preview", json={"content": "y" * _MAX_PREVIEW_BYTES}).status_code == 200
 
 
-def test_the_preview_accepts_a_body_the_write_surface_would_accept(client):
-    """The two caps have to AGREE. A tighter one here would blank the preview
-    pane on a page the author can still save, which teaches them to distrust
-    the preview rather than the page."""
-    from wiki_api.schemas import _MAX_CONTENT_BYTES
+def test_the_rendered_html_can_be_many_times_the_markdown_that_made_it(client):
+    """The measurement the cap is chosen from, kept in the suite so the
+    ratio is a fact something checks rather than a number in a comment.
 
-    body = "x" * _MAX_CONTENT_BYTES
+    An unresolved `[[wikilink]]` was the densest of seven shapes tried (a
+    `#tag` and a task item were close): six bytes of markdown become an
+    anchor with a class, an href and a title. The assertion is deliberately
+    far below the 15.5x measured -- what must not silently become false is
+    that the output is a MULTIPLE of the input, not that it is any particular
+    multiple.
+    """
+    body = "[[g]]\n" * 20_000
 
-    assert client.post("/preview", json={"content": body}).status_code == 200
-    assert client.put("/pages/Big.md", json={"content": body}).status_code == 201
+    html = client.post("/preview", json={"content": body}).json()["html"]
+
+    assert len(html) > len(body) * 5, len(html) / len(body)
 
 
 # -- the edit screen -----------------------------------------------------------
@@ -232,29 +262,76 @@ def test_the_edit_screen_still_has_a_plain_textarea_holding_the_source(client):
     assert "saveWikiPage()" in served
 
 
-def test_the_edit_screen_gates_the_office_assets_on_the_content_it_opened_with(client, tmp_path):
+def test_the_edit_screen_gates_the_office_assets_on_the_whole_vault(client, tmp_path):
+    """Not on the content the editor opened with, which was this feature's
+    first answer and left a hole: the assets are inlined into the response,
+    so an author who types a NEW `![[report.xlsx]]` got a chip that rendered,
+    resolved, and did nothing when clicked until they saved and reloaded.
+
+    Asking about the vault closes it rather than merely widening it. A chip
+    is only ever emitted for an attachment that EXISTS -- the test below
+    pins both directions -- so on the backend that ships, "this vault holds
+    an Office attachment" IS the condition under which this screen can ever
+    display one.
+    """
+    from wiki_api import templating
+
+    client.put("/pages/Plain.md", json={"content": "no attachment here\n"})
+    before = client.get("/wiki/Plain.md/edit").text
+    assert 'id="office-preview"' not in before
+    assert "const WIKI_OFFICE_READY = false" in before
+
     attachments = tmp_path / "wiki" / "attachments"
     attachments.mkdir(parents=True, exist_ok=True)
     (attachments / "report.xlsx").write_bytes(b"PK\x03\x04not-a-real-workbook")
-    client.put("/pages/WithEmbed.md", json={"content": "![[report.xlsx]]\n"})
-    client.put("/pages/Plain.md", json={"content": "no attachment here\n"})
 
-    with_embed = client.get("/wiki/WithEmbed.md/edit").text
-    plain = client.get("/wiki/Plain.md/edit").text
+    # The SAME page, whose own content still names no attachment.
+    after = client.get("/wiki/Plain.md/edit").text
+    assert 'id="office-preview"' in after
+    assert "const WIKI_OFFICE_READY = true" in after
 
-    assert 'id="office-preview"' in with_embed
-    assert 'id="office-preview"' not in plain
     # The gate is worth having only because of what it withholds -- these two
     # assets are the largest thing this app inlines that is not a vendored
     # bundle. Read off the files themselves, never restated as a number.
-    from wiki_api import templating
-
     saved = len(templating._OFFICE_CSS) + len(templating._OFFICE_PREVIEW_JS)
-    assert len(with_embed) - len(plain) >= saved
-    # And the editor is told, so it can say why a chip it renders later does
-    # not open, instead of leaving a button that does nothing.
-    assert "const WIKI_OFFICE_READY = false" in plain
-    assert "const WIKI_OFFICE_READY = true" in with_embed
+    assert len(after) - len(before) >= saved
+
+
+def test_only_an_attachment_that_exists_renders_a_chip(client, tmp_path):
+    """The premise the gate above rests on, pinned in both directions --
+    without it, "the vault holds one" would be a guess about when a chip can
+    appear rather than the condition for it."""
+    missing = client.post("/preview", json={"content": "![[report.xlsx]]\n"}).json()
+    assert missing["needs_office"] is False
+    assert "No such attachment" in missing["html"]
+
+    attachments = tmp_path / "wiki" / "attachments"
+    attachments.mkdir(parents=True, exist_ok=True)
+    (attachments / "report.xlsx").write_bytes(b"PK\x03\x04not-a-real-workbook")
+
+    present = client.post("/preview", json={"content": "![[report.xlsx]]\n"}).json()
+    assert present["needs_office"] is True
+
+
+def test_a_backend_that_cannot_list_attachments_is_the_one_case_the_gate_misses():
+    """And it is named rather than rounded away. `asset_paths()` answers None
+    -- not an empty list -- when a backend cannot enumerate attachments, and
+    the renderer's documented degrade for that embeds the target VERBATIM,
+    chip and all. So the vault-wide gate is necessary and sufficient for
+    `LocalFileStorage` and merely necessary in general.
+
+    `POST /preview`'s `needs_office` is what covers the difference: the
+    editor compares it against `WIKI_OFFICE_READY` and says so when they
+    disagree. This pins the asymmetry the comment in `edit_page_view` claims,
+    because that claim is the reason the editor still carries that branch.
+    """
+    from wiki_api import render
+
+    verbatim = render.render_page_html("![[report.xlsx]]\n", ["Note.md"], asset_paths=None)
+    enumerated = render.render_page_html("![[report.xlsx]]\n", ["Note.md"], asset_paths=[])
+
+    assert render.OFFICE_ATTACHMENT_MARKER in verbatim
+    assert render.OFFICE_ATTACHMENT_MARKER not in enumerated
 
 
 def test_the_edit_screen_carries_katex_unconditionally(client):
