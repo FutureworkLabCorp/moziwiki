@@ -768,6 +768,16 @@ def write_page(
         # above) that was still missing it. `If-Match: *` on a missing page
         # 412s instead, which was already declared; the bare DELETE is the
         # shape that 404s.
+        #
+        # Round 56 narrowed what "isn't there" means here, and the sentence
+        # above is no longer true in one state: a path whose live file is
+        # gone but whose history is still there and does NOT already end in
+        # a tombstone is now a 204, not a 404 -- that is the whole point of
+        # `GET /external-changes`, which lists exactly those paths and used
+        # to send callers to this route to be 404'd. This route's 404 now
+        # means "there is no history here to record a deletion in" (no
+        # `.srcs`, a `.srcs` with no commits, or a HEAD that is already
+        # `[deleted]`/`[moved to ...]`), not "no live file".
         404: _NO_SUCH_PAGE_RESPONSE,
         # 409 added in round 52, together with the `LiveFileChangedError`
         # row in `errors.py`'s `_SIMPLE_DETAIL_HANDLERS`. Another program
@@ -787,13 +797,28 @@ def write_page(
                 "makes it succeed. Re-read the page and decide again."
             ),
         },
-        412: {"model": ConflictErrorDetail, "description": "Precondition Failed (If-Match)"},
+        412: {
+            "model": ConflictErrorDetail,
+            "description": (
+                "Precondition Failed (If-Match). Note the one case where the body looks "
+                "self-contradictory and is correct: deleting a page whose live file is already "
+                "gone -- the shape `GET /external-changes` reports -- fails EVERY If-Match, the "
+                'wildcard `"*"` included, and reports the same version in `expected` and '
+                '`current` (RFC 7232 §3.1: `"*"` means the resource currently has some '
+                "representation, and this one has none, while the version peeked from its "
+                "history is genuinely that number). Send no If-Match at all for those; the 428 "
+                "below does not apply to them either."
+            ),
+        },
         428: {
             "model": ErrorDetail,
             "description": (
                 "Precondition Required (RFC 6585 §3) -- this page exists and the request carried "
                 "no If-Match, so the delete would have discarded content the caller never read. "
-                "Disabled by setting WIKI_REQUIRE_WRITE_PRECONDITIONS=false."
+                "Disabled by setting WIKI_REQUIRE_WRITE_PRECONDITIONS=false. Only raised for a "
+                "page with a LIVE file: a bare DELETE clearing an externally-removed page's "
+                "history discards nothing unread, so it is not asked for a precondition it "
+                "could not satisfy anyway."
             ),
         },
     },

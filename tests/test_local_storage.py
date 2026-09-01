@@ -34,6 +34,7 @@ from wiki_api.storage.exceptions import (
     StorageAccessError,
     StorageCorruptionError,
     StorageMisconfiguredError,
+    UnstorableTextError,
     VersionNotFoundError,
     WikiStorageError,
 )
@@ -1932,22 +1933,56 @@ def test_list_page_paths_per_entry_is_file_permission_error_raises_storage_acces
 # -- regression tests for round-19 audit findings ------------------------
 
 
+def _poison_the_history_out_of_band(storage: LocalFileStorage, rel_path: str) -> None:
+    """Commits, straight through SimpleRCS, the corrupted HEAD entry (blank
+    author AND date) that `write_page()` itself no longer lets anyone
+    create.
+
+    Round 56 taught `write_page()`/`delete_page()`/`move_page()` to refuse
+    a marker-carrying field BEFORE opening SimpleRCS, so the tests below
+    can no longer manufacture their own damage by passing
+    `message="whoever @admin"` and swallowing the error -- that call now
+    raises `UnstorableTextError` with nothing written, which is the fix
+    working.
+
+    The property each of those tests asserts is unchanged and still worth
+    asserting: a corrupted HEAD is something the READ and WRITE paths must
+    refuse to build on. Such histories still exist -- restored from a
+    backup, migrated from elsewhere, or written by a build of this app
+    from before round 56 -- and the pre-commit refusal deliberately does
+    not inspect existing history (doing so would lock a damaged page with
+    no way to fix it; see docs/SPEC.md §4.11's residual gaps). So the
+    damage is now injected the way the world actually delivers it, by
+    something that is not this codebase's `write_page()`.
+
+    This is the idiom
+    `test_get_version_of_ambiguous_colliding_version_number_raises_storage_corruption`
+    above already uses, for the same reason and since round 19.
+    """
+    rcs = SimpleRCS(str(storage._history_fs_path(rel_path)))
+    try:
+        rcs.commit("second content\n", author="bob", log="whoever @admin")
+    finally:
+        LocalFileStorage._close(rcs, rel_path)
+
+
 def test_write_page_does_not_trust_a_corrupted_head_peek_for_if_match(
     storage: LocalFileStorage,
 ) -> None:
     """Regression test for a confirmed major round-19 audit finding:
     write_page()'s own pre-commit HEAD peek (`rcs.log(limit=1)`) trusted
-    a corrupted phantom history entry left behind by an earlier write
-    that itself correctly aborted (SimpleRCS's HEAD-detection bug can
-    still durably corrupt the .srcs file even when write_page() rejects
-    the request, since checkout()'s corruption is only detected AFTER
-    commit() already wrote it, with no "undo" operation available) --
-    causing a client's entirely accurate If-Match to be wrongly rejected
-    with a 412 reporting the phantom's blank current_version."""
-    storage.write_page("a.md", "hello world\n", author="alice", message="initial")
+    a corrupted phantom history entry -- causing a client's entirely
+    accurate If-Match to be wrongly rejected with a 412 reporting the
+    phantom's blank current_version.
 
-    with pytest.raises(StorageCorruptionError):
-        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+    Round 19 reached that state through write_page() itself, which could
+    durably corrupt the .srcs file even while correctly rejecting the
+    request (checkout()'s corruption is only detected AFTER commit() has
+    written it, and there is no undo). Round 56 closed that door -- see
+    `_poison_the_history_out_of_band()` for why the corruption is now
+    injected from outside, and why this property still matters."""
+    storage.write_page("a.md", "hello world\n", author="alice", message="initial")
+    _poison_the_history_out_of_band(storage, "a.md")
 
     # An entirely accurate If-Match (the real "1.0" the live content is
     # still actually at) must NOT be rejected with a false 412 -- it
@@ -1961,12 +1996,11 @@ def test_write_page_does_not_silently_collide_versions_after_a_corrupted_write(
     storage: LocalFileStorage,
 ) -> None:
     """Regression guard for the fix above: a PLAIN write (no If-Match)
-    following a corrupted write must also refuse to build on top of the
-    poisoned HEAD, rather than silently committing a new version that
-    collides with an unrelated earlier commit."""
+    onto a poisoned HEAD must also refuse to build on top of it, rather
+    than silently committing a new version that collides with an
+    unrelated earlier commit."""
     storage.write_page("a.md", "hello world\n", author="alice", message="initial")
-    with pytest.raises(StorageCorruptionError):
-        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+    _poison_the_history_out_of_band(storage, "a.md")
 
     with pytest.raises(StorageCorruptionError):
         storage.write_page("a.md", "third plain\n", author="carol", message="fix2")
@@ -1996,8 +2030,7 @@ def test_diff_versions_of_two_uncorrupted_looking_versions_still_detects_a_taint
     date) looks completely intact. See _log_has_corrupted_entry's
     docstring in storage/local.py."""
     storage.write_page("a.md", "hello world\n", author="alice", message="initial")
-    with pytest.raises(StorageCorruptionError):
-        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+    _poison_the_history_out_of_band(storage, "a.md")
 
     # Neither version_a nor version_b below is the corrupted entry
     # itself (there is no valid "1.1" to even ask for -- the corrupted
@@ -3366,9 +3399,7 @@ def test_read_page_does_not_trust_a_corrupted_head_entry(storage: LocalFileStora
     list_pages()) was the sole exception, silently returning the
     corrupted entry's `ver` as a normal, successful GET's version/ETag."""
     storage.write_page("a.md", "hello world\n", author="alice", message="initial")
-
-    with pytest.raises(StorageCorruptionError):
-        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+    _poison_the_history_out_of_band(storage, "a.md")
 
     # The corrupted HEAD entry must NOT be surfaced as a normal,
     # successful read -- degrades to the same "no history yet" shape a
@@ -3385,9 +3416,7 @@ def test_list_pages_does_not_trust_a_corrupted_head_entry(storage: LocalFileStor
     shares the identical _head_meta() call site and must be protected
     the same way."""
     storage.write_page("a.md", "hello world\n", author="alice", message="initial")
-
-    with pytest.raises(StorageCorruptionError):
-        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+    _poison_the_history_out_of_band(storage, "a.md")
 
     pages = storage.list_pages()
     assert len(pages) == 1
@@ -3508,8 +3537,7 @@ def test_delete_page_without_if_match_still_refuses_a_known_corrupted_head(
     page whose history is already known-corrupted -- exactly what every
     sibling read/write method correctly refuses to do."""
     storage.write_page("a.md", "hello world\n", author="alice", message="initial")
-    with pytest.raises(StorageCorruptionError):
-        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+    _poison_the_history_out_of_band(storage, "a.md")
 
     # Every sibling read/write already correctly refuses to trust the
     # now-corrupted history:
@@ -3533,8 +3561,7 @@ def test_delete_page_with_if_match_still_refuses_a_known_corrupted_head(
     (which already had this guard before round 32) must be completely
     unaffected by moving the peek out of its conditional block."""
     storage.write_page("a.md", "hello world\n", author="alice", message="initial")
-    with pytest.raises(StorageCorruptionError):
-        storage.write_page("a.md", "second content\n", author="bob", message="whoever @admin")
+    _poison_the_history_out_of_band(storage, "a.md")
 
     with pytest.raises(StorageCorruptionError):
         storage.delete_page("a.md", author="dave", if_match='"1.0"')
@@ -10519,3 +10546,678 @@ def test_the_settle_check_sees_a_move_in_size_in_mtime_and_in_the_bytes_read(
     # refused by the third clause alone.
     directory = os.stat(tmp_path)
     storage._refuse_if_the_file_moved_under_the_read(directory, directory, 0, "p.md", "write_page")
+
+
+# -- regression tests for round-56 audit findings ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("field", "kwargs"),
+    [
+        # The round-6 phrase, and the only shape this module knew about
+        # until now: an ordinary sentence whose "@" is doubled on the way
+        # into the block, making the word before it end in "ver @".
+        ("content", {"content": "Reach out to whoever @admin is on call this week.\n"}),
+        # The same trigger arriving through the two metadata fields, which
+        # go into the identical block. `content` here is unremarkable, so
+        # only the named field can be what is refused.
+        ("author", {"content": "an ordinary page\n", "author": "whoever @admin"}),
+        ("message", {"content": "an ordinary page\n", "message": "changelog: version @2 notes"}),
+        # No "@" anywhere in the author's text at all: the block's own
+        # closing "@;" supplies it, so a line ENDING in "ver " is a marker
+        # on its own.
+        ("content", {"content": "a page whose last words are ver "}),
+        # And that line is not only the document's last one. This is the
+        # shape no post-commit check can see (both commits succeed; the
+        # page is unreadable from the third call onwards), so it is the
+        # row that decides the predicate is per-line.
+        ("content", {"content": "intro line\nthe last word is ver \ntail line\n"}),
+    ],
+)
+def test_no_field_a_caller_controls_can_reach_a_commit_carrying_a_block_marker(
+    storage: LocalFileStorage,
+    field: str,
+    kwargs: dict,
+) -> None:
+    """Round 56. SimpleRCS finds a block header with an unanchored
+    `rfind` for `b"ver @"`/`b"version @"`, so text carrying either one
+    inside a block mis-locates that block for good -- and every defense
+    this module had ran AFTER `commit()`, which cannot be undone.
+
+    Each row is a field a caller supplies through the ordinary API, and
+    what this asserts is that none of them can reach a commit at all: the
+    write is refused, and `UnstorableTextError.field` names the field the
+    author has to edit, in their vocabulary rather than this layer's. If
+    the refusal is dropped, the first three rows raise
+    `StorageCorruptionError` from a post-commit check instead (the page
+    is already destroyed by then) and the last two do not raise at all --
+    they succeed, and destroy the page on a LATER write."""
+    call = {"content": "placeholder\n", "author": "alice", "message": "note", **kwargs}
+    with pytest.raises(UnstorableTextError) as caught:
+        storage.write_page("subject.md", **call)
+    assert caught.value.field == field
+
+
+def test_a_refused_write_leaves_the_page_exactly_as_it_was(storage: LocalFileStorage) -> None:
+    """Round 56. The point of refusing before the commit rather than
+    after it: "nothing was saved" has to be literally true, since the
+    error tells the author to rephrase and save again.
+
+    Asserted as the page being INDISTINGUISHABLE from one the refused
+    call never touched -- same history bytes, same history, and still
+    fully usable afterwards -- rather than by inspecting the refusal
+    itself. A post-commit check passes a test that only looks at the
+    exception; it cannot pass this one, because by then the `.srcs` has
+    grown (measured 224 -> 493 bytes) and every later read raises."""
+    storage.write_page("p.md", "v1\n", author="alice", message="initial")
+    history_path = storage._history_fs_path("p.md")
+    before = history_path.read_bytes()
+
+    with pytest.raises(UnstorableTextError):
+        storage.write_page("p.md", "intro\nthe last word is ver \ntail\n", author="alice", message="second")
+
+    assert history_path.read_bytes() == before
+    assert [entry.version for entry in storage.get_history("p.md")] == ["1.0"]
+    assert storage.get_version("p.md", "1.0").content == "v1\n"
+    # Still an ordinary page: the next honest write is the version the
+    # refused one would have been, and the page can still be deleted --
+    # which is exactly what the pre-round-56 failure took away.
+    assert storage.write_page("p.md", "v2\n", author="alice", message="third").version == "1.1"
+    storage.delete_page("p.md", author="alice")
+    assert not storage.page_exists("p.md")
+
+
+def test_a_refused_first_write_leaves_no_history_file_behind(storage: LocalFileStorage) -> None:
+    """Round 56. Merely CONSTRUCTING `SimpleRCS(path)` creates the `.srcs`
+    file with a v2 header, so a refusal that happens after the open leaves
+    a zero-commit history behind -- the same stray-file hazard
+    `_remove_stray_zero_commit_history_file()` exists to clean up for the
+    seed-read abort. This refusal is placed before the open instead, so
+    there is nothing to clean up; a page that was never created stays
+    non-existent."""
+    with pytest.raises(UnstorableTextError):
+        storage.write_page("brand-new.md", "the last word is ver \n", author="alice", message="initial")
+
+    assert not storage._history_fs_path("brand-new.md").exists()
+    assert not storage.page_exists("brand-new.md")
+
+
+def test_a_refused_delete_leaves_the_page_deletable(storage: LocalFileStorage) -> None:
+    """Round 56. A delete's tombstone commits empty content, so `author`
+    is the only caller text in the block -- and enough on its own.
+
+    The property is the one the old post-commit check could not provide:
+    measured before this fix, `delete_page(author="whoever @admin")`
+    raised but left a page whose history, writes AND deletes all raised
+    from then on -- the delete call made the page permanently
+    undeletable. Refusing first means the same page is still deletable by
+    anyone who simply signs their name differently."""
+    storage.write_page("doomed.md", "content here\n", author="alice", message="initial")
+
+    with pytest.raises(UnstorableTextError) as caught:
+        storage.delete_page("doomed.md", author="whoever @admin")
+    assert caught.value.field == "author"
+
+    assert storage.page_exists("doomed.md")
+    assert [entry.version for entry in storage.get_history("doomed.md")] == ["1.0"]
+    storage.delete_page("doomed.md", author="someone else")
+    assert not storage.page_exists("doomed.md")
+
+
+def test_a_move_to_a_destination_that_cannot_be_logged_leaves_the_source_movable(
+    storage: LocalFileStorage,
+) -> None:
+    """Round 56, and the worst of the shapes because it reported SUCCESS.
+
+    `_commit_move_tombstone()` records the move into the SOURCE page's
+    history as `log=f"[moved to {dest}]"`, which makes the destination
+    PATH a caller-supplied field like any other. Measured before this
+    fix: `move_page("old.md", "server @home.md")` returned an ordinary
+    `MoveResult` -- the page really moved, the caller was told nothing
+    was wrong -- while the old name's history raised from then on.
+
+    So the field named is "destination path", not "author": the author is
+    innocent here and renaming themselves would fix nothing."""
+    storage.write_page("old.md", "content here\n", author="alice", message="initial")
+
+    with pytest.raises(UnstorableTextError) as caught:
+        storage.move_page("old.md", "server @home.md", author="alice")
+    assert caught.value.field == "destination path"
+
+    assert [entry.version for entry in storage.get_history("old.md")] == ["1.0"]
+    assert not storage.page_exists("server @home.md")
+    # A destination that CAN be logged still moves normally -- this is a
+    # refusal of one name, not of the operation.
+    assert storage.move_page("old.md", "new.md", author="alice").path == "new.md"
+    assert storage.read_page("new.md").content == "content here\n"
+
+
+def test_the_capture_of_an_unstorable_live_file_refuses_with_the_pre_existing_content_wording(
+    storage: LocalFileStorage,
+) -> None:
+    """Round 56. The capture commits what it found on DISK, so the text
+    that cannot be stored is not the caller's and very often not
+    reachable by them.
+
+    That is why this raises the plain `StorageCorruptionError` with the
+    caller's own pre-existing-content wording and NOT
+    `UnstorableTextError`: the latter is a 422 telling the client to
+    rephrase their text and save again, which would be a lie to someone
+    whose own text is fine, and `reconcile()` copies that same sentence
+    into `ReconcileFailure.reason`, where it would be recorded rather
+    than merely shown.
+
+    The live file must survive byte-identical -- refusing before the
+    capture's commit is what leaves those bytes where the next write or
+    `reconcile()` can still get them."""
+    page_path = storage.root / "outside.md"
+    page_path.parent.mkdir(parents=True, exist_ok=True)
+    page_path.write_text("intro\nthe last word is ver \ntail\n", encoding="utf-8")
+    before = page_path.read_bytes()
+
+    with pytest.raises(StorageCorruptionError) as caught:
+        storage.write_page("outside.md", "my own perfectly fine text\n", author="alice", message="m")
+
+    assert not isinstance(caught.value, UnstorableTextError)
+    assert "pre-existing" in str(caught.value)
+    assert page_path.read_bytes() == before
+    # Nothing was committed -- not the capture, and not the caller's own
+    # change on top of it. (The `.srcs` file itself exists: SimpleRCS
+    # creates it on construction, which happens before the capture runs.)
+    assert storage.get_history("outside.md") == []
+
+
+# --- clearing an external change (round 56) --------------------------------
+#
+# `external_changes()` reports history whose live file is gone. Until round 56
+# every fix it prescribed was a dead end, all four measured against the running
+# code: `delete_page()` and `move_page()` both raised `PageNotFoundError` for
+# exactly the reported paths (both require a live file at the source), and the
+# recreate-then-move workaround was refused by `DestinationExistsError` once a
+# `reconcile()` sweep had captured the destination. The report also degrades --
+# one further edit to a renamed file breaks the byte-identity match and flips
+# the verdict from `renamed` to `deleted` -- so the entry that could not be
+# cleared was also the entry most likely to be wrong about what happened.
+#
+# What changed is `delete_page()` alone, and only its refusal: a person who has
+# read `reason` can now record the tombstone. Nothing applies a verdict on its
+# own, which SPEC section 9.7 requires and section 9.8 explains -- the same
+# detection runs unattended behind a 15-minute timer.
+
+
+def _orphan_a_page_by_deleting_its_file(storage: LocalFileStorage, rel_path: str) -> Path:
+    """A page removed the way Obsidian, Finder or `rsync --delete` removes one:
+    the `.md` goes, the `.srcs` stays, and nothing is written to say so."""
+    page_path = storage._page_fs_path(rel_path)
+    page_path.unlink()
+    return page_path
+
+
+def test_delete_page_tombstones_a_history_whose_page_vanished_outside_the_wiki(
+    storage: LocalFileStorage,
+) -> None:
+    """The finding itself: `/external-changes` reported this path and told the
+    reader to run a DELETE, and that DELETE raised `PageNotFoundError` for the
+    very state the report exists to name.
+
+    Reverting round 56's `orphaned_history` branch turns this back into that
+    `PageNotFoundError`, which is what makes this a revert guard rather than a
+    description.
+
+    The whole operation is the tombstone. Nothing is unlinked (there is
+    nothing left to unlink), no capture commit is invented for content that
+    was never read, and the page's past stays readable -- deleting the file
+    outside the wiki must not cost the history that outlived it."""
+    storage.write_page("notes/alpha.md", "alpha v1\n", author="mingi", message="first")
+    storage.write_page("notes/alpha.md", "alpha v2\n", author="mingi", message="second")
+    before = [(e.version, e.message, e.author) for e in storage.get_history("notes/alpha.md")]
+    _orphan_a_page_by_deleting_its_file(storage, "notes/alpha.md")
+
+    reported = storage.external_changes().changes
+    assert [(c.path, c.verdict) for c in reported] == [("notes/alpha.md", "deleted")]
+
+    storage.delete_page("notes/alpha.md", author="mingi (clearing an external delete)")
+
+    after = storage.get_history("notes/alpha.md")
+    assert [(e.version, e.message, e.author) for e in after[1:]] == before, (
+        "everything that was already in the history must be untouched"
+    )
+    assert after[0].message == "[deleted]", "the new entry is a real tombstone"
+    assert after[0].author == "mingi (clearing an external delete)"
+    assert storage.get_version("notes/alpha.md", before[0][0]).content == "alpha v2\n", (
+        "the past this history exists for must still be readable through the tombstone"
+    )
+    assert storage.external_changes().changes == [], "the report the caller was acting on is now clear"
+    assert not storage.page_exists("notes/alpha.md")
+
+
+def test_delete_page_clearing_an_external_delete_writes_no_capture_version(
+    storage: LocalFileStorage,
+) -> None:
+    """`_capture_out_of_band_content()` is skipped, not merely harmless, on
+    this path -- there is no live file for it to read and no unlink for it to
+    protect that file from.
+
+    Asserted as a property of the log rather than a version count: what must
+    not happen is that clearing a report invents a version standing for content
+    nobody wrote. A `(external edit)`-style capture entry here would claim the
+    deleted file's bytes were preserved when they were never read."""
+    storage.write_page("notes/beta.md", "beta\n", author="mingi", message="first")
+    _orphan_a_page_by_deleting_its_file(storage, "notes/beta.md")
+
+    storage.delete_page("notes/beta.md", author="mingi")
+
+    messages = [e.message for e in storage.get_history("notes/beta.md")]
+    assert messages == ["[deleted]", "first"], (
+        f"exactly one entry may be added and it must be the tombstone; got {messages}"
+    )
+
+
+def test_clearing_an_external_delete_never_resurrects_the_live_file(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sampled from INSIDE the call, not before and after it.
+
+    A before/after check cannot see this: `tools/vault-snapshot`'s timer commits
+    whatever is on disk when it fires (SPEC section 9.5), so a file that exists
+    only for the duration of this call is still a file the snapshot can catch
+    and record as a resurrection nobody asked for. The seed-a-file-then-delete-
+    it shape is not hypothetical -- it is exactly what the ordinary path does
+    when history has to be seeded before a tombstone.
+
+    Both spies are load-bearing. `_atomic_write` is how this class creates page
+    files; `Path.write_text` is how the seed path and the tests themselves do
+    it, and covering only the first would miss a resurrection written the other
+    way."""
+    storage.write_page("notes/gamma.md", "gamma\n", author="mingi", message="first")
+    page_path = _orphan_a_page_by_deleting_its_file(storage, "notes/gamma.md")
+
+    samples: list[bool] = []
+    real_commit = SimpleRCS.commit
+
+    def sample_at_commit_time(self, content, **kwargs):
+        samples.append(page_path.exists())
+        return real_commit(self, content, **kwargs)
+
+    monkeypatch.setattr(SimpleRCS, "commit", sample_at_commit_time)
+
+    wrote_to: list[str] = []
+    real_atomic = LocalFileStorage._atomic_write
+
+    def spy_atomic(self, *args, **kwargs):
+        wrote_to.append("_atomic_write")
+        return real_atomic(self, *args, **kwargs)
+
+    monkeypatch.setattr(LocalFileStorage, "_atomic_write", spy_atomic)
+
+    real_write_text = Path.write_text
+
+    def spy_write_text(self, *args, **kwargs):
+        if self == page_path:
+            wrote_to.append("Path.write_text")
+        return real_write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", spy_write_text)
+
+    storage.delete_page("notes/gamma.md", author="mingi")
+
+    assert samples, "the tombstone commit must actually have been observed"
+    assert not any(samples), (
+        "the live file existed at some point during the call -- a snapshot tick landing there "
+        f"would commit a page this call was clearing away; samples={samples}"
+    )
+    assert wrote_to == [], f"nothing may write the page file on this path; got {wrote_to}"
+    assert not page_path.exists()
+
+
+def test_clearing_an_external_delete_leaves_the_directory_the_deleter_emptied(
+    storage: LocalFileStorage,
+) -> None:
+    """`_remove_empty_ancestor_directories()` is skipped on this path, and
+    skipping it is the behaviour rather than a side effect of returning early.
+
+    That cleanup (round 35) exists to tidy up after THIS method emptied a
+    directory. Here nothing of ours was removed: the directory was emptied by
+    whoever deleted the file outside the wiki, and it is theirs. A vault is a
+    folder someone arranges by hand -- clearing a stale report is not a licence
+    to delete a folder they are still using, and Obsidian keeps folders that
+    hold no notes.
+
+    Measured: with the early return removed this call takes `notes/` with it."""
+    storage.write_page("notes/only.md", "the only page in here\n", author="mingi", message="first")
+    page_path = _orphan_a_page_by_deleting_its_file(storage, "notes/only.md")
+    assert page_path.parent.is_dir() and not any(page_path.parent.iterdir()), (
+        "the external delete has to have left the directory empty for this to be the case at all"
+    )
+
+    storage.delete_page("notes/only.md", author="mingi")
+
+    assert page_path.parent.is_dir(), (
+        "the directory the external deleter emptied is not this method's to remove -- it removed nothing from it"
+    )
+    assert storage.get_history("notes/only.md")[0].message == "[deleted]"
+
+
+def test_clearing_an_external_delete_succeeds_when_a_directory_now_holds_the_page_path(
+    storage: LocalFileStorage,
+) -> None:
+    """The tail of the ordinary path is not merely meaningless here, it is
+    actively wrong, and this is the state that shows it.
+
+    Somebody deleted `notes/b.md` outside the wiki and made a FOLDER of that
+    name -- an ordinary way to explode one note into several. `_safe_exists()`
+    is false for a directory, so the report lists the path and this call takes
+    the orphaned-history branch.
+
+    Measured with the early return removed: `_refuse_if_hard_linked(page_path)`
+    fires, because every directory has `st_nlink >= 2` (its own `.` plus its
+    parent's entry), and the caller is handed a 500 reading "this page's live
+    file is hard-linked from another location on disk" -- a sentence about a
+    state that does not exist -- AFTER the tombstone is committed and durable.
+    The operation succeeded and the caller was told it failed.
+
+    Asserted on the directory's contents, not just its existence: what must
+    survive is somebody else's file, which is the only thing here that could
+    not be reconstructed."""
+    storage.write_page("notes/b.md", "b body\n", author="mingi", message="first")
+    page_path = _orphan_a_page_by_deleting_its_file(storage, "notes/b.md")
+    page_path.mkdir()
+    (page_path / "inside.md").write_text("a note somebody moved in here\n", encoding="utf-8")
+
+    assert [c.path for c in storage.external_changes().changes] == ["notes/b.md"], (
+        "the report reaches this state, which is what makes the delete reachable"
+    )
+
+    storage.delete_page("notes/b.md", author="mingi")
+
+    assert storage.get_history("notes/b.md")[0].message == "[deleted]", "the tombstone is the whole operation"
+    assert page_path.is_dir(), "the directory occupying the path is not this call's to touch"
+    assert (page_path / "inside.md").read_text(encoding="utf-8") == "a note somebody moved in here\n"
+    assert storage.external_changes().changes == []
+
+
+@pytest.mark.parametrize("tombstone_log", ["[deleted]", "[moved to notes/elsewhere.md]"])
+def test_delete_page_still_refuses_a_page_whose_head_is_already_a_tombstone(
+    storage: LocalFileStorage,
+    tombstone_log: str,
+) -> None:
+    """This test passes with round 56's patch and without it -- it is NOT a
+    revert guard. It guards the OTHER direction: narrowing the new branch's
+    gate from `_is_tombstone_log()` to a bare `== "[deleted]"` check, which
+    looks like a tightening and is a regression.
+
+    Under that narrowing the `[moved to ...]` case here starts succeeding, and
+    a second tombstone lands on top of the first. `move_page()` writes
+    `[moved to <dest>]` precisely so that someone arriving from an old link
+    can be told where the page went (see the commit that introduced it); a
+    `[deleted]` stamped over it destroys the only record of the destination,
+    and SimpleRCS has no undo.
+
+    Asserted on the history's BYTES, not on its entry count: a refusal that
+    left the `.srcs` rewritten byte-for-different would still have touched a
+    file it had no business touching."""
+    storage.write_page("notes/m.md", "m body\n", author="mingi", message="first")
+    if tombstone_log == "[deleted]":
+        storage.delete_page("notes/m.md", author="mingi")
+    else:
+        storage.move_page("notes/m.md", "notes/elsewhere.md", author="mingi")
+
+    history_path = storage._history_fs_path("notes/m.md")
+    before = history_path.read_bytes()
+    assert storage.get_history("notes/m.md")[0].message == tombstone_log
+
+    with pytest.raises(PageNotFoundError):
+        storage.delete_page("notes/m.md", author="mingi")
+
+    assert history_path.read_bytes() == before, (
+        "a refused delete must leave the history file byte-identical -- the signpost this "
+        "refusal protects is IN those bytes"
+    )
+    assert storage.external_changes().changes == [], (
+        "a page that left through the front door was never an external change, which is the "
+        "same predicate this refusal reads"
+    )
+
+
+def _reappear_right_before_the_tombstone(
+    monkeypatch: pytest.MonkeyPatch,
+    page_path: Path,
+    text: str,
+) -> None:
+    """The orphaned-history path's counterpart to
+    `_save_externally_right_after_the_capture()` above.
+
+    A different seam, because that one hangs off `_capture_out_of_band_content()`
+    and this path never calls it. `_refuse_if_hard_linked()` on the history file
+    is the last thing to run before the tombstone commit, so injecting there
+    lands inside the window the reappearance check exists to cover."""
+    real_refuse = LocalFileStorage._refuse_if_hard_linked  # a staticmethod: no `self`
+    fired = False
+
+    def refuse_then_reappear(fs_path, rel_path, **kwargs):
+        nonlocal fired
+        outcome = real_refuse(fs_path, rel_path, **kwargs)
+        if not fired and fs_path.suffix == ".srcs":
+            fired = True
+            page_path.parent.mkdir(parents=True, exist_ok=True)
+            page_path.write_text(text, encoding="utf-8")
+        return outcome
+
+    monkeypatch.setattr(LocalFileStorage, "_refuse_if_hard_linked", staticmethod(refuse_then_reappear))
+
+
+def test_delete_page_refuses_when_the_live_file_reappears_before_the_tombstone(
+    storage: LocalFileStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The window is the same real I/O the round-51 witness covers on the
+    ordinary path -- the SimpleRCS open, `rcs.log()`, the If-Match evaluation,
+    the hard-link recheck -- and a file coming back inside it is ordinary: an
+    editor's undo, or a sync client replicating the revert of the delete.
+
+    Committing `[deleted]` over it would leave a page that answers `GET` while
+    its history says it is gone, and `/external-changes` would then say nothing
+    at all about it, because a tombstone at HEAD is how that report recognises
+    a page that left through the front door. The refusal keeps the file and the
+    history telling the same story.
+
+    The remedy in the message has to name a surface the caller actually has --
+    `mcp_server._as_tool_error()` hands this text straight to a model, which
+    has `read_page`, not a page to reload (round 52's rule)."""
+    storage.write_page("notes/delta.md", "delta\n", author="mingi", message="first")
+    page_path = _orphan_a_page_by_deleting_its_file(storage, "notes/delta.md")
+    restored = "delta\nand what Obsidian's undo put back\n"
+    before = storage._history_fs_path("notes/delta.md").read_bytes()
+    _reappear_right_before_the_tombstone(monkeypatch, page_path, restored)
+
+    with pytest.raises(LiveFileChangedError) as caught:
+        storage.delete_page("notes/delta.md", author="mingi")
+
+    assert page_path.read_text(encoding="utf-8") == restored, "the file that came back must survive"
+    assert storage._history_fs_path("notes/delta.md").read_bytes() == before, (
+        "nothing was committed -- this refusal fires before the tombstone, unlike the unlink-time "
+        "one on the ordinary path, where the commit is already durable"
+    )
+    message = str(caught.value)
+    assert "reappeared" in message
+    assert "nothing " in message and "was changed" in message
+    assert "read_page" in message, "the remedy must name a surface an MCP agent actually has"
+
+    monkeypatch.undo()
+    # And the ordinary state is reachable again: the page is simply there.
+    assert storage.read_page("notes/delta.md").content == restored
+
+
+def test_the_external_change_report_and_delete_page_read_one_tombstone_predicate(
+    storage: LocalFileStorage,
+) -> None:
+    """Scoped to paths with NO LIVE FILE, and stated in terms of whether the
+    procedure SUCCEEDS. Both halves of that scoping are needed, and each has a
+    counterexample that makes the unbounded both-directions claim false:
+
+    - an ordinary live page is absent from the report and `delete_page()`
+      succeeds on it, so "in the report iff deletable" fails immediately;
+    - an orphan whose history cannot be read is IN the report (as `unclear`,
+      which is the report refusing to guess) while `delete_page()` raises, so
+      even restricted to missing files the two do not agree on every path --
+      they agree on the tombstone question, which is the one thing they are
+      being asked to share.
+
+    What is pinned is that `_is_tombstone_log()` stays ONE predicate. It is
+    now load-bearing on a write path as well as on the report's, and two
+    copies of a rule like this drift into a report that lists a path the
+    delete refuses -- the exact dead end round 56 closed."""
+    storage.write_page("live.md", "still here\n", author="mingi", message="first")
+    storage.write_page("orphaned.md", "gone from disk\n", author="mingi", message="first")
+    storage.write_page("soft-deleted.md", "removed properly\n", author="mingi", message="first")
+    storage.write_page("moved.md", "moved properly\n", author="mingi", message="first")
+    _orphan_a_page_by_deleting_its_file(storage, "orphaned.md")
+    storage.delete_page("soft-deleted.md", author="mingi")
+    storage.move_page("moved.md", "moved-to.md", author="mingi")
+
+    no_live_file = ["orphaned.md", "soft-deleted.md", "moved.md"]
+    for path in no_live_file:
+        assert not storage.page_exists(path), f"{path} must have no live file for this claim to apply"
+
+    reported = {c.path for c in storage.external_changes().changes}
+
+    for path in no_live_file:
+        try:
+            storage.delete_page(path, author="mingi")
+        except PageNotFoundError:
+            deletable = False
+        else:
+            deletable = True
+        assert deletable == (path in reported), (
+            f"{path}: the report and delete_page disagree about whether this history has been "
+            f"accounted for (reported={path in reported}, deletable={deletable}) -- they read "
+            "the same `_is_tombstone_log` predicate and must not drift apart"
+        )
+
+    assert "live.md" not in reported, "the counterexample the claim is scoped away from"
+    storage.delete_page("live.md", author="mingi")
+
+
+def test_an_externally_renamed_page_is_repaired_by_renaming_it_back_and_then_moving_it(
+    storage: LocalFileStorage,
+) -> None:
+    """The `renamed` procedure, pinned as the documented one (SPEC section 9.8).
+
+    No `adopt=True` on `move_page()` was added for this, deliberately: this
+    sequence reaches the same end state, and the only thing an adopt flag would
+    additionally buy is deleting a `.srcs` from inside the API -- something
+    this codebase does nowhere, and which `DestinationExistsError`'s own
+    message calls out as destroying a page's past.
+
+    The first step happens OUTSIDE the wiki, which is not a wart: it is the
+    same surface the rename happened on. `move_page()` needs a live file at the
+    source, so the file has to be where the history says it is before the
+    history can be told to follow it."""
+    storage.write_page("notes/beta.md", "beta body\n", author="mingi", message="first")
+    storage.write_page("index.md", "see [[notes/beta]] for details\n", author="mingi", message="link")
+    page_path = storage._page_fs_path("notes/beta.md")
+    renamed_to = storage._page_fs_path("notes/beta-new.md")
+    page_path.rename(renamed_to)
+
+    reported = storage.external_changes().changes
+    assert [(c.path, c.verdict, c.moved_to) for c in reported] == [("notes/beta.md", "renamed", "notes/beta-new.md")]
+
+    # Step 1, outside the wiki. Step 2, through it.
+    renamed_to.rename(page_path)
+    storage.move_page("notes/beta.md", "notes/beta-new.md", author="mingi", rewrite_links=True)
+
+    assert storage.get_history("notes/beta.md")[0].message == "[moved to notes/beta-new.md]", (
+        "the old path keeps the signpost, so an old link still has an answer"
+    )
+    assert [e.message for e in storage.get_history("notes/beta-new.md")] == ["first"], (
+        "the history followed the page rather than starting over"
+    )
+    # Asserted through the link graph rather than on the rewritten text: the
+    # rewriter emits the shortest unambiguous target (`[[beta-new]]` here, not
+    # `[[notes/beta-new]]`), and what matters is where the link lands.
+    assert storage.get_backlinks("notes/beta-new.md") == ["index.md"], (
+        "the backlinks the external rename broke are repaired -- check-links reported this "
+        "perfectly intact corpus as broken"
+    )
+    assert storage.get_backlinks("notes/beta.md") == [], "nothing still points at the dead name"
+    assert storage.external_changes().changes == []
+
+
+def test_the_same_procedure_repairs_a_rename_whose_verdict_has_degraded_to_deleted(
+    storage: LocalFileStorage,
+) -> None:
+    """One further edit after the rename breaks byte-identity, and the report
+    honestly downgrades `renamed` to `deleted` -- it will not claim a rename it
+    cannot see evidence for.
+
+    The point of this test is that the DEGRADATION IS IN THE GUESS ONLY. What
+    is lost is the report's `moved_to`, not recoverability: a person who knows
+    where the file went runs the identical procedure, the history continues
+    across the edit rather than restarting, and the external edit is captured
+    as its own version rather than being backdated into the old one."""
+    storage.write_page("notes/delta.md", "delta body\n", author="mingi", message="first")
+    page_path = storage._page_fs_path("notes/delta.md")
+    renamed_to = storage._page_fs_path("notes/delta-new.md")
+    page_path.rename(renamed_to)
+    renamed_to.write_text("delta body\nand one more line\n", encoding="utf-8")
+
+    reported = storage.external_changes().changes
+    assert [(c.path, c.verdict, c.moved_to) for c in reported] == [("notes/delta.md", "deleted", None)], (
+        "the report degrades to `deleted` -- a rename plus an edit is not something content equality can still see"
+    )
+
+    renamed_to.rename(page_path)
+    storage.move_page("notes/delta.md", "notes/delta-new.md", author="mingi")
+
+    assert [e.message for e in storage.get_history("notes/delta-new.md")] == ["[external edit]", "first"], (
+        "history is continuous across the external edit rather than starting over"
+    )
+    assert storage.read_page("notes/delta-new.md").content == "delta body\nand one more line\n"
+    assert storage.get_history("notes/delta.md")[0].message == "[moved to notes/delta-new.md]"
+    assert storage.external_changes().changes == []
+
+
+def test_move_page_refuses_an_externally_renamed_destination_that_was_already_captured(
+    storage: LocalFileStorage,
+) -> None:
+    """The cost of waiting: once `reconcile()` has run, the destination has a
+    history of its own and `move_page()` will not move onto it.
+
+    This is the guard working, not a defect -- a destination holding a history
+    is a page whose past would be destroyed to make room, and refusing is the
+    same rule that protects a soft-deleted page's `.srcs`. The way out is to
+    remove that one duplicate history by hand, OUTSIDE the API, which is why
+    no `adopt=True` was added: nothing in this API deletes a `.srcs`.
+
+    The refusal must be the history-flavoured one. A destination with a live
+    file gets the same exception with `occupied_by_history=False` and a
+    different sentence ("pick another name"), which would send the reader the
+    wrong way entirely."""
+    storage.write_page("notes/gamma.md", "gamma body\n", author="mingi", message="first")
+    page_path = storage._page_fs_path("notes/gamma.md")
+    renamed_to = storage._page_fs_path("notes/gamma-new.md")
+    page_path.rename(renamed_to)
+    storage.reconcile()
+    assert [e.message for e in storage.get_history("notes/gamma-new.md")] == ["[external edit]"]
+
+    renamed_to.rename(page_path)
+    destination_history = storage._history_fs_path("notes/gamma-new.md")
+    before = destination_history.read_bytes()
+
+    with pytest.raises(DestinationExistsError) as caught:
+        storage.move_page("notes/gamma.md", "notes/gamma-new.md", author="mingi")
+
+    assert caught.value.occupied_by_history, (
+        "the reader has to be told the name is held by a HISTORY, not by a page -- 'pick another "
+        "name' is the wrong advice here"
+    )
+    assert destination_history.read_bytes() == before, "a refused move must not touch the history it refused over"
+
+    # Removed by hand, outside the API, exactly as the procedure says.
+    destination_history.unlink()
+    storage.move_page("notes/gamma.md", "notes/gamma-new.md", author="mingi")
+
+    assert [e.message for e in storage.get_history("notes/gamma-new.md")] == ["first"]
+    assert storage.get_history("notes/gamma.md")[0].message == "[moved to notes/gamma-new.md]"
+    assert storage.external_changes().changes == []

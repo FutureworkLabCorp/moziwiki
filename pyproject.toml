@@ -5,9 +5,22 @@ description = "File-system-backed wiki, version-controlled per page with SimpleR
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    # Pinned to a specific commit, not a branch, for reproducible installs —
-    # SimpleRCS doesn't tag releases yet. Bump this by hand when picking up
-    # upstream fixes; move to a tagged ref once SimpleRCS starts cutting them.
+    # Pinned to a specific commit, not a branch, for reproducible installs --
+    # and held at THIS commit on purpose. `storage/local.py`'s whole
+    # corruption-defence layer, and 21 tests behind it (measured 2026-09-01),
+    # are built around this build's HEAD-detection false positive; upstream
+    # has since fixed exactly that, so a bump is 21 red tests, not a version
+    # number. docs/SPEC.md section 10 records the measurement and what has to
+    # be re-derived before the bump can start.
+    #
+    # This is a FORK, and it carries no tags of its own -- the tags and the
+    # PyPI package `simple-rcs` are cut on the parent (wkpark/SimpleRCS),
+    # which the fork is itself behind. So "move to a tagged ref once SimpleRCS
+    # starts cutting them", which this comment used to say, named a condition
+    # this ref can never meet: the eventual move is likelier to be a change of
+    # SOURCE than of ref. The installed distribution reports `0.1.0` whichever
+    # commit it was built from, so it hides both gaps --
+    # `tools/simplercs_drift.py` is what prints them.
     "simple_rcs @ git+https://github.com/FutureworkLabCorp/SimpleRCS.git@9a1990f1886de656ea74f4bb2a1c245b1a483b77",
     "fastapi>=0.115",
     # Autoescaping HTML templates. The reason this is worth a dependency in

@@ -51,7 +51,29 @@
 {% block body %}
 {{ m.doc_header(path) }}
 <h1>Edit</h1>
-<div class="editor-split">
+{# `from_version != version` as well as `from_version`, and both conditions
+   are load-bearing: `?version=` pointing at the version this page is
+   ALREADY at is a no-op edit, and without the second test this banner would
+   announce a revert that isn't one and prefill "Revert to v1.1" as the
+   summary of a save that changes nothing (measured).
+
+   The comparison also survives the deleted-page case, which is the one that
+   makes this a restore rather than a revert: there `version` is None (no
+   live page to edit against), so it can never equal `from_version` and the
+   banner shows -- which is exactly when the author most needs telling what
+   they are about to recreate.
+
+   `edit_page_view` is where the reasoning lives for why loading old content
+   changes NOTHING about the save: `WIKI_PAGE_VERSION` below is still the
+   live page's, so this writes forward as a new version and removes nothing
+   from the history. The banner says that in the author's words.
+
+   The whitespace control here is deliberate, per templating.py's
+   `trim_blocks=False` note: with the block tags on their own lines this
+   `{% if %}` leaves a stray blank line on EVERY ordinary edit screen, where
+   nothing is rendered at all. -#}
+{% if from_version and from_version != version %}<p class="meta">Editing from <a href="/wiki/{{ path|urlpath }}/versions/{{ from_version|urlpath }}">v{{ from_version }}</a>. Saving writes this as a <strong>new</strong> version &mdash; nothing in the history is removed.</p>
+{% endif %}<div class="editor-split">
 <div class="editor-source">
 {#- `type="button"` on every one of these, explicitly: they sit inside no
     form today, but a button with no type defaults to `submit`, and that
@@ -115,8 +137,58 @@
 </div>
 </div>
 <div class="wiki-toolbar">
+  {# Who / what / save, in that order. This screen is the one write surface
+     in the whole app that never asked who was writing -- found auditing
+     this in round 56. `PUT /pages/{path}` has taken `X-Wiki-Author` since
+     the beginning, a curl caller passes it by hand, and the MCP surface
+     REQUIRES an author and validates it (mcp_server._checked_author), on
+     the argument that ".srcs history cannot be amended after the fact".
+     That argument was never turned around and applied to the name that
+     wasn't being sent at all: edit_save.js built its headers with only
+     Content-Type and the If-Match family, so `get_author()`'s fallback
+     made every human edit made through this editor "anonymous" -- in the
+     live vault every `mingi` commit came from the API or MCP, including
+     for pages written in the browser after this editor shipped.
+
+     VISIBLE, and editable on every single save -- not a name remembered
+     once and quietly stamped on afterwards. §4.5 is the reasoning
+     already written down: a capture commit is authored `(external edit)`
+     and explicitly NOT "the name of the person who pressed save", because
+     that was not their edit, and §9.5's snapshots are attributed to the
+     tool rather than to a person for the same reason. A remembered name
+     attached to a request behind the author's back is that same mistake
+     one layer up -- a shared browser would sign the previous person's
+     name to work they did not do. So a remembered value prefills THE
+     FIELD, in front of whoever is about to save, and nothing else ever
+     puts it on a request: edit_save.js reads this input and only this
+     input.
+
+     Blank is a legitimate answer, not a validation failure -- the save
+     goes through with no header at all and `dependencies.get_author()`
+     stays the single place that decides what "anonymous" means. Nothing
+     on this screen decides that a second time.
+
+     `maxlength` is a courtesy, not the guard. The server's cap is 200
+     CODE POINTS measured after mojibake recovery (see `get_author()`),
+     while `maxlength` counts UTF-16 code units -- the two disagree for
+     anything outside the BMP, where one emoji spends two of the browser's
+     200 and one of the server's. It stops a pasted paragraph early; the
+     422 is still what decides. -#}
+  <label class="sr-only" for="wiki-author">Your name</label>
+  <input id="wiki-author" type="text" maxlength="200" autocomplete="name"
+         placeholder="Your name (optional)">
   <label class="sr-only" for="wiki-message">Edit summary</label>
-  <input id="wiki-message" type="text" placeholder="Edit summary (optional)">
+  {# Prefilled, not fixed: the summary is what the history will show for
+     this write forever, and "Revert to v1.1" is the sentence someone reading
+     that history a month from now needs. Still an ordinary editable input --
+     the author can say why instead. Same guard as the banner above, for the
+     same measured reason.
+
+     Opening delimiter without the stripping hyphen, closing one with it, so
+     the `<label>`/`<input>` pair keeps the line break it has always had --
+     see the same move above `<script>` further down. -#}
+  <input id="wiki-message" type="text" placeholder="Edit summary (optional)"
+         {%- if from_version and from_version != version %} value="Revert to v{{ from_version }}"{% endif %}>
   <button onclick="saveWikiPage()">Save</button>
   <a href="/wiki/{{ path|urlpath }}">Cancel</a>
 </div>

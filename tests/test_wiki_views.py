@@ -7,7 +7,7 @@ import os
 import re
 import unicodedata
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import pytest
 
@@ -116,6 +116,44 @@ def test_graph_endpoint_includes_page_tags(client):
 
 
 # -- HTML views ---------------------------------------------------------------
+
+
+def test_the_site_root_leads_to_the_page_list(client):
+    """Round 56. `GET /` had no route at all, so the first address anyone
+    types answered FastAPI's default 22 bytes of `{"detail":"Not Found"}` --
+    while `/wiki/DoesNotExist.md` beside it got this app's full styled HTML
+    error page.
+
+    Asserted through the redirect, on the reader's terms: whoever opens the
+    site root ends up looking at the page list itself, not at something
+    that merely resembles it.
+    """
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+    assert resp.text == client.get("/wiki").text
+
+
+def test_the_site_root_redirects_rather_than_rendering_a_second_page_list(client):
+    """A redirect, and a TEMPORARY one.
+
+    Not a second render of the list at `/`: `base.html`'s wordmark and its
+    "All pages" link are hardcoded `href="/wiki"`, so a list drawn at `/`
+    seats the reader at an address every link in their own shell disagrees
+    with.
+
+    301/308 are excluded deliberately, not incidentally. A permanent
+    redirect is cached indefinitely, which would freeze "the start page is
+    configurable" -- a decision nobody has taken -- in every client that
+    ever visited. Anyone "cleaning this up" to a 308 fails here.
+    """
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/", follow_redirects=False)
+    assert resp.status_code in {302, 303, 307}, resp.status_code
+    followed = client.get(resp.headers["location"])
+    assert followed.status_code == 200
+    assert followed.text == client.get("/wiki").text
 
 
 def test_wiki_list_view(client):
@@ -455,6 +493,242 @@ def test_wiki_edit_view_of_a_new_page_embeds_null_version_for_if_none_match(clie
     assert "headers['If-None-Match'] = '*';" in resp.text
 
 
+# -- reverting: /wiki/{path}/edit?version= (round 56) ---------------------------
+#
+# SimpleRCS is this project's only version control (principle 1) and every
+# screen here is built around per-page history -- and nothing in any surface
+# could put an old version back. `revert`/`restore`/`rollback` appeared in
+# zero routes, zero templates and zero MCP tools; version.html rendered the
+# old text in a `<pre>` with two links and no way to act on it, so recovering
+# from a bad `(external edit)` capture (docs/SPEC.md:125 measured that one
+# writes a version of something that never happened, permanently, into
+# history) meant selecting text out of a browser by hand.
+#
+# The design these guards pin: a LINK to the ordinary editor, prefilled from
+# the old version. No new screen, no new write path, no new storage method,
+# no JavaScript. The save is the same conditional PUT every other caller
+# makes, carrying the LIVE page's ETag, and it APPENDS -- history is never
+# rewritten.
+
+
+def _page_version_const(html: str) -> str | None:
+    """The value the edit screen hands the browser as `WIKI_PAGE_VERSION`,
+    which edit_save.js sends back as `If-Match` -- `None` for a page that
+    doesn't exist yet.
+
+    Read out of the served HTML rather than matched as a whole line, and
+    read at all rather than searched for as a substring: on a revert screen
+    the OLD version string also appears in the banner's link and in the
+    prefilled edit summary, so `'"1.0"' not in html` would pass for the
+    wrong reason (or fail for one). This asks the one question that
+    decides whether the save 412s."""
+    marker = "const WIKI_PAGE_VERSION = "
+    start = html.index(marker) + len(marker)
+    return json.loads(html[start : html.index(";", start)])
+
+
+def _editor_links_on(html: str, path: str) -> list[str]:
+    # Every href on a rendered screen that leads into this page's editor.
+    # Scraped, not matched against a copy of the template's own markup: the
+    # property these tests are about is "from here you can REACH an editor
+    # holding that version", which survives the link being reworded, moved,
+    # or given a different position on the page.
+    return [href for href in re.findall(r'href="([^"]+)"', html) if href.startswith(f"/wiki/{path}/edit")]
+
+
+def test_the_version_screen_offers_a_way_back_to_that_version(client):
+    client.put("/pages/hello.md", json={"content": "original\n"})
+    client.put("/pages/hello.md", json={"content": "replaced\n"}, headers={"If-Match": '"1.0"'})
+
+    version_screen = client.get("/wiki/hello.md/versions/1.0")
+    assert version_screen.status_code == 200
+
+    links = _editor_links_on(version_screen.text, "hello.md")
+    assert links, (
+        "the version screen offers no route into an editor -- reading an old version "
+        "with no way to act on it is the defect round 56 closed"
+    )
+    # Following each one has to land on that version's BYTES, not merely on
+    # an editor: a link to the plain `/edit` screen would satisfy "a link
+    # exists" while loading the live content and reverting nothing.
+    for link in links:
+        editor = client.get(link)
+        assert editor.status_code == 200
+        assert _textarea_source_text(editor.text) == "\noriginal\n"
+
+
+def test_editing_from_an_old_version_still_writes_against_the_live_page(client):
+    # The trap this pins, measured before the fix was written: echoing the
+    # HISTORICAL version back as the editor's `WIKI_PAGE_VERSION` reads like
+    # the obvious thing to do and 412s on every version that is not HEAD --
+    # i.e. on every version anyone would ever open this editor from.
+    # `pages.py`'s _VERSION_ETAG_RESPONSE_HEADER states the same rule for the
+    # JSON API. Only `content` comes from the old version.
+    client.put("/pages/hello.md", json={"content": "original\n"})
+    client.put("/pages/hello.md", json={"content": "replaced\n"}, headers={"If-Match": '"1.0"'})
+
+    editor = client.get("/wiki/hello.md/edit", params={"version": "1.0"})
+
+    assert editor.status_code == 200
+    assert _textarea_source_text(editor.text) == "\noriginal\n"
+    assert _page_version_const(editor.text) == "1.1"
+    # And it actually gets through: the same conditional write edit_save.js
+    # would make, made here with the value this response just handed it.
+    # Asserting the const alone would still pass if the header format drifted.
+    saved = client.put(
+        "/pages/hello.md",
+        json={"content": "original\n"},
+        headers={"If-Match": json.dumps(_page_version_const(editor.text))},
+    )
+    assert saved.status_code == 200
+
+
+def test_putting_an_old_version_back_appends_a_version_and_rewrites_nothing(client):
+    client.put("/pages/hello.md", json={"content": "original\n"})
+    client.put("/pages/hello.md", json={"content": "replaced\n"}, headers={"If-Match": '"1.0"'})
+
+    def history_contents() -> set[tuple[str, str]]:
+        versions = [entry["version"] for entry in client.get("/pages/hello.md/history").json()]
+        return {(v, client.get(f"/pages/hello.md/versions/{v}").json()["content"]) for v in versions}
+
+    before = history_contents()
+
+    editor = client.get("/wiki/hello.md/edit", params={"version": "1.0"})
+    restored = client.put(
+        "/pages/hello.md",
+        # `[1:]` drops the template's deliberate padding newline, which is
+        # what a browser's own textarea-parsing rule drops before `.value`
+        # (see _textarea_source_text). This is the byte sequence a real
+        # author would submit.
+        json={"content": _textarea_source_text(editor.text)[1:], "message": "Revert to v1.0"},
+        headers={"If-Match": json.dumps(_page_version_const(editor.text))},
+    )
+    assert restored.status_code == 200
+
+    # A PROPER SUPERSET, asserted as one: every (version, content) pair that
+    # existed before is still there byte-for-byte, and something was added.
+    # This is the principle-1 property -- a revert that rewrote or dropped
+    # history would break the subset relation, and a revert that quietly did
+    # nothing would break the strictness. Neither is a count.
+    after = history_contents()
+    assert before < after
+    assert client.get("/pages/hello.md").json()["content"] == "original\n"
+
+
+def test_editing_from_a_version_of_a_deleted_page_creates_rather_than_overwrites(client):
+    # storage/local.py:211 leaves the door open for "a future restore
+    # endpoint that just re-commits an old checkout()". This fills that slot
+    # with no endpoint and, deliberately, with no special case in the view
+    # either: the live read 404s, so `version` is already None and the editor
+    # already sends `If-None-Match: "*"` (create-only). A page someone else
+    # recreates at this path between load and Save still cannot be silently
+    # overwritten -- the restore is subject to the same protection as any
+    # other create.
+    client.put("/pages/gone.md", json={"content": "original\n"})
+    client.put("/pages/gone.md", json={"content": "replaced\n"}, headers={"If-Match": '"1.0"'})
+    assert client.delete("/pages/gone.md", headers={"If-Match": '"1.1"'}).status_code == 204
+
+    editor = client.get("/wiki/gone.md/edit", params={"version": "1.0"})
+
+    assert editor.status_code == 200
+    assert _textarea_source_text(editor.text) == "\noriginal\n"
+    assert _page_version_const(editor.text) is None
+    assert "headers['If-None-Match'] = '*';" in editor.text
+
+    restored = client.put(
+        "/pages/gone.md",
+        json={"content": "original\n", "message": "Revert to v1.0"},
+        headers={"If-None-Match": "*"},
+    )
+    assert restored.status_code == 201
+    # The tombstone commit is still in the history, and the restore sits
+    # after it -- the soft delete was not undone, it was written past.
+    versions = [entry["version"] for entry in client.get("/pages/gone.md/history").json()]
+    assert {"1.0", "1.1", "1.2"} < set(versions)
+
+
+def test_editing_from_the_version_the_page_is_already_at_does_not_claim_a_revert(client):
+    # `?version=` naming HEAD is not a revert -- the editor loads exactly
+    # what it would have loaded anyway. Measured: without the
+    # `from_version != version` half of the template's condition, this
+    # screen announces "Editing from v1.0 ... saving writes a new version"
+    # and prefills "Revert to v1.0" as the summary of a save that changes
+    # nothing, which is a false statement written permanently into the
+    # history the moment the author hits Save.
+    client.put("/pages/hello.md", json={"content": "only ever version\n"})
+
+    editor = client.get("/wiki/hello.md/edit", params={"version": "1.0"})
+
+    assert editor.status_code == 200
+    assert _textarea_source_text(editor.text) == "\nonly ever version\n"
+    assert "Revert to v1.0" not in editor.text
+    assert "Editing from" not in editor.text
+
+
+def test_editing_from_a_version_preserves_a_leading_blank_line(client):
+    # The round-44 padding newline has to hold for content arriving from
+    # `get_version()` too, not only from `read_page()`: a revert whose source
+    # started with a blank line would otherwise write back one line shorter
+    # than the version it claims to restore -- silent corruption performed by
+    # the recovery tool.
+    content = "\n\nSecond line\n"
+    client.put("/pages/blank-first.md", json={"content": content})
+    client.put("/pages/blank-first.md", json={"content": "flattened\n"}, headers={"If-Match": '"1.0"'})
+
+    editor = client.get("/wiki/blank-first.md/edit", params={"version": "1.0"})
+
+    assert _textarea_source_text(editor.text) == "\n" + content
+
+
+@pytest.mark.parametrize("bad_version", ["9.9", "", "..", "../../etc/passwd", "HEAD"])
+def test_editing_from_a_version_that_is_not_there_is_an_html_404(client, bad_version):
+    # `?version=` takes no `{version:version}` convertor (it is a query
+    # parameter, and the sibling route's convertor cannot see one). It needs
+    # none: `get_version()` looks the string up in the PARSED history rather
+    # than building a filesystem path from it, so every one of these -- path
+    # traversal included -- is an ordinary VersionNotFoundError.
+    client.put("/pages/hello.md", json={"content": "live content\n"})
+
+    resp = client.get("/wiki/hello.md/edit", params={"version": bad_version})
+
+    assert resp.status_code == 404
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+    # Failing OPEN is the real hazard here, not the status code: an editor
+    # that silently fell back to the live page would look like it had loaded
+    # the requested version, and Saving would then "revert" the page to
+    # exactly what it already said.
+    assert "live content" not in resp.text
+
+
+def test_editing_from_a_version_of_a_page_whose_live_file_is_unreadable_is_an_honest_error(client, tmp_path):
+    # A recorded DEAD END, pinned rather than papered over (docs/SPEC.md
+    # §5.3 lists it as a remaining gap): when the live `.md` is not valid
+    # UTF-8, the version screen still works -- `get_version()` reads the
+    # `.srcs` history and decodes it with `errors="replace"` -- so it offers
+    # the link, and the editor refuses it, because `read_page()` raises
+    # PageEncodingError before `?version=` is ever consulted. That is the
+    # corruption for which reverting is most needed.
+    #
+    # 422 rather than an editor prefilled from history is nonetheless the
+    # honest answer as things stand: this screen's Save writes with the LIVE
+    # page's ETag, and there is no ETag for content nobody could decode.
+    client.put("/pages/bad.md", json={"content": "recoverable text\n"})
+    (tmp_path / "wiki" / "bad.md").write_bytes(b"\xff\xfe binary junk, not valid utf-8")
+
+    version_screen = client.get("/wiki/bad.md/versions/1.0")
+    assert version_screen.status_code == 200
+    assert _editor_links_on(version_screen.text, "bad.md"), "the offer is made"
+
+    editor = client.get("/wiki/bad.md/edit", params={"version": "1.0"})
+
+    assert editor.status_code == 422
+    assert editor.headers["content-type"].startswith("text/html")
+    # No editor at all -- not an empty one, and not one holding the history's
+    # text under a Save that cannot succeed.
+    assert "<textarea" not in editor.text
+
+
 def test_wiki_edit_view_shows_a_conflict_message_on_412(client):
     # Regression guard for the fix above: a stale Save must surface a
     # clear, actionable message distinguishing "someone else changed this
@@ -595,12 +869,14 @@ def test_wiki_version_view_preserves_a_leading_blank_line_in_page_content(client
 
     resp = client.get("/wiki/version-leading-blank.md/versions/1.0")
 
-    # `</p>\n<pre>`, not a bare `<pre>` -- this page's inline <style> block
-    # (templates.py) has its own literal `<pre>` mentioned inside a CSS
-    # comment (documentation text, not a tag), which a bare search would
-    # match first; anchoring on the real template shape right before the
-    # page's own content immediately after the version's meta-info <p>
-    # avoids that false match.
+    # `</p>\n<pre>`, not a bare `<pre>`. The reason was the inline <style>
+    # block, whose CSS carried a literal `<pre>` inside a comment
+    # (documentation text, not a tag) that a bare search matched first;
+    # round 56 linked that stylesheet instead of inlining it, so the false
+    # match is gone. The anchor stays: it names the real template shape --
+    # this page's content immediately after the version's meta-info <p> --
+    # which is what the assertion below is actually about, and it costs
+    # nothing to keep pinning it.
     start = resp.text.index("</p>\n<pre>") + len("</p>\n<pre>")
     end = resp.text.index("</pre>", start)
     assert resp.text[start:end] == "\n" + content
@@ -726,31 +1002,33 @@ def test_wiki_version_view_of_never_created_page_is_404_html(client):
     assert '<div class="shell-layout' in resp.text
 
 
-def _body_html(html):
-    # Strips the <style> block: CSS selector text (e.g. ".shell-layout
-    # has-toc", "graph-focus-banner") makes a bare "X not in html" check
-    # false-positive on the stylesheet even when the element itself is
-    # correctly absent from the actual markup.
-    return html.split("</style>", 1)[1]
+# A `_body_html(html)` helper -- `html.split("</style>", 1)[1]` -- used to sit
+# here, to keep a `"X not in html"` check off the global stylesheet's own
+# selector text (".shell-layout has-toc", "graph-focus-banner"). Round 56
+# deleted it rather than repairing it: `base.html` links `wiki.css` now
+# instead of inlining it, so a screen carries no `<style>` at all (the split
+# raised IndexError) and the false positive it existed to prevent is gone
+# with the bytes. Its two callers assert on the whole response again.
+#
+# The two helpers below are NOT the same thing and stay. They also exclude
+# the SIDEBAR, which lists every page in the wiki on every screen -- that
+# false positive is untouched by where the stylesheet lives.
 
 
 def _page_wrap(html):
     # For screens other than the page view: those render into `.page-wrap`
     # and have no `<article id="page-content">` for _page_content below to
-    # find. Same purpose -- exclude the inlined stylesheet and the sidebar
-    # (which lists every page in the wiki) so a substring assertion means
-    # what it says.
+    # find. Same purpose -- exclude the sidebar (which lists every page in
+    # the wiki) so a substring assertion means what it says.
     return html.split('<div class="page-wrap">', 1)[1].rsplit("</div>", 1)[0]
 
 
 def _page_content(html):
-    # Narrower than _body_html above, and needed for the same class of
-    # false positive one step further in: the rendered page's own markup,
-    # with the stylesheet AND the sidebar (which lists every page in the
-    # wiki, see views.py's _sidebar_html) both excluded. A check like
-    # `"wikilink-new" not in html` false-positives on the inlined CSS's
-    # own `.wikilink-new` rule; scoping to the <article> the page body is
-    # rendered into is what makes such an assertion mean what it says.
+    # The rendered page's own markup, with the sidebar (which lists every
+    # page in the wiki, see views.py's _sidebar_html) excluded. A check like
+    # `"wikilink-new" not in html` would otherwise false-positive on a
+    # sidebar entry; scoping to the <article> the page body is rendered into
+    # is what makes such an assertion mean what it says.
     return html.split('<article id="page-content">', 1)[1].split("</article>", 1)[0]
 
 
@@ -852,10 +1130,13 @@ def test_tag_index_view_rejects_a_trailing_slash_on_an_otherwise_real_tag(client
     resp = client.get("/tags/realtag/")
     assert resp.status_code == 400
     assert resp.headers["content-type"].startswith("text/html")
-    # The full phrase, not the bare word "empty" -- wiki.css is inlined into
-    # every response and carries "this is empty page", "a silently empty
-    # gap" and `.empty-state`, so the short check passed for any 400 body at
-    # all (found auditing this in round 47).
+    # The full phrase, not the bare word "empty". wiki.css carries "this is
+    # empty page", "a silently empty gap" and `.empty-state`, and it was
+    # inlined into every response, so the short check passed for any 400 body
+    # at all (found auditing this in round 47). Round 56 linked that sheet, so
+    # the words no longer reach the response -- the full phrase stays because
+    # it is what this test means, not because it is the only thing that works
+    # today.
     assert "must not contain an empty" in resp.text
 
 
@@ -1081,9 +1362,11 @@ def test_graph_page_view_renders_all_toolbar_controls(client):
 def test_graph_page_view_no_focus_hides_depth_control(client):
     resp = client.get("/graph-page")
     assert 'id="graph-depth-control" style="display: none"' in resp.text
-    # Checks the opening tag, not the bare class name: "graph-focus-banner"
-    # also appears in the page's own <style> block (as a CSS selector) and
-    # would always be "found" by an unscoped substring check.
+    # Checks the opening tag, not the bare class name. The stylesheet that
+    # carried `graph-focus-banner` as a selector is linked rather than
+    # inlined since round 56, so an unscoped check would no longer find it
+    # there -- but the opening tag is what this test means, so it keeps
+    # asserting that and does not go looking for a weaker spelling.
     assert '<p class="graph-focus-banner">' not in resp.text
 
 
@@ -1105,9 +1388,9 @@ def test_graph_page_view_focus_on_nonexistent_page_falls_back_to_full_graph(clie
     # no real or unresolved-linked page shouldn't silently pass through.
     client.put("/pages/hello.md", json={"content": "hi\n"})
     resp = client.get("/graph-page", params={"focus": "does-not-exist.md"})
-    # Checks the opening tag, not the bare class name: "graph-focus-banner"
-    # also appears in the page's own <style> block (as a CSS selector) and
-    # would always be "found" by an unscoped substring check.
+    # The opening tag, not the bare class name -- same reason as the
+    # no-focus test above, and the same note about round 56 linking the
+    # stylesheet that used to make the unscoped check vacuous.
     assert '<p class="graph-focus-banner">' not in resp.text
     graph_data = resp.text.split("const GRAPH_DATA = ", 1)[1].split(";\n", 1)[0]
     assert '"focus":null' in graph_data.replace(" ", "")
@@ -1849,9 +2132,12 @@ def test_page_toc_falls_back_to_a_later_images_alt_text_when_the_first_images_al
 # -- shell layout class wiring (templates.page_shell's has-sidebar/has-toc) ---
 # This exact wiring (which screens get which CSS layout classes, and how
 # .content-group nests page-wrap/page-aside) has broken in practice twice
-# already during development -- see templates.py's _CSS comment on
-# .shell-layout -- so it's pinned down explicitly here, not just implied
-# by the sidebar-content/TOC-content tests above.
+# already during development -- see `wiki_api/static/wiki.css`'s own
+# `.shell-layout`/`.content-group` comment (it was quoted here as
+# "templates.py's _CSS comment" for two moves of that file: into
+# `templates/wiki.css` with the Jinja port, then out to `static/wiki.css` in
+# round 56) -- so it's pinned down explicitly here, not just implied by the
+# sidebar-content/TOC-content tests above.
 
 
 def test_shell_layout_class_has_sidebar_but_not_toc_on_list_style_screens(client):
@@ -1859,7 +2145,10 @@ def test_shell_layout_class_has_sidebar_but_not_toc_on_list_style_screens(client
     for url in ("/wiki", "/recent-changes-page", "/graph-page", "/tags/demo"):
         resp = client.get(url)
         assert '<div class="shell-layout has-sidebar">' in resp.text, url
-        assert "has-toc" not in _body_html(resp.text), url
+        # The whole response, not a body slice: nothing on these four screens
+        # carries the string any more now that the stylesheet with the
+        # `.has-toc` rule in it is linked rather than inlined (round 56).
+        assert "has-toc" not in resp.text, url
 
 
 def test_shell_layout_class_has_both_sidebar_and_toc_on_page_view(client):
@@ -1898,11 +2187,97 @@ def test_shell_layout_has_no_sidebar_class_on_error_page_without_storage_context
     # silently need to fake one.
     from wiki_api.templating import error_response
 
+    # The raw error body, not a slice of it: since round 56 the shell links
+    # the stylesheet instead of inlining it, so neither class name can reach
+    # this response except from the layout div itself.
     html = error_response(404, "not found").body.decode()
-    body = _body_html(html)
-    assert '<div class="shell-layout">' in body
-    assert "has-sidebar" not in body
-    assert "has-toc" not in body
+    assert '<div class="shell-layout">' in html
+    assert "has-sidebar" not in html
+    assert "has-toc" not in html
+
+
+# -- the global stylesheet is LINKED, not inlined (round 56) ------------------
+
+
+def test_the_stylesheet_the_page_links_is_the_stylesheet_this_process_read(client):
+    """Every screen links `templating.CSS_URL`, no screen carries the sheet's
+    text, and that URL really serves the bytes this process read off disk.
+
+    THIS TEST HAS A SECOND JOB, and it is the more important one. The CSS
+    guards in this file and in tests/test_office_preview.py -- eight of them,
+    every WCAG contrast pair among them (`--control-border`, `a.wikitag`,
+    `a.wikilink-new`, `.callout-tip`, the form-control borders, the
+    light-locked Office surface's alias resolution, `#wiki-author`'s
+    width-only rule) -- assert properties of `templating._CSS`. Before round
+    56 that string WAS the response: `base.html` inlined it, so any test that
+    read the served page also read the stylesheet. Now it is a string this
+    process happens to hold, and a page could link something else entirely
+    with every one of those guards still green.
+
+    So this is the ONE thread tying that string to the bytes a browser gets,
+    and it has to stay a real GET compared byte-for-byte. Do NOT weaken it to
+    "a `<link>` exists" or "the href starts with /static": either spelling
+    passes while the mount serves a different directory, which is the exact
+    failure mode `main.py` mounting `templating.STATIC_DIR` exists to make
+    impossible -- and that failure is SILENT, because a 404 on a stylesheet
+    link renders an unstyled page rather than an error.
+    """
+    from wiki_api import templating  # noqa: PLC0415
+
+    client.put("/pages/hello.md", json={"content": "#demo hi [[Missing Page]]\n"})
+    link = f'<link rel="stylesheet" href="{templating.CSS_URL}">'
+
+    for url in (
+        "/wiki",
+        "/wiki/hello.md",
+        "/wiki/hello.md/edit",
+        "/wiki/hello.md/history",
+        "/wiki/hello.md/versions/1.0",
+        "/tags/demo",
+        "/recent-changes-page",
+        "/search-page",
+        "/search-page?q=hello",
+        "/graph-page",
+        # The "this page does not exist yet" screen and a real error page --
+        # `error.html` extends the same shell, and an unstyled error page is
+        # the one a reader is least equipped to interpret.
+        "/wiki/never-created.md",
+        "/wiki/never-created.md/versions/1.0",
+    ):
+        resp = client.get(url)
+        assert link in resp.text, url
+        # A selector that exists ONLY in the stylesheet, never in markup: if
+        # anything started inlining the sheet again, this is what comes back.
+        assert "a.wikilink-new::after" not in resp.text, url
+        # And exactly one link element for it, not two.
+        assert resp.text.count(link) == 1, url
+
+    served = client.get(templating.CSS_URL)
+    assert served.status_code == 200
+    assert served.headers["content-type"].startswith("text/css")
+    assert served.text == templating._CSS
+
+
+def test_the_global_stylesheet_answers_a_conditional_request(client):
+    """The mount sends no `Cache-Control` -- deliberately, see `main.py` -- so
+    the thing that keeps the ~55 KB off the wire on a repeat visit is
+    revalidation, and revalidation is only cheap if it actually 304s.
+
+    Asserted through the real app rather than trusted to StaticFiles: this is
+    the entire performance claim of moving the sheet out of the response, and
+    it depends on a header the mount is configured NOT to send plus one it
+    sends by default.
+    """
+    from wiki_api import templating  # noqa: PLC0415
+
+    first = client.get(templating.CSS_URL)
+    assert first.status_code == 200
+    assert "cache-control" not in first.headers, dict(first.headers)
+    etag = first.headers["etag"]
+
+    again = client.get(templating.CSS_URL, headers={"If-None-Match": etag})
+    assert again.status_code == 304
+    assert again.content == b""
 
 
 # -- StorageMisconfiguredError must render as HTML in every view (round-10 audit) --
@@ -2376,9 +2751,11 @@ def test_graph_view_focus_matches_a_page_stored_under_an_nfd_name(client):
     # as-stored (NFD) path -- so this is reachable straight from the UI.
     resp = client.get(f"/graph-page?focus={quote(nfd)}")
     assert resp.status_code == 200
-    # The "Local graph around X" banner itself, not just the class name --
-    # `graph-focus-banner` also appears in the inlined stylesheet, so the
-    # bare class check would hold for the unscoped full graph too.
+    # The "Local graph around X" banner itself, not just the class name.
+    # `graph-focus-banner` used to appear in the inlined stylesheet too, so
+    # the bare class check held for the unscoped full graph as well; the
+    # sheet is linked rather than inlined since round 56, and the banner
+    # text is still the thing this test is about.
     assert f"<strong>{nfd}</strong>" in resp.text
     # ...and the same as-stored spelling reached the client script, rather
     # than the page silently rendering the whole wiki with `focus=` still
@@ -2653,6 +3030,157 @@ def test_edit_page_textarea_and_message_input_have_labels(client):
     assert '<label class="sr-only" for="wiki-message">Edit summary</label>' in resp.text
 
 
+def test_wiki_edit_view_offers_a_visible_author_field_beside_save(client):
+    """Round 56. The browser editor was the only write surface in this app
+    that never asked who was writing: `edit_save.js` sent Content-Type and
+    the If-Match family and nothing else, so `get_author()`'s fallback made
+    every human edit made through this screen "anonymous", while MCP has
+    always REQUIRED an author on the argument that `.srcs` history cannot be
+    amended afterwards.
+
+    The field has to be VISIBLE and editable, not a value the browser
+    remembers and stamps on by itself -- SPEC §4.5/§9.5 refuse to attribute
+    an edit to someone who may not have made it, which is why a capture
+    commit is authored `(external edit)` rather than by whoever pressed
+    save. So this asserts the field is in the toolbar the author is looking
+    at when they save, and that it is a real text input rather than a hidden
+    one.
+
+    The CSS half is the other side of that: an `#wiki-author` id selector
+    outscores `.wiki-toolbar input[type="text"]`, and
+    `test_form_control_borders_clear_wcag_non_text_contrast_in_both_themes`
+    reads only that shared rule's body -- so a border/background/color
+    declared here would quietly take this field out of the contrast guard's
+    reach without failing it. Width declarations cannot do that.
+    """
+    from wiki_api.templating import _CSS  # noqa: PLC0415
+
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/wiki/hello.md/edit")
+    toolbar = resp.text.split('<div class="wiki-toolbar">', 1)[1].split("</div>", 1)[0]
+
+    assert '<label class="sr-only" for="wiki-author">' in toolbar, toolbar
+    assert '<input id="wiki-author"' in toolbar, toolbar
+    field = toolbar.split('<input id="wiki-author"', 1)[1].split(">", 1)[0]
+    assert 'type="text"' in field, field
+    assert "hidden" not in field, field
+    # Beside Save, on the same strip, so it is in front of whoever is about
+    # to write -- not parked somewhere else on the page.
+    assert ">Save<" in toolbar, toolbar
+    assert toolbar.index('<input id="wiki-author"') < toolbar.index(">Save<")
+
+    rule = _CSS.split("#wiki-author {", 1)[1].split("}", 1)[0]
+    declared = {d.split(":", 1)[0].strip() for d in rule.split(";") if d.strip()}
+    assert declared <= {"flex", "flex-basis", "flex-grow", "flex-shrink", "width", "min-width", "max-width"}, declared
+
+
+def test_wiki_editor_sends_the_author_it_shows_and_nothing_else(client):
+    """The remembered name prefills the FIELD; only the field reaches the wire.
+
+    That distinction is the whole design (see edit_page.html's comment on the
+    input): a name silently attached to a request from storage would sign the
+    previous person's name to a stranger's edit on a shared browser, which is
+    the mistake SPEC §4.5 already refuses to make one layer down. So the
+    header's value must trace to the input the author can see and change, and
+    the line that builds it must not read `localStorage` -- while
+    `restoreWikiAuthor()`, whose whole job IS to read it, must put it back
+    into the field.
+
+    Read off the response the editor actually ships, so this fails if the
+    template and the script drift apart.
+    """
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    resp = client.get("/wiki/hello.md/edit")
+
+    body = resp.text.split("async function saveWikiPage()", 1)[1].split("\n}\n", 1)[0]
+    reads = [ln for ln in body.splitlines() if "document.getElementById('wiki-author')" in ln]
+    assert reads, body
+    match = re.search(r"const (\w+) = document\.getElementById\('wiki-author'\)", reads[0])
+    assert match, reads
+    from_field = match.group(1)
+
+    header_lines = [ln for ln in body.splitlines() if "X-Wiki-Author" in ln]
+    assert header_lines, body
+    for line in header_lines:
+        assert from_field in line, line
+        assert "localStorage" not in line, line
+
+    # And it goes out ENCODED, never assigned straight through. A header
+    # value is a ByteString, so a name above U+00FF makes `fetch` throw
+    # "String contains non ISO-8859-1 code point" before the request leaves
+    # -- which for a Korean team is the ordinary case, not an edge one. So
+    # whatever the header line calls on the field's value has to be
+    # something that turns the name into bytes.
+    called = re.search(rf"=\s*(\w+)\(\s*{from_field}\s*\)", header_lines[0])
+    assert called, header_lines[0]
+    encoder_body = resp.text.split(f"function {called.group(1)}(", 1)[1].split("\n}\n", 1)[0]
+    assert "TextEncoder" in encoder_body, encoder_body
+    # Inside the save path, the remembered key is only ever WRITTEN. If it is
+    # ever read here, something is putting a stored name on a request.
+    for line in body.splitlines():
+        if "WIKI_AUTHOR_KEY" in line:
+            assert "setItem" in line, line
+
+    restore_body = resp.text.split("function restoreWikiAuthor()", 1)[1].split("\n}\n", 1)[0]
+    assert "localStorage" in restore_body, restore_body
+    assert "wiki-author" in restore_body, restore_body
+
+
+def test_an_empty_author_field_still_saves_and_is_recorded_as_anonymous(client):
+    """Blank is a legitimate answer, and `get_author()` stays its only definer.
+
+    Both shapes the editor can produce: no header at all (the field was left
+    empty, so `edit_save.js` omits it), and a present-but-empty one (what a
+    client that sent it unconditionally would do). Neither is a validation
+    failure and both land on the same word.
+    """
+    created = client.put("/pages/hello.md", json={"content": "hi\n"})
+    assert created.status_code == 201
+    assert created.json()["author"] == "anonymous"
+
+    # If-Match because an overwrite requires one (428 otherwise) -- the same
+    # conditional write edit_save.js already sends.
+    headers = [
+        (b"x-wiki-author", b""),
+        (b"content-type", b"application/json"),
+        (b"if-match", f'"{created.json()["version"]}"'.encode()),
+    ]
+    again = client.put("/pages/hello.md", headers=headers, json={"content": "hi again\n"})
+    assert again.status_code == 200
+    assert again.json()["author"] == "anonymous"
+    assert client.get("/pages/hello.md").json()["author"] == "anonymous"
+
+
+def test_a_non_ascii_author_survives_the_encoding_the_editor_has_to_use(client):
+    """Pins the server half `authorHeaderValue()` depends on.
+
+    A header value is a ByteString, so a browser refuses to construct
+    `{'X-Wiki-Author': '홍길동'}` at all -- "String contains non ISO-8859-1
+    code point", thrown before any request leaves. The editor therefore sends
+    the name's UTF-8 BYTES, one per code unit, which is byte-identical to what
+    `curl -H` already sends and what `dependencies._fix_latin1_mojibake()`
+    already recovers. This drives that exact byte sequence, for the names this
+    deployment actually has.
+
+    Raw (bytes, bytes) header tuples, like
+    test_author_header_with_non_ascii_utf8_bytes_is_not_mojibake_corrupted in
+    tests/test_pages.py, to reproduce the wire rather than httpx's own
+    str-encoding rules.
+
+    This passes without the client-side patch, deliberately: it is the
+    contract the patch relies on, not a guard on the patch.
+    """
+    for i, name in enumerate(("mingi", "홍길동", "José", "김민기 (기획)")):
+        encoded = "".join(chr(b) for b in name.encode("utf-8"))
+        assert all(ord(ch) <= 0xFF for ch in encoded), name
+        headers = [(b"x-wiki-author", encoded.encode("latin-1")), (b"content-type", b"application/json")]
+        resp = client.put(f"/pages/author-{i}.md", headers=headers, json={"content": "hi\n"})
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["author"] == name
+        # Durably persisted, not just echoed back from the request.
+        assert client.get(f"/pages/author-{i}.md").json()["author"] == name
+
+
 def test_graph_page_search_input_has_label(client):
     resp = client.get("/graph-page")
     assert '<label class="sr-only" for="graph-search">Filter graph nodes by name</label>' in resp.text
@@ -2719,11 +3247,13 @@ def test_diff_view_has_no_spurious_blank_line_after_colored_spans(client):
     client.put("/pages/diffspacing.md", json={"content": "unchanged\nnew\nmore\n"}, headers={"If-Match": "*"})
     resp = client.get("/wiki/diffspacing.md/history?a=1.0&b=1.1")
     assert resp.status_code == 200
-    # rsplit, not split: wiki.css's own comment about these tokens quotes the
-    # literal string `<pre class="diff-view">`, and that stylesheet is inlined
-    # into every page's <head> -- so the FIRST occurrence in the response is
-    # the CSS comment, not the real element. Same unscoped-substring trap the
-    # graph-banner tests above already guard against.
+    # rsplit, not split. wiki.css's own comment about these tokens quotes the
+    # literal string `<pre class="diff-view">`, and that stylesheet used to be
+    # inlined into every page's <head> -- so the FIRST occurrence in the
+    # response was the CSS comment, not the real element. Round 56 linked the
+    # sheet instead, so there is only one occurrence now; rsplit stays because
+    # it is correct either way and because the comment it was dodging is still
+    # in the file, one `<link>` away.
     html = resp.text.rsplit('<pre class="diff-view">', 1)[1].split("</pre>", 1)[0]
     # No line of output may be empty -- a blank "\n\n" run means a
     # spurious blank row snuck back in. A block-level <span> (the colored
@@ -3424,21 +3954,31 @@ def test_unresolved_wikilink_has_non_color_marker(client):
     # purely by CSS color, with no icon/glyph/text alternative -- a
     # colorblind/low-vision sighted user had nothing but color to go on.
     #
-    # Fixed in round 8: the two assertions below on their own only checked
-    # that the CSS rule's *text* appears somewhere in the response -- true
-    # unconditionally, since page_shell embeds the same global <style>
-    # block on every page regardless of content (it's a module-level
-    # constant, see templates.py's _CSS), so this would have kept passing
-    # even if the wikilink itself never actually got the wikilink-new
-    # class at all. Scoping the class check to the real rendered <article>
-    # closes that gap.
+    # Fixed in round 8: the last two assertions below, on their own, only
+    # checked that the CSS rule's *text* appears somewhere in the response --
+    # true unconditionally, since page_shell embedded the same global <style>
+    # block on every page regardless of content (a module-level constant, see
+    # templating.py's `_CSS`), so this would have kept passing even if the
+    # wikilink itself never actually got the wikilink-new class at all.
+    # Scoping the class check to the real rendered <article> closes that gap.
+    #
+    # Round 56 moved the sheet out of the response entirely (a `<link>` to
+    # `/static/wiki.css`), so those two now read `templating._CSS` -- the same
+    # file, asserted where it actually is. What they were always for is the
+    # OTHER half of this fix: a non-colour marker has to EXIST in the
+    # stylesheet, or the class on the anchor distinguishes nothing to a
+    # reader who cannot see the colour. `test_the_stylesheet_the_page_links_
+    # is_the_stylesheet_this_process_read` is what keeps that value tied to
+    # the bytes a browser gets.
+    from wiki_api.templating import _CSS  # noqa: PLC0415
+
     client.put("/pages/hello.md", json={"content": "[[Missing Page]]\n"})
     resp = client.get("/wiki/hello.md")
     # id="page-content" (round 28) -- see that fix's own regression tests.
     article = resp.text.split('<article id="page-content">', 1)[1].split("</article>", 1)[0]
     assert 'class="wikilink wikilink-new"' in article
-    assert "a.wikilink-new::after" in resp.text
-    assert 'content: "+"' in resp.text
+    assert "a.wikilink-new::after" in _CSS
+    assert 'content: "+"' in _CSS
 
 
 def test_graph_page_has_keyboard_accessible_fallback_list(client):
@@ -4314,3 +4854,219 @@ def test_move_route_is_declared_before_the_catch_all_page_route(client):
     # and the behaviour that ordering exists for
     client.put("/pages/P.md", json={"content": "x\n"})
     assert client.post("/pages/P.md/move", json={"to": "Q.md"}).status_code == 200
+
+
+# -- the backlinks panel: the wiki-wide scan happens only when it is asked for --
+#
+# `view_page()` used to call `storage.get_backlinks(path)` on every page view,
+# to fill this rail panel. Measured on the real 113-page vault (round 56,
+# min-of-9), that one call was 80.6-96.7% of the route's wall clock: 287.2 ->
+# 55.6 ms on the largest page, 364.8 -> 20.1 ms on the median one, and 297.0 ->
+# 9.8 ms on a page whose body is EMPTY. See docs/SPEC.md §4.1 for the curve and
+# the page-count trigger, and `view_page()`'s own comment on the call.
+#
+# These guards assert the PROPERTY -- "not computed unless asked for", "the two
+# ways of asking agree", "it still works with scripting off" -- rather than any
+# byte of markup or count of calls, so they survive the panel being restyled.
+
+
+def _panel(html: str) -> str:
+    """The `<details class="backlinks-panel">…</details>` slice of a page view."""
+    assert '<details class="backlinks-panel"' in html, html[-2000:]
+    return (
+        '<details class="backlinks-panel"'
+        + html.split('<details class="backlinks-panel"', 1)[1].split("</details>", 1)[0]
+    )
+
+
+def test_the_page_view_does_not_scan_the_wiki_for_backlinks(client, monkeypatch):
+    """The one that matters. An ordinary page view must not call
+    `get_backlinks()` at all -- not "call it and cache it", not "call it and
+    render it lazily". The cost IS the call, so the only fix that moves it is
+    not making it.
+
+    Asserted by making the method fatal rather than by counting calls: a count
+    passes just as well if the call moved somewhere else on the same request.
+    """
+    client.put("/pages/target.md", json={"content": "hi\n"})
+    client.put("/pages/source.md", json={"content": "See [[target]].\n"})
+
+    def _never(self, path):
+        raise AssertionError(f"view_page scanned the wiki for backlinks of {path!r}")
+
+    monkeypatch.setattr(LocalFileStorage, "get_backlinks", _never)
+
+    resp = client.get("/wiki/target.md")
+    assert resp.status_code == 200
+    # And the panel is still on the page -- the fix is "computed on demand",
+    # not "removed".
+    assert "Backlinks" in _panel(resp.text)
+
+
+def test_the_backlinks_panel_still_works_without_javascript(client):
+    """docs/SPEC.md's no-JS principle: every navigation surface in this app
+    keeps working with scripting off. The fallback is a LINK back to this same
+    screen (`?backlinks=1`), not the JSON endpoint -- a reader cannot use a
+    `list[str]`.
+
+    The href is parsed out of the markup rather than hardcoded here, because
+    the escaping of `?`/`&`/`#` in an attribute is the template's business and
+    a literal would pin the wrong thing.
+    """
+    client.put("/pages/target.md", json={"content": "hi\n"})
+    client.put("/pages/source.md", json={"content": "See [[target]].\n"})
+
+    panel = _panel(client.get("/wiki/target.md").text)
+    noscript = panel.split("<noscript>", 1)[1].split("</noscript>", 1)[0]
+    href = re.search(r'href="([^"]+)"', noscript).group(1)
+    # Unescape the attribute the way a browser would before following it.
+    followed = client.get(re.sub(r"&(amp|#38);", "&", href))
+
+    assert followed.status_code == 200
+    opened = _panel(followed.text)
+    assert '<a href="/wiki/source.md">' in opened
+    # ...and the panel the reader lands on is OPEN, or the extra navigation
+    # bought them a fold they have to click anyway.
+    assert opened.startswith('<details class="backlinks-panel" id="backlinks-panel" open>')
+
+
+def test_the_no_js_backlinks_panel_agrees_with_the_json_endpoint(client):
+    """The two ways to ask for the same fact must answer the same set.
+
+    Compared as SETS of page paths pulled back out of the hrefs, not as href
+    strings: the server builds one with `quote()` and backlinks.js builds the
+    other with `encodeURIComponent`, and those two disagree on `!'()*` -- a
+    byte comparison would be pinning a difference that does not matter to
+    either the route or the reader.
+    """
+    client.put("/pages/target.md", json={"content": "hi\n"})
+    for name in ("plain", "needs (parens)", "d'apostrophe", "한글"):
+        client.put(f"/pages/{quote(name)}.md", json={"content": "See [[target]].\n"})
+    client.put("/pages/unrelated.md", json={"content": "nothing here\n"})
+
+    panel = _panel(client.get("/wiki/target.md?backlinks=1").text)
+    from_panel = {unquote(href[len("/wiki/") :]) for href in re.findall(r'<a href="(/wiki/[^"]+)">', panel)}
+    from_json = set(client.get("/pages/target.md/backlinks").json())
+
+    assert from_panel == from_json
+    assert "unrelated.md" not in from_panel  # the sets agree on something
+
+
+def test_a_page_with_no_backlinks_still_says_so_when_the_panel_is_asked_for(client):
+    """`None` (not computed) and `[]` (computed, genuinely empty) are different
+    facts and the template must not collapse them. If it did, every reader of
+    every page would be told the page has no backlinks.
+
+    The empty state itself is the rule this app already follows on every other
+    list surface -- see
+    `test_graph_page_fallback_sections_can_be_hidden_as_a_whole_when_empty` on
+    why a heading followed by silence is the defect.
+    """
+    client.put("/pages/lonely.md", json={"content": "nobody links here\n"})
+
+    unasked = _panel(client.get("/wiki/lonely.md").text)
+    assert "No backlinks." not in unasked
+
+    asked = _panel(client.get("/wiki/lonely.md?backlinks=1").text)
+    assert "No backlinks." in asked
+    assert "<a href=" not in asked
+
+
+@pytest.mark.parametrize("query", ["backlinks", "backlinks=", "backlinks=1", "backlinks=yes-please"])
+def test_asking_for_the_backlinks_panel_never_answers_raw_json(client, query):
+    """The parameter is `str | None`, not `bool`, and this is why.
+
+    A declared `bool` is validated by FastAPI/Pydantic BEFORE the route body
+    runs, so a valueless `?backlinks` -- the spelling a human types -- comes
+    back as the app-wide handler's bare JSON 422: no shell, no sidebar, no
+    navigation, on the most-hit HTML route in the app. Round 18 shipped exactly
+    that with `depth`. Verified directly on a scratch copy: spelled `bool`,
+    three of the four cases below fail -- every spelling except the one
+    (`?backlinks=1`) that happens to look like a boolean to Pydantic.
+
+    Presence is the signal; the value is ignored rather than refused.
+    """
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+
+    resp = client.get(f"/wiki/hello.md?{query}")
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in resp.text
+    assert "No backlinks." in _panel(resp.text)
+
+
+def test_the_backlinks_panel_id_cannot_collide_with_a_heading_on_the_page(client):
+    """`id="backlinks-panel"`, registered in `render.RESERVED_STRUCTURAL_IDS`.
+
+    A page whose body carries `### Backlinks panel` slugifies to exactly
+    "backlinks-panel"; the rail wrapper comes first in document order, so
+    without the reservation `#backlinks-panel` -- the anchor the no-JS link
+    itself uses -- resolves to the rail and the heading loses its own anchor.
+    Reproduced with the unreserved `id="backlinks"` spelling, which is why the
+    panel is not called that.
+
+    Asserted as "no id repeats anywhere in the document", not as
+    `"backlinks-panel" in ids`: the heading's own slug WOULD satisfy the weak
+    form, so it passes for the wrong reason.
+    """
+    client.put(
+        "/pages/collide.md",
+        json={"content": "## Backlinks\n\ntext\n\n### Backlinks panel\n\nmore\n"},
+    )
+
+    html = client.get("/wiki/collide.md").text
+    ids = re.findall(r'\sid="([^"]*)"', html)
+
+    assert len(ids) == len(set(ids)), sorted(i for i in ids if ids.count(i) > 1)
+    assert ids.count("backlinks-panel") == 1
+
+
+def test_the_backlinks_script_fetches_only_when_the_panel_is_opened(client):
+    """The cost must actually MOVE, not merely be deferred by one tick.
+
+    A script that fetches on load, or on DOMContentLoaded, hands the reader the
+    same wiki-wide scan a moment later and calls it a fix. So the `fetch(` must
+    live inside the `toggle` handler, and nowhere before it.
+
+    Read off the shipped source rather than a copy, so it fails if the file and
+    the template drift apart.
+    """
+    from wiki_api import templating  # noqa: PLC0415
+
+    source = templating._BACKLINKS_JS
+    assert 'addEventListener("toggle"' in source
+    before, after = source.split('addEventListener("toggle"', 1)
+    assert "fetch(" not in before, before
+    assert "fetch(" in after
+    # `toggle` fires on CLOSE too, and for a panel parsed already-open.
+    assert "if (!details.open || started) return;" in after
+    # And it is really the file the page ships.
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    assert source in client.get("/wiki/hello.md").text
+
+
+def test_the_page_view_survives_a_storage_failure_in_the_backlinks_panel(client, monkeypatch):
+    """A deliberate behaviour change, recorded in docs/SPEC.md §4.1.
+
+    A permission blip on ONE other page mid-scan used to fail the ARTICLE,
+    because `get_backlinks()` ran on every view. Now the article is unaffected
+    and only a view that asked for the panel fails -- the right trade for a
+    secondary rail panel. The failing case still gets the styled HTML shell,
+    not the app-wide raw JSON.
+    """
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+
+    def _raise(self, path):
+        raise StorageAccessError("cannot read some other page")
+
+    monkeypatch.setattr(LocalFileStorage, "get_backlinks", _raise)
+
+    plain = client.get("/wiki/hello.md")
+    assert plain.status_code == 200
+    assert "hi" in plain.text
+
+    asked = client.get("/wiki/hello.md?backlinks=1")
+    assert asked.status_code == 500
+    assert asked.headers["content-type"].startswith("text/html")
+    assert '<div class="shell-layout' in asked.text

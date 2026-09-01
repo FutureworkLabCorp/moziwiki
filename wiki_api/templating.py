@@ -20,7 +20,11 @@ f-string version produced (modulo HTML entity SPELLING -- Python's
 `&#34;`/`&#39;`; both decode to the identical characters, and nothing in
 this app parses its own HTML output). The CSS moved out to a real
 `wiki.css` file for the same reason the HTML moved to templates: as an
-f-string it needed every one of its ~700 braces doubled.
+f-string it needed every one of its ~700 braces doubled. That
+byte-for-byte claim is about the PORT and is now historical in one
+respect: round 56 replaced the inline `<style>` block with a
+`<link rel="stylesheet">` to `/static/wiki.css`, deliberately, and the
+measurement is in docs/SPEC.md §5.3.1.
 
 Design: references FutureworkLabCorp's AxFlow SDK docs site
 (docs.axflow.io) per the original kickoff Slack thread, which asked for
@@ -56,6 +60,7 @@ version/metadata/code visually distinct, same as before, just reordered
 to put JetBrains Mono first to match AxFlow's own code-font stack.
 """
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -70,21 +75,66 @@ from wiki_api.config import get_settings
 from wiki_api.snapshot_status import read_snapshot_status
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
+#: The directory `main.py` mounts at `/static`, named HERE rather than spelled
+#: out a second time there: this module reads a file out of it at import and
+#: builds the URL the pages link to, so if the two spellings ever disagreed
+#: the page would link a path nothing serves -- and that failure is silent
+#: (see `CSS_URL` below). One constant, two users.
+STATIC_DIR = Path(__file__).parent / "static"
 
-# `wiki_api/templates/` MUST stay `git add`ed, for the same reason main.py
-# documents for `wiki_api/static/`: the three reads below happen at IMPORT
-# time -- before uvicorn even starts serving -- so a missing directory is a
-# hard crash at process startup, not a 500 on the first request that needs
-# it. That failure is easy to create by accident, because an untracked new
-# directory is invisible to both `git add -u` and `git commit -a`.
+# Both directories MUST stay `git add`ed, and for a stronger reason than the
+# mount's own `check_dir=True`: the reads below happen at IMPORT time --
+# before uvicorn even starts serving -- and they are for INDIVIDUAL FILES,
+# nine of them, so a missing one is a hard crash at process startup rather
+# than a 500 on the first request that needs it. That failure is easy to
+# create by accident, because an untracked file is invisible to both
+# `git add -u` and `git commit -a` while being indistinguishable from a
+# committed one in the working tree the tests run against.
+# `test_templates_directory_has_no_untracked_files` and its `static/`
+# sibling in tests/test_main.py are what actually hold this.
 
 # Read as a plain file, not rendered as a template: `wiki.css` contains no
 # Jinja delimiters today, but CSS is one of the few languages where `{{`
 # can legitimately appear (an empty rule directly inside a media query),
-# and a stylesheet has nothing to interpolate anyway. Loaded once at
-# import -- it's inlined into every page's `<style>`, same as before, so
-# there's no per-request file read.
-_CSS = (TEMPLATE_DIR / "wiki.css").read_text(encoding="utf-8")
+# and a stylesheet has nothing to interpolate anyway.
+#
+# Two reasons to keep reading it at import now that it is SERVED from
+# `/static/wiki.css` rather than inlined, and neither is the old one
+# ("no per-request file read" -- StaticFiles does that read now, and its
+# own conditional-GET handling is why that is fine):
+#   1. A missing or unreadable stylesheet becomes a hard crash at process
+#      start instead of a page that renders UNSTYLED. A 404 on a
+#      `<link rel="stylesheet">` is invisible to the server and nearly
+#      invisible to a reader who has never seen the styled version, so the
+#      loud failure has to be manufactured here -- the mount alone cannot
+#      produce it.
+#   2. `_CSS` is no longer WHAT IS SHIPPED. It is the fingerprint source
+#      for `CSS_URL` below, and it is the string ~8 CSS guards in
+#      tests/test_wiki_views.py and tests/test_office_preview.py read to
+#      assert properties of the shipped stylesheet (every WCAG contrast
+#      pair among them). Those guards now assert a property of a string
+#      rather than of the response, so something has to tie the two back
+#      together: `test_the_stylesheet_the_page_links_is_the_stylesheet_
+#      this_process_read` GETs the linked href and byte-compares it against
+#      this value. That test is the ONLY thread between them -- do not
+#      weaken it to a check that a `<link>` merely exists.
+_CSS = (STATIC_DIR / "wiki.css").read_text(encoding="utf-8")
+#: The URL `base.html` links, fingerprinted with the stylesheet's own
+#: content. StaticFiles answers a conditional request (it sends `ETag` and
+#: `Last-Modified` and returns 304 to `If-None-Match`) but sends no
+#: `Cache-Control` at all, so without a query string RFC 9111's heuristic
+#: freshness leaves a browser free to keep serving a stale sheet for a while
+#: after a deploy. A CONTENT hash rather than a version string or the file's
+#: mtime: a version string has to be remembered by whoever edits the CSS, and
+#: an mtime changes on a `git clone` that changed nothing. Truncated to 12 hex
+#: characters -- this is a cache key, not a signature.
+#:
+#: What this invalidates is the URL, not the transfer. StaticFiles' own ETag
+#: is an md5 of (mtime, size), so re-deploying byte-identical CSS still costs
+#: one full re-download on the next revalidation even though this URL did not
+#: change (measured: `os.utime` alone changes the ETag and a conditional GET
+#: answers 200, not 304).
+CSS_URL = f"/static/wiki.css?v={hashlib.sha256(_CSS.encode()).hexdigest()[:12]}"
 
 # The inline scripts, kept as real `.js` files rather than template
 # text: all are pure client-side JS with no interpolation of their own
@@ -93,16 +143,24 @@ _CSS = (TEMPLATE_DIR / "wiki.css").read_text(encoding="utf-8")
 # of the templates means an editor treats them as JavaScript and nothing
 # has to think about whether a JS object literal might collide with a
 # Jinja delimiter.
+_BACKLINKS_JS = (TEMPLATE_DIR / "js" / "backlinks.js").read_text(encoding="utf-8")
 _EDIT_SAVE_JS = (TEMPLATE_DIR / "js" / "edit_save.js").read_text(encoding="utf-8")
 _EDITOR_JS = (TEMPLATE_DIR / "js" / "editor.js").read_text(encoding="utf-8")
 _GRAPH_JS = (TEMPLATE_DIR / "js" / "graph.js").read_text(encoding="utf-8")
 _MERMAID_JS = (TEMPLATE_DIR / "js" / "mermaid_init.js").read_text(encoding="utf-8")
 _OFFICE_PREVIEW_JS = (TEMPLATE_DIR / "js" / "office_preview.js").read_text(encoding="utf-8")
-#: The Office chip + preview dialog stylesheet, kept OUT of `_CSS` because
-#: `base.html` inlines that one into every page and this one is only ever
-#: needed on a page carrying an `![[report.xlsx]]` embed. `view_page.html`
-#: emits it inside the same `{% if needs_office %}` block that already gates
-#: `OFFICE_PREVIEW_JS`. See `office.css`'s own header for the measurement.
+#: The Office chip + preview dialog stylesheet, kept OUT of `_CSS` and still
+#: INLINE. The gate's original argument was that `base.html` inlined `wiki.css`
+#: into every page, which is no longer true -- but the gate does not rest on
+#: that comparison. It rests on its own footing: a page emits what it uses,
+#: and these rules have nothing to apply to unless the page carries an
+#: `![[report.xlsx]]` embed. `view_page.html` emits it inside the same
+#: `{% if needs_office %}` block that already gates `OFFICE_PREVIEW_JS`. See
+#: `office.css`'s own header for the measurement. Whether this one should
+#: follow `wiki.css` out to a linked file is a real, open question and
+#: deliberately not answered here (docs/SPEC.md §5.3.1): it would trade one
+#: inlined blob on a handful of pages for a second request on those pages,
+#: which is a different trade from the one the global sheet made.
 _OFFICE_CSS = (TEMPLATE_DIR / "office.css").read_text(encoding="utf-8")
 _SIDEBAR_JS = (TEMPLATE_DIR / "js" / "sidebar.js").read_text(encoding="utf-8")
 
@@ -222,13 +280,19 @@ env.filters["format_date"] = format_date
 # through the data model would only make that harder to see. Lives in
 # `office.py` so the alphabet sits next to `_column_index()`, its inverse.
 env.filters["column_letter"] = office.column_label
+# A plain `str`, and ABOVE the `Markup` block below on purpose: this is a URL
+# that goes in an attribute, so it is exactly the kind of value that should be
+# autoescaped like any other. It is not markup and must not be marked as such
+# -- the global stylesheet stopped being one of the trust-boundary values the
+# moment it stopped being inlined.
+env.globals["CSS_URL"] = CSS_URL
 # These are Markup because they ARE markup: static asset files that
 # ship with this package, read off disk at import, containing no request data
 # and no interpolation of any kind. Nothing user-controlled reaches them --
 # the values the two scripts need are declared as `const`s in the templates
 # and go through `json_for_script` above. If any of these ever gains a
 # formatting hole, this is the line that has to change.
-env.globals["CSS"] = Markup(_CSS)  # noqa: S704
+env.globals["BACKLINKS_JS"] = Markup(_BACKLINKS_JS)  # noqa: S704
 env.globals["EDIT_SAVE_JS"] = Markup(_EDIT_SAVE_JS)  # noqa: S704
 env.globals["EDITOR_JS"] = Markup(_EDITOR_JS)  # noqa: S704
 env.globals["GRAPH_JS"] = Markup(_GRAPH_JS)  # noqa: S704

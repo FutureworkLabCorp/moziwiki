@@ -259,7 +259,7 @@ import threading
 import unicodedata
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -296,6 +296,7 @@ from wiki_api.storage.exceptions import (
     StorageAccessError,
     StorageCorruptionError,
     StorageMisconfiguredError,
+    UnstorableTextError,
     VersionNotFoundError,
     WikiStorageError,
 )
@@ -1363,6 +1364,60 @@ def _for_simple_rcs(content: str) -> str:
     its parent is empty.
     """
     return _with_simple_rcs_eol(_without_cr(content))
+
+
+#: The two byte strings SimpleRCS scans raw `.srcs` bytes for to locate a
+#: block header -- `max(buf.rfind(b"ver @"), buf.rfind(b"version @"))`, in
+#: both `_load_head()` and `_get_prev_block()` of the installed package.
+#: Neither is anchored, so either one occurring anywhere INSIDE a block
+#: mis-locates that block. A future simple_rcs that changes its markers
+#: changes this tuple and nothing else -- it is the single place this
+#: module's knowledge of them lives.
+_SRCS_HEAD_MARKERS = ("ver @", "version @")
+
+
+def _cannot_be_stored_in_srcs(value: str) -> bool:
+    """True if committing `value` would leave one of `_SRCS_HEAD_MARKERS`
+    loose inside a `.srcs` block, where SimpleRCS's own unanchored
+    `rfind` finds it later and mis-locates the block.
+
+    Two separate ways an ordinary sentence becomes a marker, which is why
+    this is one predicate and not a search for "@mention":
+
+    - `codec.escape()` doubles every `@` to `@@` on the way in, so a word
+      ending in "ver"/"version" immediately before an `@` supplies the
+      marker itself: "whoever @admin" is stored as "whoever @@admin",
+      which contains "ver @". This is the shape this module has known
+      about since round 6, and the only one it knew about until round 56.
+    - the block framing is `key @value@;`, so the CLOSING `@;` supplies
+      the `@` for free: any line ENDING in "ver "/"version " becomes a
+      marker the moment it is the last line of a stored field. There is
+      no `@` in the author's text at all.
+
+    And the last line of a stored field is not only the document's own
+    last line, which is what makes this per-line and unconditional rather
+    than a look at the value's tail. `_generate_reverse_delta()` emits the
+    OLD lines of each changed hunk through `line.rstrip("\\n")` and joins
+    the script with `"\\n"`, so ANY line of today's content can be the
+    final line of a LATER commit's delta.
+
+    Measured against the installed simple_rcs, and the measurement is the
+    reason the third point is written down: `"intro\\nthe last word is
+    ver \\ntail\\n"` commits clean at 1.0, and a 1.1 that edits THAT line
+    commits clean too -- both calls return success -- after which
+    `get_history()` and `get_version()` raise for every version of the
+    page, permanently. Nothing at commit time can see it coming, which is
+    why no post-commit check can be the fix here: `checkout()` and
+    `log(limit=1)` on the open handle both answer correctly, because the
+    delta carrying the marker is not written until the NEXT commit
+    rewrites HEAD.
+
+    Asked of the STORED form (`_for_simple_rcs`), never of the caller's
+    raw input. A CRLF page's `"...ver \\r\\n"` line carries no marker as
+    the caller sent it and acquires one when the `\\r` is folded --
+    measured: that page commits clean twice and bricks the same way.
+    """
+    return any(marker in line.replace("@", "@@") + "@;" for line in value.split("\n") for marker in _SRCS_HEAD_MARKERS)
 
 
 def _alias_index_thunk(
@@ -3013,6 +3068,83 @@ class LocalFileStorage(WikiStorage):
             else:
                 raise
 
+    @staticmethod
+    def _refuse_unstorable_text(rel_path: str, fields: Iterable[tuple[str, str]]) -> None:
+        """Refuses a caller's operation BEFORE SimpleRCS is opened, naming
+        the field whose text this history format cannot store.
+
+        Round 56. Every defense this module had against the marker bug ran
+        AFTER `commit()`, and a commit is not undoable -- SimpleRCS offers
+        no rollback, the limitation docs/SPEC.md §4.7 records and this
+        class documents at each of its post-commit checks. Those checks
+        therefore convert a silent corruption into a loud one WITHOUT
+        saving the page. Measured on an ordinary two-write page whose
+        second write carried `message="whoever @admin"`: the `.srcs` grows
+        224 -> 493 bytes, the call raises, and from then on `get_history`,
+        `get_version`, `write_page` AND `delete_page` all raise for that
+        page forever. The page cannot even be deleted through the API --
+        there is no recovery inside the app at all, which is what makes
+        pre-commit the only useful place to decide this.
+
+        Deciding from the INPUT is also the only way to see the
+        delta-line shape at all (see `_cannot_be_stored_in_srcs()`): that
+        one commits clean, so there is no post-commit moment at which any
+        check could fire.
+
+        Takes `(name, value)` pairs in the CALLER's vocabulary, not this
+        module's -- the name is quoted straight back to whoever is typing,
+        so it has to be the thing they can find and edit ("content",
+        "author", "message", "destination path"), not the parameter this
+        layer happens to call it.
+        """
+        for name, value in fields:
+            if _cannot_be_stored_in_srcs(value):
+                logger.warning(
+                    "refusing to commit %r: its %s carries a SimpleRCS block-header marker that "
+                    "would corrupt the history file -- nothing was written",
+                    rel_path,
+                    name,
+                )
+                raise UnstorableTextError(rel_path, name)
+
+    @staticmethod
+    def _refuse_an_unstorable_capture(rel_path: str, caller: str, live_content: str, detail: str) -> None:
+        """The capture's own half of `_refuse_unstorable_text()` above,
+        deliberately NOT sharing it: the text here is not the caller's.
+
+        `_capture_out_of_band_content()` commits what it found on disk --
+        somebody else's Obsidian save, an importer's output, a `cat >`.
+        The caller who is about to be refused did not write that text and
+        very often cannot reach it, so this raises the plain
+        `StorageCorruptionError` with the caller's own pre-existing-content
+        wording (a 500) rather than `UnstorableTextError`'s 422 "rephrase
+        that spot and save again", which would be a straightforward lie to
+        someone with nothing to rephrase. `reconcile()` puts that same
+        `reason` string into `ReconcileFailure.reason`, where the lie would
+        be recorded rather than merely displayed.
+
+        Placed before the capture's `commit()` for the same reason as the
+        sibling check that already follows it: refusing here leaves the
+        live file exactly as it was found, and leaves the caller's own
+        change unapplied, which is the outcome the whole capture mechanism
+        exists to protect. The difference is that this one also leaves the
+        HISTORY untouched, where the post-commit check can only report
+        damage it has already done.
+
+        A separate method rather than an `if` inlined at the call site
+        because that site is inside `_capture_out_of_band_content()`,
+        already at mccabe 10; inlining it makes 11 and fails ruff's C901.
+        """
+        if _cannot_be_stored_in_srcs(_for_simple_rcs(live_content)):
+            logger.error(
+                "%s: the pre-existing content of %r carries a SimpleRCS block-header marker and "
+                "cannot be captured as a version -- refusing before the caller's own change is "
+                "applied, so the live file keeps those bytes",
+                caller,
+                rel_path,
+            )
+            raise StorageCorruptionError(rel_path, detail)
+
     def _remove_stray_zero_commit_history_file(self, rcs: SimpleRCS, history_path: Path, rel_path: str) -> None:
         """Cleans up after aborting write_page()/delete_page()'s seed-read
         OSError branch: SimpleRCS's own constructor physically creates
@@ -3701,6 +3833,12 @@ class LocalFileStorage(WikiStorage):
         # log line rather than a refusal, and why here is the only place
         # the fact still exists.
         self._warn_if_the_capture_looks_torn(rel_path, caller, head, live_content)
+        # Round 56. The pre-commit twin of the post-commit check just
+        # below, and it has to be a separate method -- see its docstring
+        # for why the wording stays this caller's rather than becoming
+        # `UnstorableTextError`'s "rephrase your text", and for the C901
+        # budget that keeps it out of an inline `if`.
+        self._refuse_an_unstorable_capture(rel_path, caller, live_content, corruption_detail)
         rcs.commit(_without_cr(live_content), author=_CAPTURE_AUTHOR, log=_CAPTURE_LOG)
         # Same defense as `write_page()`'s own post-commit check, applied
         # to THIS commit: SimpleRCS's HEAD-detection bug (see that check's
@@ -5788,6 +5926,21 @@ class LocalFileStorage(WikiStorage):
             # itself checks, not a duplicate). Same "as early as
             # possible, before SimpleRCS is ever opened" placement.
             self._check_no_history_directory_collision(rel_path)
+            # Round 56, and here for the same "before SimpleRCS is ever
+            # opened" reason as the two gates above: this one is about
+            # text rather than paths, but it shares their defining
+            # property -- once `commit()` has run there is no way back.
+            #
+            # `_for_simple_rcs(content)`, not the raw `content`, because
+            # the stored form is what SimpleRCS scans: a CRLF page can
+            # pass raw and carry a marker once the `\r` is folded
+            # (measured). `author` and `message` go in raw -- SimpleRCS
+            # writes them into the same block untransformed, and neither
+            # is subject to the EOL policy that only applies to content.
+            self._refuse_unstorable_text(
+                rel_path,
+                (("content", _for_simple_rcs(content)), ("author", author), ("message", message)),
+            )
 
             # A page with no .srcs file yet has current_version == None,
             # full stop -- no need to open SimpleRCS to learn that. This
@@ -6531,6 +6684,18 @@ class LocalFileStorage(WikiStorage):
         rel_path = self._normalize_rel_path(path)
         page_path = self._page_fs_path(rel_path)
         history_path = self._history_fs_path(rel_path)
+        # Round 56. A delete commits a tombstone whose content is always
+        # "", so `author` is the only caller-supplied text in the block --
+        # and it is enough on its own. Measured: `delete_page(author=
+        # "whoever @admin")` on an ordinary page raises (the round-33
+        # post-commit check sees the blank metadata) but leaves the page
+        # in a state where `get_history`, `write_page` and `delete_page`
+        # itself all raise from then on. The page becomes undeletable by
+        # the very call that was trying to delete it, with no way back
+        # inside the app -- refusing before the commit is what keeps the
+        # page ordinary and deletable. No lock needed: this reads only the
+        # caller's own arguments.
+        self._refuse_unstorable_text(rel_path, (("author", author),))
 
         # `_locked_for_write()`, not the bare `_lock_for(rel_path)` this
         # used to read -- found auditing this in round 36. Round 35's own
@@ -6807,13 +6972,62 @@ class LocalFileStorage(WikiStorage):
                             expected_version=_normalized_expected_version(if_match),
                             current_version=current_version,
                         )
+                # A history whose live file is gone with nothing in the log
+                # to explain where it went -- exactly what
+                # `external_changes()` reports, tested with the same
+                # `_is_tombstone_log()` predicate it uses in its own pass 2
+                # (round 56). This is the SECOND success shape of this
+                # method: there is no file to unlink, so all that happens
+                # is the tombstone commit, and the point of allowing it is
+                # that until now nothing could record one.
+                #
+                # Measured before this branch existed: a page removed in
+                # Obsidian or Finder was reported by `GET /external-changes`
+                # with `verdict: "deleted"` and the standing instruction to
+                # run `DELETE /pages/{path}`, and that DELETE raised
+                # `PageNotFoundError` -- a 404 -- because of the check just
+                # below. So did `move_page()` for the `renamed` verdict; the
+                # recreate-then-move workaround was refused by
+                # `DestinationExistsError` once reconcile had captured the
+                # destination. The report named a fix and every spelling of
+                # it was a dead end, on a deployment whose only rename and
+                # delete surface for a human IS Obsidian (`routers/views.py`
+                # is GET-only). The report also DEGRADES: one further edit
+                # to the renamed file breaks the byte-identity match and
+                # flips the verdict from `renamed` to `deleted`, so the
+                # entry that could not be cleared was also the entry most
+                # likely to be wrong.
+                #
+                # This does NOT make the verdict automatic, and that
+                # distinction is the whole design (SPEC section 9.7): the
+                # same detection runs unattended behind
+                # `tools/vault-snapshot`'s 15-minute timer, where a wrong
+                # verdict applied on its own would be committed and
+                # snapshotted before anyone saw it. Nothing here acts on a
+                # verdict. A person who has read `reason` calls this, and
+                # this stops answering 404 to them.
+                #
+                # `bool(existing)` is load-bearing, not defensive: a `.srcs`
+                # with a valid header and zero commits is a real state (see
+                # `_remove_stray_zero_commit_history_file`'s docstring), and
+                # there is nothing to tombstone on top of -- that case keeps
+                # its 404 and its round-35 cleanup. `_is_tombstone_log`
+                # rather than a `[deleted]` check for the same reason
+                # `external_changes()` uses it: a page that left through the
+                # front door already said so, and stamping a second
+                # tombstone on top of a `[moved to <dest>]` one would erase
+                # the signpost telling anyone arriving from an old link
+                # where the page went.
+                orphaned_history = (
+                    history_existed and bool(existing) and not _is_tombstone_log(existing[0].get("log") or "")
+                )
                 # Deferred from the top of this method (see this method's
                 # own comment there on why) -- reached only once If-Match
                 # (if any was given) is already known to be satisfied, so
                 # a page that's genuinely never existed still correctly
                 # 404s here rather than proceeding into the seed/tombstone
                 # logic below, which assumes a live file actually exists.
-                if not page_exists_live:
+                if not page_exists_live and not orphaned_history:
                     # Same stray-file cleanup, and same reasoning, as the
                     # 412 branch just above (round 35) -- a bare `DELETE`
                     # with no If-Match against a page that never existed
@@ -6829,25 +7043,43 @@ class LocalFileStorage(WikiStorage):
                 # never captured is not merely misattributed, it is the
                 # only copy and it is about to be destroyed.
                 #
-                # `page_exists_live` is always True by this point (this
-                # method already raised `PageNotFoundError` above for a
-                # page with no live file); it is passed through anyway so
-                # the shared helper states its own precondition rather
-                # than depending on a guard 140 lines up.
-                capture = self._capture_out_of_band_content(
-                    rcs,
-                    rel_path=rel_path,
-                    page_path=page_path,
-                    history_path=history_path,
-                    existing=existing,
-                    history_exists=history_existed,
-                    page_exists_live=page_exists_live,
-                    caller="delete_page",
-                    corruption_detail=(
-                        "the page's content appears to trigger a storage engine bug and "
-                        "could not be safely preserved -- this page was NOT deleted; "
-                        "contact an administrator if this persists"
-                    ),
+                # `None` on the orphaned-history path, where there is no
+                # live file to capture: capture's whole job is to preserve
+                # an out-of-band edit before the unlink destroys it, and on
+                # that path there is neither a file to read nor an unlink to
+                # protect it from. Everything downstream that dereferences
+                # `capture.witness` sits below the `return` a few lines on,
+                # which is what keeps this `None` from reaching any of it.
+                #
+                # This conditional is a STATEMENT, not a guard, and the
+                # difference is worth knowing before anyone goes looking for
+                # the test that pins it: there isn't one, because there is
+                # nothing to pin. `_capture_out_of_band_content()` already
+                # answers `_CaptureOutcome("clean", _NO_LIVE_FILE)` for a
+                # missing file at its very first line, so calling it here
+                # unconditionally is byte-identical in behaviour (measured:
+                # the whole suite stays green with this `if` removed). What
+                # earns the `None` is that it makes the skip legible and
+                # turns a later mistake loud -- the `return` below is the
+                # load-bearing half, and THAT one has revert guards.
+                capture = (
+                    None
+                    if not page_exists_live
+                    else self._capture_out_of_band_content(
+                        rcs,
+                        rel_path=rel_path,
+                        page_path=page_path,
+                        history_path=history_path,
+                        existing=existing,
+                        history_exists=history_existed,
+                        page_exists_live=page_exists_live,
+                        caller="delete_page",
+                        corruption_detail=(
+                            "the page's content appears to trigger a storage engine bug and "
+                            "could not be safely preserved -- this page was NOT deleted; "
+                            "contact an administrator if this persists"
+                        ),
+                    )
                 )
                 # Re-checked here, immediately before the actual mutating
                 # tombstone commit -- same reasoning as this method's own
@@ -6875,6 +7107,34 @@ class LocalFileStorage(WikiStorage):
                 # genuinely-nonexistent path, so calling it
                 # unconditionally is always safe.
                 self._refuse_if_hard_linked(history_path, rel_path, what="history (.srcs) file")
+                # The orphaned-history path's own last-moment witness --
+                # round 56, and the exact counterpart of the
+                # `_live_file_unchanged()` check below, which this path
+                # never reaches (it returns before the unlink). There the
+                # danger is an external save landing in a file this method
+                # is about to remove; here it is an external save landing in
+                # a path this method is about to declare empty. The window
+                # is the same real I/O -- the SimpleRCS open, `rcs.log()`,
+                # the If-Match evaluation and the hard-link recheck -- and
+                # the file coming back is not hypothetical: it is what
+                # Obsidian's undo does, and what a sync client does when the
+                # delete it replicated is reverted upstream. Committing
+                # `[deleted]` over it would leave a page that answers `GET`
+                # while its history says it is gone, with the report that
+                # sent the caller here now silent about it.
+                #
+                # Refusing rather than falling through to the live-file
+                # branch, even though the file is now there: this call
+                # already evaluated If-Match against "no representation
+                # exists" and already skipped the capture, so proceeding
+                # would delete a file nobody read under a precondition
+                # nobody could have stated.
+                if not page_exists_live and self._safe_exists(page_path, rel_path):
+                    raise LiveFileChangedError(
+                        rel_path,
+                        "this page's file reappeared while its deletion was being recorded -- nothing "
+                        "was changed; re-read the page (read_page, or GET /pages/<path>) and retry",
+                    )
                 rcs.commit("", author=author, log="[deleted]")
                 # Post-commit corruption check -- found auditing this in
                 # round 33. write_page()'s own equivalent defense (see
@@ -6945,6 +7205,46 @@ class LocalFileStorage(WikiStorage):
                 raise StorageAccessError(rel_path) from exc
             finally:
                 self._close_in_finally(rcs, rel_path)
+
+            # The orphaned-history path ends here -- round 56. The tombstone
+            # is committed and durable, which is the entire operation when
+            # there was no live file to begin with: everything below reads
+            # `capture.witness` (`None` on this path) and unlinks
+            # `page_path`, and neither has a meaning here.
+            #
+            # Skipping `_remove_empty_ancestor_directories()` is deliberate
+            # too, not just a consequence of returning early. That cleanup
+            # exists to tidy up after THIS method emptied a directory
+            # (round 35); on this path nothing was removed, so there is
+            # nothing of ours to tidy, and the directory -- if it is even
+            # still there -- is holding whatever else the person who deleted
+            # the file outside the wiki left in it. Measured: without this
+            # return, deleting the last page in `notes/` outside the wiki
+            # and then clearing the report removes `notes/` as well, which
+            # is a directory this method never touched.
+            #
+            # It also keeps the tail away from the case where a DIRECTORY
+            # now occupies the page's path (`_safe_exists()` is false for
+            # one, so it reaches here). The thing that goes wrong there is
+            # NOT the `unlink()` -- a first draft of this comment said it
+            # was, and the measurement says otherwise. It is
+            # `_refuse_if_hard_linked(page_path, ...)` two lines further
+            # down: every directory has `st_nlink >= 2` (its own `.` plus
+            # its parent's entry), so that check fires and reports "this
+            # page's live file is hard-linked from another location on
+            # disk" -- a sentence with no relationship to what happened --
+            # as a 500, AFTER the tombstone is already committed and
+            # durable. The caller is told the delete failed when it
+            # succeeded.
+            #
+            # A BROKEN SYMLINK at the page path was in that list too, and
+            # does not belong: `_normalize_rel_path()` raises
+            # `InvalidPagePathError` for a dangling link anywhere on the
+            # path, and it runs at the very top of this method, so that
+            # state never reaches this line at all (measured -- identical
+            # with and without this return).
+            if not page_exists_live:
+                return
 
             # The tombstone commit above is already durable (SimpleRCS's
             # stream is flushed by _close() in the `finally` just above) --
@@ -8156,6 +8456,24 @@ class LocalFileStorage(WikiStorage):
         dest = self._normalize_rel_path(new_path)
         if source == dest:
             raise InvalidPagePathError(new_path, "a page cannot be moved onto itself")
+        # Round 56, and the DESTINATION PATH is a caller-supplied field
+        # here exactly like `author` is -- which is not obvious, and is
+        # why it is spelled out. `_commit_move_tombstone()` records the
+        # move as `log=f"[moved to {dest}]"`, so the new name is committed
+        # as text into the OLD page's history. Measured:
+        # `move_page("old.md", "server @home.md")` returns a successful
+        # `MoveResult` -- the page really does move, and the caller is
+        # told nothing -- while `get_history("old.md")` raises from then
+        # on, permanently. The one shape in this round that reports
+        # success and destroys a page in the same call.
+        #
+        # Checked before `get_backlinks()`, which is a full wiki scan: a
+        # move that cannot be logged is not going to happen, so there is
+        # no reason to pay for it first.
+        self._refuse_unstorable_text(
+            source,
+            (("author", author), ("destination path", f"[moved to {dest}]")),
+        )
 
         backlinks = self.get_backlinks(source)
 

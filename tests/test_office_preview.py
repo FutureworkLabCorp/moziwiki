@@ -5260,9 +5260,14 @@ def test_every_office_macro_comment_names_the_stylesheet_that_holds_the_rule():
     mention of `wiki.css` is allowed only on a line that also names
     `.wiki-embed-missing`, which is the one rule those macros reference that
     really did stay behind.
+
+    Reads `templating._CSS` rather than `_TEMPLATES / "wiki.css"` since round
+    56: that file lives at `wiki_api/static/wiki.css` now (`base.html` links
+    it instead of inlining it), and `templating` is where its one canonical
+    path is spelled -- a second hard-coded path here is what just broke.
     """
     macros = (_TEMPLATES / "_macros.html").read_text(encoding="utf-8")
-    wiki_css = (_TEMPLATES / "wiki.css").read_text(encoding="utf-8")
+    wiki_css = templating._CSS
     office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
     office_region = macros[macros.index("{% macro office_notes") :]
 
@@ -5273,7 +5278,7 @@ def test_every_office_macro_comment_names_the_stylesheet_that_holds_the_rule():
     # NO `office-` selector is left in the global sheet at all, which is the
     # same property `test_a_page_without_an_office_attachment_does_not_ship_
     # the_office_stylesheet` asserts from the served page's side.
-    assert "office-" not in wiki_css, "an Office rule is still in the sheet every page inlines"
+    assert "office-" not in wiki_css, "an Office rule is still in the sheet every page links"
     assert ".office-rownum" in office_css and "position: sticky" in office_css
     assert "white-space: pre-wrap" in office_css
     assert ".wiki-embed-missing" in wiki_css
@@ -5316,6 +5321,13 @@ def test_a_page_without_an_office_attachment_does_not_ship_the_office_stylesheet
     """The chip-and-dialog CSS used to be inlined into every page by
     `base.html`, because it lived in `wiki.css`. It rides the script's gate
     now. Both directions, the same way the script's gate is pinned.
+
+    `wiki.css` itself stopped being inlined in round 56 -- it is served from
+    `/static/wiki.css` and linked -- so this gated block is the ONE stylesheet
+    this app still puts in a response body, and this test is the only place
+    that fact is asserted rather than merely written down. That does not
+    change what is checked here: the gate was never about the comparison, it
+    is about a page emitting only what it uses.
 
     The size half of this used to be a bare `> 20_000` under a docstring
     saying "23 KB", and both numbers were written when the stylesheet was the
@@ -5574,7 +5586,12 @@ def test_the_document_surface_is_light_in_both_themes_and_its_frame_is_not(tmp_p
     # own dark value is 3.64:1 on white, which fails on this surface in dark
     # mode only.
     assert "--paper-accent: var(--accent-solid)" in tokens
-    wiki_css = (_TEMPLATES / "wiki.css").read_text(encoding="utf-8")
+    # `templating._CSS`, not a second hard-coded path: the global sheet moved
+    # to `wiki_api/static/wiki.css` in round 56 and `templating` owns where it
+    # is. The value is byte-identical to what the browser gets -- see
+    # `test_the_stylesheet_the_page_links_is_the_stylesheet_this_process_read`,
+    # which is the one thread tying this string to the served response.
+    wiki_css = templating._CSS
     light, dark = wiki_css.split("@media (prefers-color-scheme: dark)", 1)
     assert re.search(r"--accent-solid:\s*#[0-9A-Fa-f]{6}", light)
     assert "--accent-solid:" not in dark, "--accent-solid gained a dark value; --paper-accent has no fallback"
@@ -5653,16 +5670,22 @@ _GLOBAL_RULES_THAT_REACH_THE_PAPER = {
 def test_no_global_rule_colours_anything_on_the_light_locked_surface(tmp_path):
     r"""The trap that only exists because `office.css` is a SECOND stylesheet.
 
-    `wiki.css` is inlined into every page, this fragment renders inside it, and
-    a bare element selector there beats the paper's inherited colour outright.
+    `wiki.css` applies to every page, this fragment renders inside it, and a
+    bare element selector there beats the paper's inherited colour outright.
     So the set of tags wiki.css colours by name, intersected with the set of
     tags this fragment emits onto the paper, has to be enumerated and each one
     neutralised -- and the test's real job is to FAIL when either set grows.
 
+    Round 56 moved that sheet out of the response (`wiki_api/static/wiki.css`,
+    reached by a `<link>` in `base.html`) and NOTHING here changes: a linked
+    stylesheet cascades exactly as an inlined one does, so the premise is the
+    same sentence with one word swapped. Only the path moved, which is why
+    this reads `templating._CSS` rather than spelling one out again.
+
     Same family as `table { display: block }` and `[hidden]`, both of which
     this file already restates for the same reason; this is the colour one.
     """
-    wiki_css = re.sub(r"/\*.*?\*/", "", (_TEMPLATES / "wiki.css").read_text(encoding="utf-8"), flags=re.S)
+    wiki_css = re.sub(r"/\*.*?\*/", "", templating._CSS, flags=re.S)
     office_css = (_TEMPLATES / "office.css").read_text(encoding="utf-8")
 
     # Every property that can carry a COLOUR, not `color|background` alone:

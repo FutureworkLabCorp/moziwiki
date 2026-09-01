@@ -2003,9 +2003,15 @@ _LIST_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+(?P<fence>`
 #: keeps open to end of document -- so a nested-fence example (exactly the
 #: "page documenting this wiki's own syntax" case `_mask_code` exists for)
 #: had everything after the fake closer scanned as live markdown, and its
-#: `[[Link]]`/`#tag` became a phantom edge in the graph. It also
-#: falsified `mask_fenced_blocks()`'s own docstring sentence about an
-#: unclosed fence running to end of document, which is now true again.
+#: `[[Link]]`/`#tag` became a phantom edge in the graph.
+#:
+#: Round 53 stopped an unclosed fence claiming the rest of the file at
+#: all, so what this anchor still protects is the CLOSED case, and the
+#: consequence moved rather than went away: accept a four-space run as a
+#: closer and the REAL closer below it reads as a fresh opener, whose
+#: body -- everything between the two -- is scanned live.
+#: `test_an_over_indented_line_does_not_close_a_fence` had to be given
+#: exactly that shape to keep discriminating.
 _FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
 
 
@@ -2044,8 +2050,19 @@ def mask_fenced_blocks(text: str) -> str:  # noqa: C901 -- round-51 raw-HTML-blo
     computed against the real text.
 
     An unclosed fence runs to end of document at the TOP LEVEL, which is
-    what CommonMark says and what mistune does. Inside a list item it does
-    not, and round 51 measured the difference: mistune ends the block with
+    what CommonMark says and what mistune does -- but only when the opener
+    really was top level, and that premise is the one this scanner cannot
+    check. Every audit of this function since round 45 has found another
+    way it decides "fence opener" about a line mistune does not, and this
+    scanner has no way to know when the last one has been found. Since
+    round 56 it therefore does NOT run an unclosed fence to end of
+    document: one still open when the loop ends keeps only its delimiter
+    runs blanked and its body is put back. See the rollback at the end of
+    this function, which is also where the trade that buys is written
+    down.
+
+    Inside a list item an unclosed fence does not reach EOF even in mistune,
+    and round 51 measured the difference: mistune ends the block with
     the ITEM, so `"- Example:\\n  ```md\\n  sample\\n\\nSee [[Alpha]] and #realtag\\n"`
     renders that last line as a paragraph with a live wikilink and a live
     tag while this scanner -- which matched the continuation-line fence
@@ -2064,6 +2081,13 @@ def mask_fenced_blocks(text: str) -> str:  # noqa: C901 -- round-51 raw-HTML-blo
     """
     out: list[str] = []
     fence_char: str | None = None
+    #: The line index of the opener that set `fence_char`, for the rollback
+    #: at the end of this function. Reassigned at every opener, so when the
+    #: loop ends with a fence still open this is the opener that never
+    #: closed. One `int` is the whole state the rollback needs: the three
+    #: places that clear `fence_char` do not have to be touched, because
+    #: any of them means a LATER opener is the one still open.
+    fence_open = 0
     fence_len = 0
     fence_depth = 0
     #: The space indent of an open fence that sits INSIDE a list item, or 0
@@ -2221,9 +2245,67 @@ def mask_fenced_blocks(text: str) -> str:  # noqa: C901 -- round-51 raw-HTML-blo
             continue
         run = m.group("btick") or m.group("tilde")
         fence_char, fence_len, fence_depth = run[0], len(run), depth
+        fence_open = line_index
         indent = len(rest) - len(rest.lstrip(" "))
         fence_indent = indent if list_open_depth == depth else 0
         out.append(prefix + " " * len(rest))
+    if fence_char is not None:
+        # An unclosed fence is NOT entitled to the rest of the FILE.
+        #
+        # CommonMark really does run one to end of document -- at the top
+        # level, where mistune agrees. The premise this scanner cannot
+        # check is that the opener was top level: rounds 49 and 51 each
+        # closed one way of inventing an opener out of something that was
+        # not one (a list item's body, a raw HTML block), and round 56
+        # fuzzed 120,000 documents against the real renderer and found
+        # three more -- a list-opened fence whose own closer leaves an odd
+        # third run behind, a closer `_LIST_FENCE_RE.sub()` had already
+        # blanked before this scanner ran, and a type-6 HTML opener that
+        # interrupted a paragraph, so the block start test above did not
+        # believe it. There is no reason to think that list is complete,
+        # and the cost of being wrong is not proportionate to the mistake:
+        # ONE misread line silently deletes every link and tag below it
+        # for the rest of the page.
+        #
+        # So the body goes back and the failure moves to the other side.
+        # Measured on the same 120,000: documents losing a link or a tag
+        # the renderer draws 129 -> 20, none of the 20 NEW. Those 20 are two
+        # residues this loop does not reach and does not widen -- 12 where a
+        # later pass (`_split_into_scan_chunks()`'s boundaries,
+        # `_mask_code_spans()`'s pairing) deletes what this one kept, and 8
+        # where this scanner pairs an opener with a CLOSER mistune does not
+        # accept, so the payload sits inside a block the renderer never drew.
+        # Documents reporting a link or tag the renderer does NOT draw:
+        # 10,276 -> 34,682. That is a 3.4x rise in phantoms and it is the
+        # right trade, but only because of what the two failures
+        # cost: a phantom is a red link and a `/check-links` line somebody
+        # can see, while a deletion is an absent backlink, a missing graph
+        # edge, and `move_page(rewrite_links=True)` reporting success while
+        # leaving a visible link pointing at the old name. The price is
+        # real and is written down (SPEC §5.3.4, README's `rewrite_links`
+        # bullet): a `[[link]]` an author wrote inside an unclosed fence
+        # now gets rewritten by a move.
+        #
+        # The delimiter RUNS stay blanked. Not for symmetry -- because
+        # `_FENCE_CLOSE_RE` matches a backtick/tilde run and trailing
+        # whitespace and nothing else, so such a line cannot CONTAIN a link
+        # or a tag and restoring it would buy no coverage, while leaving
+        # both runs visible would let `_mask_code_spans()` pair them and
+        # blank everything between -- re-deleting exactly what this loop
+        # just restored.
+        #
+        # `lines` is this function's INPUT, which `_mask_code()` has already
+        # run `_LIST_FENCE_RE.sub()` over. Restoring from it puts back that
+        # view, not the author's page; do not "fix" this to read `source`.
+        #
+        # `out` takes exactly one entry per input line on every path above
+        # -- the blockquote-drop and list-dedent branches do not append,
+        # they clear the state and fall through to a branch that does -- so
+        # its indices ARE line indices, and one `int` is the whole rollback.
+        for index in range(fence_open + 1, len(out)):
+            _depth, body = _blockquote_nesting_depth_and_rest(lines[index])
+            if _FENCE_CLOSE_RE.match(body) is None:
+                out[index] = lines[index]
     return "\n".join(out)
 
 

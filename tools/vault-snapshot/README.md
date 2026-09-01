@@ -164,7 +164,12 @@ git -C wiki_data remote add backup /Volumes/외장/wiki-vault.git   # 또는 Git
    root 소유 `attachments/`가 어느 스냅샷에도 없는데 `restore verified: 4 files byte-identical
    and nothing in the vault outside them`이 찍혔다). 그래서 성공했는데 할 말이 남은 add는
    **부분 add로 보고 그 실행의 오류로 기록한다** — 배너가 읽는 유일한 통로다. 읽히는 것만이라도
-   백업하는 편이 낫기 때문에 커밋 자체는 그대로 진행한다
+   백업하는 편이 낫기 때문에 커밋 자체는 그대로 진행한다.
+   **반대 방향에는 바닥이 없었다** — 커밋된 트리에 `.md`가 **한 장도** 없는데 직전 커밋에는
+   있었다면(실수로 지운 Vault, 삭제로 해결된 동기화 충돌, 한 단계 위에 푼 복구본) 그건 평범한
+   `git add -A`로 보이지만 위키가 통째로 사라진 것이고, 지금은 그 실행의 오류로 기록한다.
+   커밋도 push도 막지 않는다 — Vault가 유일한 정본이고, Vault와 다투기 시작하는 복제본은
+   그때부터 동기화 채널이다
 3. **push** — 원격이 있을 때만. 커밋할 게 없어도 시도한다(지난 틱의 push 실패를 재시도)
 
 **1이 2보다 먼저인 게 중요하다.** 반대면 라이브 `.md`와 `.srcs`가 어긋난 상태가 스냅샷에 박제되고,
@@ -231,7 +236,11 @@ WIKI_ROOT=/tmp/restore uv run uvicorn wiki_api.main:app         # 띄워서 확�
   실패한다. 실측: `.gitignore`에 이미 `attachments/`가 있던 Vault가 `4 files byte-identical`로
   통과하면서 첨부는 어느 커밋에도 없었다 (`init-vault-repo.sh`는 기존 `.gitignore`를 일부러
   그대로 두므로 — NOTE만 찍는다 — 이건 실제 경로다. 전역 `core.excludesFile`은 그 스크립트를
-  아예 거치지도 않는다)
+  아예 거치지도 않는다). **그리고 바닥은 파일이 아니라 페이지다** — "추적 파일이 하나라도
+  있는가"는 `init-vault-repo.sh`가 심는 `.gitattributes`·`.gitignore` 두 장이 스스로
+  만족시키므로, 페이지가 한 장도 안 남은 스냅샷이 `restore verified: 2 files byte-identical
+  and nothing in the vault outside them`으로 통과했다(실측, 버리는 Vault). 증명해야 하는 건
+  복구하면 **위키가** 나온다는 것이고, 위키는 그 페이지들이다
 
 검증 실패는 스냅샷을 실패시키지 않는다 — 스냅샷은 실제로 일어났고, 둘을 묶으면 나쁜 검증 뒤에
 멀쩡한 백업이 숨는다. 대신 상태가 `unverified`가 되어 배너에 뜬다.

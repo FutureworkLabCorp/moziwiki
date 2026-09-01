@@ -17,12 +17,13 @@
 
 ## 기능
 
-- 페이지 CRUD, 버전 히스토리, 버전 간 diff — 전부 SimpleRCS 위에서
+- 페이지 CRUD, 버전 히스토리, 버전 간 diff, **옛 버전으로 되돌리기**(버전 화면의 "이 버전으로 편집" — 옛 내용이 든 편집기가 열리고, 저장하면 **새 버전으로 덧붙는다**. 히스토리는 지워지지도 다시 쓰이지도 않는다) — 전부 SimpleRCS 위에서
 - 옵시디언 마크다운: `[[위키링크]]`(프론트매터 `aliases:`로 선언한 별칭으로도 해석 — 스펙 문서 §8), `[[페이지#헤딩]]`, `[[#헤딩]]`(같은 문서), `![[임베드]]`(실제 트랜스클루전), `#태그`, `%%코멘트%%`, YAML 프론트매터, `> [!type]` 콜아웃(`-`로 기본 접힘), `^블록참조`, 인라인/블록 수식(KaTeX), ` ```mermaid ` 다이어그램
 - 첨부: `![[diagram.png]]` 임베드(이미지·PDF·비디오·오디오), 그리고 **`![[report.xlsx]]` / `![[report.docx]]`는 클릭하면 파일 내용을 보여주는 다이얼로그가 열린다** — 다운로드 버튼과 함께. 미리보기는 서버가 표준 라이브러리만으로 읽고(`wiki_api/office.py`, 새 의존성 0개) 무엇이 빠졌는지 스스로 말한다. 못 읽는 파일이어도 다운로드는 언제나 된다 (스펙 문서 §4.10 D5 개정)
 - 백링크, 최근 변경, 태그 인덱스, 링크 그래프 뷰, **전문 검색** — 전부 인덱스 없이 온더플라이로 계산 (설계 근거는 스펙 문서 §4 참고)
 - **첨부 업로드** — 편집 화면에 파일을 **드래그**하거나 **붙여넣거나**(스크린샷) 📎 버튼으로 고르면 `attachments/`에 저장되고 `![[이름]]`이 커서 자리에 들어간다. **절대 덮어쓰지 않는다** — 첨부는 버전관리 대상이 아니라(스펙 문서 §4.10 D10) 덮어쓰기가 곧 파괴이므로, 이름이 겹치면 `report-1.xlsx`로 저장하고 그렇게 알려준다. 허용 확장자는 서빙 허용목록과 같은 목록이고 상한은 25MB. **인증이 없는 배포에서는 `WIKI_ALLOW_UPLOAD=false`로 끈다** (스펙 문서 §4.10 D11 뒤집음)
 - **마크다운 에디터** — 서식 툴바(굵게/기울임/헤딩/목록/표/콜아웃), 단축키(`Ctrl+B/I/K/S`), 목록 자동 이어쓰기, `[[` 입력 시 실제 페이지·첨부 이름 자동완성, 그리고 **좌우 분할 실시간 미리보기**. 미리보기는 `POST /preview`가 **이 앱 자신의 렌더러**로 그린다 — 브라우저 쪽 마크다운 라이브러리는 이 Vault의 위키링크·트랜스클루전·콜아웃·블록참조·태그를 하나도 모르므로, 저장할 문서와 다른 것을 보여주게 된다. textarea는 그대로 두고 그 위에 얹었다(빌드 스텝·JS 프레임워크 0개, 스펙 문서 §5.3 결정 변경)
+- **편집 화면이 누가 쓰는지 묻는다** — 툴바에 이름 칸 하나. 비워두면 `anonymous`로 남고(막지 않는다), 브라우저는 마지막에 쓴 이름을 기억해 **칸에 미리 채우지만 요청에 몰래 붙이지는 않는다** — 안 했을 수도 있는 편집에 사람 이름을 붙이지 않는다는 게 `(external edit)` 캡처와 같은 규칙이다(스펙 문서 §4.5). 자기신고이고 인증이 아니다(GPC-188).
 - **저장 전 링크 검사** — 편집기가 저장 직전에 `POST /check-links`로 해석 안 되는 `[[링크]]`를 확인하고 경고한다(막지는 않음)
 - **이름 변경/이동에 히스토리가 따라온다** — `POST /pages/{path}/move`. 옛 경로엔 `[moved to ...]` 툼스톤이 남고, `rewrite_links`로 `[[링크]]`까지 같이 옮길 수 있다 ([아래](#페이지-이름을-바꾸거나-옮길-때))
 - **위키 밖에서 한 편집도 히스토리에 남는다** — 옵시디언/에디터/동기화로 직접 고친 내용을 별도 버전(`(external edit)`)으로 캡처한다. 쓰기·삭제 시 자동으로, 그 외에는 `POST /reconcile` 스윕으로 ([아래](#위키-밖에서-편집했을-때))
@@ -33,7 +34,7 @@
 ```bash
 uv sync
 WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
-# http://localhost:8000/wiki
+# http://localhost:8000
 ```
 
 ### 설정 (`.env`)
@@ -106,7 +107,7 @@ claude                        # 첫 실행 때 이 서버를 승인할지 물어
 - URL은 `${WIKI_MCP_URL:-http://localhost:8000/mcp/}`라서 기본은 로컬이고, 사내 서버를 볼 때는 `WIKI_MCP_URL`만 내보내면 된다. 파일은 안 고쳐도 된다.
 - 프로젝트 스코프 서버는 Claude Code가 **첫 실행 때 승인을 요구**한다. 저장소가 MCP 서버를 몰래 추가하지 못하게 하는 장치라 정상 동작이다.
 
-인증은 공유 베어러 토큰 하나다. 사내망 단일 배포에 OAuth를 들일 이유가 없고, 쓰기 주체 식별은 이미 `author`가 per-write로 갖고 있다(HTTP의 `X-Wiki-Author`와 같은 신뢰 모델 — GPC-188). 토큰이 실제로 막는 건 "포트를 찾은 아무나"다.
+인증은 공유 베어러 토큰 하나다. 사내망 단일 배포에 OAuth를 들일 이유가 없고, 쓰기 주체 식별은 이미 `author`가 **모든 쓰기 표면에서** per-write로 갖는다(HTTP의 `X-Wiki-Author`와 같은 신뢰 모델 — GPC-188). 토큰이 실제로 막는 건 "포트를 찾은 아무나"다.
 
 **`Host` 검사는 기본으로 꺼져 있다.** MCP SDK는 `streamable_http_app()`을 기본값으로 만들면 DNS 리바인딩 방어를 자동으로 켜고 `127.0.0.1`/`localhost`만 허용한다 — 개발자 노트북용으로는 맞지만, `wiki.example.internal`로 서비스하면 **모든 요청이 421 Misdirected Request**가 된다. 127.0.0.1로 붙는 스모크 테스트로는 안 보이는 종류의 버그라, `tests/test_mcp_server.py`의 end-to-end 테스트가 회귀 가드로 있다.
 
@@ -123,7 +124,7 @@ WIKI_MCP_ALLOWED_HOSTS=wiki.example.internal,wiki.example.internal:8000
 ```bash
 cp .env.example .env          # WIKI_MCP_TOKEN 등을 채운다
 docker compose up -d --build
-# http://localhost:8000/wiki
+# http://localhost:8000
 ```
 
 `compose.yaml`이 `.env`를 읽어 환경변수로 주입한다 — 앱이 직접 `.env`를 읽는 것과 같은 파일이라 실행 방식이 달라져도 토큰 둘 곳은 하나다. **`.env`는 이미지에 안 들어간다**(`.dockerignore`가 화이트리스트 방식).
@@ -138,6 +139,7 @@ docker compose up -d --build
 - **호스트에서 `uvicorn`을 같이 띄우지 말 것.** bind mount면 같은 파일에 대한 두 번째 프로세스고, 락은 프로세스 안에서만 유효하다.
 - **루트 파일시스템이 read-only다.** 이 앱은 `/data`에만 쓴다. 그 밖에 뭔가 쓰이면 조용히 사라지는 대신 바로 에러가 난다.
 - **호스트명으로 서비스하면** `WIKI_MCP_ALLOWED_HOSTS`를 검토할 것 (`compose.yaml`에 주석으로 있다). 비워두는 게 기본이고, 그게 맞다 — SDK 기본값은 localhost로 제한돼서 모든 MCP 요청이 421이 된다.
+- **리버스 프록시를 앞에 두면 `Sec-Fetch-*` 요청 헤더를 그대로 통과시킬 것.** 이 앱은 브라우저가 `Sec-Fetch-Site: same-origin`/`none`이 아니라고 보고한 쓰기 요청을 403으로 끊는다(교차 사이트 쓰기 차단, `wiki_api/routing.py`). **설정할 것은 하나도 없다** — 환경변수도, 허용목록도, 켜고 끄는 스위치도 없고 브라우저가 붙이는 헤더만 읽는다. 헤더가 아예 없는 요청은 **통과시킨다**(curl·임포터·MCP 클라이언트가 그렇다). 그래서 요청 헤더를 화이트리스트 방식으로 걸러 넘기는 프록시는 이 방어를 **아무 소리 없이 꺼버린다** — 그 통과 목록에 `Sec-Fetch-Site`를 넣어야 한다. 덤으로 알아둘 것: 거절은 본문을 읽기 전에 일어나므로, 큰 파일을 실은 교차 사이트 업로드는 403이 아니라 연결 리셋으로 끝날 수 있다.
 
 ## 테스트
 
@@ -166,13 +168,13 @@ wiki_api/
   templating.py                     # Jinja2 환경 + 필터/전역 (autoescape=on, StrictUndefined)
   templates/                         # Jinja2 템플릿 — 화면당 1개 + base.html/_macros.html
     search.html                       # 검색 화면 (/search-page) — JSON은 /search
-    wiki.css                          # 전역 스타일시트 — base.html이 모든 페이지에 <style>로 인라인
-    office.css                        # 오피스 미리보기 전용 시트 — wiki.css에 없는 유일한 시트,
+    office.css                        # 오피스 미리보기 전용 시트 — 이 앱이 인라인하는 유일한 시트,
                                       #  view_page.html이 {% if needs_office %} 게이트에서만 인라인
     office_preview.html               # /assets/{path}/preview 응답 — 페이지가 아니라 조각(fragment)
     js/edit_save.js, js/editor.js,     # 인라인 <script> 본문 — 보간 없는 순수 JS
       js/graph.js, js/mermaid_init.js,
-      js/sidebar.js, js/office_preview.js
+      js/sidebar.js, js/office_preview.js,
+      js/backlinks.js
   storage/
     base.py                          # WikiStorage 추상 인터페이스
     local.py                          # SimpleRCS 기반 로컬 파일시스템 구현
@@ -182,13 +184,14 @@ wiki_api/
     wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /search, /check-links,
                                          #  /preview, /orphan-assets, /ambiguous-targets,
                                          #  /external-changes, /reconcile)
-    views.py                              # 서버렌더 HTML 뷰 (/wiki/*, /search-page, /graph-page,
-                                          #  /recent-changes-page, /tags/{tag})
+    views.py                              # 서버렌더 HTML 뷰 (/ → /wiki 리다이렉트, /wiki/*, /search-page,
+                                          #  /graph-page, /recent-changes-page, /tags/{tag})
     assets.py                              # /assets/* — WIKI_ROOT 아래 첨부 서빙(이미지·PDF·비디오·오디오·오피스),
                                            #  /assets/{path}/preview — .xlsx/.docx 내용 미리보기(HTML 조각)
-  static/vendor/
-    cytoscape.min.js                        # 그래프 뷰용, self-host (main.py가 /static에 마운트)
-    mermaid.min.js                           # ```mermaid 다이어그램용, self-host — 3.5MB라 다이어그램 있는 페이지에서만 로드
+  static/                                 # main.py가 /static에 마운트 (templating.STATIC_DIR)
+    wiki.css                                 # 전역 스타일시트 — base.html이 /static/wiki.css?v=<콘텐츠 해시>로 <link>
+    vendor/cytoscape.min.js                  # 그래프 뷰용, self-host
+    vendor/mermaid.min.js                    # ```mermaid 다이어그램용, self-host — 3.5MB라 다이어그램 있는 페이지에서만 로드
 ```
 
 `tools/import-linkbrain-wiki/`는 위키 엔진이 아니라 linkBrain-server의 GitHub Wiki를 이 위키로 옮기는 일회성 변환기다 — 그 디렉토리의 README 참고.
@@ -226,7 +229,7 @@ curl -X POST localhost:8000/pages/System-Overview.md/move \
 - **히스토리가 따라온다.** 버전 번호도 이어진다(위 예시의 `1.1`은 이동 전 그대로).
 - **옛 경로엔 툼스톤.** `GET`은 404지만 `GET .../history`는 `[moved to docs/Architecture.md]`를 답한다 — 옛 링크로 온 사람이 어디로 갔는지 알 수 있다.
 - **목적지가 차 있으면 거부**(409). **소프트 삭제된 페이지의 히스토리만 있는 경로도 포함** — 그 경로는 `GET`이 404라 이름이 비어 보이지만, 옮기면 그 페이지의 과거가 사라진다.
-- **`rewrite_links`는 기본 꺼짐.** 꺼도 영향받는 페이지는 `backlinks`로 항상 알려준다. 켜면 각 페이지에 커밋 1개씩 생긴다. 코드 스팬·펜스·주석 안의 `[[링크]]`는 건드리지 않고, 별칭 링크도 그대로 둔다(별칭은 페이지와 함께 이동하므로 계속 동작한다).
+- **`rewrite_links`는 기본 꺼짐.** 꺼도 영향받는 페이지는 `backlinks`로 항상 알려준다. 켜면 각 페이지에 커밋 1개씩 생긴다. 코드 스팬·펜스·주석 안의 `[[링크]]`는 건드리지 않고(**닫는 표시가 없는 펜스는 예외 — 본문으로 취급한다**), 별칭 링크도 그대로 둔다(별칭은 페이지와 함께 이동하므로 계속 동작한다).
 - 이름은 그대로 두고 **폴더만 옮기면 링크는 손댈 필요가 없다** — 해석이 파일명 기준이라 이미 맞다.
 
 ### 위키 밖에서 편집했을 때
@@ -238,6 +241,7 @@ curl -X POST localhost:8000/pages/System-Overview.md/move \
 - **쓰기/삭제할 때 자동으로**: `PUT`/`DELETE`가 건드리는 페이지의 라이브 파일이 히스토리와 다르면, 그 내용을 **먼저 별도 버전으로 커밋**하고 나서 자기 일을 한다. 작성자는 `(external edit)` — 저장 버튼을 누른 사람이 그 편집을 한 게 아니기 때문이다.
 - **한 번도 안 건드린 페이지는 스윕으로**: `POST /reconcile`(MCP `reconcile` 툴)이 위키 전체를 훑어 같은 규칙을 적용한다. 여러 번 돌려도 안전하고, 이미 동기 상태면 아무것도 안 한다. 페이지 내용은 절대 바꾸지 않는다 — 히스토리만 쓴다.
 - **`WIKI_RECONCILE_ON_STARTUP=true`**: 앱 시작 시 스윕을 1회 돌린다. 앱이 꺼져 있는 동안의 편집이 정확히 이게 잡으려는 대상이다. **기본값은 꺼짐** — 아직 아무도 요청하지 않은 위키에 쓰기를 하는 동작이라, 오래 방치된 Vault에서 첫 스윕이 페이지 다수에 버전을 한꺼번에 추가할 수 있다. `POST /reconcile`로 무슨 일이 일어나는지 먼저 확인하고 켜는 걸 권한다.
+- **캡처했다는 사실은 로그 한 줄로만 남는다.** 캡처가 커밋에 성공하면 위키가 INFO 한 줄을 적는다 — 무엇을 몇 글자 커밋했는지, 그리고 이 요청이 그 파일을 곧 덮어쓰거나 지운다는 것. `docker logs`에서 `wiki_api.storage.local`로 찾으면 된다. 청크 사이에 쉬면서 쓰는 임포터처럼 위키가 막을 수도 경고할 수도 없는 외부 라이터에 대해서는 **이게 유일한 흔적**이라(스펙 문서 §4.5), `WIKI_LOG_LEVEL`을 `INFO` 위로 올리면 그 흔적도 같이 사라진다.
 
 인덱스도 워처도 쓰지 않는다. 스윕은 파일 내용을 히스토리의 HEAD와 직접 비교하는데, 이 위키 110페이지 기준 **약 35ms**다 — `/recent-changes`·`/graph`와 같은 요청당 O(페이지 수) 비용 모델이다(스펙 문서 §4.1). mtime 비교로 더 싸게 만들 수는 없다: `.md`는 항상 `.srcs`보다 **나중에** 기록되므로 정상 저장된 페이지도 전부 "수정됨"으로 잡힌다(실측 110/110 오탐). 쓸모 있게 하려면 페이지별 mtime을 저장해야 하는데, 그게 바로 §4.1이 안 만들기로 한 인덱스다.
 

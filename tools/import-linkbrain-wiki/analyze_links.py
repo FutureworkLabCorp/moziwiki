@@ -24,6 +24,35 @@ def github_key(name: str) -> str:
     return unicodedata.normalize("NFC", name.replace("-", " ").strip().casefold())
 
 
+def source_link_parts(inner: str) -> tuple[str, str]:
+    """Splits the inside of a SOURCE `[[...]]` into `(display, target)`.
+
+    gollum puts the target SECOND: gollum-lib's `parse_page_link_tag` does
+    `parts = tag.split('|').map(&:strip)[0..1]` then `return parts[1],
+    parts[0]`, discarding any third field. Neither `partition("|")` nor
+    `rpartition("|")` agrees with that once a tag has two pipes.
+
+    A deliberate second copy of `convert_wiki.py`'s helper, like `github_key()`
+    just above it: this script is standalone -- `tools/` is not a package and
+    this is run by path, before the converter, to decide whether an import is
+    worth attempting at all.
+
+    This script read operand 1 as the target from its first version and was
+    never edited again, which is why its "UNRESOLVABLE" tally looked clean the
+    whole time: it was resolving the same wrong operand the converter was, so
+    the one report that exists to say "this import will break links" agreed
+    with the converter instead of checking it. And it could not have reported
+    anything: a link whose two halves BOTH name real pages resolves either way
+    round, so no reading of it lands in the "UNRESOLVABLE" column. Measured in
+    the loaded vault afterwards: 19 links across 6 pages, every one of them
+    with a real page in each half, had been pointed at the wrong one.
+    """
+    parts = [part.strip() for part in inner.split("|")]
+    if len(parts) == 1:
+        return "", parts[0]
+    return parts[0], parts[1]
+
+
 def main() -> int:
     global SRC  # noqa: PLW0603 -- set once, from argv, before anything reads it
     SRC = Path(sys.argv[1])
@@ -40,7 +69,10 @@ def main() -> int:
     targets = Counter()
     for f in SRC.glob("*.md"):
         for raw in LINK_RE.findall(f.read_text(encoding="utf-8")):
-            target = raw.split("|", 1)[0].strip()
+            # Operand 2 (`source_link_parts()`), not operand 1. Reading
+            # operand 1 here made this script agree with the bug it exists to
+            # find; the tallies below are only about the target half.
+            target = source_link_parts(raw)[1]
             targets[target] += 1
 
     resolved, broken = {}, {}

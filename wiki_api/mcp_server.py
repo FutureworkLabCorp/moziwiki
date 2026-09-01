@@ -871,12 +871,27 @@ async def external_changes() -> dict[str, Any]:
       responsibly. `reason` says which.
 
     Read `reason` before repeating any of this. Do NOT fix anything on your
-    own initiative: report the entries to a person. If asked to act, a
-    `renamed` wants `move_page` so the history follows its page -- and
-    `move_page` on the wrong pair is not undoable by re-running this. A
-    `deleted` wants a real tombstone recorded, which no tool here can do:
-    there is no delete on this surface, so that one needs a person running
-    `DELETE /pages/{path}` over HTTP.
+    own initiative: report the entries to a person. `move_page` on the wrong
+    pair is not undoable by re-running this.
+
+    If asked to act, neither verdict is a single tool call from here, and
+    the steps are not interchangeable:
+
+    1. `deleted` -- needs `DELETE /pages/{path}` over HTTP with no `If-Match`
+       header, which records the tombstone and removes nothing. There is no
+       delete on this surface, so this one needs a person at a terminal.
+       Do not offer `write_page` as a substitute: writing the page back
+       re-creates the file this is supposed to be finishing off.
+    2. `renamed` -- the file has to be renamed BACK to `path` outside the
+       wiki first (in Obsidian, or in a file manager), because `move_page`
+       needs a live file at `path` and there is none -- calling it now fails
+       with "page not found", and that is not a transient error to retry.
+       Once the file is back, `move_page(path, moved_to, rewrite_links=True)`
+       carries the history over and repairs the backlinks. If the
+       destination already collected an `(external edit)` capture commit,
+       `move_page` refuses it as an occupied destination, and clearing that
+       means deleting one `.srcs` by hand -- a person's job, and not
+       something to work around by moving to some other name.
 
     `complete: false` means some live page could not be read, so it could not
     be matched -- which biases toward `deleted`: a history that really was a

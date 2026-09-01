@@ -35,11 +35,59 @@ async function confirmUnresolvedLinks(content) {
   );
 }
 
+// Where this browser remembers the last name typed into the editor's own
+// "Your name" field. It prefills THE FIELD on the next edit and does
+// nothing else -- see edit_page.html's comment on that input for why a
+// remembered name never reaches a request on its own.
+const WIKI_AUTHOR_KEY = 'wiki:editor:author';
+
+// The author's name, encoded the one way an HTTP header value can carry it.
+//
+// A header value is a ByteString, so `fetch` REJECTS anything above U+00FF
+// outright -- before a request goes out, not on the server. Measured:
+// `new Headers({'X-Wiki-Author': '홍길동'})` throws
+//   TypeError: Failed to construct 'Headers': String contains non ISO-8859-1 code point
+// That is not a corner case for this deployment, it is the ordinary case:
+// a Korean team typing Korean names.
+//
+// So the name goes out as its UTF-8 BYTES, one byte per code unit -- the
+// exact bytes `curl -H "X-Wiki-Author: 홍길동"` already puts on the wire --
+// and `dependencies._fix_latin1_mojibake()` turns them back into the name
+// on arrival, because it already had to for those clients. That is the
+// whole reason this fix needs no server change.
+//
+// Do NOT "simplify" this into a plain assignment. It looks identical for
+// an ASCII name and it breaks saving outright for every other one, which
+// on this deployment means it breaks for the team's own names first.
+function authorHeaderValue(name) {
+  return Array.from(new TextEncoder().encode(name), (b) => String.fromCharCode(b)).join('');
+}
+
+// Puts a remembered name back INTO the field on load, and only when the
+// field is empty. Guarded at every step: this runs at top level in the one
+// `<script>` that also carries mermaid_init.js and editor.js, so anything
+// that throws here takes the whole editor down with it -- and
+// `localStorage` throws outright, not returns null, in a browser set to
+// block site data.
+function restoreWikiAuthor() {
+  const field = document.getElementById('wiki-author');
+  if (!field || field.value) return;
+  try { field.value = window.localStorage.getItem(WIKI_AUTHOR_KEY) || ''; } catch (e) {}
+}
+
 async function saveWikiPage() {
   const content = document.getElementById('wiki-editor').value;
   const message = document.getElementById('wiki-message').value;
+  // `.trim()` so a field holding only spaces counts as blank rather than
+  // committing a whitespace author name into history forever.
+  const author = document.getElementById('wiki-author').value.trim();
   if (!(await confirmUnresolvedLinks(content))) return;
   const headers = {'Content-Type': 'application/json'};
+  // Sent only when there is a name. An absent header and an empty one both
+  // resolve to "anonymous" in `get_author()`, so sending it unconditionally
+  // would work -- it isn't, so that a save with the field left blank looks
+  // on the wire exactly like every other client that had no name to send.
+  if (author) headers['X-Wiki-Author'] = authorHeaderValue(author);
   if (WIKI_PAGE_VERSION === null) {
     headers['If-None-Match'] = '*';  // create-only: refuse if someone else created this page first
   } else {
@@ -66,6 +114,11 @@ async function saveWikiPage() {
       body: JSON.stringify({content, message}),
     });
     if (resp.ok) {
+      // Remembered only after a save this name actually went out on, and
+      // remembered only to prefill the field next time. Storing the empty
+      // string when the field was cleared is deliberate: blanking the box
+      // is how someone tells this browser to stop offering a name.
+      try { window.localStorage.setItem(WIKI_AUTHOR_KEY, author); } catch (e) {}
       window.location.href = '/wiki/' + WIKI_PAGE_PATH.split('/').map(encodeURIComponent).join('/');
     } else if (resp.status === 412) {
       // A precondition failure specifically means someone else's edit (or
@@ -86,3 +139,5 @@ async function saveWikiPage() {
     alert('Save failed: ' + e.message + ' -- your edits are still in the editor, check your connection and try again.');
   }
 }
+
+restoreWikiAuthor();

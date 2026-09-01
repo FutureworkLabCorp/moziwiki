@@ -15,8 +15,8 @@ parse it, taking the glyph with it, and the second puts a span in `render.py`
 for a decoration. So the emoji is announced, and this comment says so.
 
 THIS FILE IS NOT wiki.css, AND THAT IS THE POINT. Every rule here used to
-live in wiki.css, which base.html inlines into EVERY page's `<style>` --
-so a wiki of ~110 pages paid for a dialog that exists on the handful
+live in wiki.css, which base.html then inlined into EVERY page's `<style>`
+-- so a wiki of ~110 pages paid for a dialog that exists on the handful
 carrying an `![[report.xlsx]]`. wiki.css's own comment said the next
 addition of a few kilobytes should buy the gate instead of extending that
 one; the pageless-document rendering below is that addition (+8,175 bytes
@@ -31,6 +31,24 @@ carried for one round ("the other five", against eight calls in
 templating.py) -- the same rot AGENTS.md records fixing once already, since
 the number changes with every static asset inlined and the property does
 not.
+
+ROUND 56 CHANGED THE COMPARISON, NOT THE GATE. wiki.css is no longer
+inlined anywhere: it moved to `wiki_api/static/wiki.css` and base.html
+links it. So "every page pays for this" is no longer the argument for
+keeping these rules out of the global sheet -- the argument is now this
+file's own, and it is enough on its own: a page emits what it uses, and
+these rules have nothing to apply to on a page with no attachment embed.
+Whether THIS sheet should follow wiki.css out to a linked file is a real
+open question and docs/SPEC.md §5.3.1 records it as one rather than
+answering it -- the trade is different in both directions here (an extra
+request, on the few pages that need it, for bytes those pages do need).
+
+AND THE WRITING CONSTRAINT LANDED HERE. This file is still inlined
+verbatim into a response, so a tag name written LITERALLY in a comment
+here becomes a substring of the page -- which is how the same comment in
+wiki.css once broke the page view's own "exactly one h1" assertion. Spell
+tags in words, not as tags. Same rule for `templates/js/*.js`, and it is
+no longer wiki.css's rule at all.
 
 Both the chip and the dialog are gated by the same condition, and correctly:
 `a.wiki-embed-office` is the chip render.py emits for the embed, and

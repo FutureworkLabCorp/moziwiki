@@ -8,7 +8,9 @@ every other test file here)."""
 import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+import pytest
 
 
 def test_bad_env_var_fails_fast_at_import_not_lazily_on_first_request() -> None:
@@ -136,7 +138,16 @@ def test_static_directory_has_no_untracked_files() -> None:
     line yet either -- cloning HEAD wouldn't reproduce a bug that's about
     what happens once the *pending* changes are committed together).
     Instead asserts the actual condition that would let this regress again:
-    no untracked files left anywhere under `wiki_api/static/`."""
+    no untracked files left anywhere under `wiki_api/static/`.
+
+    Since round 56 this directory has the STRONGER of the two dependencies
+    described below as well, not just the mount's directory check:
+    `wiki.css` moved here out of `wiki_api/templates/`, and `templating.py`
+    `read_text()`s that ONE FILE at module scope. A missing directory is
+    caught by `check_dir=True`; a missing or untracked single file inside it
+    is not, and an untracked one is indistinguishable from a committed one
+    in the working tree this suite runs against -- green here, and
+    `FileNotFoundError` at import on every fresh clone."""
     repo_root = Path(__file__).resolve().parent.parent
     result = subprocess.run(
         ["git", "status", "--porcelain", "wiki_api/static"],  # noqa: S607 -- "git" via $PATH is intentional here
@@ -148,6 +159,44 @@ def test_static_directory_has_no_untracked_files() -> None:
     )
     untracked = [line for line in result.stdout.splitlines() if line.startswith("??")]
     assert not untracked, f"untracked files under wiki_api/static/ (git add them): {untracked}"
+
+
+def test_templates_directory_has_no_untracked_files() -> None:
+    """The same guard as the one above, one directory over, for the
+    directory that has the STRONGER import-time dependency of the two.
+
+    `wiki_api/static/` is mounted, and `StaticFiles(check_dir=True)` fails
+    at import if the directory is missing -- that is what the guard above
+    exists for. `wiki_api/templates/` is worse: `templating.py` does not
+    depend on the directory, it depends on INDIVIDUAL FILES, each
+    `read_text()` at module scope -- eight of them here (`office.css` and
+    seven under `js/`), plus `wiki.css`, which round 56 moved next door to
+    `wiki_api/static/`. A directory-level check cannot see a single missing
+    one, in either directory.
+
+    The failure mode is the one that makes this worth a test rather than a
+    convention: a new template asset is read by `templating.py`, rendered
+    into every response, and covered by passing tests -- all from the
+    working tree, where an untracked file is indistinguishable from a
+    committed one. `git add -u` and `git commit -a` both skip it precisely
+    because it is untracked. The suite stays green for the author and every
+    fresh clone raises `FileNotFoundError` at import, before uvicorn binds
+    a port.
+
+    Found in round 56 while adding `js/backlinks.js` -- the ninth such file
+    -- by noticing that `static/` and `tests/` each had a guard and the
+    directory between them did not."""
+    repo_root = Path(__file__).resolve().parent.parent
+    result = subprocess.run(
+        ["git", "status", "--porcelain", "wiki_api/templates"],  # noqa: S607 -- "git" via $PATH is intentional here
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    untracked = [line for line in result.stdout.splitlines() if line.startswith("??")]
+    assert not untracked, f"untracked files under wiki_api/templates/ (git add them): {untracked}"
 
 
 def test_tests_directory_has_no_untracked_files() -> None:
@@ -178,6 +227,59 @@ def test_tests_directory_has_no_untracked_files() -> None:
     )
     untracked = [line for line in result.stdout.splitlines() if line.startswith("??")]
     assert not untracked, f"untracked files under tests/ (git add them): {untracked}"
+
+
+def test_no_office_document_is_tracked_in_this_repository() -> None:
+    """Regression test for a confirmed round-56 audit finding: five scratch
+    files from round 51's `office.py` cost measurements -- `r51_tp.docx`,
+    `r51_t60.docx`, `r51_t80.docx`, `r51_t110.docx` and `r51_idx.xlsx` --
+    were committed to the REPOSITORY ROOT by `e3c4e0c`, whose message never
+    mentions them. They are hand-built adversarial shapes, not documents:
+    110 paragraphs of filler, single tables of 60/80/110 rows, and a
+    1,495-byte workbook carrying a 512-KiB `xl/_rels/workbook.xml.rels`.
+    Their measurements survive as numbers in `office.py`'s constant
+    comments; the files themselves were read by nothing -- no test, no
+    tool, no packaging or container manifest -- and no `git add -u` would
+    ever have removed them again.
+
+    The property asserted is the stronger one, and it is true of this
+    repository BY CONSTRUCTION today rather than by luck: not "those five
+    are gone" but "no `.docx`/`.xlsx`/`.doc`/`.xls` is tracked at all."
+    Every Office fixture this suite uses is built at run time from
+    `zipfile` and hand-written OOXML in `tests/test_office_preview.py` --
+    that file's own docstring explains why (a zip bomb, a part declaring a
+    DTD, a member that runs past the read cap are shapes no well-behaved
+    writer produces) -- and the vault the demo attachments live in is
+    `wiki_data/`, which `.gitignore` excludes. So the count is zero, and a
+    guard on zero names whatever arrives next instead of being tuned to the
+    five that arrived this time.
+
+    This is deliberately NOT a `.gitignore` rule. Ignoring the extensions
+    would hide the next stray binary from `git status` -- the one signal
+    that would otherwise show it -- and would leave a rule needing `-f` to
+    override on the day a small committed corpus is genuinely wanted. If
+    that day comes, this test is the thing to AMEND in that same commit,
+    naming the corpus it now permits. Deleting it instead throws away the
+    only mechanism that noticed."""
+    repo_root = Path(__file__).resolve().parent.parent
+    result = subprocess.run(
+        ["git", "ls-files", "-z"],  # noqa: S607 -- "git" via $PATH is intentional here
+        cwd=repo_root,
+        capture_output=True,
+        timeout=30,
+        check=True,
+    )
+    tracked = [PurePosixPath(name) for name in result.stdout.decode("utf-8").split("\0") if name]
+    assert tracked, "git ls-files listed nothing -- the guard would pass for the wrong reason"
+    office_documents = sorted(
+        path.as_posix() for path in tracked if path.suffix.lower() in {".docx", ".xlsx", ".doc", ".xls"}
+    )
+    assert office_documents == [], (
+        "Office documents are tracked by git: "
+        f"{office_documents}. Every fixture in tests/test_office_preview.py is built with "
+        "zipfile at run time and the vault is gitignored, so these are strays -- git rm them. "
+        "If a committed corpus is actually intended, amend THIS test in the same commit."
+    )
 
 
 def test_naming_allowed_hosts_does_not_reject_every_request_that_carries_an_origin(
@@ -698,9 +800,86 @@ def test_every_file_under_templates_is_named_in_the_readme() -> None:
     # The walk and the three-way split both need a guard, for the same reason
     # the route walk above does: a moved directory or a changed `extends`
     # spelling would empty every list here and read as coverage.
-    assert {"wiki.css", "office.css", "office_preview.js"} <= {path.name for path in assets}
+    # `wiki.css` was in this set until round 56 moved it to
+    # `wiki_api/static/wiki.css`. It is NOT re-added by widening this walk to
+    # `static/`: the name of this test would then be false, and `static/` has
+    # a directory (`vendor/`) that is documented as a directory rather than
+    # file by file. `test_every_non_vendor_file_under_static_is_named_in_the_
+    # readme` below is the sibling that covers it.
+    assert {"office.css", "office_preview.js"} <= {path.name for path in assets}
     assert {"view_page.html", "search.html"} <= {path.name for path in screens}
     assert {"base.html", "_macros.html", "katex_head.html", "office_preview.html"} <= {path.name for path in partials}
+
+
+def test_every_non_vendor_file_under_static_is_named_in_the_readme() -> None:
+    """The sibling of the guard above, for the directory `wiki.css` moved into
+    in round 56 -- and the reason that move needed a new guard at all.
+
+    Until then `wiki_api/static/` held nothing but vendored bundles, which
+    README documents as a pair of lines under `static/vendor/` and which
+    nobody edits: `vendor/` earns its exclusion here twice over, because
+    `wiki_api/static/vendor/README.md` is deliberately not in the tree (it
+    argues the vendoring, and the tree points a reader at it) and because a
+    per-file rule over a vendored bundle directory is a rule about somebody
+    else's release process.
+
+    `wiki.css` is different in the way that matters: it is first-party, it is
+    edited, and it is now reachable ONLY by a `<link>` -- so a reader looking
+    for the global stylesheet in the templates directory, where it lived for
+    every round before this one, finds nothing and has no other place to look
+    but this tree.
+    """
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    tree = readme.split("## 아키텍처 한눈에", 1)[1].split("```")[1]
+    assert "wiki_api/" in tree and "static/" in tree, tree[:200]
+
+    static = root / "wiki_api" / "static"
+    names = sorted(
+        path.name for path in static.rglob("*") if path.is_file() and "vendor" not in path.relative_to(static).parts
+    )
+
+    # An ENTRY in the tree, not a substring of it -- the name has to begin a
+    # line. A bare `name in tree` looked equivalent and was not: `wiki.css` is
+    # also spoken about inside the `office.css` line's own comment, so
+    # deleting the `wiki.css` entry outright left this guard green (measured
+    # while writing it, in round 56). What a reader scans this tree for is the
+    # column of names, and that is what is asserted.
+    entries = [line.strip() for line in tree.splitlines() if line.strip()]
+    missing = [name for name in names if not any(entry.startswith(name) for entry in entries)]
+    assert missing == [], f"served from /static but absent from README's 아키텍처 tree: {missing}"
+    # The walk needs its own guard for the same reason the one above does: a
+    # moved directory or a broken exclusion would empty `names` and read as
+    # coverage. `wiki.css` is the file this guard exists for.
+    assert {"wiki.css"} <= set(names), names
+
+
+def test_the_stylesheet_url_is_a_pure_function_of_the_stylesheet() -> None:
+    """`CSS_URL`'s `?v=` is the content hash of the bytes it points at.
+
+    That is the whole cache story for the global stylesheet: the `/static`
+    mount sends no `Cache-Control` (deliberately -- a blanket max-age there
+    would pin the hard-coded `/static/vendor/*.js` URLs into every warm
+    cache), so this query string is what closes RFC 9111's heuristic
+    freshness window after a deploy.
+
+    Recomputed here rather than compared against a literal: a hash written
+    into a test is a hash somebody updates to make the test pass, which is
+    the failure this guard is supposed to catch. What it actually pins is
+    that the fingerprint is a function of the CONTENT -- not a version
+    string somebody has to remember to bump, and not the file's mtime, which
+    changes on a `git clone` that changed nothing.
+    """
+    import hashlib
+
+    from wiki_api import templating
+
+    digest = hashlib.sha256(templating._CSS.encode("utf-8")).hexdigest()
+    assert templating.CSS_URL == f"/static/wiki.css?v={digest[:12]}", templating.CSS_URL
+    # And the path half really is under the mounted directory, by the same
+    # constant the mount uses -- not a second spelling that could drift.
+    assert (templating.STATIC_DIR / "wiki.css").is_file()
+    assert templating.STATIC_DIR.name == "static"
 
 
 def test_the_image_pins_one_worker_rather_than_inheriting_web_concurrency() -> None:
@@ -1075,3 +1254,94 @@ def test_reconcile_counts_a_page_that_vanished_mid_sweep_as_scanned_and_in_sync(
     schema = client.app.openapi()["components"]["schemas"]["ReconcileRead"]["properties"]
     assert "upper" in schema["in_sync"]["description"].lower(), "the caveat has to reach a client reading the spec"
     assert "DELETED or MOVED" in schema["scanned"]["description"]
+
+
+# The residual-5 shape from SPEC 4.5, driven in a child process: create a
+# page, let an external writer replace the live file behind the app's back,
+# then make the app destroy it. `python -c` puts the cwd on `sys.path`, which
+# is how every other subprocess test in this file imports `wiki_api` too.
+_CAPTURE_IN_A_DEPLOYED_PROCESS = """
+import logging.config
+import sys
+
+import uvicorn.config
+
+# Exactly what `uvicorn wiki_api.main:app` does, in the order it does it:
+# configure logging from LOGGING_CONFIG, and only then import the app.
+logging.config.dictConfig(uvicorn.config.LOGGING_CONFIG)
+
+from fastapi.testclient import TestClient
+from wiki_api.main import app
+
+root = sys.argv[1]
+with TestClient(app) as client:
+    created = client.put("/pages/Note.md", json={"content": "one\\n", "author": "t"})
+    assert created.status_code == 201, created.status_code
+    with open(root + "/Note.md", "w", encoding="utf-8") as fh:
+        fh.write("imported record 1\\nimported record 2\\n")
+    destroyed = client.put(
+        "/pages/Note.md",
+        json={"content": "two\\n", "author": "t"},
+        headers={"If-Match": created.headers["ETag"]},
+    )
+    assert destroyed.status_code == 200, destroyed.status_code
+"""
+
+
+@pytest.mark.parametrize("mcp", [False, True], ids=["mcp-off", "mcp-on"])
+def test_a_capture_log_record_reaches_a_handler_in_the_deployed_process(tmp_path: Path, mcp: bool) -> None:
+    """Regression test for a confirmed round-56 audit finding: nothing in this
+    app configured logging, so the one mitigation SPEC 4.5's fifth residual
+    has -- the INFO line a successful capture leaves -- did not exist in the
+    deployed process.
+
+    Under `uvicorn wiki_api.main:app`, uvicorn's default `LOGGING_CONFIG`
+    declares `uvicorn`, `uvicorn.error` and `uvicorn.access` and nothing else,
+    leaving the root logger with no handlers at level WARNING. Measured on the
+    tree before the fix, running exactly this scenario: the capture line
+    reached stderr 0 times with MCP off, and 1 time with MCP on -- because
+    `mount_mcp()` imports `wiki_api.mcp_server`, whose module-scope
+    `MCPServer(...)` calls the MCP SDK's `configure_logging()`, which calls
+    `basicConfig` as a side effect. So the audit trail for a class of silent
+    data loss was switched on by whether `WIKI_MCP_TOKEN` happened to be set,
+    which is why both halves of the parametrization are here rather than just
+    the interesting one.
+
+    Deliberately NOT `caplog`. `caplog` attaches its own handler to the root
+    logger, so it proves a record was EMITTED, not that anything in a deployed
+    process would ever see it -- which is how this defect survived under ~97
+    log assertions in this suite that all stayed green either way. The only
+    thing that can distinguish the two is a real subprocess running under the
+    real `LOGGING_CONFIG`.
+
+    Asserts the logger NAME appears, not merely that some line did. That is
+    the load-bearing half: `main.py` imports the routers, and through them
+    `storage.local` and `simple_rcs`, well above its `_configure_logging()`
+    call, and `basicConfig` no-ops once the root logger has handlers. If a
+    future import-time `basicConfig` anywhere up there wins the race, the
+    records still appear -- under somebody else's format, without the name --
+    and `WIKI_LOG_LEVEL` is quietly a dead setting. Matching on the name and
+    the level catches that; matching on "did anything print" would not."""
+    root = tmp_path / "wiki"
+    root.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WIKI_")}
+    env["WIKI_ENV_FILE"] = ""  # never read a developer's real .env
+    env["WIKI_ROOT"] = str(root)
+    if mcp:
+        env["WIKI_MCP_TOKEN"] = "token-for-this-test-only"
+
+    result = subprocess.run(  # noqa: S603 -- a constant program and pytest's own tmp_path, no untrusted input
+        [sys.executable, "-c", _CAPTURE_IN_A_DEPLOYED_PROCESS, str(root)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+    output = result.stdout + result.stderr
+    capture_lines = [ln for ln in output.splitlines() if "wiki_api.storage.local" in ln and "INFO" in ln]
+    assert capture_lines, f"no capture record reached a handler; the process emitted:\n{output}"
+    assert any("(external edit)" in ln for ln in capture_lines), (
+        f"a wiki_api.storage.local record got out, but not the capture one:\n{output}"
+    )

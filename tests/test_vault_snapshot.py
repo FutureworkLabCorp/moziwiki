@@ -762,3 +762,211 @@ def test_a_failing_restore_proof_retries_three_times_and_then_waits_for_the_sche
     status = json.loads((root / ".vault-snapshot-status.json").read_text(encoding="utf-8"))
     assert status["last_verified"] is None, "it never succeeded, and that stays true"
     assert status["last_verify_attempt"], "but the tool records that it LOOKED, which is the clock"
+
+
+def _status(vault: Path) -> dict[str, object]:
+    return json.loads((vault / ".vault-snapshot-status.json").read_text(encoding="utf-8"))
+
+
+def _alarming(vault: Path) -> bool:
+    from wiki_api.snapshot_status import read_snapshot_status
+
+    return read_snapshot_status(vault, stale_after_hours=24).alarming
+
+
+def test_losing_every_page_is_recorded_as_a_failure(vault: Path) -> None:
+    """The deletion direction had no floor under it at all.
+
+    `git add -A` on a vault somebody emptied is an ordinary, successful add:
+    the removal is staged, committed, pushed, and every guard downstream
+    agrees. Measured on a throwaway vault before the fix -- `committed` on the
+    branch, `restore verified: 2 files byte-identical and nothing in the vault
+    outside them` (the two being the files `init-vault-repo.sh` plants),
+    `last_error: null`, banner `ok`. The pages are still in the
+    snapshot repo one commit back; what stopped existing is anyone being told,
+    and the next tick makes the empty tree the thing being preserved.
+
+    The run itself still succeeds and still pushes. What the vault says is what
+    gets replicated -- a backup that argues with the vault has become a sync
+    channel -- so this is a WARNING and an entry in the one field the wiki's
+    banner reads, not a refusal.
+    """
+    _run("snapshot.sh", vault)
+    (vault / "note.md").unlink()
+
+    result = _run("snapshot.sh", vault)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "committed" in result.stdout, "the removal is still replicated"
+    assert "the snapshot holds NO page" in result.stdout, result.stdout
+    assert _status(vault)["last_error"], "the only channel the wiki's banner reads"
+    assert _alarming(vault)
+
+
+def test_a_vault_named_in_the_wikis_own_language_is_guarded_too(vault: Path) -> None:
+    """`git ls-tree` QUOTES a path with any byte outside ASCII, and the last
+    character of `"\\355\\232\\214...md"` is the closing quote -- so a `.md$`
+    test does not match it and the count comes back 0 for a vault full of
+    pages.
+
+    That is not a rounding error on a wiki written in Korean. Measured on the
+    live vault: 112 paths counted quoted, 113 with `-z` (the page that drops
+    out is `첨부 미리보기 샘플.md`). Without the flag this floor is
+    simultaneously useless -- an emptied vault counts the same as a full one --
+    and a liar, which is the test below.
+    """
+    (vault / "note.md").unlink()
+    (vault / "회의록.md").write_text("# 회의록\n", encoding="utf-8")
+    (vault / "설계문서.md").write_text("# 설계문서\n", encoding="utf-8")
+    _run("snapshot.sh", vault)
+
+    (vault / "회의록.md").unlink()
+    (vault / "설계문서.md").unlink()
+    result = _run("snapshot.sh", vault)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "the snapshot holds NO page -- the commit before it held 2" in result.stdout, result.stdout
+    assert _alarming(vault)
+
+
+def test_deleting_one_page_from_a_vault_of_non_ascii_pages_is_not_an_alarm(vault: Path) -> None:
+    """The other half of the same flag, and the reason it has to be measured
+    rather than reasoned about.
+
+    A quoting-blind count reads this vault as holding exactly one page -- the
+    ASCII one -- so deleting that one page takes it from 1 to 0 and raises the
+    alarm on a vault that still has two. A false alarm here spends the banner
+    budget §9.6 is deliberate about, and it spends it on the deployment whose
+    pages are all named this way.
+    """
+    (vault / "회의록.md").write_text("# 회의록\n", encoding="utf-8")
+    (vault / "설계문서.md").write_text("# 설계문서\n", encoding="utf-8")
+    _run("snapshot.sh", vault)
+
+    (vault / "note.md").unlink()
+    result = _run("snapshot.sh", vault, VERIFY_EVERY_DAYS="7")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "holds NO page" not in result.stdout, result.stdout
+    assert "RESTORE VERIFICATION FAILED" not in result.stdout, result.stdout
+    assert _status(vault)["last_error"] is None, _status(vault)
+    assert not _alarming(vault)
+
+
+def test_an_emptied_vault_stays_red_on_the_ticks_that_follow(vault: Path) -> None:
+    """A condition that reports itself once and then goes quiet is worse than
+    one that never reported: the banner clears while the vault is still empty.
+
+    Nothing is remembered to prevent that. Both counts are read from git, and
+    an emptied vault does not change on its own -- so the next tick commits
+    nothing, HEAD stays exactly where it is, and the same question gets the
+    same answer for as long as the state lasts.
+    """
+    _run("snapshot.sh", vault)
+    (vault / "note.md").unlink()
+    _run("snapshot.sh", vault)
+    first = _status(vault)["consecutive_failures"]
+
+    later = _run("snapshot.sh", vault)
+
+    assert "nothing changed since the last snapshot" in later.stdout, later.stdout
+    assert "the snapshot holds NO page" in later.stdout, "and it says so again anyway"
+    assert isinstance(first, int)
+    assert _status(vault)["consecutive_failures"] > first, "a tick that fixed nothing is not a recovery"
+    assert _alarming(vault)
+
+
+def test_putting_the_pages_back_clears_it(vault: Path) -> None:
+    """And it clears itself, for the same reason it sticks: nothing remembers
+    that it fired, so the tick after a restore reads a HEAD with pages in it
+    and has nothing to say."""
+    _run("snapshot.sh", vault)
+    (vault / "note.md").unlink()
+    _run("snapshot.sh", vault)
+    assert _alarming(vault)
+
+    _git("-C", str(vault), "checkout", "HEAD~1", "--", ".")
+    result = _run("snapshot.sh", vault)
+
+    assert "holds NO page" not in result.stdout, result.stdout
+    assert _status(vault)["last_error"] is None, _status(vault)
+    assert not _alarming(vault)
+
+
+def test_a_vault_that_never_held_a_page_is_quiet(tmp_path: Path) -> None:
+    """A fresh install has no page and has lost nothing, and the two must not
+    read alike.
+
+    The parent commit is what separates them: an unborn parent counts zero, so
+    "held pages, holds none" is false on the first commit of a new repository
+    and stays false while it is still empty. Without that condition every
+    correct install would announce a lost vault before its first page was
+    written -- and both the commit-time check and the weekly restore proof
+    would say it.
+    """
+    root = tmp_path / "vault"
+    root.mkdir()
+    init = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+        ["/bin/bash", str(TOOL_DIR / "init-vault-repo.sh"), str(root), str(tmp_path / "vault.git")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig")},
+    )
+    assert init.returncode == 0, init.stdout + init.stderr
+
+    first = _run("snapshot.sh", root, VERIFY_EVERY_DAYS="7")
+    second = _run("snapshot.sh", root, VERIFY_EVERY_DAYS="7")
+
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert "holds NO page" not in first.stdout, first.stdout
+    assert "produces no page" not in first.stdout, first.stdout
+    assert "RESTORE VERIFICATION FAILED" not in first.stdout, first.stdout
+    assert "holds NO page" not in second.stdout, second.stdout
+    assert _status(root)["last_error"] is None, _status(root)
+    assert not _alarming(root)
+
+
+def test_renaming_every_page_at_once_is_not_an_alarm(vault: Path) -> None:
+    """Why the floor is an absolute zero and not a proportion.
+
+    A proportional one would have fired on the 106-page import and fires on
+    every namespace reorganisation -- moving the whole vault under one folder
+    is a supported edit, not a loss, and the count it produces is unchanged.
+    """
+    (vault / "second.md").write_text("second\n", encoding="utf-8")
+    _run("snapshot.sh", vault)
+
+    archive = vault / "archive"
+    archive.mkdir()
+    for page in ("note.md", "second.md"):
+        (vault / page).rename(archive / page)
+
+    result = _run("snapshot.sh", vault, VERIFY_EVERY_DAYS="7")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "holds NO page" not in result.stdout, result.stdout
+    assert "restore verified:" in result.stdout, result.stdout
+    assert not _alarming(vault)
+
+
+def test_the_restore_proof_is_not_satisfied_by_the_files_init_planted(vault: Path) -> None:
+    """`clone contains no tracked files` is a weaker claim than it reads as.
+
+    `init-vault-repo.sh` plants `.gitattributes` and `.gitignore` in the vault
+    itself, so a snapshot of a vault with no page left still clones into those
+    two plus whatever `.srcs` is left behind -- and the byte comparison then
+    finds every one of them byte-identical and reports success. Measured before
+    the fix, on exactly this vault: `restore verified: 3 files byte-identical
+    and nothing in the vault outside them`, `last_error: null`. The proof exists
+    to say that a restore gives back the wiki, and a wiki is its pages.
+    """
+    _run("snapshot.sh", vault)
+    (vault / "note.md").unlink()
+
+    result = _run("snapshot.sh", vault, VERIFY_EVERY_DAYS="7")
+
+    assert result.returncode == 0, "verification is not allowed to fail the snapshot"
+    assert "restore verified:" not in result.stdout, result.stdout
+    assert "RESTORE VERIFICATION FAILED" in result.stdout, result.stdout
+    assert "produces no page" in result.stdout, result.stdout

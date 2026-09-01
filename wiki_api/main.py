@@ -10,13 +10,13 @@ Point it at a specific storage root (defaults to ./wiki_data):
 import contextlib
 import logging
 from collections.abc import AsyncIterator
-from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, FastAPI
 from starlette.concurrency import run_in_threadpool
 from starlette.staticfiles import StaticFiles
 
+from wiki_api import templating
 from wiki_api.config import Settings, get_settings
 from wiki_api.dependencies import _local_storage, get_storage
 from wiki_api.errors import register_exception_handlers
@@ -24,7 +24,7 @@ from wiki_api.routers.assets import router as assets_router
 from wiki_api.routers.pages import router as pages_router
 from wiki_api.routers.views import router as views_router
 from wiki_api.routers.wiki import router as wiki_router
-from wiki_api.routing import HeadAsGetMiddleware
+from wiki_api.routing import CrossSiteWriteGuard, HeadAsGetMiddleware
 from wiki_api.snapshot_status import read_snapshot_status
 from wiki_api.storage.local import LocalFileStorage
 
@@ -98,6 +98,46 @@ def mount_mcp(app: FastAPI, token: str, allowed_hosts: str = "") -> None:
     app.mount("/mcp", BearerTokenMiddleware(inner, token))
 
 
+def _configure_logging(level: str) -> None:
+    """Gives the root logger a handler, so this app's own log lines exist.
+
+    Nothing else in this deployment does. uvicorn's default `LOGGING_CONFIG`
+    declares `uvicorn`, `uvicorn.error` and `uvicorn.access` and NOTHING else,
+    so under `uvicorn wiki_api.main:app` the root logger is left with zero
+    handlers at level WARNING -- every `logger.info(...)` in `wiki_api` went
+    nowhere and every `logger.warning(...)` went out through
+    `logging.lastResort`, unformatted. That mattered most on the one path this
+    project has already decided cannot be defended any other way: SPEC §4.5's
+    fifth residual concludes that for an external writer this app can neither
+    block nor warn about, the ONLY mitigation is the INFO line a successful
+    capture leaves. Measured before this existed: that line reached stderr 0/1
+    with MCP off and 1/1 with MCP on -- because `mount_mcp()` imports
+    `wiki_api.mcp_server`, whose module-scope `MCPServer(...)` calls the SDK's
+    `configure_logging()`, which calls `basicConfig` as a side effect. The
+    audit trail for silent data loss was switched on by whether
+    `WIKI_MCP_TOKEN` happened to be set.
+
+    Called at IMPORT time, not from the lifespan/startup hook, because
+    `basicConfig` no-ops once the root logger has handlers -- so this has to
+    run BEFORE `mount_mcp()` below, or the SDK's `basicConfig` wins and the
+    format and level are its choice, not `WIKI_LOG_LEVEL`'s. A startup hook is
+    two steps too late: the import has already happened by then.
+
+    `force=` is deliberately NOT passed. uvicorn does not touch the root
+    logger, so there is nothing of its to stomp; and a wrapper that has
+    installed its own root handler has done so on purpose and should keep it.
+    The counterweight is real, though: `simple_rcs/simple_rcs_gpg.py` already
+    calls `basicConfig` at import time (guarded on `logging.root.handlers`,
+    and not on this app's import path today -- checked). `main.py` imports the
+    routers, and through them `storage.local` and `simple_rcs`, ~150 lines
+    ABOVE this call. If anything up there ever starts configuring the root
+    logger, this call becomes a silent no-op and `WIKI_LOG_LEVEL` becomes a
+    dead setting. That is why the guard test in `tests/test_main.py` asserts
+    the logger NAME in the output and not merely that some line appeared.
+    """
+    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+
 @contextlib.asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """This app's own lifespan: runs the MCP session manager iff MCP is on.
@@ -168,6 +208,25 @@ app = FastAPI(
 # than by adding "HEAD" to each route's own declared methods (that first
 # approach broke OpenAPI schema generation instead).
 app.add_middleware(HeadAsGetMiddleware)
+# Refuses a state-changing request the browser itself reports came from
+# another site -- round 56, see CrossSiteWriteGuard's own docstring for the
+# measurement (`POST /assets` 201 with the file stored, `POST /reconcile`
+# 200 with an `(external edit)` version committed, both from
+# `https://evil.example`) and for why the header read is `Sec-Fetch-Site`
+# and not `Origin`. There is deliberately NOTHING to configure: no
+# `Settings` field, no env var, no allowlist -- an origin check behind a
+# TLS-terminating proxy could only ship defaulted off.
+#
+# AFTER HeadAsGetMiddleware, and that ordering is load-bearing:
+# `add_middleware` PREPENDS, so the class added last ends up OUTERMOST.
+# This guard therefore sees the method the client actually sent, before
+# HeadAsGetMiddleware rewrites a HEAD into a GET -- which matters not for
+# HEAD itself (safe either way) but because a guard that ran underneath a
+# method rewrite would be reasoning about a method nobody sent.
+#
+# Placed here rather than below `get_settings()` because it reads no
+# settings at all; nothing about it has to wait for `_settings`.
+app.add_middleware(CrossSiteWriteGuard)
 
 # Fail fast: get_settings() is otherwise only ever constructed lazily, on
 # whichever request first happens to hit a route that depends on it (via
@@ -183,6 +242,11 @@ app.add_middleware(HeadAsGetMiddleware)
 # "process start", where a bad config now crashes the import with
 # pydantic's own clear error instead.
 _settings = get_settings()
+
+# First thing after the settings exist, and before `mount_mcp()` below --
+# see `_configure_logging`'s docstring for both halves of why the position
+# is load-bearing.
+_configure_logging(_settings.log_level)
 
 # Extends the SAME fail-fast guarantee above to the FILESYSTEM, not just
 # the WIKI_* env vars' string form -- found auditing this in round 39:
@@ -230,6 +294,17 @@ app.include_router(views_router)
 # docstring on that distinction). See wiki_api/static/vendor/README.md for
 # what's in here and why it's vendored instead of CDN-loaded.
 #
+# Since round 56 this directory also holds a FIRST-PARTY asset, not only
+# vendored bundles: `wiki.css`, the global stylesheet every page links
+# (`base.html`). `templating.py` reads that file at import to fingerprint
+# the URL and to give the ~8 CSS guards something to assert against, so
+# the two halves have to agree about where it is -- hence
+# `templating.STATIC_DIR` below rather than a second
+# `Path(__file__).parent / "static"` spelled out here. A disagreement
+# between two such spellings would not raise: the mount would serve one
+# directory, the pages would link into the other, and every screen would
+# render UNSTYLED with a 404 nothing on the server sees.
+#
 # `wiki_api/static/` (including the vendored cytoscape.min.js the graph
 # view's `<script>` tag hard-codes a path to) MUST stay `git add`ed:
 # StaticFiles defaults `check_dir=True`, which raises a bare RuntimeError
@@ -242,7 +317,17 @@ app.include_router(views_router)
 # `git add -u`/`git commit -a` precisely because it's untracked) would
 # have broken every fresh clone/CI checkout of this branch at process
 # startup.
-app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
+#
+# No `Cache-Control` on this mount, deliberately -- not an oversight, and
+# not a follow-up to pick up later. StaticFiles already sends `ETag` and
+# `Last-Modified` and answers `If-None-Match` with a 304, and the URLs
+# under here are NOT content-addressed: `/static/vendor/mermaid.min.js`
+# and `cytoscape.min.js` are hard-coded in the templates, so a blanket
+# max-age would pin a vendor bump inside every warm cache with no way to
+# bust it. `wiki.css` gets its freshness from `templating.CSS_URL`'s
+# `?v=<content hash>` instead, which is per-asset and changes with the
+# bytes.
+app.mount("/static", StaticFiles(directory=templating.STATIC_DIR), name="static")
 
 
 @app.get("/health", tags=["meta"])

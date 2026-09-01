@@ -132,9 +132,11 @@
     same reason: it is 68 KB (70,477 bytes on 2026-08-28, up from the 23 KB
     this line named when the file was split out) that only a page with an
     attachment embed on it has anything to apply. It was in wiki.css -- which
-    base.html inlines into every page -- until the pageless-document rendering
-    made that dead weight on ~110 pages. See templates/office.css's own
-    header. -#}
+    base.html inlined into every page BACK THEN; round 56 moved that sheet out
+    to `/static/wiki.css` and a `<link>`, so the comparison is gone but the
+    gate is not -- until the pageless-document rendering made it dead weight
+    on ~110 pages. This is the one stylesheet still inlined into a response.
+    See templates/office.css's own header. -#}
 <style>{{ OFFICE_CSS }}</style>
 <dialog id="office-preview" class="office-preview-dialog" aria-labelledby="office-preview-title">
 <form method="dialog" class="office-preview-head">
@@ -167,6 +169,54 @@
   · <a href="/wiki/{{ path|urlpath }}/history">History</a>
   · <a href="/graph-page?focus={{ path|urlpath }}">Local graph</a>
 </p>
-<h2>Backlinks</h2>
+{#- The backlinks rail, FOLDED, and it is the fold that carries the fix.
+
+    `storage.get_backlinks()` reads and parses every other page in the wiki.
+    Measured on the real 113-page vault (round 56): that one call was
+    80.6-96.7% of this route's wall clock -- 287.2 -> 55.6 ms on the largest
+    page, 364.8 -> 20.1 ms on the median, 297.0 -> 9.8 ms on a page whose body
+    is EMPTY. See routers/views.py's comment on the call, and docs/SPEC.md
+    §4.1 for the curve and the page-count trigger.
+
+    A `<details>` rather than a heading plus a list, and principle 3
+    (Obsidian) AGREES here rather than being traded against: Obsidian's own
+    backlinks pane is a collapsible pane, so the shape a reader coming from
+    Obsidian expects is exactly the shape that lets the scan wait.
+
+    `backlinks is none` means NOT COMPUTED -- the ordinary page view. It is
+    distinguishable from `[]` ("computed, and this page really has none")
+    precisely so this template can render two different things instead of
+    telling every reader their page has no backlinks.
+
+    The no-JS path is the `?backlinks` LINK, not the JSON endpoint: a reader
+    cannot use a `list[str]`, and `GET /pages/{path}/backlinks` is an API for
+    a script. Following the link re-renders this same screen with the panel
+    computed and open -- one extra navigation, recorded in SPEC §4.1 as a
+    deliberate cost.
+
+    `role="status"` is not decoration. backlinks.js writes "Loading…" and
+    "Could not load backlinks." into it, and without it a reader on a screen
+    reader gets a heading followed by silence -- the exact defect
+    `test_graph_page_fallback_sections_can_be_hidden_as_a_whole_when_empty`
+    was written for on the graph screen, whose comment names "page list, tag
+    view, backlinks all show an explicit empty-state" as the rule this app
+    already follows.
+
+    DO NOT make the script open this panel on load. That gives back the old
+    appearance and puts the cost back on the page load, a round-trip later. -#}
+<details class="backlinks-panel" id="backlinks-panel"{% if backlinks is not none %} open{% endif %}>
+<summary><h2>Backlinks</h2></summary>
+{% if backlinks is not none %}
 <ul class="backlinks">{% for b in backlinks %}<li>{{ m.page_link(b) }}</li>{% else %}<li class="empty-state">No backlinks.</li>{% endfor %}</ul>
+{% else %}
+<ul class="backlinks"></ul>
+<p class="backlinks-status" role="status"><noscript><a href="/wiki/{{ path|urlpath }}?backlinks=1#backlinks-panel">Show backlinks</a></noscript></p>
+{% endif %}
+</details>
+{% if backlinks is none %}
+<script>
+const WIKI_BACKLINKS_PATH = {{ json_for_script(path) }};
+{{ BACKLINKS_JS }}
+</script>
+{% endif %}
 {% endblock %}

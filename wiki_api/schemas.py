@@ -583,8 +583,14 @@ class ExternalChangesRead(BaseModel):
             "ADVISORY. History with no live page, minus the cases the wiki itself explains "
             "(`[deleted]` and `[moved to ...]` tombstones are deliberate, not external). Each "
             "entry carries a guessed `verdict` and the `reason` for it. Nothing here has been "
-            "acted on: a delete wants `DELETE /pages/{path}` to record a real tombstone, a "
-            "rename wants `POST /pages/{path}/move` so the history follows its page."
+            "acted on, and a person applies it by hand. A `deleted` entry is cleared by one "
+            "`DELETE /pages/{path}` sent with NO `If-Match`, which records a real tombstone and "
+            'removes nothing -- the file is already gone. Any `If-Match`, including `"*"`, is '
+            "412 instead: the page has no live representation for a precondition to match, and "
+            "the 412 body echoes the same version on both sides for that reason. A `renamed` "
+            "entry needs the file renamed BACK to `path` outside the wiki first, and then "
+            "`POST /pages/{path}/move` to `moved_to`; moving from `path` as it stands is 404 "
+            "for the same missing-file reason."
         )
     )
     scanned: int = Field(description="History entries examined -- those with no matching live page.")

@@ -398,6 +398,7 @@ def test_explicit_kwargs_skip_actually_fires_even_for_a_near_typo_env_var(
             snapshot_stale_after_hours=24,
             allow_upload=True,
             max_upload_bytes=25_000_000,
+            log_level="INFO",
         )
     assert s.root == tmp_path / "wiki"
     assert caplog.records == [], "skip branch should have prevented any warning for a fully-explicit construction"
@@ -855,3 +856,49 @@ def test_a_page_path_carrying_an_eight_bit_control_is_refused_over_http(client) 
         response = client.put(f"/pages/{path}", json={"content": "x\n"})
         assert response.status_code == 400, path
         assert "control characters" in response.json()["detail"]
+
+
+# -- round 56 -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("level", ["INFOO", "info!", "verbose", "NOTSET", "20", ""])
+def test_an_unknown_log_level_is_rejected_rather_than_silently_swallowing_every_record(
+    level: str, tmp_path: Path
+) -> None:
+    """`logging` will not catch this for us, which is the whole reason the
+    validator enumerates the accepted names. `logging.getLevelName("INFOO")`
+    does not raise -- it returns the string "Level INFOO" -- and
+    `basicConfig(level="INFOO")` accepts it, giving the root logger a level no
+    record can ever match. Every log line in the process then disappears while
+    the process starts up looking perfectly healthy, and the thing that
+    disappears with them is the only mitigation SPEC 4.5's fifth residual has.
+
+    `NOTSET` is refused too, deliberately: as a `basicConfig` level it means
+    "log everything", i.e. DEBUG, under a name an operator reads as "off"."""
+    root = tmp_path / "wiki"
+    root.mkdir()
+
+    with pytest.raises(ValidationError, match="CRITICAL/ERROR/WARNING/INFO/DEBUG"):
+        Settings(root=root, log_level=level)
+
+
+@pytest.mark.parametrize("level", [" info ", "info", "Info", "\tDEBUG\n"])
+def test_a_log_level_is_normalized_the_way_the_env_file_hands_it_over(level: str, tmp_path: Path) -> None:
+    """This arrives from `.env` or a container's env block, where trailing
+    whitespace and lowercase are ordinary. Normalizing rather than rejecting
+    keeps the validator aimed at values that are genuinely not levels."""
+    root = tmp_path / "wiki"
+    root.mkdir()
+
+    assert Settings(root=root, log_level=level).log_level == level.strip().upper()
+
+
+def test_the_default_log_level_keeps_the_capture_line_that_is_the_only_mitigation(tmp_path: Path) -> None:
+    """SPEC 4.5's fifth residual cannot be blocked or warned about, so the one
+    thing left is the INFO line a successful capture emits. Anything above
+    INFO here switches that off -- so the default is a decision, not an
+    inherited convention, and it is pinned."""
+    root = tmp_path / "wiki"
+    root.mkdir()
+
+    assert Settings(root=root).log_level == "INFO"

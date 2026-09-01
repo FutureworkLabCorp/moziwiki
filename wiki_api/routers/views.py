@@ -46,8 +46,11 @@ nodes, search-filter, orphan toggle, force sliders) isn't worth
 hand-rolling, but the "no persisted index, compute on the fly" philosophy
 (docs/SPEC.md §4) still applies to the *data* (storage.get_link_graph) —
 only the rendering gained a dependency, not the data model. The other three
-do not, and this paragraph names all five -- an enumeration again, and safe
-as one only because something checks it now. Naming a few of them was
+do not, and this paragraph names every file in that directory -- an
+enumeration again, and safe as one only because something checks it now. It
+said "all five" while there were six, and round 56 replaced the count rather
+than bumping it: the guard below pins the SET, so a number here can only ever
+be a second, unchecked claim about the same directory. Naming a few of them was
 explicitly not a claim to have named them all for as long as nothing did:
 the prose here had rotted twice, round 47 replacing a count with the property
 above and round 48 finding the sentence beside it ("the other two") rotted
@@ -71,8 +74,10 @@ office_preview.js — the largest of them, and the only script
 here that assigns `innerHTML` (AGENTS.md's
 `test_every_html_sink_in_the_page_scripts_is_declared` is that boundary's
 guard) — on any page view carrying an Office embed (`needs_office`, in
-`view_page` below). So "which inline scripts does a given response carry" is
-answered by the templates, not by this list.
+`view_page` below), and backlinks.js on any page view that did NOT compute its
+backlinks (the ordinary case, see `view_page`'s `backlinks` parameter). So
+"which inline scripts does a given response carry" is answered by the
+templates, not by this list.
 
 Everything in this module now returns DATA to a template rather than
 assembling HTML strings: the helpers below build page trees, TOC entries,
@@ -104,8 +109,8 @@ from dataclasses import asdict
 from html.parser import HTMLParser
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, Depends, Query
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from wiki_api import (
     converters,  # noqa: F401 -- imported for its registration side-effect, not used by name
@@ -117,7 +122,7 @@ from wiki_api.dependencies import get_storage
 from wiki_api.render_inputs import MAX_EMBED_EXPANSIONS, asset_paths, embed_source
 from wiki_api.routers.pages import _clarify_error_for_malformed_version
 from wiki_api.schemas import _MAX_PREVIEW_BYTES as MAX_PREVIEW_BYTES
-from wiki_api.storage.base import LinkGraph, WikiStorage
+from wiki_api.storage.base import LinkGraph, PageContent, WikiStorage
 from wiki_api.storage.exceptions import (
     PAGE_LEVEL_READ_ERRORS,
     InvalidPagePathError,
@@ -517,6 +522,59 @@ def _unused_new_page_path(existing_paths: set[str]) -> str:
     return f"untitled-{i}.md"
 
 
+@router.get("/")
+def site_root() -> RedirectResponse:
+    """The site root, which had no route at all until round 56.
+
+    `GET /` answered FastAPI's own default -- 22 bytes of
+    `{"detail":"Not Found"}` -- as did `/index.html`, `/Home` and
+    `/favicon.ico`, while `/wiki/DoesNotExist.md` right beside them got this
+    app's full styled HTML error page. The first address anyone types is the
+    one address that answered like a broken API.
+
+    A REDIRECT rather than the page list rendered here, and that is not
+    tidiness: `base.html`'s wordmark and its "All pages" nav link are both
+    hardcoded `href="/wiki"`. Render the list at `/` and the reader sits at
+    an address that every link in their own shell disagrees with -- the
+    wordmark they just came from is now a link away from where they are.
+    (Not the sidebar's `current_path` highlight, which is sometimes offered
+    as this argument and is not one: `list_pages_view` passes no
+    `current_path` at all.)
+
+    **307, not 308.** A permanent redirect is cached indefinitely by
+    browsers and proxies, which would make "the start page is configurable"
+    -- a decision nobody has taken, and this vault has no top-level
+    `Home.md` to take it in favour of -- irreversible in every client that
+    ever visited. A 307 costs one extra round trip and keeps that decision
+    open. Do not "clean this up" to a 308;
+    `test_the_site_root_redirects_rather_than_rendering_a_second_page_list`
+    excludes 301/308 for exactly that reason.
+
+    **No catch-all `/{path:path}`, and no `Accept` negotiation** -- the two
+    obvious generalisations of this fix, both measured and both refused. A
+    catch-all turns `POST /typo` from a 404 into `405 Allow: GET`: an
+    `Allow` header manufactured for a route that answers nothing, which is
+    precisely what `errors._route_matches_regardless_of_method` was written
+    in round 42 to stop this app from claiming. And negotiating on `Accept`
+    would drag `assets.py`'s dead-attachment 404s into HTML, because they
+    come out of the same handler; the JSON API's 404s have to stay JSON. So
+    HTML is decided by PATH PREFIX, and an unmatched URL stays JSON on
+    purpose -- `tests/test_errors.py`'s
+    `test_an_unmatched_url_answers_json_and_claims_no_methods` is where that
+    rule is pinned, next to the `Allow`-header knowledge it belongs with.
+
+    `/wiki/` (with the trailing slash) is deliberately untouched: it matches
+    the greedy `/wiki/{path:path}` route with `path=""` and already draws
+    this app's styled HTML 400.
+
+    The literal `"/wiki"` ignores `root_path`, deliberately -- every
+    internal link in this app is a hardcoded absolute path, so a root-aware
+    `request.url_for(...)` here would be the only one and would disagree
+    with all of them. Do not "fix" it.
+    """
+    return RedirectResponse("/wiki", status_code=307)
+
+
 @router.get("/wiki")
 def list_pages_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
     try:
@@ -546,6 +604,48 @@ def list_pages_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -> HT
     )
 
 
+def _version_or_error_page(storage: WikiStorage, path: str, version: str) -> PageContent | HTMLResponse:
+    """One historical version, or the styled HTML error page for why not.
+
+    Two screens read a version now -- `version_view` displays one, and
+    `edit_page_view` prefills the editor from one (`?version=`) so an author
+    can put an old revision back. Both owe the caller the same thing on
+    failure: this app's HTML shell rather than the app-wide raw-JSON
+    handler. Written once here, because the second copy of an eight-year
+    ladder is where the two stop agreeing -- this one took four separate
+    rounds (7, 8, 10, 12) to become complete, and each of those rounds found
+    the gap by auditing every route in this file one at a time.
+
+    Deliberately NO `except PageEncodingError`: `get_version()` decodes with
+    `errors="replace"` (storage/local.py), so it cannot raise it -- the only
+    raise site is `read_page()`. A branch for it here would be unreachable
+    code masquerading as care, which is the exact drift this helper exists
+    to stop.
+    """
+    try:
+        return storage.get_version(path, version)
+    except (PageNotFoundError, VersionNotFoundError) as exc:
+        return error_response(404, str(exc), sidebar=_sidebar_model(storage, path))
+    except InvalidPagePathError as exc:
+        return error_response(400, str(exc), sidebar=_sidebar_model(storage))
+    except StorageCorruptionError as exc:
+        # Same "HTML shell, not raw JSON" reasoning as InvalidPagePathError
+        # above -- get_version() can raise this too (a corrupted .srcs
+        # file), and this route was one of the two missed when
+        # StorageCorruptionError handling was added everywhere in round 7
+        # (see history_view's identical fix, added in round 8).
+        return error_response(500, str(exc), sidebar=_sidebar_model(storage, path))
+    except StorageMisconfiguredError as exc:
+        # Same reasoning again -- found auditing this in round 10, missed
+        # across all 8 routes in this file. No `sidebar=` -- see
+        # list_pages_view's identical fix for why.
+        return error_response(500, str(exc))
+    except StorageAccessError as exc:
+        # Same reasoning as edit_page_view's identical fix -- found
+        # auditing this in round 12: never imported into this file at all.
+        return error_response(500, str(exc), sidebar=_sidebar_model(storage, path))
+
+
 # -- suffixed routes: must come before the bare "/wiki/{path:path}" view below --
 
 
@@ -554,6 +654,11 @@ def edit_page_view(
     path: str,
     storage: Annotated[WikiStorage, Depends(get_storage)],
     settings: Annotated[Settings, Depends(get_settings)],
+    # "Open this editor prefilled with an OLD version of the page" -- the
+    # one way, anywhere in this app, to put a previous revision back
+    # (round 56). No `description=`: this router is `include_in_schema=False`,
+    # so nothing publishes it; the prose lives at the use site below.
+    from_version: Annotated[str | None, Query(alias="version")] = None,
 ) -> HTMLResponse:
     # `version`, alongside `content` -- found auditing this in round 31:
     # this was the ONLY thing `storage.read_page()`'s return value was
@@ -619,6 +724,70 @@ def edit_page_view(
         # itself had before round 10 fixed it here.
         return error_response(500, str(exc), sidebar=_sidebar_model(storage))
 
+    if from_version is not None:
+        # Reverting, round 56. SimpleRCS is this project's ONLY version
+        # control (principle 1) and every screen is built around per-page
+        # history -- and until this parameter nothing in any surface could
+        # put an old version back. `version.html` rendered the old text in a
+        # `<pre>` with two links and no way to act on it, so recovering from
+        # a bad `(external edit)` capture (docs/SPEC.md:125 measured that one
+        # writes "없던 일을 적은 버전" permanently into history) meant
+        # hand-copying out of a browser.
+        #
+        # What comes from `from_version` is `content` AND NOTHING ELSE. In
+        # particular `version` stays the LIVE page's -- it becomes
+        # `WIKI_PAGE_VERSION`, which edit_save.js sends as `If-Match`, and an
+        # old entity-tag there 412s for every version that is not HEAD, i.e.
+        # for exactly the versions anyone opens this link on. `pages.py`'s
+        # `_VERSION_ETAG_RESPONSE_HEADER` states the same rule for the JSON
+        # API. So a revert is an ordinary FORWARD edit that happens to type
+        # the old text: it appends a new version and rewrites nothing, which
+        # is why this needed no new write path, no new storage method and no
+        # `restore` route.
+        #
+        # `path = source.path` is kept for agreement, not for effect: no
+        # input that reaches this line can currently make it change anything
+        # (measured -- deleting the line leaves the whole suite green, and
+        # both cases an earlier draft of this comment named as load-bearing
+        # turn out not to be). get_version() returns the RESOLVED path
+        # exactly as read_page() does, so on a live page reached through an
+        # internal-alias symlink the successful read above already set `path`
+        # to that same value; and on a DELETED page -- where `path` IS still
+        # the raw URL parameter, nothing having canonicalized it -- there is
+        # no live file left for _normalize_rel_path()'s resolve() to follow,
+        # so it hands the same string back. The one shape that would differ,
+        # a DANGLING alias symlink over a deleted page's surviving history,
+        # never arrives here: _normalize_rel_path()'s round-36 guard answers
+        # it 400 first (measured). The line stays because this route should
+        # say what version_view says on the line right after its own call to
+        # the same helper, and because that is the version that keeps being
+        # right if the 400 above is ever relaxed.
+        #
+        # A deleted page needs no special handling at all, and deliberately
+        # gets none: the live read 404s, `version` is already None, and
+        # edit_save.js therefore sends `If-None-Match: "*"` (create-only). A
+        # 1.0/1.1/[deleted]1.2 history restores at 1.3. That fills the
+        # "future restore endpoint" storage/local.py:211 leaves the door open
+        # for, without an endpoint.
+        #
+        # No `{version:version}` convertor guarding this one (unlike the
+        # `/versions/{version}` route): it is a query parameter, and
+        # `get_version` looks the string up in the PARSED history rather than
+        # building a path from it -- `""`, `".."`, `"../../etc/passwd"` and
+        # `"HEAD"` all come back VersionNotFoundError (measured, and pinned
+        # by a test).
+        #
+        # KNOWN DEAD END, recorded rather than papered over (docs/SPEC.md
+        # §5.3): if the LIVE `.md` is not valid UTF-8, the `PageEncodingError`
+        # branch above returns 422 before this runs, so version.html offers
+        # the link and the editor refuses it -- the corruption for which
+        # reverting is most needed is the one case this cannot serve.
+        source = _version_or_error_page(storage, path, from_version)
+        if isinstance(source, HTMLResponse):
+            return source
+        content = source.content
+        path = source.path
+
     # The completion list's data, sent with the page rather than fetched:
     # `GET /pages` would answer this, but it reads every page's SimpleRCS
     # HEAD metadata to do it, and the editor needs nothing but the names.
@@ -641,6 +810,10 @@ def edit_page_view(
         path=path,
         content=content,
         version=version,
+        # The version `content` was taken FROM, or None on an ordinary edit.
+        # Distinct from `version` right above on purpose -- the template says
+        # so to the author, and only that; nothing about the save changes.
+        from_version=from_version,
         page_paths=page_paths,
         asset_paths=attachments,
         preview_byte_cap=MAX_PREVIEW_BYTES,
@@ -846,28 +1019,9 @@ def history_view(
 
 @router.get("/wiki/{path:path}/versions/{version:version}")
 def version_view(path: str, version: str, storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
-    try:
-        page = storage.get_version(path, version)
-    except (PageNotFoundError, VersionNotFoundError) as exc:
-        return error_response(404, str(exc), sidebar=_sidebar_model(storage, path))
-    except InvalidPagePathError as exc:
-        return error_response(400, str(exc), sidebar=_sidebar_model(storage))
-    except StorageCorruptionError as exc:
-        # Same "HTML shell, not raw JSON" reasoning as InvalidPagePathError
-        # above -- get_version() can raise this too (a corrupted .srcs
-        # file), and this route was one of the two missed when
-        # StorageCorruptionError handling was added everywhere in round 7
-        # (see history_view's identical fix, added in round 8).
-        return error_response(500, str(exc), sidebar=_sidebar_model(storage, path))
-    except StorageMisconfiguredError as exc:
-        # Same reasoning again -- found auditing this in round 10, missed
-        # across all 8 routes in this file. No `sidebar=` -- see
-        # list_pages_view's identical fix for why.
-        return error_response(500, str(exc))
-    except StorageAccessError as exc:
-        # Same reasoning as edit_page_view's identical fix -- found
-        # auditing this in round 12: never imported into this file at all.
-        return error_response(500, str(exc), sidebar=_sidebar_model(storage, path))
+    page = _version_or_error_page(storage, path, version)
+    if isinstance(page, HTMLResponse):
+        return page
     # Canonical path, not the raw URL parameter, from here on -- same fix
     # and reasoning as view_page()'s own identical one (round 22, missed
     # for this route until round 23). `page.path` (PageContent's own
@@ -887,7 +1041,27 @@ def version_view(path: str, version: str, storage: Annotated[WikiStorage, Depend
 
 
 @router.get("/wiki/{path:path}")
-def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
+def view_page(
+    path: str,
+    storage: Annotated[WikiStorage, Depends(get_storage)],
+    # "Also compute this page's backlinks and render them into the panel."
+    # PRESENCE is the whole signal -- `?backlinks`, `?backlinks=`,
+    # `?backlinks=1` and `?backlinks=yes-please` all mean the same thing, and
+    # nothing here inspects the value.
+    #
+    # `str | None`, NOT `bool`, and this is the one decision in this
+    # signature that is not a matter of taste. FastAPI/Pydantic validates a
+    # declared `bool` BEFORE this function's body runs, so a valueless
+    # `?backlinks` -- the spelling a human types, and the one a hand-written
+    # `<a href>` is most likely to carry -- fails validation and comes back
+    # as the app-wide handler's bare JSON 422: no shell, no sidebar, no
+    # navigation, on the most-hit HTML route in the app. Round 18 shipped
+    # exactly that defect with `depth` and had to come back for it. Presence
+    # is the signal; anything else in the value is IGNORED rather than
+    # refused, because there is no reader-facing question a 422 here would
+    # be answering.
+    backlinks: str | None = None,
+) -> HTMLResponse:
     try:
         page = storage.read_page(path)
     except PageNotFoundError:
@@ -978,7 +1152,36 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
             alias_index=storage.alias_index(),
             asset_paths=asset_paths(storage),
         )
-        backlinks = storage.get_backlinks(path)
+        # The wiki-wide scan, and it now happens only when the reader asked
+        # for it. Measured on the real 113-page vault (round 56, min-of-9):
+        # this single call was 80.6-96.7% of this route's wall clock --
+        # 287.2 -> 55.6 ms on the largest page (92 KB), 364.8 -> 20.1 ms on
+        # the median one, and 297.0 -> 9.8 ms on a page whose body is EMPTY,
+        # which is the shape of the problem: the cost had nothing to do with
+        # the page being viewed.
+        #
+        # It is markup CPU, not I/O. Of one 240.4 ms call on that empty page,
+        # reading all 112 other pages' bytes was 3.5 ms (1.4%);
+        # `extract_wikilinks()` over them was 202.8 ms (84.3%). So the "a
+        # scan is cheap, disks are fast" reading of docs/SPEC.md §4.1 was
+        # true about the reading and wrong about the parsing.
+        #
+        # And it was undoing the line two above it. `storage.alias_index()`
+        # is a thunk precisely so the wiki-wide frontmatter scan behind
+        # `aliases:` (SPEC §8) stays off this route -- measured, the render
+        # forces it 0 times on the largest, median and empty pages, while
+        # this call forced it on 18 of 20 pages. Not by being unconditional:
+        # the thunk fires when some `[[link]]` fails to resolve by filename,
+        # and a scan of 112 OTHER pages' links makes that near-certain where
+        # one page's own links rarely do. The scan multiplies the very
+        # probability the thunk exists to keep at zero.
+        #
+        # `None`, not `[]`: view_page.html has to tell "not computed" (render
+        # the closed panel plus the script and the no-JS link) from "computed
+        # and empty" (render "No backlinks."). `[]` would collapse those into
+        # the same markup and quietly tell every reader a page has no
+        # backlinks. SPEC §4.1 carries the curve and the page-count trigger.
+        backlinks_result = storage.get_backlinks(path) if backlinks is not None else None
     except render.EmbedExpansionsExhausted:
         # An error page, not a partial render -- the same choice
         # `_embed_source_body` makes when it RAISES rather than rendering a
@@ -1004,6 +1207,16 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
         # mid-scan, not just from a misconfigured root -- this block's
         # own StorageMisconfiguredError catch (added round 13) was never
         # extended to it.
+        #
+        # Round 56 narrowed WHEN that reaches a reader, deliberately. A blip
+        # on some other page used to fail the ARTICLE, because get_backlinks()
+        # ran on every view; now it only fails a view that asked for the
+        # panel (`?backlinks`). A reader who just wants to read the page gets
+        # the page. That is the right trade for a secondary rail panel and it
+        # IS a behaviour change, recorded in docs/SPEC.md §4.1 -- the article
+        # no longer inherits the failure modes of a wiki-wide scan it does
+        # not need. list_page_paths() above still runs unconditionally, so a
+        # genuinely unusable root still fails the whole view here.
         return error_response(500, str(exc))
 
     return html_response(
@@ -1015,7 +1228,7 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
         date=page.date,
         content_html=content_html,
         toc_items=_toc_items(content_html),
-        backlinks=backlinks,
+        backlinks=backlinks_result,
         # Only pages that actually contain math pay for loading KaTeX (a
         # CDN round-trip from the viewer's browser, not this server -- see
         # templates/katex_head.html for why that's an accepted, scoped
@@ -1035,7 +1248,12 @@ def view_page(path: str, storage: Annotated[WikiStorage, Depends(get_storage)]) 
         # everything view_page.html puts inside `{% if needs_office %}`: a
         # `<dialog>`, office_preview.js, and -- since office.css moved out of
         # wiki.css, see that file's own header -- a stylesheet BIGGER than
-        # the script. The BYTES are deliberately not restated here any more.
+        # the script, and now the ONLY stylesheet this app still inlines
+        # (round 56 moved wiki.css to `/static/wiki.css` and a `<link>`; that
+        # took away the "every page pays" comparison this gate was first
+        # argued from, and left the gate standing on its own footing -- a
+        # page emits what it uses). The BYTES are deliberately not restated
+        # here any more.
         # They were, and the copy went stale inside the round that measured
         # it: this line read "97,568 bytes of block for 52,482 of CSS,
         # 44,620 of JS and 466 of markup" while `wc -c` on

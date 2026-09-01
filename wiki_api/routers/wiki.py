@@ -333,9 +333,31 @@ def external_changes(storage: Annotated[WikiStorage, Depends(get_storage)]) -> E
     READ ONLY. Nothing here is applied, and that is a decision rather than an
     unfinished edge: this same detection runs unattended behind
     `tools/vault-snapshot`, and a wrong verdict acted on there would be
-    committed and snapshotted before anyone looked. The fix differs by verdict
-    and both are one call: `DELETE /pages/{path}` records a real tombstone,
-    `POST /pages/{path}/move` makes the history follow its page.
+    committed and snapshotted before anyone looked.
+
+    A person who has read `reason` applies it by hand, and the two verdicts
+    take different procedures:
+
+    - `deleted` -- `DELETE /pages/{path}` with NO `If-Match`, which records a
+      real tombstone on the orphaned history and removes nothing (there is no
+      file left to remove). Send no precondition: the page has no live
+      representation, so every `If-Match` value fails, `"*"` included, and the
+      412 that comes back echoes the version it was given on both sides
+      (`expected '1.1', found '1.1'` for a page reported at 1.1) -- which
+      reads like a bug and is not one: the peeked version is real, and what
+      fails is that no live representation exists for it to be the version
+      OF. `WIKI_REQUIRE_WRITE_PRECONDITIONS` does not
+      demand one here either; 428 asks for a precondition only when there is a
+      live page whose content the caller might be discarding unseen.
+    - `renamed` -- rename the file back to `path` OUTSIDE the wiki, the same
+      way it left, and only then `POST /pages/{path}/move` to `moved_to`
+      (`rewrite_links: true` to fix the backlinks the rename broke). Calling
+      move on `path` as it stands 404s for the same reason: no live file. If a
+      `reconcile()` sweep already captured the destination, that duplicate
+      `.srcs` must be removed by hand first -- no route here deletes a
+      history.
+
+    docs/SPEC.md section 9.8 carries both procedures and what they cost.
 
     501 on a backend with no history mirror on a filesystem, matching
     `GET /orphan-assets`: an empty answer would read as "nothing happened".

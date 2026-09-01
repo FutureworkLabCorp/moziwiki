@@ -343,7 +343,17 @@ _SLUG_WS_RE = re.compile(r"[\s_-]+")
 # "main-content_1"/"page-content_1" instead, the same mechanism that
 # already resolves an ordinary heading-vs-heading or heading-vs-block-ref
 # collision.
-RESERVED_STRUCTURAL_IDS = frozenset({"main-content", "page-content"})
+#
+# "backlinks-panel" joined them in round 56, for the identical reason one
+# step removed: the page view's backlinks rail is a `<details>` carrying that
+# `id`, and `?backlinks=1#backlinks-panel` is the link the no-JS path follows
+# to it. A page whose own body contains `## Backlinks` slugifies to
+# "backlinks" -- which does NOT collide -- but `### Backlinks panel` does
+# slugify to exactly "backlinks-panel", and, the wrapper coming first in
+# document order, the heading then loses its anchor to a rail panel the
+# reader was not linking to. Reproduced directly with the unreserved
+# `id="backlinks"` spelling, which is why the panel is not called that.
+RESERVED_STRUCTURAL_IDS = frozenset({"main-content", "page-content", "backlinks-panel"})
 
 
 def slugify_heading(text: str) -> str:

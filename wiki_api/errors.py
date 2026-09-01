@@ -27,6 +27,7 @@ from wiki_api.storage.exceptions import (
     StorageAccessError,
     StorageCorruptionError,
     StorageMisconfiguredError,
+    UnstorableTextError,
     VersionNotFoundError,
 )
 
@@ -88,6 +89,17 @@ _SIMPLE_DETAIL_HANDLERS: tuple[tuple[type[Exception], int], ...] = (
     (LiveFileChangedError, 409),
     # 422: a real resource, but its current on-disk representation can't be processed.
     (PageEncodingError, 422),
+    # 422, and the second row carrying the order-independence warning
+    # above: `UnstorableTextError` is a subclass of
+    # `StorageCorruptionError` two rows down, and the MRO walk is what
+    # picks it, not this tuple's order.
+    #
+    # A 422 rather than that parent's 500 because this one is genuinely
+    # about the request: the text the client sent cannot be committed,
+    # nothing was written, and the same save with that phrase reworded
+    # succeeds. See the exception's own docstring for why it is refused
+    # before the commit rather than detected after it.
+    (UnstorableTextError, 422),
     # 500s: never the client's fault -- str(exc) is safe to expose for all
     # three, see their own docstrings in storage/exceptions.py on why.
     (StorageMisconfiguredError, 500),

@@ -200,6 +200,43 @@ def test_405_on_this_apps_own_real_static_mount_has_no_misleading_allow_header(c
     assert get_resp.status_code == 200
 
 
+def test_an_unmatched_url_answers_json_and_claims_no_methods(client) -> None:
+    """Round 56, and it pins the alternative that was REFUSED rather than the
+    route that landed.
+
+    `views.site_root` gave `/` a route. The two obvious generalisations of
+    that -- a catch-all `/{path:path}`, or negotiating on `Accept` -- were
+    both measured and both rejected, so what needs a guard is the shape of
+    everything that is still unmatched:
+
+    - A catch-all makes `POST /typo` a `405 Allow: GET`. That is an `Allow`
+      header manufactured for a path no route answers, which is exactly what
+      `_route_matches_regardless_of_method` was written in round 42 to stop
+      this app from claiming (see the static-mount test above, its sibling).
+    - `Accept` negotiation would pull `assets.py`'s dead-attachment 404s into
+      HTML, since they come out of the same handler. The JSON API's 404s have
+      to stay JSON, so HTML is decided by PATH PREFIX and nothing else.
+
+    Passes without `site_root` too, deliberately: it does not describe that
+    route, it describes the boundary around it.
+    """
+    for method in ("GET", "POST", "PUT", "DELETE"):
+        resp = client.request(method, "/no-such-thing")
+        assert resp.status_code == 404, f"{method}: {resp.status_code}"
+        assert resp.headers["content-type"].startswith("application/json"), method
+        assert resp.json()["detail"]
+        # No route answers this path for ANY method, so there is nothing
+        # honest to put in an Allow header.
+        assert "allow" not in resp.headers, f"{method}: {resp.headers.get('allow')}"
+
+    # Asking for HTML does not change the answer -- this is the request an
+    # `Accept`-negotiating version would have turned into an HTML page, and
+    # it is a real route (assets.py) rather than an unmatched one.
+    dead = client.get("/assets/nope.png", headers={"Accept": "text/html"})
+    assert dead.status_code == 404
+    assert dead.headers["content-type"].startswith("application/json")
+
+
 def test_request_validation_error_strips_the_location_prefix_for_every_loc_kind() -> None:
     """Regression test for a confirmed round-37 audit finding:
     _handle_validation_error's field-name construction only ever filtered

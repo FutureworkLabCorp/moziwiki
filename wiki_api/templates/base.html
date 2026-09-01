@@ -25,7 +25,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ title }}</title>
-<style>{{ CSS }}</style>
+{# A link, not the inline `<style>` element carrying the whole of `CSS` that
+   this line held until round 56: the global sheet is ~55 KB and was inlined
+   into every response, uncompressed and uncacheable, which came to 71% of a
+   page whose markdown body is empty. Still in `<head>` and not deferred, so
+   it is still render-blocking and there is no flash of unstyled content --
+   what changes is that the second page view gets it from the cache instead
+   of the wire. `CSS_URL` carries a `?v=<content hash>`; see templating.py
+   for why a hash and not a version string, and docs/SPEC.md §5.3.1 for the
+   measurement. -#}
+<link rel="stylesheet" href="{{ CSS_URL }}">
 {% block extra_head %}{% endblock %}
 </head>
 <body>

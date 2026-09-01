@@ -34,21 +34,67 @@ def test_root_that_is_a_regular_file_returns_clean_500(client, tmp_path: Path):
     assert isinstance(resp.json()["detail"], str)
 
 
-def test_write_page_content_triggering_simplercs_bug_returns_clean_500(client):
+def test_write_page_content_triggering_simplercs_bug_returns_a_clean_422(client):
     """Regression test for a confirmed round-6 audit finding: this exact
     ordinary, non-adversarial content used to crash write_page() with an
     unmapped pydantic ValidationError (PageRead(author=None, ...) against
     non-Optional str fields) instead of any JSON error shape this API
     normally produces -- see wiki_api/storage/local.py's write_page for
-    the SimpleRCS HEAD-detection bug this defends against."""
+    the SimpleRCS HEAD-detection bug this defends against.
+
+    A 422 rather than round 6's 500 since round 56: the request is now
+    refused BEFORE the commit instead of being detected after it, so
+    nothing is written and a reworded save succeeds. That makes this the
+    client's request to fix, which is what 422 says and 500 does not --
+    and 500 is the status a retry-on-5xx client is most likely to throw
+    straight back at a write the server deliberately refused.
+
+    The `detail` has to name the offending FIELD, because this app's own
+    editor alerts that string verbatim (`templates/js/edit_save.js`) and
+    "content" is the difference between an author who can find the
+    problem and one who cannot."""
     resp = client.put(
         "/pages/oncall.md",
         json={"content": "Reach out to whoever @admin is on call this week.\n", "message": "initial"},
     )
-    assert resp.status_code == 500
-    assert isinstance(resp.json()["detail"], str)
-    # The page must not have been created with corrupted (empty) content.
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert isinstance(detail, str)
+    assert "content" in detail
+    # The page must not have been created -- with corrupted content, or
+    # at all.
     assert client.get("/pages/oncall.md").status_code == 404
+
+
+def test_a_page_whose_author_header_cannot_be_stored_is_refused_and_not_created(client):
+    """Round 56. `X-Wiki-Author` lands in the same SimpleRCS block as the
+    content and can carry the same block-header marker on its own -- an
+    ordinary display name is enough ("whoever @admin"). The refusal has
+    to name `author`, since the content in this request is fine and an
+    author told to rephrase their text would be looking in the wrong
+    place."""
+    resp = client.put(
+        "/pages/notes.md",
+        json={"content": "an entirely ordinary page\n", "message": "initial"},
+        headers={"X-Wiki-Author": "whoever @admin"},
+    )
+    assert resp.status_code == 422
+    assert "author" in resp.json()["detail"]
+    assert client.get("/pages/notes.md").status_code == 404
+
+
+def test_an_ordinary_at_mention_is_still_saved_normally(client):
+    """Round 56 guard: the refusal above must stay narrow. An "@mention"
+    is ordinary prose in a wiki and only becomes a marker when the word
+    immediately before it ends in "ver"/"version" -- so the overwhelmingly
+    common case must be completely unaffected. Measured against the live
+    vault this ships with: 0 of its 113 pages are refused."""
+    resp = client.put(
+        "/pages/team.md",
+        json={"content": "Reach out to @admin for help.\n", "message": "initial"},
+    )
+    assert resp.status_code == 201
+    assert client.get("/pages/team.md").json()["content"] == "Reach out to @admin for help.\n"
 
 
 def test_validation_error_detail_is_a_plain_string_not_fastapis_error_list(client):
@@ -1844,3 +1890,55 @@ def test_a_delete_refused_by_the_live_file_guard_is_a_409_the_spec_declares(clie
     declared = client.app.openapi()["paths"]["/pages/{path}"]["delete"]["responses"]
     assert "409" in declared, "DELETE really returns 409 and the published contract has to say so"
     assert "404" in declared, "and 404, which it has always really returned"
+
+
+def test_deleting_an_externally_removed_page_over_http_needs_no_precondition(client, tmp_path: Path):
+    """The whole round-56 loop across the real HTTP surface, on the DEFAULT
+    fixture -- `require_write_preconditions=True`, which is what this
+    deployment runs.
+
+    `GET /external-changes` hands the caller a `version`, and the instinct is
+    to echo it back as `If-Match`. That is 412, and so is `"*"`: RFC 7232 §3.1
+    reads `"*"` as "the resource currently has some representation", and this
+    one has none. The bare DELETE is the shape that works, and 428 does not
+    fire for it -- a delete that discards nothing unread is not asked for a
+    precondition it could not have satisfied anyway.
+
+    The 412's body is the self-contradictory-looking one the route's own
+    OpenAPI description now warns about, and pinning it here is what keeps
+    that warning honest."""
+    client.put(
+        "/pages/notes/alpha.md",
+        json={"content": "alpha\n", "message": "first"},
+        headers={"If-None-Match": "*"},
+    )
+    (tmp_path / "wiki" / "notes" / "alpha.md").unlink()  # removed in Obsidian
+
+    reported = client.get("/external-changes").json()
+    assert [(c["path"], c["verdict"]) for c in reported["changes"]] == [("notes/alpha.md", "deleted")]
+    reported_version = reported["changes"][0]["version"]
+
+    echoing_the_report = client.delete("/pages/notes/alpha.md", headers={"If-Match": f'"{reported_version}"'})
+    assert echoing_the_report.status_code == 412, "no If-Match can be satisfied without a live representation"
+    body = echoing_the_report.json()
+    assert body["expected_version"] == body["current_version"] == reported_version, (
+        "the 412 echoes the same version on both sides -- documented on the route, because it "
+        "reads like a bug and is not one"
+    )
+    assert client.delete("/pages/notes/alpha.md", headers={"If-Match": "*"}).status_code == 412
+    assert client.delete("/pages/notes/alpha.md", headers={"If-Match": '"*"'}).status_code == 412
+
+    cleared = client.delete("/pages/notes/alpha.md")
+    assert cleared.status_code == 204, (
+        f"the bare DELETE is the documented fix and must not be a 428 either; got {cleared.status_code} {cleared.text}"
+    )
+
+    history = client.get("/pages/notes/alpha.md/history").json()
+    assert [e["message"] for e in history] == ["[deleted]", "first"], (
+        "a real tombstone on top of the page's real past -- not a replacement for it"
+    )
+    assert client.get("/pages/notes/alpha.md").status_code == 404
+    assert client.get("/external-changes").json()["changes"] == [], "the report is clear"
+
+    # And it does not become a way to delete the same history twice.
+    assert client.delete("/pages/notes/alpha.md").status_code == 404

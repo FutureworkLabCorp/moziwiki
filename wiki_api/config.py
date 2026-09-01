@@ -13,6 +13,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
 
+#: The level names `WIKI_LOG_LEVEL` accepts, enumerated rather than taken from
+#: `logging` itself. `logging.getLevelNamesMapping()` would also answer for
+#: any level a library happened to register (`TRACE`, `NOTICE`), which is a
+#: moving target set by whatever is installed; and the module's own
+#: `getLevelName()` cannot be used as a check at all -- see
+#: `Settings._reject_unknown_log_level`. `NOTSET` is deliberately absent: as
+#: `basicConfig(level=...)` it means "log everything", which is DEBUG under a
+#: name that reads like "off".
+_LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"})
+
 
 def _dotenv_keys(env_file: object) -> list[str]:
     """The variable names declared in `env_file`, or `[]` if unreadable.
@@ -429,6 +439,58 @@ class Settings(BaseSettings):
     temporary act — which is the whole reason it is a setting rather than
     something a client can decide per-request by omitting a header.
     """
+
+    log_level: str = "INFO"
+    """The level at which this process — and everything it imports — writes to stderr.
+
+    This is the ROOT logger's level, not `wiki_api`'s: `main.py` hands it to a
+    single `logging.basicConfig()` at import time, which is the only thing in
+    this deployment that configures logging at all (uvicorn's default
+    `LOGGING_CONFIG` declares `uvicorn*` and nothing else, so the root logger
+    it leaves behind has no handlers and sits at WARNING). Being root-level is
+    the deliberate trade and it has a measured cost: at INFO, libraries speak
+    too. Measured against a real `uvicorn wiki_api.main:app`, the whole of it
+    today is `mcp.server.streamable_http_manager`: two lines per process
+    (manager started, shutting down) plus one per MCP session opened. uvicorn's
+    own request lines are NOT duplicated -- its loggers declare
+    `propagate: false`. Nor does `--reload` add `watchfiles` lines, measured:
+    uvicorn's reloader is the PARENT process and never imports this module, so
+    nothing configures ITS root logger and `watchfiles.main`'s "N changes
+    detected" goes nowhere.
+
+    It is a `Settings` field rather than a bare `os.environ` read for two
+    reasons. First, `Settings` reads the `.env` file (`WIKI_ENV_FILE`) and
+    `os.environ` reads only the environment, so making this a field is what
+    keeps the line in `.env.example` from being a lie. Second, it is validated
+    at import time with everything else, so a bad value crashes the process
+    with pydantic's error instead of being discovered later.
+
+    INFO is the default because SPEC §4.5's fifth residual has exactly one
+    mitigation and it is an INFO line: an external writer that pauses between
+    chunks cannot be blocked or warned about, so a successful capture states
+    what it committed and leaves the judgement to whoever reads the log. Set
+    this above INFO and that mitigation is off. WARNING is not the default for
+    the reason the capture code gives at the log call itself — a warning on
+    every capture fires on every honest Obsidian edit, which is this
+    storage's supported workflow.
+    """
+
+    @field_validator("log_level")
+    @classmethod
+    def _reject_unknown_log_level(cls, value: str) -> str:
+        # `logging` will not do this for us. `getLevelName("INFOO")` does not
+        # raise -- it returns the STRING "Level INFOO", and `basicConfig`
+        # accepts it, producing a level no record can ever match: every log
+        # line in the process disappears, silently, and the process starts up
+        # looking healthy. That is the same failure shape as
+        # `_reject_negative_staleness` above (a value that reads like a
+        # setting and lands as an off switch), on the one mechanism SPEC
+        # §4.5's fifth residual has left. So the accepted set is enumerated.
+        normalized = value.strip().upper()
+        if normalized not in _LOG_LEVELS:
+            msg = f"WIKI_LOG_LEVEL must be one of CRITICAL/ERROR/WARNING/INFO/DEBUG, got {value!r}."
+            raise ValueError(msg)
+        return normalized
 
     mcp_allowed_hosts: str = ""
     """Comma-separated `Host` values the MCP endpoint accepts, or empty for any.

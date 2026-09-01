@@ -4,7 +4,7 @@
 #
 #   cp .env.example .env   # then set WIKI_MCP_TOKEN
 #   docker compose up -d --build
-#   # http://localhost:8000/wiki
+#   # http://localhost:8000
 
 services:
   wiki:

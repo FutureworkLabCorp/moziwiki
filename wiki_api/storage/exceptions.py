@@ -148,6 +148,51 @@ class StorageCorruptionError(WikiStorageError):
         super().__init__(f"Storage for {path!r} appears corrupted: {reason}")
 
 
+class UnstorableTextError(StorageCorruptionError):
+    """Raised when text a caller supplied cannot be committed to this
+    wiki's history format at all, refused BEFORE anything is written.
+    Round 56.
+
+    The parent class's other raise sites all report damage that has
+    already happened. This one reports damage that has been PREVENTED,
+    which is the whole point: SimpleRCS locates a block by an unanchored
+    `rfind` for `b"ver @"`/`b"version @"`, so an ordinary sentence can
+    carry a block header into the middle of a block and mis-locate it
+    permanently (see `storage/local.py`'s `_cannot_be_stored_in_srcs()`
+    for the two ways that happens and the measurements). Every earlier
+    defense fired after `commit()`, which cannot be undone -- so the page
+    was already unreadable, and often undeletable, by the time the client
+    heard about it.
+
+    Mapped to 422, unlike the 500 the parent gets: this one IS about the
+    request. A different request avoids it -- the same save with that one
+    phrase reworded goes through -- which is exactly the distinction the
+    parent's docstring uses to argue itself into a 500 ("a different
+    request wouldn't avoid it"). Nothing is wrong with the storage here.
+
+    Does NOT call `super().__init__`, deliberately, the same way
+    `LiveFileChangedError` above doesn't. The parent's "Storage for 'x.md'
+    appears corrupted" prefix would be false -- the storage is fine -- and
+    it is not a private detail: `templates/js/edit_save.js` alerts
+    `detail` verbatim, so that sentence is what an author gets told about
+    a page that is perfectly healthy and simply refused their wording.
+
+    The message names the field rather than the offending phrase. Echoing
+    the phrase back would be friendlier and is not worth it: the value can
+    be a whole document, and the marker can sit on any line of it.
+    """
+
+    def __init__(self, path: str, field: str) -> None:
+        self.path = path
+        self.field = field
+        self.reason = (
+            f"the {field} contains text this wiki's history format cannot store: a word ending in "
+            "'ver'/'version' immediately before an '@', or a line ending in 'ver '/'version '. "
+            "Nothing was saved -- rephrase that spot and save again"
+        )
+        WikiStorageError.__init__(self, f"Cannot save {path!r}: {self.reason}")
+
+
 class LiveFileChangedError(StorageCorruptionError):
     """Raised when a page's LIVE `.md` file was found to be somebody else's --
     replaced, or still being written -- *while* a `write_page()`/

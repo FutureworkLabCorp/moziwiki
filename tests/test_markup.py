@@ -1584,7 +1584,7 @@ def test_extract_wikilinks_a_single_line_dollar_dollar_span_is_unaffected():
     assert links[0].target == "RealLink"
 
 
-def test_an_unclosed_delimiter_leaves_the_extractor_agreeing_with_the_renderer():
+def test_an_unclosed_math_or_comment_delimiter_leaves_the_extractor_agreeing_with_the_renderer():
     """Was a "does not crash" test that asserted nothing about the ANSWER.
 
     Not crashing is the smaller half. The property that matters on this path
@@ -1592,19 +1592,36 @@ def test_an_unclosed_delimiter_leaves_the_extractor_agreeing_with_the_renderer()
     about what is a link -- and an unclosed delimiter is exactly where a
     masker can run away and swallow the rest of the document. Each case takes
     the renderer's verdict as the oracle rather than a hand-written
-    expectation, the same way the indented-code tests do."""
+    expectation, the same way the indented-code tests do.
+
+    The FENCE row this loop used to carry moved out from under the two-way
+    assertion in round 56, and the name lost "delimiter" with it -- see the
+    named case below for why a fence is the one delimiter where agreement is
+    no longer the property, and why that is not a regression."""
     from wiki_api.render import render_page_html  # noqa: PLC0415
 
     for name, content in (
         ("unclosed $$", "$$\nnever closes\n[[Real]]\n"),
         ("closed $$ then a link", "$$\nx\n$$\n\n[[Real]]\n"),
         ("link inside closed $$", "$$\n[[Real]]\n$$\n"),
-        ("unclosed code fence", "```\n[[Real]]\n"),
         ("unclosed %%comment%%", "%%\n[[Real]]\n"),
     ):
         extracted = [link.target for link in markup.extract_wikilinks(content)]
         rendered_as_link = 'class="wikilink' in render_page_html(content, ["Real.md"])
         assert bool(extracted) is rendered_as_link, f"{name}: extractor {extracted}, renderer {rendered_as_link}"
+
+    # An unclosed FENCE is the one delimiter where the extractor is allowed
+    # to over-report, and the asymmetry is deliberate (round 56). This
+    # scanner cannot tell a real top-level opener from one it invented out
+    # of a list item, a raw HTML block or a closer another pass had already
+    # blanked; when it invents one, running to end of document DELETED every
+    # link and tag the renderer really draws below it -- a missing backlink,
+    # a missing graph edge, and `move_page(rewrite_links=True)` reporting
+    # success over a link it never rewrote. So the body of an unclosed fence
+    # is put back, and this row buys a visible phantom instead.
+    unclosed_fence = "```\n[[Real]]\n"
+    assert 'class="wikilink' not in render_page_html(unclosed_fence, ["Real.md"])
+    assert [link.target for link in markup.extract_wikilinks(unclosed_fence)] == ["Real"]
 
 
 def test_extract_wikilinks_an_unclosed_math_block_does_not_permanently_disable_block_detection():
@@ -2485,7 +2502,11 @@ def test_alias_index_is_not_built_when_the_filename_resolves():
         "```\n[[InCode]]\n```",
         "~~~\n[[InCode]]\n~~~",
         "```python\n[[InCode]]\n```",  # info string on the fence
-        "unclosed fence below\n```\n[[InCode]]",  # runs to end of document
+        # An UNCLOSED fence used to be a row here. It is now a deliberate
+        # phantom instead -- see
+        # `test_an_unclosed_math_or_comment_delimiter_leaves_the_extractor_agreeing_with_the_renderer`,
+        # which took the coverage over as a named case. Flipping it in place
+        # was not possible: the body below asserts `== []` for every row.
     ],
 )
 def test_a_wikilink_inside_code_is_not_extracted(content: str):
@@ -3662,14 +3683,24 @@ def test_an_over_indented_line_does_not_close_a_fence():
     §4.5 (and `BlockParser.parse_fenced_code`) allow at most three spaces.
 
     A four-space-indented backtick run is code CONTENT, so this fence never
-    closes and the rest of the document is code. Ending the mask there left
-    a `[[Link]]` in a nested-fence example scanned as live markdown -- the
-    phantom-missing-page failure on a page documenting this wiki's own
-    syntax that `_mask_code()` exists to prevent.
+    closes there. Ending the mask on it left a `[[Link]]` in a nested-fence
+    example scanned as live markdown -- the phantom-missing-page failure on
+    a page documenting this wiki's own syntax that `_mask_code()` exists to
+    prevent.
+
+    The fixture below gained a real closer and a second link in round 56,
+    and had to: an unclosed fence now puts its body BACK, so the old
+    fixture (`"```\\ncode line\\n    ```\\n[[Real Page]] here\\n"`) reports
+    that link with the anchor correct AND with it loosened to `^[ \\t]*`, and
+    pins nothing. Measured on the shape below instead -- correct anchor
+    `["Real Page"]`; `^[ \\t]*` `["Phantom", "Real Page"]` with the round-56
+    rollback and `["Phantom"]` without it, so it discriminates in both
+    worlds. Flipping the old expectation to match the new behaviour was the
+    obvious move and the wrong one: it lets the mutation through.
     """
-    content = "```\ncode line\n    ```\n[[Real Page]] here\n"
-    assert _rendered_link_targets(content, ["Real Page.md"]) == []
-    assert extract_wikilinks(content) == []
+    content = "```\ncode line\n    ```\n[[Phantom]] here\n```\n[[Real Page]] after\n"
+    assert _rendered_link_targets(content, ["Real Page.md", "Phantom.md"]) == ["/wiki/Real%20Page.md"]
+    assert [link.target for link in extract_wikilinks(content)] == ["Real Page"]
 
     # A closer indented three spaces is still a closer, so the link after
     # it is real -- the fix must not swallow the rest of the document.
@@ -3819,6 +3850,20 @@ _LIVE_AFTER_A_MASK = [
     "<div>\n```\n</div>\n\nSee [[Alpha]] and #realtag\n",
     "<pre>\n```\n</pre>\n\nSee [[Alpha]] and #realtag\n",
     "<br>\n```\n\nSee [[Alpha]] and #realtag\n",
+    # Round 53, the same DELETION direction one level further out: three
+    # shapes where this scanner opens a fence nothing ever closes and used
+    # to claim the rest of the FILE for it.
+    #
+    # A list-opened fence, then its own closer, then an odd third run: the
+    # suppression ends on the closer and the third run reads as a fresh
+    # top-level opener.
+    "- ```\n```\n```\nSee [[Alpha]] and #realtag\n",
+    # `_LIST_FENCE_RE.sub()` runs BEFORE this scanner and had already
+    # blanked the indented closer, so the scanner never saw it.
+    "```\n- ```\n ```\nSee [[Alpha]] and #realtag\n",
+    # A type-6 HTML opener may interrupt a paragraph; this scanner only
+    # believes one at a block start, so it read the raw-HTML ``` as a fence.
+    "e\n<div\n```\n\nSee [[Alpha]] and #realtag\n",
 ]
 
 
@@ -3828,6 +3873,64 @@ def test_no_mask_deletes_a_link_or_tag_the_renderer_draws(content: str):
     assert (links, tags) == (["/wiki/Alpha.md"], ["realtag"]), f"premise: {content!r}"
     assert [link.target for link in extract_wikilinks(content)] == ["Alpha"]
     assert extract_tags(content) == {"realtag"}
+
+
+#: Fence SHAPES, generated the way `_LIST_SHAPES` is: the dimensions that
+#: decide where `mask_fenced_blocks()` thinks a fenced block ENDS, crossed.
+#: Fence character and run length; where the opener sits (on a list-item
+#: MARKER, indented inside an open item, at column 0, inside a blockquote);
+#: what follows the body (nothing, a closer at the opener's own indent, an
+#: over-indented run that is code CONTENT, a dedented column-0 run); one
+#: line before the opener (nothing, a raw HTML block, a table, a paragraph,
+#: a paragraph a type-6 opener then interrupts); and an odd extra run after
+#: the closer. The payload is always the last line.
+#:
+#: The extra run is the dimension that gives this corpus teeth -- with a
+#: single opener/closer pair the scanner and mistune agree everywhere and
+#: the whole thing passes with the round-56 rollback removed. Measured: 144
+#: of these 520 shapes render the payload live, and 24 of the 144 go red
+#: when the rollback is taken back out.
+_FENCE_SHAPES = tuple(
+    dict.fromkeys(
+        lead + opener + body + closer + tail + "See [[Alpha]] and #realtag\n"
+        for char in ("`", "~")
+        for run in (char * 3, char * 4)
+        for opener, body, at_indent in (
+            (f"- {run}\n", "  sample\n", f"  {run}\n"),
+            (f"- Example:\n  {run}\n", "  sample\n", f"  {run}\n"),
+            (f"{run}\n", "sample\n", f"{run}\n"),
+            (f"> {run}\n", "> sample\n", f"> {run}\n"),
+        )
+        for closer in ("", at_indent, f"    {run}\n", f"{run}\n")
+        for lead in ("", "<div>\n", "para\n<div\n", "| a | b |\n|---|---|\n", "para\n")
+        for tail in ("", f"{run}\n")
+    )
+)
+
+
+@pytest.mark.parametrize("content", _FENCE_SHAPES)
+def test_a_link_the_renderer_shows_is_never_dropped_by_fence_masking(content: str):
+    """The same one-directional safety property `_LIST_SHAPES` asserts, on
+    the masking pass that actually broke it.
+
+    The list rule survived its own 742 shapes intact; the fence scanner did
+    not survive these. Masking too little leaves a phantom -- a red link
+    somebody can see. Masking too much deletes a link from `PageRead.links`,
+    `get_backlinks()` and the graph with no symptom at all, and lets
+    `move_page(rewrite_links=True)` report success over a link it silently
+    skipped. So only that direction is asserted.
+
+    `_renderer_link_and_tag_targets` is the oracle rather than
+    `_renders_as_code()`, which every other masking test here uses. That
+    helper asks whether the page contains a `<pre><code>` ANYWHERE, and
+    every shape below opens a fence, so on this corpus it is true of the
+    live payloads too: measured, it skips all 144 of them and would leave
+    this test asserting nothing at all."""
+    links, tags = _renderer_link_and_tag_targets(content, _KNOWN)
+    if (links, tags) != (["/wiki/Alpha.md"], ["realtag"]):
+        return
+    assert [link.target for link in markup.extract_wikilinks(content)] == ["Alpha"], content
+    assert markup.extract_tags(content) == {"realtag"}, content
 
 
 #: The near-misses round 51's own fixes had to be narrowed for, kept as
@@ -3930,13 +4033,24 @@ def test_a_two_character_backtick_run_is_neither_a_fence_opener_nor_a_fence_clos
     backticks written out, never a slice of the pattern -- a guard derived
     from the constant it pins cannot see that constant loosen.
 
-    `_FENCE_CLOSE_RE`'s own `{3,}` was reported as the same gap and is not
-    one: re-measured, `{2,}` there changes NO output, because every site
-    that consults it compares run lengths afterwards
-    (`len(closer["fence"]) >= fence_len`) and `_nothing_is_open_above()`
-    reaches the same answer for a two-backtick line either way. So the
-    closer half below pins the LENGTH COMPARISON, which is the thing that
-    actually decides it -- dropping that clause makes this test fail.
+    `_FENCE_CLOSE_RE`'s own `{3,}` was reported as the same gap and is very
+    nearly not one: every site that consults it compares run lengths
+    afterwards (`len(closer["fence"]) >= fence_len`) and
+    `_nothing_is_open_above()` reaches the same answer for a two-backtick
+    line either way, so the closer half below pins the LENGTH COMPARISON,
+    which is the thing that actually decides it -- dropping that clause
+    makes this test fail.
+
+    Round 53 added the one consultation that does NOT compare lengths
+    afterwards -- the unclosed-fence rollback asks `_FENCE_CLOSE_RE` which
+    lines to leave blanked -- so this docstring's older "changes NO output"
+    is no longer quite true. Re-measured over the same 120,000 documents:
+    `{2,}` moves exactly one, `"~~~~\n$$\n``\nSee [[Alpha]] and #realtag\n``\n\tcode\n"`,
+    and it moves it in the PHANTOM direction (34,682 -> 34,683 documents
+    over-reporting, deletions unchanged at 20). One phantom is not worth a
+    guard of its own, and a guard on it would pin the rollback's shape
+    rather than the run length; the sentence is corrected instead of being
+    left to rot.
     """
     # Opener: `` on its own line is a paragraph, not a fence.
     opener = "``\n\n[[Real Target]] and #realtag\n"
@@ -3946,9 +4060,15 @@ def test_a_two_character_backtick_run_is_neither_a_fence_opener_nor_a_fence_clos
     assert [link.target for link in extract_wikilinks(opener)] == ["Real Target"]
     assert extract_tags(opener) == {"realtag"}
 
-    # Closer: `` inside a ``` block does not close it, so the block runs to
-    # end of document and neither link is real.
-    closer = "```\n[[Hidden]]\n``\n[[Also Hidden]]\n"
+    # Closer: a shorter run inside a longer fence does not close it, so both
+    # links stay inside one block. Written CLOSED (round 56): an unclosed
+    # fence now restores its own body, so the older unclosed fixture reported
+    # both links whether or not the length comparison was there, and pinned
+    # nothing. Measured on this one -- dropping
+    # `and len(closer["fence"]) >= fence_len` yields `["Also Hidden"]` with
+    # the round-56 rollback and without it, which is the first time this
+    # test's docstring claim above is actually true.
+    closer = "````\n[[Hidden]]\n```\n[[Also Hidden]]\n````\n"
     assert 'class="wikilink"' not in render_page_html(closer, ["Hidden.md", "Also Hidden.md"])
     assert extract_wikilinks(closer) == []
 

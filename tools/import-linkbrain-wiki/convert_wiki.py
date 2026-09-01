@@ -11,6 +11,23 @@ What actually has to change, and why:
    and the wiki's own prose refer to, and renaming them would be a second,
    unnecessary source of breakage.
 
+   **And the operands are in the other order.** A gollum link is
+   `[[Display|Target]]`; an Obsidian link is `[[Target|Display]]`. This pass
+   read operand 1 as the target from its first version, through the three
+   later rounds that edited this file, and the damage is not the broken link
+   you would expect: operand 1 was CANONICALIZED through the page index, so
+   it resolved -- cleanly, to the wrong page. Measured in the loaded vault:
+   19 links across 6 English pages, every one of them with the `-en` page in
+   operand 2, so a reader clicking a label reading `Source-Code-Map-en`
+   landed on the Korean twin. A link that resolves perfectly to the wrong
+   page is worse than a red one, because nothing reports it: both halves name
+   real pages, so `unresolved_links()` calls the corpus clean and
+   `ambiguous_targets()` sees nothing -- and `analyze_links.py`, the one
+   report that exists to say what an import will break, read the same wrong
+   operand and agreed. Rule 2 below had the order right from the first
+   version; the two rules disagreed with each other in this one file the
+   whole time. `source_link_parts()` is now the single reader for both.
+
 2. **Markdown relative links** (`[text](Page-Name)`) become `[[Page-Name|text]]`.
    Only when the target resolves to a real page -- the corpus contains
    regex snippets like `[a-z0-9](-?[a-z0-9])` that look identical to a
@@ -170,6 +187,32 @@ def build_page_index() -> dict[str, str]:
     return index
 
 
+def source_link_parts(inner: str) -> tuple[str, str]:
+    """Splits the inside of a SOURCE `[[...]]` into `(display, target)`.
+
+    **gollum puts the target SECOND.** gollum-lib's `parse_page_link_tag` does
+    `parts = tag.split('|').map(&:strip)[0..1]` and then `return parts[1],
+    parts[0]` -- operand 2 is the page, operand 1 is the label, and a third
+    field is discarded. Obsidian is the other way round (`[[Target|Display]]`),
+    which is why rule 2 above already flips the markdown-link case and why the
+    `[[...]]` case has to flip too.
+
+    Neither `partition("|")` nor `rpartition("|")`: both disagree with gollum
+    the moment a tag has more than one pipe -- `partition` would hand back
+    `"b|c"` as the target of `[[a|b|c]]` and `rpartition` would pick `c`, where
+    gollum takes `b` and throws `c` away. `split("|")` field [1] is the only
+    reading that matches.
+
+    SOURCE only. Pass 2 (`link_anchors()` and friends) reads pass 1's OWN
+    output, which is already in Obsidian order -- routing that through here
+    would flip every link a second time and undo this.
+    """
+    parts = [part.strip() for part in inner.split("|")]
+    if len(parts) == 1:
+        return "", parts[0]
+    return parts[0], parts[1]
+
+
 def parse_section_tags(index: dict[str, str]) -> dict[str, str]:
     """Reads Home.md's tables and maps each page stem to its section tag."""
     tags: dict[str, str] = {}
@@ -183,7 +226,7 @@ def parse_section_tags(index: dict[str, str]) -> dict[str, str]:
         if not current:
             continue
         for raw in WIKILINK_RE.findall(line):
-            stem = index.get(github_key(raw.split("|", 1)[0].strip()))
+            stem = index.get(github_key(source_link_parts(raw)[1]))
             if stem:
                 tags.setdefault(stem, current)
                 # An English twin inherits its Korean page's section.
@@ -195,15 +238,26 @@ def parse_section_tags(index: dict[str, str]) -> dict[str, str]:
 
 def rewrite_links(text: str, index: dict[str, str], stats: Counter) -> str:
     def wikilink(m: re.Match) -> str:
-        inner = m.group(1)
-        target, sep, alias = inner.partition("|")
-        stem = index.get(github_key(target.strip()))
+        display, target = source_link_parts(m.group(1))
+        stem = index.get(github_key(target))
         if not stem:
             stats["wikilink_unresolved"] += 1
-            return m.group(0)
-        if stem != target.strip():
+            # Still flipped: a gollum-ordered link left in an Obsidian vault
+            # could resolve by its DISPLAY half and send the reader there.
+            return f"[[{target}|{display}]]" if display else m.group(0)
+        if stem != target:
             stats["wikilink_rewritten"] += 1
-        return f"[[{stem}{sep}{alias}]]"
+        if not display:
+            return f"[[{stem}]]"
+        # The display half is NEVER canonicalized. It is the author's own
+        # wording, and canonicalizing it is exactly what turned this defect
+        # into `[[Korean-Page|English-Page]]` -- a shape no human writes --
+        # instead of leaving a merely mislabelled link. Measured: the source's
+        # `[[Source Code Map|Source-Code-Map-en]]` became
+        # `[[Source-Code-Map|Source-Code-Map-en]]`, which sends a reader
+        # clicking an `-en` label to the Korean twin.
+        stats["wikilink_pipe_flipped"] += 1
+        return f"[[{stem}|{display}]]"
 
     def mdlink(m: re.Match) -> str:
         label, target = m.group(1), m.group(2)
@@ -495,7 +549,12 @@ def collect_aliases(index: dict[str, str]) -> dict[str, list[str]]:
     found: dict[str, set[str]] = {}
     for path in sorted(SRC.glob("*.md")):
         for raw in WIKILINK_RE.findall(path.read_text(encoding="utf-8")):
-            spelling = raw.split("|", 1)[0].strip()
+            # Operand 2, the TARGET (`source_link_parts()`). Harvesting operand
+            # 1 collected DISPLAY LABELS as if they were page spellings, so
+            # `[[Source Code Map|Source-Code-Map-en]]` filed "Source Code Map"
+            # as an alias of the KOREAN page -- an alias minted from a label
+            # that was pointing somewhere else entirely.
+            spelling = source_link_parts(raw)[1]
             stem = index.get(github_key(spelling))
             if stem and spelling != stem:
                 found.setdefault(stem, set()).add(spelling)

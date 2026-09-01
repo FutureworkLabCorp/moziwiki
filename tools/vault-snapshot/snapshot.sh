@@ -48,6 +48,29 @@ die() { log "ERROR: $*"; STATUS_ERROR=$*; exit 1; }
 
 git_v() { git -C "$VAULT_ROOT" "$@"; }
 
+# How many pages a commit holds. Asked twice below -- once so a snapshot that
+# records no page is not written down as a success, once so such a snapshot is
+# not called restorable -- and both readings come from git rather than from the
+# filesystem, because what a backup is answerable for is what it COMMITTED.
+#
+# `-z` is not a style choice. `ls-tree`'s default output QUOTES any path with a
+# byte outside ASCII -- `"\355\225\234...md"` -- and the last character of that
+# is the closing quote, so `/\.md$/` does not match. Measured on the live vault:
+# 112 quoted, 113 with `-z` (the one that drops out is `첨부 미리보기 샘플.md`).
+# On a vault whose pages are named in the language this wiki is written in, that
+# is not a rounding error -- it counts a hundred pages as none, which makes the
+# floor below both useless (an emptied vault reads the same as a full one) and a
+# LIAR (one ordinary page deleted takes the count from 1 to 0 and raises the
+# alarm). The two failures arrive together, which is why the flag is the first
+# thing this comment says.
+#
+# And not `-- '*.md'`: an `ls-tree` pathspec matches a leading path component,
+# not a glob, so that spelling answers 0 for every vault (measured).
+pages_at() {   # <repo> <rev> -> how many `.md` paths that commit's tree holds
+    git -C "$1" ls-tree -r --name-only -z "$2" 2>/dev/null |
+        tr '\0' '\n' | sed -n '/\.md$/p' | wc -l | tr -d ' '
+}
+
 [ -d "$VAULT_ROOT" ] || die "VAULT_ROOT does not exist: $VAULT_ROOT"
 
 # --- status file -------------------------------------------------------------
@@ -535,6 +558,44 @@ else
     fi
 fi
 
+# The floor under the OTHER direction. The `$add_error` check above refuses to
+# file a partial add as a success; nothing refused to file an empty one. An
+# `rm -rf wiki_data/*` in the wrong shell, a sync client resolving a conflict by
+# deleting, a restore unpacked one directory too high -- each of those is a
+# perfectly ordinary `git add -A` of a vault with no page left in it, and this
+# script committed it, pushed it, and (measured on a throwaway vault emptied of
+# its pages) went on to log `restore verified: 2 files byte-identical and
+# nothing in the vault outside them` -- the two being the `.gitattributes` and
+# `.gitignore` init-vault-repo.sh plants -- with `last_error: null` and the
+# wiki's banner reading `ok`. The snapshot
+# repo still HAS every page, one commit back. What it stopped having is anyone
+# being told, and the window to notice is however long it takes the next tick to
+# make that commit the norm.
+#
+# Absolute zero, not a proportion. A proportional floor would have fired on the
+# 106-page import and fires on every namespace reorganisation, and a warning
+# that goes off on legitimate work spends the banner budget §9.6 is deliberate
+# about -- the same reasoning that keeps `absent` from being alarming.
+#
+# The state is read from git and not from the status file, which is what makes
+# this stick without a flag to keep. An emptied vault does not change again by
+# itself, so the next tick commits nothing, HEAD stays put, and the same two
+# counts give the same answer every tick until somebody restores. Putting the
+# pages back clears it for the same reason -- nothing remembers that it fired.
+# The parent condition is what keeps a new install quiet: an unborn parent
+# counts zero, so a vault that never held a page never claims to have lost one.
+#
+# WARNING, not ERROR: `log "ERROR:"` in this script belongs to `die()`, and this
+# run exits 0 and pushes. Neither the commit nor the push is blocked. The
+# deletion is what the vault says, and a replica that argues with the vault has
+# started being a sync channel -- the one thing the header rules out.
+_pages=$(pages_at "$VAULT_ROOT" HEAD)
+_pages_before=$(pages_at "$VAULT_ROOT" HEAD^)
+if [ "$_pages" = 0 ] && [ "$_pages_before" != 0 ]; then
+    log "WARNING: the snapshot holds NO page -- the commit before it held $_pages_before"
+    STATUS_ERROR="the snapshot holds no page at all -- the commit before it held $_pages_before. Restore from the snapshot repo before the vault changes again${STATUS_ERROR:+ (also: $STATUS_ERROR)}"
+fi
+
 # --- step 4: push ------------------------------------------------------------
 # Runs even when nothing was committed: a push that failed on an earlier tick
 # should get another chance without waiting for the next edit.
@@ -701,9 +762,23 @@ run_verify() {
     _dirty=$(git -C "$_tmp/clone" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
     _files=$(git -C "$_tmp/clone" ls-files 2>/dev/null | wc -l | tr -d ' ')
     _fsck=$(git -C "$_tmp/clone" fsck --no-progress --no-dangling 2>&1)
+    # Asked of the CLONE, never of the vault: §9.6's rule is that the checker
+    # has to be something other than the thing being checked, and every other
+    # clause here obeys it. A clone is a FULL clone, so `HEAD^` resolves.
+    _clone_pages=$(pages_at "$_tmp/clone" HEAD)
+    _clone_pages_before=$(pages_at "$_tmp/clone" HEAD^)
 
     [ "$_clone_head" = "$_head" ] || { rm -rf "$_tmp"; echo "clone HEAD $_clone_head != vault HEAD $_head"; return 1; }
     [ "$_files" -gt 0 ] 2>/dev/null || { rm -rf "$_tmp"; echo "clone contains no tracked files"; return 1; }
+    # "Some tracked file" is a weaker claim than it reads as: `init-vault-repo.sh`
+    # plants `.gitattributes` and `.gitignore` itself, so the clause above is
+    # satisfied by a snapshot that restores into a vault with NOT ONE PAGE in
+    # it -- and the byte comparison then finds those two files byte-identical
+    # and says so. What the weekly proof is for is that a restore gives back the
+    # WIKI, and a wiki is its pages. Same absolute floor and same parent
+    # condition as the commit-time check above, for the same reasons.
+    [ "$_clone_pages" -gt 0 ] 2>/dev/null || [ "$_clone_pages_before" = 0 ] ||
+        { rm -rf "$_tmp"; echo "a restore from this snapshot produces no page -- $_files tracked file(s), and init-vault-repo.sh plants two of those itself; the commit before HEAD held $_clone_pages_before"; return 1; }
     [ "$_dirty" = "0" ] || { rm -rf "$_tmp"; echo "a fresh clone is already dirty ($_dirty paths)"; return 1; }
     [ -z "$_fsck" ] || { rm -rf "$_tmp"; echo "git fsck reported: $(printf '%s' "$_fsck" | head -n1)"; return 1; }
 

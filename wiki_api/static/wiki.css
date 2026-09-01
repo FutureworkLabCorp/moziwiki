@@ -630,6 +630,12 @@ _MAX_SEGMENT_BYTES). */
 }
 .page-list li:last-child { border-bottom: none; }
 .backlinks li { padding: 0.25em 0; }
+/* The backlinks rail is a `<details>` -- see templates/view_page.html for why
+   (it is Obsidian's own backlinks-pane shape, and the fold is what keeps the
+   wiki-wide scan off the page load, docs/SPEC.md §4.1). */
+.backlinks-panel summary { cursor: pointer; }
+.backlinks-panel summary h2 { display: inline; }
+.backlinks-status:not(:empty) { color: var(--ink-dim); font-style: italic; margin: 0.5rem 0; }
 /* overflow-wrap: renders author/commit-message text (_macros.html's
 `meta_text` macro), neither of which has a whitespace requirement --
 author comes from the X-Wiki-Author request header (dependencies.py, length-capped but
@@ -784,10 +790,15 @@ document while the source pane stays put. */
 }
 /* The first block inside the pane must not push it down with its own top
 margin -- an article's opening heading or paragraph would otherwise leave a
-gap that looks like the render started late. (Spelled in words, not as a tag:
-this stylesheet is inlined into every page, so a tag name written literally in
-a comment here becomes a substring of every response -- which is exactly how
-this comment first broke the page view's own "exactly one h1" assertion.) */
+gap that looks like the render started late. (Spelled in words, not as a tag,
+and left that way: this file used to be inlined into every response, so a tag
+name written literally here became a substring of every page -- which is
+exactly how this comment first broke the page view's own "exactly one h1"
+assertion. Round 56 moved this sheet to `/static/wiki.css` and a `<link>`, so
+the constraint no longer BINDS here. It still binds in `office.css` and
+`templates/js/*.js`, which are still inlined verbatim; their headers say so.
+The wording stays because it costs nothing and the alternative is finding out
+whether the constraint came back the hard way.) */
 .editor-preview > :first-child { margin-top: 0; }
 
 /* Drop target. Only the ring changes -- not the layout, not the font size,
@@ -839,6 +850,17 @@ would otherwise show as a hairline between the two. */
 }
 
 .wiki-toolbar { margin: 0.9rem 0; display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
+/* The editor's "Your name" field. WIDTH ONLY, and that restriction is the
+whole point of this rule existing separately rather than being folded into
+the shared input rule below: an id selector outscores that shared selector,
+and test_form_control_borders_clear_wcag_non_text_contrast_in_both_themes
+reads only THAT rule's body. A border/background/color declared here would
+silently win against the exact declarations the test checks, taking this
+field out of the guard's reach without ever failing it. So everything
+visual about this input lives below and nothing is repeated here.
+`flex: 0 1 15rem` instead of the shared `flex: 1` so a name stays a
+name-sized box and the edit summary beside it keeps the rest of the row. */
+#wiki-author { flex: 0 1 15rem; }
 .wiki-toolbar input[type="text"] {
   flex: 1; min-width: 12rem; padding: 0.5em 0.7em; border: 1px solid var(--control-border); border-radius: 4px;
   background: var(--bg); color: var(--ink); font-family: inherit;

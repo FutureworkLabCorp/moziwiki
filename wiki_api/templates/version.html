@@ -29,7 +29,30 @@
 {% block body %}
 <h1>{{ path }} @ v{{ version }}</h1>
 {{ m.doc_header(path, badge=m.version_badge(version)) }}
-<p class="meta">{{ m.page_link(path) }} · <a href="/wiki/{{ path|urlpath }}/history">history</a></p>
+{# This comment's OPENING delimiter deliberately omits the whitespace-
+   stripping hyphen while its closing one keeps it, the same way
+   edit_page.html's script comment does: the comment sits between two
+   emitted lines, so stripping before it would swallow the newline after
+   doc_header's output, and the `</p>\n<pre>` shape right below is what
+   two round-44 tests anchor on.
+
+   The third link is the ONLY way back, anywhere in this app: SimpleRCS is
+    the project's sole version control and every screen is built on per-page
+    history, yet until round 56 this screen showed an old version in a `<pre>`
+    and offered no way to act on it -- putting one back meant selecting the
+    text and pasting it into the editor by hand.
+
+    A LINK, not a "Revert" button, and that is the whole design: it lands the
+    author in the ordinary editor with the old text loaded, so they SEE what
+    is about to be written and can amend it before saving. A one-click button
+    would be a second write path (this app has one, `PUT /pages/{path}`) and
+    would write without showing. Saving from there appends a NEW version;
+    nothing in the history is removed or rewritten.
+
+    `?version=` prefills CONTENT ONLY -- see `edit_page_view`'s comment for
+    why the save still carries the LIVE page's ETag as `If-Match` (sending
+    this historical one back 412s for every version that isn't HEAD). -#}
+<p class="meta">{{ m.page_link(path) }} · <a href="/wiki/{{ path|urlpath }}/history">history</a> · <a href="/wiki/{{ path|urlpath }}/edit?version={{ version|urlpath }}">edit from this version</a></p>
 <pre>
 {{ content }}</pre>
 {% endblock %}

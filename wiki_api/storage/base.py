@@ -402,8 +402,22 @@ class ExternalChange:
 
     A verdict is never acted on here. `reason` carries the sentence a person
     needs to decide, because the fix differs completely between the two:
-    a delete wants `delete_page()` to record a real tombstone, a rename wants
-    `move_page()` so the history follows its page.
+
+    - `deleted` is ONE `delete_page()` call with no `if_match`. It records a
+      real tombstone on the orphaned history and nothing else -- there is no
+      file left to remove. Send no precondition: this page has no live
+      representation, so no `If-Match` value can be satisfied and every one
+      of them is a `PageConflictError` (412), the wildcard `"*"` included.
+    - `renamed` is a `move_page()`, but NOT from the reported path as it
+      stands: that path has no live file either, so calling it there raises
+      `PageNotFoundError`. Put the file back under its old name first --
+      outside the wiki, the same way it left -- and then move it. If the
+      destination already picked up a capture commit from a `reconcile()`
+      sweep, that one duplicate `.srcs` has to be removed by hand before the
+      move; nothing in this API removes a history, by design.
+
+    Both procedures are spelled out in docs/SPEC.md section 9.8, which also
+    records what the second one costs.
     """
 
     path: str
@@ -689,6 +703,31 @@ class WikiStorage(ABC):
         implementations should seed one real version with the page's
         current content before the tombstone, so this guarantee holds even
         then rather than leaving a "deleted" entry with nothing behind it.
+
+        TWO SUCCESS SHAPES, and the second one is why this is spelled out
+        (round 56). The ordinary one removes a live file and tombstones its
+        history. The second takes a path that has a history but NO live file
+        -- history someone orphaned by deleting or renaming the file outside
+        the wiki, which is exactly what `external_changes()` reports -- and
+        records the tombstone alone, touching no file at all. Without it the
+        report named a fix that did not exist: implementations raised
+        `PageNotFoundError` for precisely the paths the report listed, so
+        an entry once raised could never be cleared, and on a deployment
+        whose only human-facing rename and delete surface is a file manager
+        that is every entry.
+
+        Still `PageNotFoundError`, in both shapes: a path with no history at
+        all, a history with a valid file but zero commits, and a history
+        whose HEAD is ALREADY a tombstone. The last one is not politeness
+        about a redundant call -- a second `[deleted]` stamped over a
+        `[moved to <dest>]` would erase the only record of where that page
+        went.
+
+        Implementations must not create the live file, or resurrect one that
+        reappeared mid-call, to satisfy the second shape. A file that comes
+        back during the call (an editor's undo, a sync client reverting the
+        delete upstream) means the caller's premise is gone, and the honest
+        answer is to refuse rather than to delete something nobody read.
 
         `require_precondition`: as on `write_page` -- when true, deleting a
         page that exists without an `if_match` is rejected with
