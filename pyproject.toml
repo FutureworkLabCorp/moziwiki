@@ -83,7 +83,7 @@ only-include = ["src/moziwiki"]
 packages = ["src/moziwiki/moziwiki"]
 
 [tool.ruff]
-src = ["src/moziwiki"]
+src = ["src/moziwiki", "scripts"]
 line-length = 120
 target-version = "py313"
 
@@ -137,11 +137,11 @@ ignore = [
 # below the scrub.
 "tests/conftest.py" = ["E402"]
 
-"tools/**/*.py" = [
+"scripts/**/*.py" = [
     "T201", # print — these are one-shot CLI scripts whose stdout IS the interface
 ]
 
 [tool.pytest.ini_options]
 # `tests/test_main.py` imports from `tests.test_editor`, and a bare `pytest`
-# does not put the repository root on `sys.path`.
-pythonpath = ["."]
+# does not put the repository root on `sys.path`. `scripts/` is not a package.
+pythonpath = [".", "scripts"]

@@ -240,7 +240,7 @@ def test_the_same_writes_are_not_refused_from_the_wikis_own_pages(client: TestCl
 
 def test_a_scripted_client_that_sends_no_fetch_metadata_still_writes(client: TestClient) -> None:
     """Absent `Sec-Fetch-*` passes, deliberately: curl, the importer under
-    `tools/import-linkbrain-wiki/` and MCP clients send none of it, and they
+    `scripts/import-linkbrain-wiki/` and MCP clients send none of it, and they
     are the callers SPEC §3's "trusted internal network" argument really does
     cover.
 

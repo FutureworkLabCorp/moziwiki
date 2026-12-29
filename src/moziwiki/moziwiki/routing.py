@@ -158,7 +158,7 @@ class CrossSiteWriteGuard:
     `.env.example` line.
 
     **A missing header passes.** That is deliberate. curl, the importer
-    under `tools/import-linkbrain-wiki/`, MCP clients and every other
+    under `scripts/import-linkbrain-wiki/`, MCP clients and every other
     non-browser caller send no fetch metadata at all, and those are exactly
     the callers the "trusted network" argument really does cover. It is not
     a hole a page can walk through, because a page cannot suppress the

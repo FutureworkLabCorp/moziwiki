@@ -1,6 +1,6 @@
 """Copies a git wiki, such as a GitHub Wiki checkout, into a folder with RCS history.
 
-    python -m moziwiki.export_rcs <git repository> <new folder>
+    uv run python scripts/export_rcs.py <git repository> <new folder>
 
 Every file of the last commit is copied. Every page gets an `RCS/<page>,v` with
 one revision per commit: its text, author, date, message and, as `commitid`, the
@@ -90,7 +90,7 @@ def export(source: Path, target: Path, rcs_dir: str = "RCS") -> tuple[int, int]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="python -m moziwiki.export_rcs", description=__doc__.split("\n", 1)[0])
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("source", type=Path, help="git repository of the wiki; it is only read")
     parser.add_argument("target", type=Path, help="folder to create")
     parser.add_argument("--rcs-dir", default="RCS", help="name of the history folders, as in WIKI_RCS_DIR")

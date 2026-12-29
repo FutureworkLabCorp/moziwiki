@@ -63,7 +63,7 @@ WIKI_ENGINE=rcslite WIKI_ROOT=./wiki_data uv run python -m uvicorn moziwiki.main
 git으로 관리하던 위키는 이력째 옮길 수 있다. 커밋 하나가 버전 하나가 되고, 원본 저장소는 읽기만 한다.
 
 ```bash
-uv run python -m moziwiki.export_rcs ./REPO.wiki ./wiki-rcs    # 두 번째는 새 폴더. 이력 폴더 이름은 --rcs-dir .rcs
+uv run python scripts/export_rcs.py ./REPO.wiki ./wiki-rcs    # 두 번째는 새 폴더. 이력 폴더 이름은 --rcs-dir .rcs
 ```
 
 ### 설정 (`.env`)
@@ -203,7 +203,6 @@ src/moziwiki/moziwiki/
   routing.py                    # HeadAsGetMiddleware — 모든 GET 라우트에 HTTP HEAD 지원 (ASGI 계층)
   schemas.py                    # Pydantic 요청/응답 모델
   markup.py                      # 프론트매터/위키링크/태그 추출 — 순수 함수(렌더 파이프라인 없음; mistune 패턴 상수는 가져다 쓴다)
-  export_rcs.py                   # git 위키를 RCS 이력의 폴더로 옮기는 명령
   office.py                       # .xlsx/.docx를 '데이터'로 읽는다 (표준 라이브러리만) — HTML은 매크로가 만든다
   render.py                       # mistune 파이프라인 조립 (위키링크/태그/콜아웃/블록참조/수식 플러그인)
   callout.py, blockref.py          # 옵시디언 콜아웃 / 블록 참조 — mistune 커스텀 그래머 플러그인
@@ -237,7 +236,11 @@ src/moziwiki/moziwiki/
     vendor/mermaid.min.js                    # ```mermaid 다이어그램용, self-host — 3.5MB라 다이어그램 있는 페이지에서만 로드
 ```
 
-`tools/import-linkbrain-wiki/`는 위키 엔진이 아니라 linkBrain-server의 GitHub Wiki를 이 위키로 옮기는 일회성 변환기다 — 그 디렉토리의 README 참고.
+`scripts/`에는 한 번 쓰고 마는 것을, `tools/`에는 계속 쓰는 것을 둔다. 둘 다 엔진이 아니라서 PyPI 패키지와 도커 이미지에는 들어가지 않는다.
+
+`scripts/export_rcs.py`는 git 위키를 RCS 이력의 폴더로 옮긴다(위 "RCS로 이력 남기기").
+
+`scripts/import-linkbrain-wiki/`는 위키 엔진이 아니라 linkBrain-server의 GitHub Wiki를 이 위키로 옮기는 일회성 변환기다 — 그 디렉토리의 README 참고.
 
 `tools/vault-snapshot/`도 엔진이 아니라 그 옆에서 도는 백업 잡이다 — Vault를 자기 자신의 git 저장소로 스냅샷한다(아래 "Vault 백업").
 
