@@ -18,7 +18,7 @@
   Two kinds of use site, and this comment said "reserved for" the first
   of them until office.css needed the second:
     1. A SOLID FILL with fixed-white text on top -- buttons, the HEAD
-       badge, the skip-link, the wordmark's ".srcs" pill.
+       badge, the skip-link, the wordmark's pill.
     2. A FOREGROUND on a LIGHT-LOCKED surface -- office.css's
        `--paper-accent`, the Office preview's selected-cell outline and
        its highlighted column letter. That surface is white in both
