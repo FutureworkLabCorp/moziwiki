@@ -31,7 +31,7 @@
     `<span class="version-badge">v</span>`, a single stray "v" with no
     version number after it, on every wiki-wide listing screen and the
     page's own header. -#}
-<span class="version-badge{% if head %} head{% endif %}">{% if not version %}unversioned{% else %}v{{ version }}{% endif %}</span>
+<span class="version-badge{% if head %} head{% endif %}">{% if not version %}unversioned{% else %}{{ version|version_label }}{% endif %}</span>
 {%- endmacro %}
 
 {% macro page_url_script() -%}

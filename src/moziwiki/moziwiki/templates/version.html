@@ -27,7 +27,7 @@
     rule instead, so `content` -- including any leading blank line(s) of its
     own -- renders untouched. Don't reflow this. -#}
 {% block body %}
-<h1>{{ path|page_name }} @ v{{ version }}</h1>
+<h1>{{ path|page_name }} @ {{ version|version_label }}</h1>
 {{ m.doc_header(path, badge=m.version_badge(version)) }}
 {# This comment's OPENING delimiter deliberately omits the whitespace-
    stripping hyphen while its closing one keeps it, the same way

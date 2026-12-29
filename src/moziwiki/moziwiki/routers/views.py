@@ -136,7 +136,7 @@ from moziwiki.storage.exceptions import (
     StorageMisconfiguredError,
     VersionNotFoundError,
 )
-from moziwiki.templating import error_response, html_response
+from moziwiki.templating import error_response, html_response, version_label
 
 router = APIRouter(include_in_schema=False)
 
@@ -1037,7 +1037,7 @@ def version_view(path: str, version: str, storage: Annotated[WikiStorage, Depend
     path = page.path
     return html_response(
         "version.html",
-        title=f"{markup.page_name(path)} @ v{version}",
+        title=f"{markup.page_name(path)} @ {version_label(version)}",
         path=path,
         version=version,
         content=page.content,

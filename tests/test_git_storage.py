@@ -336,3 +336,26 @@ def test_the_screens_accept_commit_hashes(storage: GitFileStorage) -> None:
         assert client.get("/recent-changes").json()[0]["version"] == b
     finally:
         app.dependency_overrides.clear()
+
+
+def test_screens_show_a_short_hash_and_link_to_the_full_version(storage: GitFileStorage) -> None:
+    version = storage.write_page("a.md", "x\n", author="a").version
+    storage.write_page("a.md", "y\n", author="a")
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
+        client = TestClient(app)
+        history = client.get("/wiki/a/history").text
+        assert f'class="version-badge">{version[:7]}<' in history
+        assert f"/wiki/a/versions/{version}" in history
+        assert f"@ {version[:7]}</h1>" in client.get(f"/wiki/a/versions/{version}").text
+        editor = client.get(f"/wiki/a/edit?version={version}").text
+        assert f">{version[:7]}</a>" in editor and f'value="Revert to {version[:7]}"' in editor
+        # The short form is what a reader copies into the diff form.
+        assert "+y" in client.get(f"/wiki/a/history?a={version[:7]}&b={storage.read_page('a.md').version[:7]}").text
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_simplercs_versions_keep_their_prefix(client: TestClient) -> None:
+    client.put("/pages/a.md", json={"content": "x\n"})
+    assert 'class="version-badge head">v1.0<' in client.get("/wiki/a").text

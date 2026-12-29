@@ -233,6 +233,15 @@ def format_date(date: str) -> str:
     return date
 
 
+def version_label(version: str) -> str:
+    """How a version reads on a screen: `v1.2` for SimpleRCS, `ddad285` for git.
+
+    For display only. Links and `If-Match` carry the full version, because seven
+    digits can come to name two commits.
+    """
+    return f"v{version}" if "." in version else version[:7]
+
+
 env = Environment(
     loader=FileSystemLoader(TEMPLATE_DIR),
     # Explicit `default=True` on top of the `.html` mapping: the templates
@@ -277,6 +286,7 @@ env.filters["page_url"] = markup.page_url
 env.filters["page_name"] = markup.page_name
 env.globals["PAGE_URL_KEEPS_MD"] = markup.PAGE_URL_KEEPS_MD
 env.filters["format_date"] = format_date
+env.filters["version_label"] = version_label
 # The spreadsheet gutter's column headers: `0` -> `A`, `26` -> `AA`. A filter
 # rather than a precomputed list on the `Sheet` dataclass, because the labels
 # are a pure function of an index over a fixed alphabet -- nothing about them
