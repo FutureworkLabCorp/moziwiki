@@ -53,7 +53,7 @@ git 위키를 이력째 SimpleRCS(`.srcs`)로 바꿀 수도 있다. 커밋 하�
 uv run python scripts/export_srcs.py ./REPO.wiki ./wiki-srcs    # 두 번째는 새 폴더
 ```
 
-SimpleRCS가 옛 버전을 틀리게 돌려줄 문서가 있으면 그 문서 이름을 알리고 멈춘다. 그런 위키는 아래의 RCS로 옮긴다.
+SimpleRCS가 옛 버전을 틀리게 돌려줄 문서나 UTF-8이 아닌 옛 버전이 있으면 그 문서 이름을 알리고 멈춘다. 그런 위키는 아래의 RCS로 옮긴다. `.srcs`의 날짜에는 시간대가 없으니 위키 서버와 시간대가 다르면 `TZ=UTC`처럼 서버의 시간대를 앞에 붙인다.
 
 ### RCS로 이력 남기기
 

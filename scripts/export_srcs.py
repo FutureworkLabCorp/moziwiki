@@ -25,7 +25,7 @@ def _history(revisions: list[Revision]) -> bytes | None:
     try:
         for revision in revisions:
             rcs.commit(
-                _for_simple_rcs(revision.text.decode(errors="replace")),
+                _for_simple_rcs(revision.text.decode()),
                 author=revision.author,
                 log=revision.message,
                 # Local time without an offset, as the wiki itself writes it.
@@ -35,7 +35,7 @@ def _history(revisions: list[Revision]) -> bytes | None:
         stored = SimpleRCS(data)
         # `verify()` rebuilds every version it finds and compares its hash.
         return data if len(stored.log()) == len(revisions) and stored.verify() else None
-    except SimpleRCSCorruptionError:
+    except (SimpleRCSCorruptionError, UnicodeDecodeError):
         return None
 
 
