@@ -408,7 +408,7 @@ class GnuRcs(RcsLite):
 
         data = self._read()
         rcs = _parse(data)  # all of it: `rcs` and `ci` can crash on a damaged file
-        trunk = rcs.trunk
+        trunk = rcs.trunk[:1]
         if trunk:
             # `ci` wants the lock; one left by somebody else is broken first.
             if any(lock.endswith(f":{trunk[0].num}") for lock in data[rcs.locks].decode().split()):

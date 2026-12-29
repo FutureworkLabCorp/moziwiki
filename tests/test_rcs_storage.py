@@ -304,6 +304,16 @@ def test_a_revision_is_never_older_than_the_one_before(tmp_path: Path, engine: t
     assert newer["date"] == older["date"]
 
 
+@pytest.mark.parametrize("engine", ENGINES)
+def test_only_the_newest_revision_holds_back_the_date(tmp_path: Path, engine: type[RcsLite]) -> None:
+    path = tmp_path / "a.md,v"
+    data = append_revision(b"", b"x\n", author="a", log="", date=datetime(2020, 1, 1, tzinfo=UTC))
+    data = append_revision(data, b"y\n", author="a", log="", date=datetime(2021, 1, 1, tzinfo=UTC))
+    path.write_bytes(data.replace(b"2020.01.01", b"2099.01.01"))
+    engine(path).commit("z", author="a")
+    assert not engine(path).log(limit=1)[0]["date"].startswith("2099")
+
+
 @pytest.mark.parametrize("phrase", [b"", b"note\t@\ndesc\n@@\n@;\n"])
 def test_the_newest_revision_is_the_same_read_alone(phrase: bytes) -> None:
     data = b""
