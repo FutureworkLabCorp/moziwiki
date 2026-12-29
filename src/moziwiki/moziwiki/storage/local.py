@@ -2033,6 +2033,13 @@ class LocalFileStorage(WikiStorage):
     def _history_fs_path(self, rel_path: str) -> Path:
         return self.root / self.history_dirname / f"{rel_path}{_HISTORY_SUFFIX}"
 
+    def _open_history(self, history_path: Path) -> SimpleRCS:
+        """The one place a history file is opened; `RcsFileStorage` opens its own format here."""
+        return SimpleRCS(str(history_path))
+
+    def _history_is_unreadable(self, history_path: Path, entries: list[dict]) -> bool:
+        return _history_predates_the_carriage_return_fold(history_path, entries)
+
     def _lock_for(self, rel_path: str) -> threading.Lock:
         # Keyed on the NFC-normalized path, not the raw `rel_path` string
         # itself -- `rel_path` stays whatever composition the caller/
@@ -3983,7 +3990,7 @@ class LocalFileStorage(WikiStorage):
         # `rcs.log()` failed" without a second nested try.
         rcs = None
         try:
-            rcs = SimpleRCS(str(history_path))
+            rcs = self._open_history(history_path)
             entries = rcs.log(limit=1)
         except OSError:
             logger.warning("_head_meta: permission/OS error opening %s; treating as unknown", history_path)
@@ -6073,7 +6080,7 @@ class LocalFileStorage(WikiStorage):
 
             try:
                 history_path.parent.mkdir(parents=True, exist_ok=True)
-                rcs = SimpleRCS(str(history_path))
+                rcs = self._open_history(history_path)
             except OSError as exc:
                 # Most commonly: this path collides with an existing page
                 # used as a directory prefix (e.g. 'foo.md' then
@@ -6798,7 +6805,7 @@ class LocalFileStorage(WikiStorage):
             self._check_no_history_directory_collision(rel_path)
             try:
                 history_path.parent.mkdir(parents=True, exist_ok=True)
-                rcs = SimpleRCS(str(history_path))
+                rcs = self._open_history(history_path)
             except OSError as exc:
                 # Same guard as write_page()'s identical construction (see
                 # that call's own comment) -- this one was the sole
@@ -7414,7 +7421,7 @@ class LocalFileStorage(WikiStorage):
             # nested try.
             rcs = None
             try:
-                rcs = SimpleRCS(str(history_path))
+                rcs = self._open_history(history_path)
                 # Always the FULL, unlimited log here -- `limit` is applied
                 # by slicing `entries` further down, AFTER the corruption
                 # checks below have already run over the whole chain --
@@ -7559,7 +7566,7 @@ class LocalFileStorage(WikiStorage):
             # sit outside this method's existing `except OSError` branch.
             rcs = None
             try:
-                rcs = SimpleRCS(str(history_path))
+                rcs = self._open_history(history_path)
                 entries = rcs.log()
                 if _log_has_corrupted_entry(entries):
                     # Whole-chain check -- see _log_has_corrupted_entry's
@@ -7632,7 +7639,7 @@ class LocalFileStorage(WikiStorage):
                 # walked: the bound goes in front of the work. It cannot
                 # fire on history written since the fold, because no
                 # committed content contains a `\r` any more.
-                if _history_predates_the_carriage_return_fold(history_path, entries):
+                if self._history_is_unreadable(history_path, entries):
                     logger.error(
                         "get_version: history for %r contains carriage returns -- refusing to read "
                         "any version, its delta chain cannot be reconstructed correctly",
@@ -7772,7 +7779,7 @@ class LocalFileStorage(WikiStorage):
             # sit outside this method's existing `except OSError` branch.
             rcs = None
             try:
-                rcs = SimpleRCS(str(history_path))
+                rcs = self._open_history(history_path)
                 entries = rcs.log()
                 if _log_has_corrupted_entry(entries):
                     # Whole-chain check -- same reasoning as get_version's
@@ -7865,7 +7872,7 @@ class LocalFileStorage(WikiStorage):
                 # difference. `rcs.diff()` reconstructs both endpoints
                 # through the same reverse-delta chain `checkout()` walks,
                 # so the contamination is the same and so is the trade.
-                if _history_predates_the_carriage_return_fold(history_path, entries):
+                if self._history_is_unreadable(history_path, entries):
                     logger.error(
                         "diff_versions: history for %r contains carriage returns -- refusing to "
                         "diff any versions, its delta chain cannot be reconstructed correctly",
@@ -8525,7 +8532,7 @@ class LocalFileStorage(WikiStorage):
 
             try:
                 source_hist.parent.mkdir(parents=True, exist_ok=True)
-                rcs = SimpleRCS(str(source_hist))
+                rcs = self._open_history(source_hist)
             except OSError as exc:
                 logger.error("move_page: filesystem rejected history path for %r: %s", source, exc)
                 raise InvalidPagePathError(source, "filesystem rejected this path (see server logs)") from exc
@@ -8739,7 +8746,7 @@ class LocalFileStorage(WikiStorage):
         """
         try:
             source_hist.parent.mkdir(parents=True, exist_ok=True)
-            rcs = SimpleRCS(str(source_hist))
+            rcs = self._open_history(source_hist)
         except (OSError, ValueError) as exc:
             logger.error("move_page: could not open a history file to record the move of %r: %s", source, exc)
             return ""
@@ -8931,7 +8938,7 @@ class LocalFileStorage(WikiStorage):
 
             try:
                 history_path.parent.mkdir(parents=True, exist_ok=True)
-                rcs = SimpleRCS(str(history_path))
+                rcs = self._open_history(history_path)
             except OSError as exc:
                 logger.error("reconcile: filesystem rejected history path for %r: %s", rel_path, exc)
                 raise InvalidPagePathError(rel_path, "filesystem rejected this path (see server logs)") from exc
