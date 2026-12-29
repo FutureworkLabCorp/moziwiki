@@ -72,8 +72,8 @@
         paths.forEach(function (path) {
           var item = document.createElement("li");
           var link = document.createElement("a");
-          link.href = pathToUrl("/wiki/", path, "");
-          link.textContent = path;
+          link.href = wikiPageUrl(path);
+          link.textContent = path.replace(/\.md$/, "");
           item.appendChild(link);
           list.appendChild(item);
         });

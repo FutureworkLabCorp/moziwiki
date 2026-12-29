@@ -11,8 +11,8 @@
 {{ m.doc_header(path) }}
 <h1>History</h1>
 <p>{{ m.page_link(path) }}</p>
-<ol class="delta-spine">{% for e in entries %}<li class="delta-node" style="--fade:{{ e.fade }}">{% if e.head %}<span class="head-tag">HEAD</span>{% endif %}{{ m.version_badge(e.version) }} {{ m.meta_text(e.author, e.date, e.message) }} <a href="/wiki/{{ path|urlpath }}/versions/{{ e.version|urlpath }}">view</a></li>{% else %}<li class="empty-state">No history yet.</li>{% endfor %}</ol>
-<form method="get" action="/wiki/{{ path|urlpath }}/history" class="diff-form">
+<ol class="delta-spine">{% for e in entries %}<li class="delta-node" style="--fade:{{ e.fade }}">{% if e.head %}<span class="head-tag">HEAD</span>{% endif %}{{ m.version_badge(e.version) }} {{ m.meta_text(e.author, e.date, e.message) }} <a href="{{ path|page_url }}/versions/{{ e.version|urlpath }}">view</a></li>{% else %}<li class="empty-state">No history yet.</li>{% endfor %}</ol>
+<form method="get" action="{{ path|page_url }}/history" class="diff-form">
   <label>Diff <input name="a" value="{{ a }}" placeholder="from"></label>
   <label>&rarr; To <input name="b" value="{{ b }}" placeholder="to"></label>
   <button type="submit">Compare</button>

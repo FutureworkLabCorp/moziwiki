@@ -70,7 +70,7 @@ from fastapi.responses import HTMLResponse
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 from markupsafe import Markup
 
-from wiki_api import office
+from wiki_api import markup, office
 from wiki_api.config import get_settings
 from wiki_api.snapshot_status import read_snapshot_status
 
@@ -162,6 +162,7 @@ _OFFICE_PREVIEW_JS = (TEMPLATE_DIR / "js" / "office_preview.js").read_text(encod
 #: inlined blob on a handful of pages for a second request on those pages,
 #: which is a different trade from the one the global sheet made.
 _OFFICE_CSS = (TEMPLATE_DIR / "office.css").read_text(encoding="utf-8")
+_PAGE_URL_JS = (TEMPLATE_DIR / "js" / "page_url.js").read_text(encoding="utf-8")
 _SIDEBAR_JS = (TEMPLATE_DIR / "js" / "sidebar.js").read_text(encoding="utf-8")
 
 
@@ -272,6 +273,9 @@ env = Environment(
 # render.py's render_tag() and templates/js/graph.js's own hrefFor() for the
 # two other places this same rule is applied.
 env.filters["urlpath"] = lambda value: quote(str(value))
+env.filters["page_url"] = markup.page_url
+env.filters["page_name"] = markup.page_name
+env.globals["PAGE_URL_KEEPS_MD"] = markup.PAGE_URL_KEEPS_MD
 env.filters["format_date"] = format_date
 # The spreadsheet gutter's column headers: `0` -> `A`, `26` -> `AA`. A filter
 # rather than a precomputed list on the `Sheet` dataclass, because the labels
@@ -299,6 +303,7 @@ env.globals["GRAPH_JS"] = Markup(_GRAPH_JS)  # noqa: S704
 env.globals["MERMAID_JS"] = Markup(_MERMAID_JS)  # noqa: S704
 env.globals["OFFICE_CSS"] = Markup(_OFFICE_CSS)  # noqa: S704
 env.globals["OFFICE_PREVIEW_JS"] = Markup(_OFFICE_PREVIEW_JS)  # noqa: S704
+env.globals["PAGE_URL_JS"] = Markup(_PAGE_URL_JS)  # noqa: S704
 env.globals["SIDEBAR_JS"] = Markup(_SIDEBAR_JS)  # noqa: S704
 env.globals["json_for_script"] = json_for_script
 

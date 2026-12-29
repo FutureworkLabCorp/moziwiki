@@ -74,6 +74,7 @@ from wiki_api.markup import (
     markdown_link_target,
     mask_fenced_blocks,
     normalize_wikilink_target,
+    page_url,
     resolve_asset_path,
     resolve_link_parts,
     resolve_target_path,
@@ -790,7 +791,7 @@ def _embed_source_body(
         # isolation -- most tests, any future non-web caller). The old
         # link-only behaviour is the honest fallback here: it says where the
         # content lives instead of pretending there is none.
-        href = escape(f"/wiki/{quote(resolved)}{_heading_fragment(heading)}")
+        href = escape(f"{page_url(resolved)}{_heading_fragment(heading)}")
         return "", "", f'<div class="wiki-embed wiki-embed-note">↳ embeds <a href="{href}">{escape(label)}</a></div>\n'
     raw = ctx.source(resolved)
     if raw is None:
@@ -1073,7 +1074,7 @@ def unresolved_page_href(target: str) -> str:
     silently fork what the author intended as a single page into two.
     """
     filename = normalize_wikilink_target(unicodedata.normalize("NFC", target))
-    return f"/wiki/{quote(filename)}"
+    return page_url(filename)
 
 
 def _heading_fragment(heading: str) -> str:
@@ -1168,7 +1169,7 @@ def _make_wikilink_renderer(path_index: dict[str, list[str]], alias_index: Alias
         if resolved is None:
             href = unresolved_page_href(target)
             return f'<a class="wikilink wikilink-new" href="{escape(href)}" title="Page not created yet">{label}</a>'
-        href = f"/wiki/{quote(resolved)}{_heading_fragment(heading)}"
+        href = f"{page_url(resolved)}{_heading_fragment(heading)}"
         return f'<a class="wikilink" href="{escape(href)}">{label}</a>'
 
     return render_wikilink
@@ -1248,7 +1249,7 @@ def _make_embed_renderer(
                 f'<a class="wikilink wikilink-new" href="{escape(href)}" '
                 f'title="Page not created yet">{label}</a></span>'
             )
-        href = f"/wiki/{quote(resolved)}{_heading_fragment(heading)}"
+        href = f"{page_url(resolved)}{_heading_fragment(heading)}"
         return f'<span class="wiki-embed-note">↳ embeds <a href="{escape(href)}">{label}</a></span>'
 
     return render_embed
@@ -1459,7 +1460,7 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
         if resolved is None:
             css, href, title = "wikilink wikilink-new", unresolved_page_href(target), "Page not created yet"
         else:
-            css, href = "wikilink", f"/wiki/{quote(resolved)}{_heading_fragment(heading)}"
+            css, href = "wikilink", f"{page_url(resolved)}{_heading_fragment(heading)}"
         return super().link(text, href, title).replace("<a ", f'<a class="{css}" ', 1)
 
     def block_code(self, code: str, info: str | None = None) -> str:

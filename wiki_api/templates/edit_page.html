@@ -72,7 +72,7 @@
    `trim_blocks=False` note: with the block tags on their own lines this
    `{% if %}` leaves a stray blank line on EVERY ordinary edit screen, where
    nothing is rendered at all. -#}
-{% if from_version and from_version != version %}<p class="meta">Editing from <a href="/wiki/{{ path|urlpath }}/versions/{{ from_version|urlpath }}">v{{ from_version }}</a>. Saving writes this as a <strong>new</strong> version &mdash; nothing in the history is removed.</p>
+{% if from_version and from_version != version %}<p class="meta">Editing from <a href="{{ path|page_url }}/versions/{{ from_version|urlpath }}">v{{ from_version }}</a>. Saving writes this as a <strong>new</strong> version &mdash; nothing in the history is removed.</p>
 {% endif %}<div class="editor-split">
 <div class="editor-source">
 {#- `type="button"` on every one of these, explicitly: they sit inside no
@@ -190,7 +190,7 @@
   <input id="wiki-message" type="text" placeholder="Edit summary (optional)"
          {%- if from_version and from_version != version %} value="Revert to v{{ from_version }}"{% endif %}>
   <button onclick="saveWikiPage()">Save</button>
-  <a href="/wiki/{{ path|urlpath }}">Cancel</a>
+  <a href="{{ path|page_url }}">Cancel</a>
 </div>
 {% if needs_office %}
 {#- The Office dialog, gated on the content this editor OPENED with -- see
@@ -271,6 +271,7 @@ const WIKI_UPLOAD_EXTENSIONS = {{ json_for_script(upload_extensions) }};
 // editor.js reads it to know whether a chip the PREVIEW renders can actually
 // be opened, so it can say so instead of leaving a button that does nothing.
 const WIKI_OFFICE_READY = {{ json_for_script(needs_office) }};
+{{ m.page_url_script() }}
 {{ EDIT_SAVE_JS }}
 {{ MERMAID_JS }}
 {{ EDITOR_JS }}</script>

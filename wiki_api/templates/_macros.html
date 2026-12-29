@@ -34,8 +34,14 @@
 <span class="version-badge{% if head %} head{% endif %}">{% if not version %}unversioned{% else %}v{{ version }}{% endif %}</span>
 {%- endmacro %}
 
+{% macro page_url_script() -%}
+{#- `wikiPageUrl()` for the page scripts, under the same exceptions as `markup.page_url()`. -#}
+const WIKI_PAGE_URL_KEEPS_MD = {{ json_for_script(PAGE_URL_KEEPS_MD) }};
+{{ PAGE_URL_JS }}
+{%- endmacro %}
+
 {% macro page_link(path) -%}
-<a href="/wiki/{{ path|urlpath }}">{{ path }}</a>
+<a href="{{ path|page_url }}">{{ path|page_name }}</a>
 {%- endmacro %}
 
 {% macro search_form(query='', autofocus=false) -%}
@@ -74,7 +80,7 @@
 {%- endmacro %}
 
 {% macro doc_header(path, badge='') -%}
-<div class="doc-header"><span class="doc-path">{{ path }}</span>{{ badge }}</div>
+<div class="doc-header"><span class="doc-path">{{ path|page_name }}</span>{{ badge }}</div>
 {%- endmacro %}
 
 {% macro sidebar_tree(node, current, prefix='') -%}
@@ -108,7 +114,7 @@
     already on, unlike a sighted user glancing at the highlighted row. This
     is the standard WAI-ARIA way to expose that same "you are here" state
     (https://www.w3.org/TR/wai-aria-1.1/#aria-current). -#}
-<li><a{% if path == current %} class="active" aria-current="page"{% endif %} href="/wiki/{{ path|urlpath }}">{{ path.rsplit('/', 1)[-1] }}</a></li>
+<li><a{% if path == current %} class="active" aria-current="page"{% endif %} href="{{ path|page_url }}">{{ (path|page_name).rsplit('/', 1)[-1] }}</a></li>
 {%- endfor -%}
 </ul>
 {%- endmacro %}
@@ -147,7 +153,7 @@
     followed by silence -- unlike every other list surface in this app (page
     list, tag view, backlinks all render an explicit empty-state `<li>`
     instead). This wrapper gives that function something to hide as a whole. -#}
-{% if pages or unresolved or tags %}<details class="graph-fallback-list"><summary>List view (keyboard-accessible alternative to the graph canvas)</summary>{% if pages %}<section class="graph-fallback-section"><h3>Pages</h3><ul>{% for p in pages %}<li data-node="page:{{ p.path }}"{% if p.hidden %} hidden{% endif %}>{{ page_link(p.path) }}</li>{% endfor %}</ul></section>{% endif %}{% if unresolved %}<section class="graph-fallback-section"><h3>Not created yet</h3><ul>{% for u in unresolved %}<li data-node="unresolved:{{ u.target }}"{% if u.hidden %} hidden{% endif %}><a class="wikilink wikilink-new" href="{{ u.href }}">{{ u.target }}</a></li>{% endfor %}</ul></section>{% endif %}{% if tags %}<section class="graph-fallback-section"><h3>Tags</h3><ul>{% for t in tags %}<li data-node="tag:{{ t.tag }}"{% if t.hidden %} hidden{% endif %}><a class="wikitag" href="/tags/{{ t.tag|urlpath }}">#{{ t.tag }}</a></li>{% endfor %}</ul></section>{% endif %}</details>{% endif %}
+{% if pages or unresolved or tags %}<details class="graph-fallback-list"><summary>List view (keyboard-accessible alternative to the graph canvas)</summary>{% if pages %}<section class="graph-fallback-section"><h3>Pages</h3><ul>{% for p in pages %}<li data-node="page:{{ p.path }}"{% if p.hidden %} hidden{% endif %}>{{ page_link(p.path) }}</li>{% endfor %}</ul></section>{% endif %}{% if unresolved %}<section class="graph-fallback-section"><h3>Not created yet</h3><ul>{% for u in unresolved %}<li data-node="unresolved:{{ u.target }}"{% if u.hidden %} hidden{% endif %}><a class="wikilink wikilink-new" href="{{ u.href }}">{{ u.target|page_name }}</a></li>{% endfor %}</ul></section>{% endif %}{% if tags %}<section class="graph-fallback-section"><h3>Tags</h3><ul>{% for t in tags %}<li data-node="tag:{{ t.tag }}"{% if t.hidden %} hidden{% endif %}><a class="wikitag" href="/tags/{{ t.tag|urlpath }}">#{{ t.tag }}</a></li>{% endfor %}</ul></section>{% endif %}</details>{% endif %}
 {%- endmacro %}
 
 {% macro sidebar_nav(sb) -%}

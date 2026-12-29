@@ -10,6 +10,7 @@ from urllib.parse import quote, unquote
 
 import pytest
 
+from wiki_api.markup import page_url
 from wiki_api.render import render_page_html
 
 
@@ -71,21 +72,21 @@ def test_table_inside_callout():
 
 def test_an_unescaped_display_pipe_keeps_both_the_table_and_the_link():
     html = render("| Col |\n|---|\n| [[Page|Display]] |\n", known_paths=["Page.md"])
-    assert '<td><a class="wikilink" href="/wiki/Page.md">Display</a></td>' in html
+    assert '<td><a class="wikilink" href="/wiki/Page">Display</a></td>' in html
 
 
 @pytest.mark.parametrize(
     ("link", "href", "label"),
     [
-        ("[text](Decision-Log)", "/wiki/Decision-Log.md", "text"),
-        ("[text](Decision-Log.md)", "/wiki/Decision-Log.md", "text"),
-        ("[text](./Decision-Log)", "/wiki/Decision-Log.md", "text"),
-        ("[text](Decision%20Log#My-Heading)", "/wiki/Decision-Log.md#my-heading", "text"),
-        ("[text](결정-로그)", "/wiki/" + quote("결정-로그.md"), "text"),
-        ("[text][ref]\n\n[ref]: Decision-Log", "/wiki/Decision-Log.md", "text"),
-        ("[[Decision Log]]", "/wiki/Decision-Log.md", "Decision Log"),
-        ("[[some text|Decision-Log]]", "/wiki/Decision-Log.md", "some text"),
-        ("[[Decision-Log|Home]]", "/wiki/Decision-Log.md", "Home"),  # both exist: Obsidian order
+        ("[text](Decision-Log)", "/wiki/Decision-Log", "text"),
+        ("[text](Decision-Log.md)", "/wiki/Decision-Log", "text"),
+        ("[text](./Decision-Log)", "/wiki/Decision-Log", "text"),
+        ("[text](Decision%20Log#My-Heading)", "/wiki/Decision-Log#my-heading", "text"),
+        ("[text](결정-로그)", "/wiki/" + quote("결정-로그"), "text"),
+        ("[text][ref]\n\n[ref]: Decision-Log", "/wiki/Decision-Log", "text"),
+        ("[[Decision Log]]", "/wiki/Decision-Log", "Decision Log"),
+        ("[[some text|Decision-Log]]", "/wiki/Decision-Log", "some text"),
+        ("[[Decision-Log|Home]]", "/wiki/Decision-Log", "Home"),  # both exist: Obsidian order
     ],
 )
 def test_github_wiki_links_open_the_page(link: str, href: str, label: str):
@@ -93,12 +94,17 @@ def test_github_wiki_links_open_the_page(link: str, href: str, label: str):
     assert f'<a class="wikilink" href="{href}">{label}</a>' in html
 
 
+@pytest.mark.parametrize("path", ["a/edit.md", "a/history.md", "a/versions/1.0.md", "a/versions/0123abc.md", "a.md.md"])
+def test_a_page_whose_short_url_means_something_else_keeps_md(path: str):
+    assert page_url(path) == f"/wiki/{path}"
+
+
 def test_a_github_wiki_link_to_a_missing_page_is_red():
-    assert 'class="wikilink wikilink-new" href="/wiki/Nope.md"' in render("[x](Nope)", known_paths=["Home.md"])
+    assert 'class="wikilink wikilink-new" href="/wiki/Nope"' in render("[x](Nope)", known_paths=["Home.md"])
 
 
 @pytest.mark.parametrize(
-    "dest", ["https://e.com/Home", "mailto:a@b.c", "/wiki/Home.md", "#h", "../issues", "src/a.py", "Home?raw=1", "b.md"]
+    "dest", ["https://e.com/Home", "mailto:a@b.c", "/wiki/Home", "#h", "../issues", "src/a.py", "Home?raw=1", "b.md"]
 )
 def test_a_destination_that_is_not_a_wiki_page_is_left_alone(dest: str):
     # `b.md` names two pages, so it stays relative to the current folder.
@@ -130,15 +136,15 @@ def test_the_escaped_form_of_that_pipe_keeps_both_the_table_and_the_link():
 
     linked = render(cell(r"[[Page\|Display]]"), known_paths=["Page.md"])
     assert "<table>" in linked
-    assert '<a class="wikilink" href="/wiki/Page.md">Display</a>' in linked
+    assert '<a class="wikilink" href="/wiki/Page">Display</a>' in linked
 
     anchored = render(cell(r"[[Page#The Section\|Display]]"), known_paths=["Page.md"])
     assert "<table>" in anchored
-    assert 'href="/wiki/Page.md#the-section"' in anchored
+    assert 'href="/wiki/Page#the-section"' in anchored
 
     block = render(cell(r"[[Page#^blk\|Display]]"), known_paths=["Page.md"])
     assert "<table>" in block
-    assert 'href="/wiki/Page.md#blk"' in block
+    assert 'href="/wiki/Page#blk"' in block
 
     embedded = render(
         cell(r"![[logo.png\|Caption]]"),
@@ -162,7 +168,7 @@ def test_the_escaped_form_of_that_pipe_keeps_both_the_table_and_the_link():
     # ...and outside a table nothing about the link changed except that the
     # backslash is gone, which is what makes the extractor and the renderer
     # able to agree in both places.
-    assert 'href="/wiki/Page.md"' in render("see " + r"[[Page\|Display]]" + " here\n", known_paths=["Page.md"])
+    assert 'href="/wiki/Page"' in render("see " + r"[[Page\|Display]]" + " here\n", known_paths=["Page.md"])
 
 
 def test_footnote():
@@ -381,7 +387,7 @@ def test_callout_marker_with_tab_after_blockquote_marker_does_not_crash():
 
 def test_wikilink_resolves_to_known_page():
     html = render("[[hello]]", known_paths=["notes/hello.md"])
-    assert 'href="/wiki/notes/hello.md"' in html
+    assert 'href="/wiki/notes/hello"' in html
     assert 'class="wikilink"' in html
 
 
@@ -405,7 +411,7 @@ def test_wikilink_unresolved_target_with_explicit_md_suffix_does_not_double_exte
     # [[Missing.md]] wikilink (it normalizes its own lookup filename the
     # same "already ends in .md? don't re-append" way markup.py always has).
     html = render("[[Missing.md]]", known_paths=[])
-    assert 'href="/wiki/Missing.md"' in html
+    assert 'href="/wiki/Missing"' in html
     assert "Missing.md.md" not in html
 
 
@@ -458,7 +464,7 @@ def test_wikilink_heading_anchor_nfc_normalizes_across_compositions():
     heading_html = render(f"## {nfd_heading}", known_paths=["page.md"])
     link_html = render(f"[[page#{nfc_in_link}]]", known_paths=["page.md"])
     assert 'id="café"' in heading_html
-    assert 'href="/wiki/page.md#caf%C3%A9"' in link_html
+    assert 'href="/wiki/page#caf%C3%A9"' in link_html
 
 
 def test_two_headings_differing_only_by_non_precomposable_marks_get_distinct_slugs():
@@ -616,7 +622,7 @@ def test_a_plain_link_to_an_image_name_is_still_a_page_link():
     # which the literal-text fallback `<p>[[diagram.png]]</p>` satisfies too.
     # Only the negative half was ever guarded; the page link this test is
     # named for could have been lost silently.
-    assert '<a class="wikilink wikilink-new" href="/wiki/diagram.png.md"' in html
+    assert '<a class="wikilink wikilink-new" href="/wiki/diagram.png"' in html
 
 
 def test_pdf_embed_renders_an_object_with_a_link_fallback():
@@ -744,7 +750,7 @@ def test_a_row_of_the_wrong_width_does_not_lose_the_table():
     no text and no link disappears."""
     html = render("| a | b |\n|---|---|\n| 1 |\n| 1 | 2 | `x || y` |\n| [[P|t]] | [z](P) |\n", known_paths=["P.md"])
     cells = re.findall(r"<td>(.*?)</td>", html)
-    link = '<a class="wikilink" href="/wiki/P.md">{}</a>'
+    link = '<a class="wikilink" href="/wiki/P">{}</a>'
     assert cells == ["1", "", "1", "2 | <code>x || y</code>", link.format("t"), link.format("z")]
 
 
@@ -783,7 +789,7 @@ def test_note_embed_unresolved_target_with_explicit_md_suffix_does_not_double_ex
     # (render.py's _make_embed_renderer, a separate code path that had the
     # identical unconditional-append bug).
     html = render("![[Missing.md]]", known_paths=[])
-    assert 'href="/wiki/Missing.md"' in html
+    assert 'href="/wiki/Missing"' in html
     assert "Missing.md.md" not in html
 
 
@@ -799,9 +805,9 @@ def test_note_embed_with_heading_anchors_to_the_heading_not_the_page_top():
     known = ["Other.md"]
     embed_html = render("![[Other#Some Heading]]", known_paths=known)
     link_html = render("[[Other#Some Heading]]", known_paths=known)
-    assert 'href="/wiki/Other.md#some-heading"' in embed_html
+    assert 'href="/wiki/Other#some-heading"' in embed_html
     assert ">Other#Some Heading<" in embed_html
-    assert 'href="/wiki/Other.md#some-heading"' in link_html
+    assert 'href="/wiki/Other#some-heading"' in link_html
 
 
 def test_note_embed_with_block_id_anchors_verbatim_not_slugified():
@@ -809,7 +815,7 @@ def test_note_embed_with_block_id_anchors_verbatim_not_slugified():
     # must be used verbatim (no slugify), matching blockref.py's actual
     # assigned id, same as render_wikilink already does.
     html = render("![[Other#^step-1]]", known_paths=["Other.md"])
-    assert 'href="/wiki/Other.md#step-1"' in html
+    assert 'href="/wiki/Other#step-1"' in html
 
 
 def test_note_embed_heading_fragment_omitted_when_target_is_unresolved():
@@ -821,7 +827,7 @@ def test_note_embed_heading_fragment_omitted_when_target_is_unresolved():
     # not the whole rendered HTML.)
     html = render("![[Missing#Some Heading]]", known_paths=[])
     href = re.search(r'href="([^"]*)"', html).group(1)
-    assert href == "/wiki/Missing.md"
+    assert href == "/wiki/Missing"
 
 
 def test_tag_renders_as_link():
@@ -991,8 +997,8 @@ def test_wikilink_heading_of_only_unicode_whitespace_still_anchors():
     # stopped navigating to the intended anchor at all.
     html = render("[[Home#\xa0|Some Display]]", known_paths=["Home.md"])
     href = re.search(r'href="([^"]*)"', html).group(1)
-    assert href != "/wiki/Home.md"
-    assert href.startswith("/wiki/Home.md#")
+    assert href != "/wiki/Home"
+    assert href.startswith("/wiki/Home#")
 
 
 def test_wikilink_with_trailing_empty_display_still_renders_a_link():
@@ -1007,7 +1013,7 @@ def test_wikilink_with_trailing_empty_display_still_renders_a_link():
     # of a working link to Page.
     html = render("See the [[Roadmap|]] for details.", known_paths=["Roadmap.md"])
     assert "[[Roadmap|]]" not in html
-    assert '<a class="wikilink" href="/wiki/Roadmap.md">Roadmap</a>' in html
+    assert '<a class="wikilink" href="/wiki/Roadmap">Roadmap</a>' in html
 
 
 def test_wikilink_with_trailing_empty_heading_still_renders_a_link():
@@ -1027,7 +1033,7 @@ def test_wikilink_with_whitespace_only_target_renders_as_literal_text():
     # display, which do have "if heading"/"if display" checks downstream).
     # The empty target used to flow straight through into an invisible
     # <a></a> (no text, since there's no heading/display either) pointing
-    # at the nonsensical href "/wiki/.md" (normalize_wikilink_target("")
+    # at the nonsensical href "/wiki/" (normalize_wikilink_target("")
     # unconditionally appends ".md"). Now falls back to plain, literal,
     # rendered text instead of a broken link.
     html = render("See [[   ]] here.")
@@ -1058,7 +1064,7 @@ def test_embed_with_trailing_empty_display_still_renders():
     # Same fix, the embed pattern's identical shape.
     html = render("![[Roadmap|]]", known_paths=["Roadmap.md"])
     assert "[[Roadmap|]]" not in html
-    assert 'href="/wiki/Roadmap.md"' in html
+    assert 'href="/wiki/Roadmap"' in html
 
 
 def test_backslash_escaped_bang_before_wikilink_still_renders_a_real_link():
@@ -1076,7 +1082,7 @@ def test_backslash_escaped_bang_before_wikilink_still_renders_a_real_link():
     # author explicitly escaped specifically to get a normal link fell
     # through as dead, unlinked literal text instead.
     html = render(r"See \![[Target]] for an example.", known_paths=["Target.md"])
-    assert '<a class="wikilink" href="/wiki/Target.md">Target</a>' in html
+    assert '<a class="wikilink" href="/wiki/Target">Target</a>' in html
     assert "[[Target]]" not in html  # not left as dead literal text
 
 
@@ -1085,7 +1091,7 @@ def test_unescaped_bang_before_wikilink_still_renders_as_embed():
     # `[[...]]` must still produce a normal embed, not a plain link.
     html = render("See ![[Target]] for an example.", known_paths=["Target.md"])
     assert "wiki-embed-note" in html
-    assert '<a href="/wiki/Target.md">Target</a>' in html
+    assert '<a href="/wiki/Target">Target</a>' in html
 
 
 def test_wikilink_and_tag_not_mangled_inside_fenced_code():
@@ -1273,7 +1279,7 @@ def test_block_reference_link_composition_mismatch_still_navigates():
 
     html = render(f"Some paragraph text. ^{nfd_id}\n\n[[Page#^{nfc_id}]]\n", known_paths=["Page.md"])
     assert f'id="{nfc_id}"' in html
-    assert f'href="/wiki/Page.md#{quote(nfc_id)}"' in html
+    assert f'href="/wiki/Page#{quote(nfc_id)}"' in html
 
 
 def test_block_reference_with_multiple_carets_still_only_treats_the_trailing_one_as_a_marker():
@@ -1290,7 +1296,7 @@ def test_block_reference_with_multiple_carets_still_only_treats_the_trailing_one
 
 def test_block_reference_wikilink_resolves_to_verbatim_anchor():
     html = render("See [[target#^myblock]].", known_paths=["target.md"])
-    assert 'href="/wiki/target.md#myblock"' in html
+    assert 'href="/wiki/target#myblock"' in html
 
 
 def test_duplicate_block_ids_get_deduplicated():
@@ -1408,7 +1414,7 @@ def test_view_page_places_reserved_structural_ids_only_on_the_wrapper_not_a_head
         "/pages/test.md",
         json={"content": "# Main Content\n\nintro\n\n## Page Content\n\nbody\n"},
     )
-    resp = client.get("/wiki/test.md")
+    resp = client.get("/wiki/test")
     assert resp.status_code == 200
     html = resp.text
     ids = re.findall(r'id="([^"]+)"', html)
@@ -1487,7 +1493,7 @@ def test_wikilink_to_emoji_only_heading_does_not_match_its_real_id():
 
     link_html = render("[[Page#\U0001f389\U0001f389\U0001f389]]", known_paths=known)
     href = re.search(r'href="([^"]*)"', link_html).group(1)
-    assert href == "/wiki/Page.md#"  # NOT "/wiki/Page.md#section-1" -- the known gap
+    assert href == "/wiki/Page#"  # NOT "/wiki/Page#section-1" -- the known gap
 
 
 def test_heading_inside_blockquote_is_assigned_an_id():
@@ -1872,7 +1878,7 @@ def test_a_block_embed_consumes_its_own_line():
 
     # An ordinary paragraph after an embed is untouched.
     html = render_page_html("![[Note]]\ntext [[Alpha]]\n", ["Note.md", "Alpha.md"])
-    assert '<a class="wikilink" href="/wiki/Alpha.md">Alpha</a>' in html
+    assert '<a class="wikilink" href="/wiki/Alpha">Alpha</a>' in html
 
 
 def embed_context_for(pages: dict[str, str]):
@@ -1951,7 +1957,7 @@ def test_embed_without_a_source_falls_back_to_the_link_shape():
     # keeps the pre-transclusion behaviour.
     html = render_page_html("![[Target]]", ["Target.md"])
     assert "wiki-embed-note" in html
-    assert "/wiki/Target.md" in html
+    assert "/wiki/Target" in html
 
 
 def test_image_embed_on_its_own_line_is_still_an_image():
@@ -2209,10 +2215,10 @@ def test_an_inline_embed_of_a_missing_page_says_so():
     cell, a heading, a callout body or mid-sentence.
     """
     html = render_page_html("- ![[Real.md]]\n- ![[Missing.md]]\n", ["Real.md"])
-    assert '<a class="wikilink wikilink-new" href="/wiki/Missing.md" title="Page not created yet">' in html
+    assert '<a class="wikilink wikilink-new" href="/wiki/Missing" title="Page not created yet">' in html
     # The resolved sibling stays an ordinary link -- the two must not look
     # the same, which is the whole finding.
-    assert '<a href="/wiki/Real.md">Real.md</a>' in html
+    assert '<a href="/wiki/Real">Real.md</a>' in html
     assert html.count("wikilink-new") == 1
 
     # Every inline position, not just the list item.

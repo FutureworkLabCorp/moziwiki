@@ -5292,6 +5292,28 @@ class TargetIndex(dict[str, list[str]]):
         return index
 
 
+#: Names that keep `.md` in their URL: without it, page `a/edit.md` would be the
+#: edit screen of `a`. Also handed to the page scripts, so JavaScript syntax too.
+PAGE_URL_KEEPS_MD = r"(\.md|/edit|/history|/versions/(\d+\.\d+|[0-9a-f]{7,40}))$"
+_PAGE_URL_KEEPS_MD_RE = re.compile(PAGE_URL_KEEPS_MD)
+
+
+def page_name(path: str) -> str:
+    """A page path as people read it: `Decision-Log`, not `Decision-Log.md`."""
+    return path.removesuffix(".md")
+
+
+def page_url(path: str) -> str:
+    """The screen that shows a page, `/wiki/Decision-Log`, like GitHub Wiki's."""
+    name = page_name(path)
+    return f"/wiki/{quote(path if _PAGE_URL_KEEPS_MD_RE.search(name) else name)}"
+
+
+def page_path_from_url(name: str) -> str:
+    """The page path a `/wiki/{name}` URL means, with or without `.md`."""
+    return name if not name or name.endswith("/") else normalize_wikilink_target(name)
+
+
 def build_target_index(known_paths: list[str]) -> TargetIndex:
     """Precomputes the NFC-normalized lookup structure `resolve_target_path()`
     (below) needs, from a page-path list -- once, not once per wikilink.

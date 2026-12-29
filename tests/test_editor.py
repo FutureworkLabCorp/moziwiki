@@ -106,7 +106,7 @@ def test_the_preview_renders_content_that_was_never_saved(client):
     resp = client.post("/preview", json={"content": "A link to [[Target]].\n", "path": "Unsaved.md"})
 
     assert resp.status_code == 200
-    assert '<a class="wikilink" href="/wiki/Target.md">Target</a>' in resp.json()["html"]
+    assert '<a class="wikilink" href="/wiki/Target">Target</a>' in resp.json()["html"]
     # And nothing was written by asking.
     assert client.get("/pages/Unsaved.md").status_code == 404
 

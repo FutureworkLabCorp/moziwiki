@@ -61,8 +61,7 @@
     // the identical node (found auditing this in round 17).
     let path = node.data("path");
     if (kind === "unresolved" && !path.toLowerCase().endsWith(".md")) path += ".md";
-    const segments = path.split("/").map(encodeURIComponent).join("/");
-    return "/wiki/" + segments;
+    return wikiPageUrl(path);
   }
 
   const linkDegree = new Map();
@@ -95,7 +94,7 @@
     data: { id: "page:" + id, label: id.replace(/\.md$/, ""), kind: "page", linkDegree: linkDegree.get(id), path: id },
   }));
   const unresolvedEls = GRAPH_DATA.unresolved.map((id) => ({
-    data: { id: "unresolved:" + id, label: id, kind: "unresolved", linkDegree: linkDegree.get(id), path: id },
+    data: { id: "unresolved:" + id, label: id.replace(/\.md$/, ""), kind: "unresolved", linkDegree: linkDegree.get(id), path: id },
   }));
   const linkEdgeEls = GRAPH_DATA.edges.map((e, i) => ({
     data: {
