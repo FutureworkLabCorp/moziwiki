@@ -8550,8 +8550,7 @@ def test_head_meta_reports_corrupted_history_as_corruption_not_a_generic_value_e
 #
 #       pytest is installed on the side because `Dockerfile`'s `uv sync
 #       --frozen --no-dev` deliberately leaves it out of the runtime image,
-#       and a plain `python:3.13-slim` cannot resolve this project's deps at
-#       all (`simple-rcs` is a git dependency and that image has no git).
+#       and a plain `python:3.13-slim` has none of this project's deps.
 #       The `-rs` is not optional either: this repo has no CI, so a skip
 #       nobody prints is a skip nobody ever notices.
 

@@ -1366,13 +1366,11 @@ def _for_simple_rcs(content: str) -> str:
     return _with_simple_rcs_eol(_without_cr(content))
 
 
-#: The two byte strings SimpleRCS scans raw `.srcs` bytes for to locate a
-#: block header -- `max(buf.rfind(b"ver @"), buf.rfind(b"version @"))`, in
-#: both `_load_head()` and `_get_prev_block()` of the installed package.
-#: Neither is anchored, so either one occurring anywhere INSIDE a block
-#: mis-locates that block. A future simple_rcs that changes its markers
-#: changes this tuple and nothing else -- it is the single place this
-#: module's knowledge of them lives.
+#: The two byte strings simple_rcs before 0.2.0 scanned raw `.srcs` bytes for
+#: to locate a block header. Neither was anchored, so either one occurring
+#: anywhere INSIDE a block mis-located that block. The version in use checks the
+#: block boundary and stores such text correctly, so the refusal built on this
+#: tuple can be lifted (docs/SPEC.md section 10.2).
 _SRCS_HEAD_MARKERS = ("ver @", "version @")
 
 
