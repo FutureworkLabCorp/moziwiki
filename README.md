@@ -47,6 +47,14 @@ WIKI_ROOT=./<저장소>.wiki uv run python -m uvicorn moziwiki.main:app
 
 변환도 설정도 필요 없다. 저장·삭제·이동·첨부가 각각 커밋 하나가 되고, 버전은 커밋 해시다. 작성자 이름을 `이름 <메일>`로 적으면 커밋에 메일까지 들어가 GitHub 계정과 연결된다. 이름을 비운 저장은 `WIKI_DEFAULT_AUTHOR="이름 <메일>"`로 지정한 기본 사용자로 남는다. **커밋은 로컬에만 쌓인다** — GitHub와 맞추는 `git pull`·`git push`는 운영자가 한다. 자세한 것은 스펙 문서 §4.15.
 
+git 위키를 이력째 SimpleRCS(`.srcs`)로 바꿀 수도 있다. 커밋 하나가 버전 하나가 되고, 원본 저장소는 읽기만 한다.
+
+```bash
+uv run python scripts/export_srcs.py ./REPO.wiki ./wiki-srcs    # 두 번째는 새 폴더
+```
+
+SimpleRCS가 옛 버전을 틀리게 돌려줄 문서가 있으면 그 문서 이름을 알리고 멈춘다. 그런 위키는 아래의 RCS로 옮긴다.
+
 ### RCS로 이력 남기기
 
 ```bash
@@ -238,7 +246,7 @@ src/moziwiki/moziwiki/
 
 `scripts/`에는 한 번 쓰고 마는 것을, `tools/`에는 계속 쓰는 것을 둔다. 둘 다 엔진이 아니라서 PyPI 패키지와 도커 이미지에는 들어가지 않는다.
 
-`scripts/export_rcs.py`는 git 위키를 RCS 이력의 폴더로 옮긴다(위 "RCS로 이력 남기기").
+`scripts/export_rcs.py`와 `scripts/export_srcs.py`는 git 위키를 RCS 또는 SimpleRCS 이력의 폴더로 옮긴다(위 "로컬에서 띄우기").
 
 `scripts/import-linkbrain-wiki/`는 위키 엔진이 아니라 linkBrain-server의 GitHub Wiki를 이 위키로 옮기는 일회성 변환기다 — 그 디렉토리의 README 참고.
 
