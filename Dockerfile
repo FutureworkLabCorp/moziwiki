@@ -44,9 +44,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # ---- runtime ---------------------------------------------------------------
 FROM python:3.13-slim-bookworm AS runtime
 
-# WIKI_ENGINE=git runs it; a GitHub Wiki checkout fails at startup without it.
+# WIKI_ENGINE=git and =rcs run these; without git a GitHub Wiki checkout fails at startup.
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y git \
+    && apt-get install --no-install-recommends -y git rcs \
     && rm -rf /var/lib/apt/lists/*
 
 # Non-root. The UID is fixed and stated because it has to match on the other

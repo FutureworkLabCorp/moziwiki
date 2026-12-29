@@ -1,6 +1,6 @@
 # MoziWiki
 
-A small wiki server over a folder of Markdown files. There is no database and no build step: pages stay plain files, and history is kept in git or in per-page [SimpleRCS](https://github.com/wkpark/SimpleRCS) files.
+A small wiki server over a folder of Markdown files. There is no database and no build step: pages stay plain files, and history is kept in git, in RCS files or in per-page [SimpleRCS](https://github.com/wkpark/SimpleRCS) files.
 
 - Opens a GitHub Wiki checkout as it is: `[text](Page)`, `[[text|Page]]`, relative images.
 - Reads Obsidian Markdown: `[[wikilinks]]`, aliases, embeds, callouts, block references, tags, math and Mermaid diagrams.
@@ -33,7 +33,7 @@ Settings are environment variables, also read from `.env` in the working directo
 | Variable | Default | Meaning |
 |---|---|---|
 | `WIKI_ROOT` | `./wiki_data` | Folder that holds the pages |
-| `WIKI_ENGINE` | `auto` | `git`, `srcs`, or `auto` (git when the folder is a git repository) |
+| `WIKI_ENGINE` | `auto` | What keeps history: `srcs` (SimpleRCS), `git`, `rcs` (the GNU RCS commands), `rcslite` (the same files, in Python), or `auto` (whichever the folder already has, else `srcs`) |
 | `WIKI_DEFAULT_AUTHOR` | `anonymous` | Author of an edit saved without a name; `Name <mail>` is accepted |
 | `WIKI_ALLOW_UPLOAD` | `true` | Whether attachments can be uploaded |
 | `WIKI_MCP_TOKEN` | unset | Mounts the MCP server at `/mcp` when set |

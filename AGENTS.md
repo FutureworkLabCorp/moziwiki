@@ -50,10 +50,10 @@ The package is `src/moziwiki/moziwiki/`; every `moziwiki/...` path below starts 
   every page per request (see `docs/SPEC.md` §4). This is a deliberate
   YAGNI-until-it-hurts choice for this scale — don't "fix" it by adding a
   cache/index without discussing the tradeoff first.
-- **History lives in SimpleRCS files or in git, never anywhere else.**
-  `WIKI_ENGINE` picks one per vault (`storage/local.py`, `storage/git.py`).
+- **History lives in SimpleRCS files, in git or in RCS files, never anywhere else.**
+  `WIKI_ENGINE` picks one per vault (`storage/local.py`, `storage/git.py`, `storage/rcs.py`).
   Don't add another log format (DB table, jsonl, etc.) for anything
-  history-shaped. A change to what `WikiStorage` promises has to hold in both.
+  history-shaped. A change to what `WikiStorage` promises has to hold in all of them.
 - **`simple-rcs` has a floor (0.2.6), not a pin.** Earlier releases return the
   wrong text for older versions without raising. `tests/test_simple_rcs.py`
   asserts what this app needs from it, against the raw dependency. The guards in

@@ -284,10 +284,12 @@ class Settings(BaseSettings):
     one SimpleRCS `.srcs` history file per page. Kept out of `root` itself so
     `root` stays a clean, browsable file tree — see GPC-185 (open decision)."""
 
-    engine: Literal["auto", "srcs", "git"] = "auto"
-    """What keeps page history: SimpleRCS files (`srcs`) or the git repository
-    `root` is the top of (`git`, for a GitHub Wiki checkout). `auto` picks git
-    when `root` is a repository without a SimpleRCS history."""
+    engine: Literal["auto", "srcs", "git", "rcs", "rcslite"] = "auto"
+    """What keeps page history. `srcs`: SimpleRCS files. `git`: the repository
+    `root` is the top of, for a GitHub Wiki checkout. `rcs` and `rcslite`: RCS
+    files, `RCS/<page>.md,v` beside each page, through the GNU RCS commands or
+    in Python alone. `auto` goes by what is there: a SimpleRCS history (`srcs`),
+    RCS files (`rcslite`), a git repository (`git`), and otherwise `srcs`."""
 
     default_author: str = "anonymous"
     """Who an edit is recorded as when nobody gave a name. `Name <mail>` also

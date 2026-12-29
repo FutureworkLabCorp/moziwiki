@@ -1,6 +1,6 @@
 """FastAPI dependency providers.
 
-`get_storage` is memoized per `(root, history_dirname)` — the per-page lock
+`get_storage` is memoized per vault and its settings — the per-page lock
 table that makes `LocalFileStorage` safe under concurrent requests lives on
 the instance, so handing out a fresh instance per request would silently
 defeat the locking. `get_settings` (config.py) is itself `lru_cache`d, so in
@@ -17,14 +17,21 @@ from moziwiki.config import Settings, _has_control_character, get_settings
 from moziwiki.storage.base import WikiStorage
 from moziwiki.storage.git import GitFileStorage, is_git_root
 from moziwiki.storage.local import LocalFileStorage
+from moziwiki.storage.rcs import GnuRcs, RcsFileStorage, RcsLite, has_rcs_history
 
 
 @lru_cache
 def _local_storage(root: str, history_dirname: str, engine: str) -> LocalFileStorage:
     if engine == "auto":
-        # An existing SimpleRCS history wins, so a vault someone also keeps in git does not lose it from view.
-        has_srcs = (Path(root) / history_dirname).exists()
-        engine = "git" if is_git_root(Path(root)) and not has_srcs else "srcs"
+        # An existing history wins, so a vault someone also keeps in git does not lose it from view.
+        if (Path(root) / history_dirname).exists():
+            engine = "srcs"
+        elif has_rcs_history(Path(root)):
+            engine = "rcslite"
+        else:
+            engine = "git" if is_git_root(Path(root)) else "srcs"
+    if engine in ("rcs", "rcslite"):
+        return RcsFileStorage(root, GnuRcs if engine == "rcs" else RcsLite)
     storage = GitFileStorage if engine == "git" else LocalFileStorage
     return storage(root=root, history_dirname=history_dirname)
 
