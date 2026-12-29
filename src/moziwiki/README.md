@@ -38,7 +38,7 @@ Settings are environment variables, also read from `.env` in the working directo
 | `WIKI_ALLOW_UPLOAD` | `true` | Whether attachments can be uploaded |
 | `WIKI_MCP_TOKEN` | unset | Mounts the MCP server at `/mcp` when set |
 
-[All settings](https://github.com/FutureworkLabCorp/simplercs-wiki/blob/main/.env.example)
+[All settings](https://github.com/FutureworkLabCorp/moziwiki/blob/main/.env.example)
 
 ## License
 
