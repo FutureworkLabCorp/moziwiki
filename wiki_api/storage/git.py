@@ -172,12 +172,10 @@ class GitFileStorage(LocalFileStorage):
         """Commits exactly `paths`, leaving anything else that is staged alone."""
         match = _AUTHOR_RE.match(author)
         name, email = (match["name"], match["email"]) if match else (author, "")
-        identity = {
-            "GIT_AUTHOR_NAME": re.sub(r"[<>\n]", "", name).strip(_IDENT_CRUD) or "anonymous",
-            "GIT_AUTHOR_EMAIL": email,
-            "GIT_COMMITTER_NAME": "simplercs-wiki",
-            "GIT_COMMITTER_EMAIL": "",
-        }
+        name = re.sub(r"[<>\n]", "", name).strip(_IDENT_CRUD) or "anonymous"
+        # Author and committer are the same person, as in an edit made on GitHub Wiki's own page.
+        identity = {f"GIT_{role}_NAME": name for role in ("AUTHOR", "COMMITTER")}
+        identity |= {f"GIT_{role}_EMAIL": email for role in ("AUTHOR", "COMMITTER")}
         # `add` would mark a conflicted page as resolved, and the clean-up below would undo a merge's staging.
         merging = self._git("rev-parse", "--verify", "--quiet", "MERGE_HEAD", ok=(0, 1))
         if merging or self._git("ls-files", "--unmerged"):
@@ -498,12 +496,12 @@ class GitFileStorage(LocalFileStorage):
                 captured.append(PageInfo(path, after.version, after.author, after.date, after.message))
         return ReconcileReport(scanned=len(paths), captured=captured, skipped=[], failed=failed)
 
-    def store_asset(self, filename: str, data: bytes) -> str:
+    def store_asset(self, filename: str, data: bytes, *, author: str = "anonymous") -> str:
         """Committed like a page: a push without the image would leave it broken."""
         rel_path = super().store_asset(filename, data)
         with self._writing(rel_path):
             try:
-                self._commit([rel_path], author="anonymous", message=f"Uploaded {Path(rel_path).name}")
+                self._commit([rel_path], author=author, message=f"Uploaded {Path(rel_path).name}")
             except StorageAccessError:
                 self._restore(self._page_fs_path(rel_path), None)
                 raise

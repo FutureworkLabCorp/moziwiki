@@ -2857,7 +2857,7 @@ class LocalFileStorage(WikiStorage):
     #: question never has to be answered per request.
     ASSET_DIRNAME = "attachments"
 
-    def store_asset(self, filename: str, data: bytes) -> str:
+    def store_asset(self, filename: str, data: bytes, *, author: str = "anonymous") -> str:  # noqa: ARG002 -- used by GitFileStorage
         """Writes an uploaded attachment into the vault and returns its path.
 
         **It never overwrites.** That is the one property this method exists

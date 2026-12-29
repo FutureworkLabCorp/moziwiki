@@ -289,6 +289,20 @@ class Settings(BaseSettings):
     `root` is the top of (`git`, for a GitHub Wiki checkout). `auto` picks git
     when `root` is a repository without a SimpleRCS history."""
 
+    default_author: str = "anonymous"
+    """Who an edit is recorded as when nobody gave a name. `Name <mail>` also
+    fills in the mail of a git commit, which is what GitHub matches an account
+    by. Not a login: anyone who can reach the wiki can save as this person."""
+
+    @field_validator("default_author")
+    @classmethod
+    def _default_author_must_be_a_usable_name(cls, value: str) -> str:
+        # The limits `get_author()` puts on a name sent with a request.
+        value = value.strip()
+        if not value or len(value) > 200 or _has_control_character(value):
+            raise ValueError("WIKI_DEFAULT_AUTHOR must be 1 to 200 characters on one line, e.g. 'Name <mail>'")
+        return value
+
     reconcile_on_startup: bool = False
     """Run one `reconcile()` sweep when the app starts.
 

@@ -689,7 +689,10 @@
 
     var form = new FormData();
     form.append("file", file, file.name);
-    fetch("/assets", { method: "POST", body: form })
+    // The same name the save will carry; blank means the wiki's default author.
+    var author = document.getElementById("wiki-author").value.trim();
+    var headers = author ? { "X-Wiki-Author": authorHeaderValue(author) } : {};
+    fetch("/assets", { method: "POST", headers: headers, body: form })
       .then(function (response) {
         return response.json().then(function (data) {
           return { ok: response.ok, status: response.status, data: data };

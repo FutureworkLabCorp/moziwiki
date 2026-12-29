@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from wiki_api.config import Settings, get_settings
 from wiki_api.dependencies import _local_storage, get_storage
 from wiki_api.main import app
 from wiki_api.storage.exceptions import (
@@ -57,7 +58,9 @@ def test_a_write_is_one_commit_by_its_author(storage: GitFileStorage, root: Path
     assert created.created
     assert not updated.created
     assert log(root) == ["alice|Updated 결정-로그", "홍길동|처음"]
-    assert git(root, "log", "-1", "--skip=1", "--format=%ae").strip() == "hong@example.com"
+    assert git(root, "log", "-1", "--skip=1", "--format=%an %ae|%cn %ce").strip() == (
+        "홍길동 hong@example.com|홍길동 hong@example.com"
+    )
     assert git(root, "status", "--porcelain") == ""
     assert storage.read_page("결정-로그.md") == updated
     assert git(root, "rev-parse", "HEAD").startswith(updated.version)
@@ -295,6 +298,27 @@ def test_startup_refuses_anything_but_the_top_of_a_repository(root: Path, tmp_pa
     for wrong in (root / "sub", tmp_path / "plain"):
         with pytest.raises(StorageMisconfiguredError):
             GitFileStorage(wrong).check_usable()
+
+
+def test_an_edit_without_a_name_is_the_default_authors(storage: GitFileStorage, root: Path) -> None:
+    settings = Settings(root=root, default_author="홍길동 <hong@example.com>")
+    app.dependency_overrides |= {get_storage: lambda: storage, get_settings: lambda: settings}
+    try:
+        client = TestClient(app)
+        client.put("/pages/a.md", json={"content": "x\n"})
+        client.post("/assets", files={"file": ("a.png", b"x", "image/png")})
+        client.post("/assets", files={"file": ("b.png", b"x", "image/png")}, headers={"X-Wiki-Author": "alice"})
+        editor = client.get("/wiki/a/edit").text
+    finally:
+        app.dependency_overrides.clear()
+
+    assert git(root, "log", "--format=%an|%ae|%s").splitlines() == [
+        "alice||Uploaded b.png",
+        "홍길동|hong@example.com|Uploaded a.png",
+        "홍길동|hong@example.com|Created a",
+    ]
+    assert "blank: 홍길동)" in editor
+    assert "hong@example.com" not in editor
 
 
 def test_the_screens_accept_commit_hashes(storage: GitFileStorage) -> None:

@@ -825,6 +825,8 @@ def edit_page_view(
         # accept one. A button that always 403s is worse than no button: it
         # tells the author the wiki can do something it has been configured
         # not to do, and they find out by losing a drag.
+        # The name only: this page is public and the mail is not.
+        default_author=settings.default_author.partition(" <")[0],
         upload_enabled=settings.allow_upload,
         upload_max_bytes=settings.max_upload_bytes,
         # Sorted, and the SERVING allowlist rather than a list of its own --

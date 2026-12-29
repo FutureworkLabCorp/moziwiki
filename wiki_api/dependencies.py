@@ -78,6 +78,7 @@ def _fix_latin1_mojibake(value: str) -> str:
 
 
 async def get_author(
+    settings: Annotated[Settings, Depends(get_settings)],
     x_wiki_author: Annotated[
         str | None,
         Header(
@@ -88,7 +89,7 @@ async def get_author(
                 "Latin-1/UTF-8 mojibake in the function body, not on the raw header value FastAPI/"
                 "Pydantic would otherwise validate before that recovery runs (see get_author()'s "
                 "own docstring for the full reasoning) -- exceeding it returns 422. Absent, or "
-                'present but empty, falls back to "anonymous".'
+                'present but empty, falls back to WIKI_DEFAULT_AUTHOR ("anonymous" unless set).'
             ),
         ),
     ] = None,
@@ -151,12 +152,12 @@ async def get_author(
     be expressed as a literal `maxLength` for the same reason described
     above.
     """
-    # `or "anonymous"`, not `if x_wiki_author is None`: preserves the
+    # Falsy, not `if x_wiki_author is None`: preserves the
     # original fallback semantics for an empty-but-present header value
     # (`X-Wiki-Author:` with nothing after it) too, not just a genuinely
     # absent one.
     if not x_wiki_author:
-        return "anonymous"
+        return settings.default_author
     author = _fix_latin1_mojibake(x_wiki_author)
     if len(author) > 200:
         raise HTTPException(status_code=422, detail="X-Wiki-Author header must be at most 200 characters")
