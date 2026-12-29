@@ -6,6 +6,7 @@ import logging
 import os
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from dotenv import dotenv_values
 from pydantic import field_validator, model_validator
@@ -282,6 +283,11 @@ class Settings(BaseSettings):
     """Hidden directory (relative to `root`) mirroring `root`'s layout, holding
     one SimpleRCS `.srcs` history file per page. Kept out of `root` itself so
     `root` stays a clean, browsable file tree — see GPC-185 (open decision)."""
+
+    versioning: Literal["auto", "srcs", "git"] = "auto"
+    """What keeps page history: SimpleRCS files (`srcs`) or the git repository
+    `root` is the top of (`git`, for a GitHub Wiki checkout). `auto` picks git
+    when `root` is a repository without a SimpleRCS history."""
 
     reconcile_on_startup: bool = False
     """Run one `reconcile()` sweep when the app starts.

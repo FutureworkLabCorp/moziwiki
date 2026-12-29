@@ -5163,7 +5163,7 @@ class LocalFileStorage(WikiStorage):
                 "its last version was empty, and empty pages are all identical -- content cannot identify a rename",
             )
 
-        matches = by_digest.get(_content_digest(past.content), [])
+        matches = by_digest.get(_content_digest(_for_simple_rcs(past.content)), [])
         if not matches:
             return "deleted", None, "no live page holds this content"
         if len(matches) > 1:

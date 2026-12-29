@@ -14,7 +14,8 @@ from starlette.convertors import StringConvertor, register_url_convertor
 
 
 class VersionConvertor(StringConvertor):
-    """Restricts a `{version}` path segment to SimpleRCS's `N.N` format.
+    """Restricts a `{version}` path segment to SimpleRCS's `N.N` format or a
+    git commit hash (`GitFileStorage`).
 
     SimpleRCS version strings are always `int.int` (see `SimpleRCS.commit()`'s
     version-increment logic — it only ever bumps the last `.`-separated
@@ -24,7 +25,7 @@ class VersionConvertor(StringConvertor):
     why that's a routing-correctness requirement, not just a nicety.
     """
 
-    regex = r"\d+\.\d+"
+    regex = r"(?:\d+\.\d+|[0-9a-f]{7,40})"
 
 
 register_url_convertor("version", VersionConvertor())

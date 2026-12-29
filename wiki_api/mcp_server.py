@@ -246,7 +246,7 @@ def _storage() -> WikiStorage:
     other at all.
     """
     settings = get_settings()
-    return _local_storage(str(settings.root), settings.history_dirname)
+    return _local_storage(str(settings.root), settings.history_dirname, settings.versioning)
 
 
 async def _run(fn: Callable[[], object]) -> object:

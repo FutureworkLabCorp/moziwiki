@@ -1,16 +1,14 @@
 """Storage backends for the wiki API.
 
-`base.py` defines the `WikiStorage` contract; `local.py` is the only
-implementation for the POC (local filesystem, GPC-186). The PAGE and
+`base.py` defines the `WikiStorage` contract; `local.py` keeps history in
+SimpleRCS files and `git.py`, its subclass, in git. The PAGE and
 VERSION surface is backend-agnostic: satisfy `WikiStorage` and the whole
 `/pages` CRUD/history API, search, backlinks, the graph and the MCP page
 tools all work unchanged, because they are written against the ABC.
 
-Two things a second backend still has to do, and both are deliberate rather
-than oversights (this docstring used to promise the opposite -- found
-auditing this in round 47). `dependencies._local_storage` constructs
-`LocalFileStorage` by name and there is no backend setting to select
-another, so wiring one in means editing that module. And the capabilities
+Two things a backend without a filesystem still has to do, and both are
+deliberate rather than oversights. `dependencies._local_storage` chooses between
+the two above, so wiring one in means editing that module. And the capabilities
 that genuinely need files on a disk -- `list_asset_paths`,
 `resolve_readable_path`, `orphaned_assets`, `external_changes`,
 `list_history_paths`, `check_usable` -- live on `LocalFileStorage` rather

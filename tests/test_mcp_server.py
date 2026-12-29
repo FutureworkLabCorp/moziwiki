@@ -178,7 +178,7 @@ def test_storage_is_the_same_instance_the_http_routes_use(wiki: Path):
     don't exclude each other. Pins that `_storage()` goes through the same
     memoized factory `get_storage()` does."""
     settings = get_settings()
-    assert mcp_storage() is _local_storage(str(settings.root), settings.history_dirname)
+    assert mcp_storage() is _local_storage(str(settings.root), settings.history_dirname, settings.versioning)
 
 
 # --- writes ---------------------------------------------------------------
