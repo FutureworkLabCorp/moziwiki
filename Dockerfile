@@ -14,18 +14,10 @@ FROM python:3.13-slim-bookworm AS build
 # the way uv.lock exists to prevent.
 COPY --from=ghcr.io/astral-sh/uv:0.7.16 /uv /usr/local/bin/uv
 
-# Both are required, not incidental. `git`: SimpleRCS is a git dependency
-# pinned to a commit (see pyproject.toml), so resolving it needs a git
-# client. `build-essential`: it ships no wheel, so pip builds it from source
-# and its build backend shells out to a compiler -- without this the build
-# fails with a bare `No such file or directory: 'gcc'` that reads like a
-# broken image rather than a missing toolchain.
-#
-# Both stay in THIS stage. The runtime image below has neither, which is
-# most of the size difference and removes a compiler from the thing that
-# faces the network.
+# `simple-rcs` ships no wheel, so installing it compiles its extensions. Without
+# a compiler the install still succeeds, silently, with the slower Python diff.
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y git build-essential \
+    && apt-get install --no-install-recommends -y build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 ENV UV_COMPILE_BYTECODE=1 \
@@ -41,7 +33,7 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 
 # Manifests only, before the source. This is the whole point of the split:
-# dependency resolution is the slow step (a git clone among them), and it
+# dependency resolution is the slow step (a compile among them), and it
 # only needs to re-run when these two files change -- not on every edit to a
 # template. `--frozen` refuses to update uv.lock, so a drifted lockfile
 # fails the build instead of silently resolving to something else.

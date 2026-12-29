@@ -1415,127 +1415,37 @@ _is_tombstone_log(...)` **세 조건의 곱**이고, 그 라운드들이 지키�
 
 ---
 
-## 10. 의존성 고정 — SimpleRCS 핀이 얼마나 뒤처졌는지 어떻게 아는가 (2026-09-01)
+## 10. SimpleRCS 의존성 — 포크 커밋 고정에서 PyPI 0.2.6으로 (2026-12-29)
 
-`pyproject.toml`의 `simple_rcs`는 **포크의 한 커밋**에 고정되어 있다 —
-`FutureworkLabCorp/SimpleRCS@9a1990f1`(2026-08-04). 이 절은 그 고정이 **결정**이라는 것과,
-그 결정의 비용을 어떻게 재는지를 적어둔다.
+`simple-rcs>=0.2.6,<0.3`을 PyPI에서 받는다. 그 전에는 포크의 한 커밋(`9a1990f1`)에 고정했다. PyPI는 git 주소
+의존성이 든 패키지를 받지 않으므로, 이 위키를 배포하려면 고정을 풀어야 했다.
 
-### 10.1 이 핀은 방치가 아니라 결정이다
+### 10.1 옛 판은 이전 버전을 틀리게 읽었다
 
-`wiki_api/storage/local.py`의 손상 방어층 전체가 이 빌드의 **HEAD 탐지 오탐**을 살아남기 위해
-존재한다. SimpleRCS는 HEAD 블록을 원시 바이트에서 `ver @` 리터럴로 찾는데 `@`는 `@@`로 이스케이프
-저장되므로, "…ver"로 끝나는 낱말 뒤에 `@mention`이 오면 **내용 필드 안에서** 마커가 걸린다.
-그리고 그 방어층을 **21개 테스트**가 붙들고 있다.
+옛 고정은 "HEAD 탐지 오탐" 때문에 둔 것이었다(§4.11). 올리면서 재 보니 **더 흔한 결함이 따로 있었다.** 옛 판은
+역델타의 마지막 빈 줄을 잃고, 같은 자리에 넣는 줄의 순서를 뒤집었다. 예외 없이 틀린 글이 나온다.
 
-**실측 2026-09-01.** 기준선 `2426 passed, 6 skipped`. 상류(포크 `main` = `32477ac2`)로 바꿔 돌리면
-`2405 passed, 21 failed`. e4cc028 순정 트리에 해당 세 파일만 상류로 돌린 확인값은
-`21 failed, 835 passed`로 같은 21개다. 21개 전부:
+| 실측 (원문과 다르게 읽힌 버전 수) | 옛 고정 | 0.2.6 |
+|---|---|---|
+| 짧은 두 버전 조합 1,482개 (`"\n"` → `"a\n"` 포함) | 389 | 0 |
+| 무작위 편집 히스토리 400개, 2,751버전 | 457 | 0 |
+| 블록 머리처럼 보이는 글과 메타데이터, 2,400버전 | 2,368 | 0 |
 
-`tests/test_local_storage.py` (18개)
+**틀린 것은 읽기였다.** 옛 판이 쓴 두 번째 줄의 파일을 0.2.6으로 읽으면 2,751버전이 모두 원문과 같다. 그래서
+기존 `.srcs`는 변환하지 않는다. 반대 방향은 안 된다: 0.2.6이 쓴 파일을 옛 판으로 읽으면 여전히 틀린다.
 
-- `test_write_page_seed_commit_corruption_aborts_without_losing_content`
-- `test_delete_page_seed_commit_corruption_aborts_without_losing_content`
-- `test_get_version_of_ambiguous_colliding_version_number_raises_storage_corruption`
-- `test_get_history_of_ambiguous_colliding_version_number_raises_storage_corruption`
-- `test_get_history_with_limit_still_catches_corruption_older_than_the_window`
-- `test_write_page_does_not_trust_a_corrupted_head_peek_for_if_match`
-- `test_write_page_does_not_silently_collide_versions_after_a_corrupted_write`
-- `test_diff_versions_of_two_uncorrupted_looking_versions_still_detects_a_tainted_chain`
-- `test_write_page_content_that_triggers_simplercs_head_detection_bug_raises_storage_corruption`
-- `test_get_version_of_corrupted_delta_raises_storage_corruption`
-- `test_get_version_and_diff_versions_map_malformed_delta_block_to_storage_corruption`
-- `test_read_page_does_not_trust_a_corrupted_head_entry`
-- `test_list_pages_does_not_trust_a_corrupted_head_entry`
-- `test_delete_page_without_if_match_still_refuses_a_known_corrupted_head`
-- `test_delete_page_with_if_match_still_refuses_a_known_corrupted_head`
-- `test_delete_page_refuses_when_the_tombstone_commit_itself_is_corrupted`
-- `test_write_page_refuses_a_blank_content_write_corrupted_via_the_author_field`
-- `test_write_page_refuses_a_blank_content_write_corrupted_via_the_message_field`
+### 10.2 그대로 둔 방어층
 
-`tests/test_pages.py` (1개)
+`storage/local.py`의 손상 검사(빈 작성자와 날짜, 겹치는 버전 번호, 커밋 뒤 되읽기)는 남긴다. 옛 판이 이미 망가뜨린
+파일은 라이브러리를 올려도 낫지 않기 때문이다. 테스트는 이제 의존성의 결함을 부르는 대신 파일을 직접 고쳐 그 상태를
+만든다.
 
-- `test_write_page_content_triggering_simplercs_bug_returns_clean_500`
+§4.11의 커밋 전 거절(`"whoever @admin"` → 422)도 그대로다. 0.2.6은 그 글을 바르게 저장하므로 **이제는 불필요한
+거절**이고, 푸는 것은 별도 변경으로 한다.
 
-`tests/test_wiki_views.py` (2개)
+`\r` 접기(`_without_cr()`)는 계속 필요하다. 0.2.6도 `\r`이 든 이전 버전을 바이트 그대로 되돌리지 못한다.
 
-- `test_wiki_version_view_of_corrupted_history_is_html_500`
-- `test_wiki_history_view_diff_of_corrupted_history_degrades_in_place`
+### 10.3 판을 올릴 때
 
-**상류가 고친 것은 정확히 이것이다.** 핀과 포크 `main` 사이 35 커밋 안에 `87a4cab7`
-(`fix(_load_head,_get_prev_block): validate block boundary, not just marker text`), `64f4e1d8`
-(`fix: stop parsing at the next block, and never accept a delta as HEAD`), `f4d3666a`
-(`refactor(scan): locate blocks by one marker, decide them by '@' parity`)가 있고, 새 테스트
-`tests/unit_tests/test_head_scan_false_positive.py`와 `tests/unit_tests/test_boundary_scan_hardening.py`가
-같이 들어왔다. **그래서 범프는 버전 숫자가 아니라 21개의 빨간 테스트다.**
-
-### 10.2 거버넌스 — "뒤처졌다"가 무엇에 대해서인지
-
-한 숫자만 적으면 오독된다. 실측 2026-09-01:
-
-| | |
-|---|---|
-| 핀 → 포크 `main` | **35 커밋 뒤** (`9a1990f1` 2026-08-04 → `32477ac2`) |
-| 포크 `main` → 부모 `main` | **11 커밋 뒤** (`wkpark/SimpleRCS@325592ef`) |
-| 포크의 태그 | **0개** |
-| 부모의 태그 | `v0.1.0`, `v0.2.0`, `v0.2.5`, `v0.2.6` |
-| PyPI `simple-rcs` | `0.2.6` |
-| 설치된 dist가 보고하는 버전 | **`0.1.0`** |
-
-`FutureworkLabCorp/SimpleRCS`는 `wkpark/SimpleRCS`의 **포크**이고, 릴리스 라인은 **부모 쪽**에 있다.
-그래서 "35 커밋 뒤"만 적으면 "릴리스보다 35 뒤"로 읽히는데 그건 양쪽 다 틀리다 — 포크는 릴리스를
-자르지 않고, 포크 자신도 부모보다 11 뒤다. **두 숫자가 다 있어야 문장이 참이 된다.**
-
-그리고 설치된 배포판은 어느 커밋에서 빌드됐든 `0.1.0`을 보고한다. **`pip show`로는 두 격차가 전부
-안 보인다** — 이 절이 존재하는 이유가 그것이다. 발견될 수 없는 사실은 적어둬야 한다.
-
-**`pyproject.toml`의 옛 주석이 틀렸던 지점도 여기다.** "move to a tagged ref once SimpleRCS starts
-cutting them"은 **이 ref가 절대 만족할 수 없는 조건**을 걸어둔 것이었다. 태그는 포크에서 잘리지
-않는다. 결국의 이동은 ref의 변경이 아니라 **소스의 변경**(부모 또는 PyPI)일 가능성이 크고, 주석은
-그렇게 고쳐 썼다.
-
-### 10.3 재는 방법은 둘로 나뉜다
-
-**① `tools/simplercs_drift.py` — 손으로 부르는 도구.** 표준 라이브러리만 쓰고(원칙 2), 위 두 거리와
-최신 5개 커밋 제목, 그리고 "포크에 태그가 없다"는 사실을 **가정이 아니라 조회로** 확인해 찍는다.
-네트워크 실패는 어느 측정이 실패했는지 라벨과 함께 한 줄로 말하고 **exit 0**이다 — 캡티브 포털에서
-터지는 보고서는 사람에게 그 보고서를 안 돌리도록 가르친다. `GITHUB_TOKEN`은 익명 60/hr 제한을
-푸는 용도로만 쓰고 필수가 아니다.
-
-`snapshot.sh`의 "step 5: size" 블록이 다른 임계값에 대해 같은 말을 이미 해뒀다 — **"아무도 재지 않는
-임계값은 결정 기준이 아니라 문서에 적힌 한 문장이다"**(§4.10 D12). 이 도구는 핀에 대한 그
-측정이고, **두 숫자를 내는 이유**도 같은 블록의 논거를 그대로 따른다(Vault 크기와 저장소 크기가
-서로 다른 질문에 답하듯, 위 두 거리도 서로 다른 질문에 답한다).
-
-**② `tests/test_simplercs_pin.py` — 네트워크를 전혀 타지 않는 3개 테스트.** 매 스위트 실행마다 돈다.
-핀이 움직이면 21개가 `assert 201 == 500`으로 우는 대신, **이름이 무슨 일이 벌어졌는지 말하는 자리**
-하나가 먼저 실패한다. 셋 다 "결함이 있어야 한다"고 단언하지 않는다 — 이 저장소의 가드와 의존성이
-**가드가 가정하는 방향으로 여전히 엇갈려 있다**고 단언할 뿐이고, 둘이 일치하는 순간 가드는 죽은
-무게이며 그걸 붙든 테스트들은 허구를 단언하고 있는 것이다.
-
-**이 호출을 `snapshot.sh`에 넣지 않은 것은 의도다.** 그 잡은 15분마다 무인으로 돌고, §9.6은 그런
-잡이 **멈췄다고 말하지 않고 멈추는** 방식 8개의 목록이다. 거기에 github.com 호출을 넣으면 백업과
-아무 상관 없는 실패 모양(캡티브 포털, DNS, 60/hr 제한)이 붙고, **백업과 무관한 이유로 빨개지는
-백업은 사람에게 그 경고를 안 읽도록 가르친다** — §9.6이 배너 예산에 대해 내린 판단 그대로다.
-
-### 10.4 범프의 전제조건
-
-**21개 테스트를 지우는 것은 "더는 안 망가진다"의 증명이 아니다.** 범프를 시작할 수 있으려면 그 전에
-**바이트 비교 오라클**이 필요하다: 라이브 Vault의 모든 `.srcs`에 대해 두 빌드로 `checkout()`을
-돌리고 결과 바이트를 비교하는 것. 그게 있어야 "상류가 오탐을 고쳤다"가 "이 Vault의 히스토리를
-상류가 우리와 똑같이 읽는다"로 바뀐다. 두 문장은 다른 주장이고, 뒤엣것만이 범프의 근거가 된다.
-
-**핀의 소스가 바뀌면 `tests/test_simplercs_pin.py`의 3번 테스트(`test_pyproject_and_uv_lock_name_the_same_simple_rcs_commit`)를
-다시 유도해야 한다.** 그 테스트는 **git 커밋 ref만** 비교할 수 있다 — `uv.lock`에서 맨 40-hex sha를
-찾는 방식이라(uv가 태그 ref를 `?tag=…#<sha>`로 정규화하므로 sha만이 모든 형태에서 불변이다),
-요구사항이 `simple_rcs>=0.2.6` 같은 모양이 되면 비교할 대상 자체가 없어진다. 그때 이 테스트는
-**추측하지 않고 일부러 크게 실패한다** — 무엇이 바뀌었고 무엇을 다시 유도해야 하는지 말하면서.
-`tools/simplercs_drift.py`도 같은 모양을 같은 방식으로 관용한다(측정 대신 "소스가 옮겨갔다"를 찍고
-exit 0).
-
-### 10.5 남는 격차
-
-- **①은 부를 때만 돈다.** 아무것도 이걸 타이머에 걸지 않는다(§10.3이 그 이유다). 핀이 조용히
-  1년 더 늙는 것을 막는 것은 이 문서와 `AGENTS.md`의 한 줄뿐이다.
-- **②는 결함이 사라지는 것만 알아챈다.** 상류가 오탐과 무관한 커밋을 100개 더 쌓아도 세 테스트는
-  전부 초록이다. 평범한 드리프트에 대해 이 스위트는 **침묵한다** — 그 질문의 답은 ①에만 있다.
+`tests/test_simple_rcs.py`가 이 앱이 SimpleRCS에 기대는 것을 의존성에 직접 묻는다. 0.3으로 상한을 올리기 전에 라이브
+Vault의 모든 `.srcs`를 두 판으로 읽어 바이트를 비교한다.

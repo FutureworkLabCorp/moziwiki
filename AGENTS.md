@@ -18,7 +18,6 @@ uv run pytest tests/ -v                        # full suite — must stay green
 uv run ruff check . && uv run ruff format --check .
 WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
 docker compose up -d --build                   # containerised; see compose.yaml
-uv run python tools/simplercs_drift.py         # rarely — how stale is the SimpleRCS pin (SPEC §10)
 ```
 
 ## Layout
@@ -53,15 +52,11 @@ uv run python tools/simplercs_drift.py         # rarely — how stale is the Sim
   `WIKI_VERSIONING` picks one per vault (`storage/local.py`, `storage/git.py`).
   Don't add another log format (DB table, jsonl, etc.) for anything
   history-shaped. A change to what `WikiStorage` promises has to hold in both.
-- **The `simple_rcs` pin is load-bearing — don't bump it as housekeeping.**
-  `pyproject.toml` names one commit of a FORK, and 21 tests (measured
-  2026-09-01) assert that build's HEAD-detection false positive, which is what
-  `wiki_api/storage/local.py`'s corruption-defence layer exists to survive.
-  Upstream has fixed it, so a bump turns those 21 red at once and the fix is
-  not to delete them. `tests/test_simplercs_pin.py` states the precondition so
-  that a moved pin fails somewhere whose name says what happened;
-  `docs/SPEC.md` §10 has the measurement, the fork-vs-parent split the version
-  string hides, and what has to be re-derived before a bump can start.
+- **`simple-rcs` has a floor (0.2.6), not a pin.** Earlier releases return the
+  wrong text for older versions without raising. `tests/test_simple_rcs.py`
+  asserts what this app needs from it, against the raw dependency. The guards in
+  `storage/local.py` stay: they protect histories an older build already
+  damaged. `docs/SPEC.md` §10 has the measurements.
 - **No unconditional write on the MCP surface.** Every write tool is either
   create-only (`If-None-Match: *`) or requires the caller's `base_version`
   (`If-Match`). A tool that writes without one lets an agent working from a

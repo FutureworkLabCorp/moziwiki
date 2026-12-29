@@ -925,7 +925,7 @@ def _corrupt_history_file(tmp_path, path="a.md"):
     does, so storage.get_version()/diff_versions() raise StorageCorruptionError."""
     history_path = tmp_path / "wiki" / ".srcs" / f"{path}.srcs"
     content = history_path.read_text()
-    corrupted = content.replace("delta @d3 1@;", "delta @d3 abc@;")
+    corrupted = content.replace("delta @d3 1\n@;", "delta @d3 abc\n@;")
     assert corrupted != content, "corruption target string not found -- SimpleRCS's on-disk format changed"
     history_path.write_text(corrupted)
 

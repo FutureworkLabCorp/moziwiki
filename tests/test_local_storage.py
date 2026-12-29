@@ -9,6 +9,7 @@ the storage layer directly, bypassing the HTTP client entirely.
 import errno
 import logging
 import os
+import re
 import shutil
 import stat
 import threading
@@ -1556,16 +1557,7 @@ def test_get_version_of_ambiguous_colliding_version_number_raises_storage_corrup
     200 and no error at all."""
     storage.write_page("a.md", "placeholder\n", author="alice", message="v1")
 
-    # This specific corrupted string is required to reproduce the SILENT
-    # version-number-collision failure mode (verified directly): other
-    # trigger strings can instead make SimpleRCS raise its own loud
-    # SimpleRCSCorruptionError on the very next commit, which is a
-    # different, already-handled code path (see the "except
-    # SimpleRCSCorruptionError" branches) -- not the silent case this
-    # test targets.
     srcs_path = storage.root / ".srcs" / "a.md.srcs"
-    corrupted = srcs_path.read_text().replace("placeholder", "ask whoever @@admin about this change")
-    srcs_path.write_text(corrupted)
 
     # The two follow-up commits go straight through SimpleRCS, NOT
     # storage.write_page() -- round 19 taught write_page() to refuse to
@@ -1580,6 +1572,13 @@ def test_get_version_of_ambiguous_colliding_version_number_raises_storage_corrup
         rcs.commit("v3, final content\n", author="alice", log="v3")
     finally:
         LocalFileStorage._close(rcs, "a.md")
+
+    # simple_rcs before 0.2.0 numbered two entries alike after misreading a
+    # HEAD block; the version in use does not, so the file is edited into that
+    # state.
+    raw = srcs_path.read_text()
+    assert raw.count("ver @1.1@;") == 1
+    srcs_path.write_text(raw.replace("ver @1.1@;", "ver @1.0@;"))
 
     with pytest.raises(StorageCorruptionError):
         storage.get_version("a.md", "1.0")
@@ -1808,9 +1807,6 @@ def test_get_history_of_ambiguous_colliding_version_number_raises_storage_corrup
     storage.write_page("test.md", "Hello world, benign content.\n", author="alice", message="v1")
 
     srcs_path = storage.root / ".srcs" / "test.md.srcs"
-    corrupted = srcs_path.read_text().replace("v1", "ask whoever @@admin about this change")
-    srcs_path.write_text(corrupted)
-
     # Straight through SimpleRCS, NOT storage.write_page() -- round 19
     # taught write_page() to refuse to build on top of a corrupted HEAD
     # peek (this is exactly that scenario: the corruption was injected by
@@ -1821,6 +1817,7 @@ def test_get_history_of_ambiguous_colliding_version_number_raises_storage_corrup
         rcs.commit("v2, totally unrelated content\n", author="alice", log="v2")
     finally:
         LocalFileStorage._close(rcs, "test.md")
+    _blank_the_author_and_date(srcs_path, "1.0")
 
     with pytest.raises(StorageCorruptionError):
         storage.get_history("test.md")
@@ -1846,9 +1843,6 @@ def test_get_history_with_limit_still_catches_corruption_older_than_the_window(
     storage.write_page("test.md", "Hello world, benign content.\n", author="alice", message="v1")
 
     srcs_path = storage.root / ".srcs" / "test.md.srcs"
-    corrupted = srcs_path.read_text().replace("v1", "ask whoever @@admin about this change")
-    srcs_path.write_text(corrupted)
-
     rcs = SimpleRCS(str(srcs_path))
     try:
         rcs.commit("v2, totally unrelated content\n", author="alice", log="v2")
@@ -1863,6 +1857,7 @@ def test_get_history_with_limit_still_catches_corruption_older_than_the_window(
             rcs.commit(f"healthy content {i}\n", author="alice", log=f"v{i + 3}")
         finally:
             LocalFileStorage._close(rcs, "test.md")
+    _blank_the_author_and_date(srcs_path, "1.0")
 
     with pytest.raises(StorageCorruptionError):
         storage.get_history("test.md")  # unlimited -- already correctly raises
@@ -1933,37 +1928,33 @@ def test_list_page_paths_per_entry_is_file_permission_error_raises_storage_acces
 # -- regression tests for round-19 audit findings ------------------------
 
 
+def _blank_the_author_and_date(srcs_path: Path, version: str) -> None:
+    """Edits one block of a `.srcs` into the corruption signature the storage
+    guards look for: an entry with neither an author nor a date."""
+    raw = srcs_path.read_text(encoding="utf-8")
+    start = raw.index(f"ver @{version}@;")
+    head, block = raw[:start], raw[start:]
+    damaged = re.sub(r"^(date|author) @.*@;$", r"\1 @@;", block, count=2, flags=re.MULTILINE)
+    assert damaged != block, "corruption target not found -- SimpleRCS's on-disk format changed"
+    srcs_path.write_text(head + damaged, encoding="utf-8")
+
+
 def _poison_the_history_out_of_band(storage: LocalFileStorage, rel_path: str) -> None:
-    """Commits, straight through SimpleRCS, the corrupted HEAD entry (blank
-    author AND date) that `write_page()` itself no longer lets anyone
-    create.
+    """Gives `rel_path` a HEAD entry with a blank author AND date.
 
-    Round 56 taught `write_page()`/`delete_page()`/`move_page()` to refuse
-    a marker-carrying field BEFORE opening SimpleRCS, so the tests below
-    can no longer manufacture their own damage by passing
-    `message="whoever @admin"` and swallowing the error -- that call now
-    raises `UnstorableTextError` with nothing written, which is the fix
-    working.
-
-    The property each of those tests asserts is unchanged and still worth
-    asserting: a corrupted HEAD is something the READ and WRITE paths must
-    refuse to build on. Such histories still exist -- restored from a
-    backup, migrated from elsewhere, or written by a build of this app
-    from before round 56 -- and the pre-commit refusal deliberately does
-    not inspect existing history (doing so would lock a damaged page with
-    no way to fix it; see docs/SPEC.md §4.11's residual gaps). So the
-    damage is now injected the way the world actually delivers it, by
-    something that is not this codebase's `write_page()`.
-
-    This is the idiom
-    `test_get_version_of_ambiguous_colliding_version_number_raises_storage_corruption`
-    above already uses, for the same reason and since round 19.
+    simple_rcs before 0.2.0 produced this state by itself from ordinary text
+    ("whoever @admin"). The version in use does not, so the damage is written
+    into the file. Such histories still exist -- restored from a backup,
+    migrated from elsewhere, or written by an older build -- and the READ and
+    WRITE paths must refuse to build on one.
     """
-    rcs = SimpleRCS(str(storage._history_fs_path(rel_path)))
+    srcs_path = storage._history_fs_path(rel_path)
+    rcs = SimpleRCS(str(srcs_path))
     try:
-        rcs.commit("second content\n", author="bob", log="whoever @admin")
+        rcs.commit("second content\n", author="bob", log="second")
     finally:
         LocalFileStorage._close(rcs, rel_path)
+    _blank_the_author_and_date(srcs_path, "1.1")
 
 
 def test_write_page_does_not_trust_a_corrupted_head_peek_for_if_match(
@@ -2156,7 +2147,7 @@ def test_get_version_of_corrupted_delta_raises_storage_corruption(
 
     history_path = tmp_path / "wiki" / ".srcs" / "a.md.srcs"
     content = history_path.read_text()
-    corrupted = content.replace("delta @d3 1@;", "delta @d3 abc@;")
+    corrupted = content.replace("delta @d3 1\n@;", "delta @d3 abc\n@;")
     assert corrupted != content, "corruption target string not found -- SimpleRCS's on-disk format changed"
     history_path.write_text(corrupted)
 
@@ -2610,9 +2601,9 @@ def test_get_version_and_diff_versions_map_malformed_delta_block_to_storage_corr
     # closing unescaped '@' before the next block's marker -- the exact
     # malformed-block shape simple_rcs.py's own commit() comment
     # documents guarding against with .get(), but checkout()/diff() don't.
-    marker = "delta @d1 1\na1 1\nv2 content@;"
+    marker = "delta @d1 1\na1 1\nv2 content\n@;"
     assert marker in raw
-    srcs_path.write_text(raw.replace(marker, "delta @d1 1\na1 1\nv2 contentX;"))
+    srcs_path.write_text(raw.replace(marker, "delta @d1 1\na1 1\nv2 content\nX;"))
 
     # get_history() sees nothing wrong -- the corruption is scoped to
     # content reconstruction, not any metadata get_history() itself reads.
@@ -7899,18 +7890,13 @@ def test_every_version_of_a_crlf_page_reconstructs_to_what_was_committed(
 
 
 @pytest.mark.parametrize(
-    ("pre_fold_bodies", "then_a_clean_save"),
-    [
-        (["a\r\nb\r\n", "a\r\nB\r\n"], False),
-        (["a\rb\nc\n", "a\rB\nc\n"], False),
-        (["a\rb\nc\n", "a\rB\nc\n"], True),
-    ],
-    ids=["crlf", "bare-cr", "bare-cr-then-a-clean-save"],
+    "pre_fold_bodies",
+    [["a\r\nb\r\n", "a\r\nB\r\n"], ["a\rb\nc\n", "a\rB\nc\n"]],
+    ids=["crlf", "bare-cr"],
 )
 def test_a_history_written_before_the_carriage_return_fold_is_refused_whole(
     storage: LocalFileStorage,
     pre_fold_bodies: list[str],
-    then_a_clean_save: bool,
 ) -> None:
     """A `.srcs` written before round 47 can still hold `\\r`, and nothing
     can recover the right bytes from such a chain -- the information is not
@@ -7923,10 +7909,7 @@ def test_a_history_written_before_the_carriage_return_fold_is_refused_whole(
     docstring calls "the one that decides this" -- the guard fired only for
     HEAD, the one version SimpleRCS reconstructs correctly, while 1.0 came
     back as text that was never committed and 1.1 came back as 1.2's text,
-    both 200. The `bare-cr-then-a-clean-save` case is the one no test
-    downstream of `checkout()` can ever catch: with a post-fold commit on
-    top, no reconstruction and no HEAD holds a `\\r` at all, and every older
-    version is still silently wrong. `diff_versions()` was named as a victim
+    both 200. `diff_versions()` was named as a victim
     by `_without_cr`'s own docstring and guarded by nothing -- measured, it
     reported line 1 changing from `a` to `a\\r` and said nothing about the
     one line that really changed.
@@ -7936,18 +7919,31 @@ def test_a_history_written_before_the_carriage_return_fold_is_refused_whole(
     for body in pre_fold_bodies:
         rcs.commit(body, author="a", log="pre-fold")
     rcs.stream.close()
-    if then_a_clean_save:
-        storage.write_page("legacy.md", "clean\n", author="a", message="saved after the upgrade")
 
-    # `>=`, not `==`: the clean save also captures the out-of-band `.md`
-    # content it finds on disk, which is a second commit.
     versions = [entry.version for entry in storage.get_history("legacy.md")]
-    assert len(versions) >= len(pre_fold_bodies) + 1
+    assert len(versions) == len(pre_fold_bodies) + 1
     for version in versions:
         with pytest.raises(StorageCorruptionError):
             storage.get_version("legacy.md", version)
     with pytest.raises(StorageCorruptionError):
         storage.diff_versions("legacy.md", versions[-1], versions[0])
+
+
+def test_a_clean_save_on_a_carriage_return_history_never_serves_wrong_text(storage: LocalFileStorage) -> None:
+    """A clean save rewrites HEAD as a delta, which can drop the last `\\r` from
+    the file and so lift the refusal above. Every version served from then on
+    has to be the text that was committed, with its `\\r` folded."""
+    storage.write_page("legacy.md", "a\n", author="a")
+    rcs = SimpleRCS(str(storage._history_fs_path("legacy.md")))
+    for body in ("a\rb\nc\n", "a\rB\nc\n"):
+        rcs.commit(body, author="a", log="pre-fold")
+    rcs.stream.close()
+
+    storage.write_page("legacy.md", "clean\n", author="a", message="saved after the upgrade")
+
+    # 1.3 is the out-of-band `.md` content the save captured first.
+    committed = {"1.0": "a\n", "1.1": "a\nb\nc\n", "1.2": "a\nB\nc\n", "1.3": "a\n", "1.4": "clean\n"}
+    assert {v: storage.get_version("legacy.md", v).content for v in committed} == committed
 
 
 def test_a_carriage_return_in_a_commit_message_does_not_condemn_a_clean_history(
