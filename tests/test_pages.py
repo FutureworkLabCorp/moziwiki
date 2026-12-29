@@ -681,7 +681,7 @@ def test_diff_calls_storage_diff_versions_exactly_once_not_twice_independently(c
     root = tmp_path / "wiki"
     (root / "mirror.md").symlink_to(root / "notes" / "foo.md")
 
-    storage = _local_storage(str(root), ".srcs", "auto")
+    storage = _local_storage(str(root), ".srcs", "auto", "RCS")
     diff_versions_calls: list[str] = []
     get_version_calls: list[str] = []
     original_diff_versions = storage.diff_versions

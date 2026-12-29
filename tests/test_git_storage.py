@@ -1,4 +1,4 @@
-"""`GitFileStorage` and the `WIKI_VERSIONING` choice that selects it."""
+"""`GitFileStorage` and the `WIKI_ENGINE` choice that selects it."""
 
 import subprocess
 from pathlib import Path
@@ -281,13 +281,13 @@ def test_an_inherited_git_dir_is_ignored(
 
 
 def test_auto_picks_git_only_for_a_repository_without_a_simplercs_history(root: Path, tmp_path: Path) -> None:
-    assert isinstance(_local_storage(str(root), ".srcs", "auto"), GitFileStorage)
-    assert not isinstance(_local_storage(str(root), ".srcs", "srcs"), GitFileStorage)
+    assert isinstance(_local_storage(str(root), ".srcs", "auto", "RCS"), GitFileStorage)
+    assert not isinstance(_local_storage(str(root), ".srcs", "srcs", "RCS"), GitFileStorage)
 
     LocalFileStorage(root).write_page("a.md", "x\n", author="a")
     _local_storage.cache_clear()
-    assert not isinstance(_local_storage(str(root), ".srcs", "auto"), GitFileStorage)
-    assert not isinstance(_local_storage(str(tmp_path / "plain"), ".srcs", "auto"), GitFileStorage)
+    assert not isinstance(_local_storage(str(root), ".srcs", "auto", "RCS"), GitFileStorage)
+    assert not isinstance(_local_storage(str(tmp_path / "plain"), ".srcs", "auto", "RCS"), GitFileStorage)
     _local_storage.cache_clear()
 
 

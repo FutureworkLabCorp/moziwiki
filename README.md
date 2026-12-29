@@ -6,7 +6,7 @@
 
 ## 핵심 원칙
 
-1. **버전관리는 SimpleRCS 또는 git으로만 한다.** `WIKI_ROOT`가 git 저장소(예: GitHub Wiki 체크아웃)면 git 커밋이 곧 버전이고, 아니면 SimpleRCS를 쓴다(`WIKI_VERSIONING`). 별도 DB/로그 포맷을 새로 들여오지 않는다.
+1. **버전관리는 SimpleRCS, git, RCS 중 하나로만 한다.** `WIKI_ROOT`가 git 저장소(예: GitHub Wiki 체크아웃)면 git 커밋이 곧 버전이고, `RCS/*.md,v` 파일이 있으면 RCS를, 아니면 SimpleRCS를 쓴다(`WIKI_ENGINE`). 별도 DB/로그 포맷을 새로 들여오지 않는다.
 2. **최대한 가볍게.** 빌드 스텝 없음, JS 프레임워크 없음, 별도 DB/캐시 서버 없음. 서버 렌더 HTML + 바닐라 JS(에디터 저장 버튼)뿐 — 예외는 JS 라이브러리 셋이다: 그래프 뷰의 Cytoscape.js(근거는 스펙 문서 §4.4 "결정 변경")와 다이어그램 렌더링의 mermaid(§5.3.3)는 CDN이 아니라 자체 서빙하고(`moziwiki/static/vendor/`), 수식 렌더링의 KaTeX(§5.3.2 Tier 3)는 CDN에서 받아온다.
 
    그래서 "외부 서비스 없음"은 정확히는 **서버 프로세스**의 성질이다 — 서버는 외부에 아무 요청도 하지 않는다. KaTeX 하나가 의도적 예외로, 수식이 있는 페이지를 열 때 **뷰어의 브라우저**가 버전 고정 + SRI 해시가 박힌 태그로 cdn.jsdelivr.net에서 스크립트를 받는다(`moziwiki/templates/katex_head.html`). 수식이 없는 페이지는 요청 자체가 안 나가지만, 이그레스가 막힌 망에 배포하면 수식만 스타일 없이 보인다 — 스펙 문서 §6이 기록한 그 예외다.
@@ -46,6 +46,25 @@ WIKI_ROOT=./<저장소>.wiki uv run python -m uvicorn moziwiki.main:app
 ```
 
 변환도 설정도 필요 없다. 저장·삭제·이동·첨부가 각각 커밋 하나가 되고, 버전은 커밋 해시다. 작성자 이름을 `이름 <메일>`로 적으면 커밋에 메일까지 들어가 GitHub 계정과 연결된다. 이름을 비운 저장은 `WIKI_DEFAULT_AUTHOR="이름 <메일>"`로 지정한 기본 사용자로 남는다. **커밋은 로컬에만 쌓인다** — GitHub와 맞추는 `git pull`·`git push`는 운영자가 한다. 자세한 것은 스펙 문서 §4.15.
+
+### RCS로 이력 남기기
+
+```bash
+WIKI_ENGINE=rcslite WIKI_ROOT=./wiki_data uv run python -m uvicorn moziwiki.main:app
+```
+
+`폴더/문서.md`의 이력이 `폴더/RCS/문서.md,v`에 쌓인다. `rlog 문서.md`, `rcsdiff 문서.md`, `co -p1.3 문서.md` 같은 RCS 명령이 그 폴더에서 그대로 통한다. 엔진은 둘이고 파일은 같으므로 언제든 바꿔도 된다.
+
+- `rcslite` — 순수 Python. 따로 설치할 것이 없다.
+- `rcs` — 저장은 `ci`, 옛 버전 읽기는 `co`가 맡는다. GNU RCS가 설치돼 있어야 한다(`apt install rcs`, 도커 이미지에는 들어 있다).
+
+폴더 이름은 `WIKI_RCS_DIR=.rcs`처럼 바꿀 수 있다. `.`으로 시작하는 이름이면 옵시디언과 파일 탐색기에 보이지 않는다. 문서가 든 폴더의 이름은 쓰지 않는다 — 그 문서들이 목록에서 사라진다. 쓰던 위키라면 이미 있는 `RCS/` 폴더들의 이름도 함께 바꿔야 이력이 이어진다. RCS 명령을 손으로 쓸 때는 `rlog .rcs/문서.md,v`처럼 이력 파일을 적는다.
+
+git으로 관리하던 위키는 이력째 옮길 수 있다. 커밋 하나가 버전 하나가 되고, 원본 저장소는 읽기만 한다.
+
+```bash
+uv run python -m moziwiki.export_rcs ./REPO.wiki ./wiki-rcs    # 두 번째는 새 폴더. 이력 폴더 이름은 --rcs-dir .rcs
+```
 
 ### 설정 (`.env`)
 
@@ -184,6 +203,7 @@ src/moziwiki/moziwiki/
   routing.py                    # HeadAsGetMiddleware — 모든 GET 라우트에 HTTP HEAD 지원 (ASGI 계층)
   schemas.py                    # Pydantic 요청/응답 모델
   markup.py                      # 프론트매터/위키링크/태그 추출 — 순수 함수(렌더 파이프라인 없음; mistune 패턴 상수는 가져다 쓴다)
+  export_rcs.py                   # git 위키를 RCS 이력의 폴더로 옮기는 명령
   office.py                       # .xlsx/.docx를 '데이터'로 읽는다 (표준 라이브러리만) — HTML은 매크로가 만든다
   render.py                       # mistune 파이프라인 조립 (위키링크/태그/콜아웃/블록참조/수식 플러그인)
   callout.py, blockref.py          # 옵시디언 콜아웃 / 블록 참조 — mistune 커스텀 그래머 플러그인
@@ -200,6 +220,7 @@ src/moziwiki/moziwiki/
   storage/
     base.py                          # WikiStorage 추상 인터페이스
     local.py                          # SimpleRCS 기반 로컬 파일시스템 구현
+    git.py, rcs.py                     # local.py를 물려받아 이력만 git / RCS 파일로 바꾼 것
     exceptions.py                      # 스토리지 계층 예외 타입 (웹 프레임워크 비의존 — errors.py가 매핑)
   routers/
     pages.py                            # JSON API (/pages)
@@ -220,7 +241,7 @@ src/moziwiki/moziwiki/
 
 `tools/vault-snapshot/`도 엔진이 아니라 그 옆에서 도는 백업 잡이다 — Vault를 자기 자신의 git 저장소로 스냅샷한다(아래 "Vault 백업").
 
-`moziwiki/storage/local.py`가 SimpleRCS를 참조하는 유일한 지점 — `from simple_rcs.simple_rcs import SimpleRCS` 한 줄. 이 결합이 최소한이라 원래 저장소에서 분리하기 쉬웠고, 나중에 Linkbrain-server가 이 위키를 통합할 때도 같은 방식(패키지 의존성)으로 붙이면 된다.
+SimpleRCS로 이력을 읽고 쓰는 곳은 `moziwiki/storage/local.py`의 `_open_history()` 하나다. 이 결합이 최소한이라 원래 저장소에서 분리하기 쉬웠고, 나중에 Linkbrain-server가 이 위키를 통합할 때도 같은 방식(패키지 의존성)으로 붙이면 된다.
 
 ## 저장소 레이아웃 (`WIKI_ROOT`)
 

@@ -1,12 +1,12 @@
 [project]
 name = "moziwiki"
 dynamic = ["version"]
-description = "A wiki server over a folder of Markdown files, with git or SimpleRCS history. Reads GitHub Wiki and Obsidian syntax."
+description = "A wiki server over a folder of Markdown files, with git, RCS or SimpleRCS history. Reads GitHub Wiki and Obsidian syntax."
 readme = "src/moziwiki/README.md"
 license = "Apache-2.0 AND MIT"
 license-files = ["LICENSE", "src/moziwiki/moziwiki/static/vendor/LICENSE-*"]
 authors = [{ name = "FutureworkLab" }]
-keywords = ["wiki", "markdown", "github-wiki", "obsidian", "git", "mcp"]
+keywords = ["wiki", "markdown", "github-wiki", "obsidian", "git", "rcs", "mcp"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Framework :: FastAPI",

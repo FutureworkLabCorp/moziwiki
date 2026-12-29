@@ -284,10 +284,17 @@ class Settings(BaseSettings):
     one SimpleRCS `.srcs` history file per page. Kept out of `root` itself so
     `root` stays a clean, browsable file tree — see GPC-185 (open decision)."""
 
-    versioning: Literal["auto", "srcs", "git"] = "auto"
-    """What keeps page history: SimpleRCS files (`srcs`) or the git repository
-    `root` is the top of (`git`, for a GitHub Wiki checkout). `auto` picks git
-    when `root` is a repository without a SimpleRCS history."""
+    engine: Literal["auto", "srcs", "git", "rcs", "rcslite"] = "auto"
+    """What keeps page history. `srcs`: SimpleRCS files. `git`: the repository
+    `root` is the top of, for a GitHub Wiki checkout. `rcs` and `rcslite`: RCS
+    files, `RCS/<page>.md,v` beside each page, through the GNU RCS commands or
+    in Python alone. `auto` goes by what is there: a SimpleRCS history (`srcs`),
+    RCS files (`rcslite`), a git repository (`git`), and otherwise `srcs`."""
+
+    rcs_dir: str = "RCS"
+    """Name of the folder beside the pages that holds their RCS files, for
+    `engine` `rcs` and `rcslite`. No page or attachment can be under a folder of
+    this name. SimpleRCS has `history_dirname` instead."""
 
     default_author: str = "anonymous"
     """Who an edit is recorded as when nobody gave a name. `Name <mail>` also
@@ -762,6 +769,14 @@ class Settings(BaseSettings):
                 "whether HOME is set) -- set WIKI_ROOT to an absolute path instead of a "
                 "'~'-relative one",
             ) from exc
+
+    @field_validator("rcs_dir")
+    @classmethod
+    def _rcs_dir_must_be_one_folder_name(cls, value: str) -> str:
+        value = value.strip()
+        if value in ("", ".", "..") or "/" in value or _has_control_character(value):
+            raise ValueError(f"rcs_dir ({value!r}) must be the name of one folder, e.g. 'RCS' or '.rcs'")
+        return value
 
     @field_validator("history_dirname")
     @classmethod
