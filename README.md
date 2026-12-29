@@ -58,6 +58,12 @@ WIKI_ENGINE=rcslite WIKI_ROOT=./wiki_data uv run python -m uvicorn moziwiki.main
 - `rcslite` — 순수 Python. 따로 설치할 것이 없다.
 - `rcs` — 저장은 `ci`, 옛 버전 읽기는 `co`가 맡는다. GNU RCS가 설치돼 있어야 한다(`apt install rcs`, 도커 이미지에는 들어 있다).
 
+git으로 관리하던 위키는 이력째 옮길 수 있다. 커밋 하나가 버전 하나가 되고, 원본 저장소는 읽기만 한다.
+
+```bash
+uv run python -m moziwiki.export_rcs ./REPO.wiki ./wiki-rcs    # 두 번째는 새 폴더
+```
+
 ### 설정 (`.env`)
 
 모든 설정은 `WIKI_` 접두사 환경변수이고, 작업 디렉토리의 `.env`도 읽는다. `.env.example`을 복사해서 쓰면 된다:
@@ -195,6 +201,7 @@ src/moziwiki/moziwiki/
   routing.py                    # HeadAsGetMiddleware — 모든 GET 라우트에 HTTP HEAD 지원 (ASGI 계층)
   schemas.py                    # Pydantic 요청/응답 모델
   markup.py                      # 프론트매터/위키링크/태그 추출 — 순수 함수(렌더 파이프라인 없음; mistune 패턴 상수는 가져다 쓴다)
+  export_rcs.py                   # git 위키를 RCS 이력의 폴더로 옮기는 명령
   office.py                       # .xlsx/.docx를 '데이터'로 읽는다 (표준 라이브러리만) — HTML은 매크로가 만든다
   render.py                       # mistune 파이프라인 조립 (위키링크/태그/콜아웃/블록참조/수식 플러그인)
   callout.py, blockref.py          # 옵시디언 콜아웃 / 블록 참조 — mistune 커스텀 그래머 플러그인

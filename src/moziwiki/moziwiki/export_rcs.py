@@ -1,0 +1,102 @@
+"""Copies a git wiki, such as a GitHub Wiki checkout, into a folder with RCS history.
+
+    python -m moziwiki.export_rcs <git repository> <new folder>
+
+Every file of the last commit is copied. Every page gets an `RCS/<page>,v` with
+one revision per commit: its text, author, date, message and, as `commitid`, the
+commit's hash. Deleted pages keep their history. The repository is only read.
+"""
+
+import argparse
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+from moziwiki.storage.exceptions import WikiStorageError
+from moziwiki.storage.git import GitFileStorage, _Commit
+from moziwiki.storage.local import _is_page_filename, _is_tombstone_log
+from moziwiki.storage.rcs import RCS_DIRNAME, append_revision
+
+
+def _pages(git: GitFileStorage) -> list[str]:
+    """Every page there is or ever was."""
+    paths = {path for commit in git._log() for _status, path in commit.files} | set(git.list_history_paths())
+    return sorted(p for p in paths if _is_page_filename(p) and not any(part.startswith(".") for part in p.split("/")))
+
+
+def _revisions(git: GitFileStorage, path: str, *, is_live: bool) -> list[tuple[_Commit, bytes]]:
+    """A page's commits with its text after each, oldest first."""
+
+    # shortcut: one git process (about 5 ms) per revision; use `cat-file --batch` if an export takes too long.
+    def blob(commit: str, name: str) -> bytes:
+        return git._git("cat-file", "blob", f"{commit}:{name}").encode("utf-8", errors="surrogateescape")
+
+    revisions = []
+    for commit in reversed(git._page_log(path)):
+        status, name = commit.files[0]
+        revisions.append((commit, b"" if status == "D" else blob(commit.sha, name)))
+    if is_live and (text := blob("HEAD", path)) != revisions[-1][1]:
+        # Settled in a merge, which the page's own log leaves out.
+        merge = git._log("--max-count=1", "--first-parent", "-m", "--", path)[0]
+        revisions.append((merge, text))
+    return revisions
+
+
+def export(source: Path, target: Path) -> tuple[int, int]:
+    """Returns how many pages and revisions were written."""
+    git = GitFileStorage(source.resolve())
+    git.check_usable()
+    if target.exists() and any(target.iterdir()):
+        raise ValueError(f"{target} is not empty")
+    tracked = git._git("ls-tree", "-r", "-z", "--name-only", "HEAD").split("\0")
+    pages = _pages(git)
+    if reserved := [path for path in (*tracked, *pages) if RCS_DIRNAME in path.split("/")]:
+        raise ValueError(f"{reserved[0]}: a folder named {RCS_DIRNAME} would mix with the page history")
+
+    target.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as directory:
+        # A second index, so the repository's own stays as it is.
+        index = {"GIT_INDEX_FILE": str(Path(directory, "index"))}
+        git._git("read-tree", "HEAD", env=index)
+        git._git("-c", "core.autocrlf=false", "checkout-index", "--all", f"--prefix={target.resolve()}/", env=index)
+
+    # `_Commit` has only the first line of a message.
+    records = git._git("log", "--format=%H%x00%B%x01").split("\x01\n")
+    messages = dict(record.split("\0") for record in records if record)
+    live = set(git.list_history_paths())
+    total = 0
+    for path in pages:
+        data = b""
+        revisions = _revisions(git, path, is_live=path in live)
+        for commit, text in revisions:
+            message = messages[commit.sha].strip()
+            is_last = commit is revisions[-1][0]
+            if is_last and path not in live and not _is_tombstone_log(message):
+                message = "[deleted]"  # how the wiki knows a page was removed on purpose
+            date = datetime.fromisoformat(commit.date).astimezone()
+            data = append_revision(data, text, author=commit.author, log=message, date=date, commitid=commit.sha)
+        history = target / Path(path).parent / RCS_DIRNAME / f"{Path(path).name},v"
+        history.parent.mkdir(parents=True, exist_ok=True)
+        history.write_bytes(data)
+        history.chmod(0o444)
+        total += len(revisions)
+    return len(pages), total
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="python -m moziwiki.export_rcs", description=__doc__.split("\n", 1)[0])
+    parser.add_argument("source", type=Path, help="git repository of the wiki; it is only read")
+    parser.add_argument("target", type=Path, help="folder to create")
+    args = parser.parse_args()
+    try:
+        pages, revisions = export(args.source, args.target)
+    except (ValueError, OSError, WikiStorageError) as exc:
+        sys.stderr.write(f"export_rcs: {exc}\n")
+        return 1
+    sys.stdout.write(f"{pages} pages, {revisions} revisions -> {args.target}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

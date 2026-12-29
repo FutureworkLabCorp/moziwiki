@@ -1,9 +1,10 @@
-"""`RcsFileStorage` with both of its engines.
+"""`RcsFileStorage` with both of its engines, and `moziwiki.export_rcs`.
 
 The `rcs` cases need GNU RCS and are skipped without it.
 """
 
 import random
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from simple_rcs.simple_rcs import SimpleRCSCorruptionError
 from tests.test_git_storage import git
 
 from moziwiki.dependencies import _local_storage, get_storage
+from moziwiki.export_rcs import export
 from moziwiki.main import app
 from moziwiki.storage.exceptions import (
     InvalidPagePathError,
@@ -23,6 +25,7 @@ from moziwiki.storage.exceptions import (
     StorageMisconfiguredError,
     VersionNotFoundError,
 )
+from moziwiki.storage.git import GitFileStorage
 from moziwiki.storage.local import LocalFileStorage
 from moziwiki.storage.rcs import GnuRcs, RcsFileStorage, RcsLite, append_revision
 
@@ -255,6 +258,75 @@ def test_what_is_not_an_rcs_file_is_refused(tmp_path: Path, data: bytes) -> None
     path.write_bytes(data)
     with pytest.raises(SimpleRCSCorruptionError):
         RcsLite(path).log()
+
+
+# -- moziwiki.export_rcs ---------------------------------------------------
+
+
+def test_export_carries_a_git_wiki_over(root: Path, tmp_path: Path) -> None:
+    git(root, "init", "--quiet", "--initial-branch=main")
+    wiki = GitFileStorage(root)
+    wiki.write_page("old name.md", "하나\n둘\n셋\n넷\n", author="홍길동", message="처음\n\n자세한 설명")
+    wiki.move_page("old name.md", "sub/a.md", author="bob")
+    wiki.write_page("sub/a.md", "하나\n둘\n셋\n다섯\n", author="bob", message="edit")
+    wiki.write_page("gone.md", "x\n", author="bob")
+    (root / "gone.md").unlink()
+    (root / "logo.png").write_bytes(b"\x89PNG\r\n\x00\xff")
+    git(root, "add", "--all")
+    git(root, "commit", "--quiet", "--message=drop a page")
+    before = git(root, "rev-parse", "HEAD") + git(root, "status", "--porcelain")
+
+    target = tmp_path / "out"
+    export(root, target)
+    assert git(root, "rev-parse", "HEAD") + git(root, "status", "--porcelain") == before
+    assert (target / "logo.png").read_bytes() == b"\x89PNG\r\n\x00\xff"
+
+    exported = _local_storage(str(target), ".srcs", "auto")
+    assert isinstance(exported, RcsFileStorage)
+    assert exported.list_page_paths() == wiki.list_page_paths()
+    old, new = wiki.get_history("sub/a.md"), exported.get_history("sub/a.md")
+    assert [(e.author, e.date) for e in new] == [(e.author, e.date) for e in old]
+    assert [e.message for e in new] == ["edit", "[moved to sub/a.md]", "처음\n\n자세한 설명"]
+    for a, b in zip(old, new, strict=True):
+        assert exported.get_version("sub/a.md", b.version).content == wiki.get_version("sub/a.md", a.version).content
+        assert f"commitid\t{a.version}".encode() in rcs_file(target / "sub").read_bytes()
+    assert [e.message for e in exported.get_history("gone.md")][0] == "[deleted]"
+    assert exported.external_changes().changes == []
+    assert exported.reconcile().captured == []
+
+
+def test_export_ends_with_the_text_a_merge_settled_on(root: Path, tmp_path: Path) -> None:
+    git(root, "init", "--quiet", "--initial-branch=main")
+    page = root / "a.md"
+
+    def commit(text: str, message: str) -> None:
+        page.write_text(text)
+        git(root, "add", "a.md")
+        git(root, "commit", "--quiet", f"--message={message}")
+
+    commit("base\n", "base")
+    git(root, "switch", "--quiet", "--create", "side")
+    commit("side\n", "side")
+    git(root, "switch", "--quiet", "main")
+    commit("main\n", "main")
+    with pytest.raises(subprocess.CalledProcessError):
+        git(root, "merge", "side")
+    commit("both\n", "merge side")
+
+    export(root, tmp_path / "out")
+    exported = RcsFileStorage(tmp_path / "out")
+    assert exported.get_history("a.md")[0].message == "merge side"
+    assert exported.external_changes().changes == []
+    assert exported.reconcile().captured == []
+
+
+def test_export_refuses_a_folder_in_use_and_a_clashing_name(root: Path, tmp_path: Path) -> None:
+    git(root, "init", "--quiet")
+    GitFileStorage(root).write_page("RCS/a.md", "x\n", author="a")
+    with pytest.raises(ValueError, match="RCS/a.md"):
+        export(root, tmp_path / "out")
+    with pytest.raises(ValueError, match="not empty"):
+        export(root, root)
 
 
 def test_simplercs_stays_the_default(root: Path) -> None:

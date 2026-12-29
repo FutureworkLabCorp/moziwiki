@@ -24,6 +24,13 @@ git clone https://github.com/OWNER/REPO.wiki.git
 WIKI_ROOT=./REPO.wiki python -m uvicorn moziwiki.main:app
 ```
 
+To copy a git wiki, history included, into a folder of plain RCS files (`RCS/<page>.md,v`), which `rlog`, `rcsdiff` and `co` understand:
+
+```bash
+python -m moziwiki.export_rcs ./REPO.wiki ./wiki-rcs
+WIKI_ROOT=./wiki-rcs python -m uvicorn moziwiki.main:app
+```
+
 **There is no login.** Anyone who can reach the server can read and edit every page, so keep it on localhost or behind a proxy that authenticates. Run a single worker: page locks are held per process.
 
 ## Settings
