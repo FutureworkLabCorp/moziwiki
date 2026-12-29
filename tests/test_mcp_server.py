@@ -1326,10 +1326,10 @@ def test_the_table_pipe_rule_the_instructions_deploy_is_the_one_the_renderer_imp
 
     # Every spelling INSTRUCTIONS now names as working, each in a cell.
     for link, href in (
-        (r"[[Page.md]]", "/wiki/Page.md"),
-        (r"[[Page.md\|shown]]", "/wiki/Page.md"),
-        (r"[[Page.md#Heading\|shown]]", "/wiki/Page.md#heading"),
-        (r"[[Page.md#^blk\|shown]]", "/wiki/Page.md#blk"),
+        (r"[[Page.md]]", "/wiki/Page"),
+        (r"[[Page.md\|shown]]", "/wiki/Page"),
+        (r"[[Page.md#Heading\|shown]]", "/wiki/Page#heading"),
+        (r"[[Page.md#^blk\|shown]]", "/wiki/Page#blk"),
     ):
         html = cell(link)
         assert "<table" in html, link
@@ -1358,7 +1358,7 @@ def test_the_table_pipe_rule_the_instructions_deploy_is_the_one_the_renderer_imp
     # every agent's context window. Escaped, the backslash is on screen.
     escaped_alias = cell(r"[[Page.md\|a\|b]]")
     assert "<table" in escaped_alias
-    assert '<a class="wikilink" href="/wiki/Page.md">a\\|b</a>' in escaped_alias, escaped_alias
+    assert '<a class="wikilink" href="/wiki/Page">a\\|b</a>' in escaped_alias, escaped_alias
     assert ">a|b</a>" in cell(r"[[Page.md\|a|b]]")
     # ...including an embed's label, which lands in the alt text.
     labelled = cell(r"![[logo.png\|a\|b]]", asset_paths=["attachments/logo.png"])

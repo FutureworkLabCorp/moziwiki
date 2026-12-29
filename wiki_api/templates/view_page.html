@@ -35,7 +35,7 @@
     content_html` substring check -- a heading nested inside a blockquote,
     callout or list item also matches "<h1" but isn't the page's own title) is
     what actually decides this. -#}
-{% if needs_fallback_h1 %}<h1>{{ path }}</h1>{% endif %}
+{% if needs_fallback_h1 %}<h1>{{ path|page_name }}</h1>{% endif %}
 <article id="page-content">{{ content_html|safe }}</article>
 {# This comment's OPENING delimiter deliberately omits the
    whitespace-stripping hyphen, while its closing one keeps it -- see the note
@@ -165,8 +165,8 @@
 {% block toc %}
 {% if toc_items %}<div class="page-toc"><h2>On this page</h2><ul class="toc-list">{% for item in toc_items %}<li{% if item.level == '3' %} class="toc-h3"{% endif %}><a href="#{{ item.id|urlpath }}">{{ item.text|safe }}</a></li>{% endfor %}</ul></div>{% endif %}
 <p>{{ m.meta_text(author, date) }}<br>
-  <a href="/wiki/{{ path|urlpath }}/edit">Edit</a>
-  · <a href="/wiki/{{ path|urlpath }}/history">History</a>
+  <a href="{{ path|page_url }}/edit">Edit</a>
+  · <a href="{{ path|page_url }}/history">History</a>
   · <a href="/graph-page?focus={{ path|urlpath }}">Local graph</a>
 </p>
 {#- The backlinks rail, FOLDED, and it is the fold that carries the fix.
@@ -210,12 +210,13 @@
 <ul class="backlinks">{% for b in backlinks %}<li>{{ m.page_link(b) }}</li>{% else %}<li class="empty-state">No backlinks.</li>{% endfor %}</ul>
 {% else %}
 <ul class="backlinks"></ul>
-<p class="backlinks-status" role="status"><noscript><a href="/wiki/{{ path|urlpath }}?backlinks=1#backlinks-panel">Show backlinks</a></noscript></p>
+<p class="backlinks-status" role="status"><noscript><a href="{{ path|page_url }}?backlinks=1#backlinks-panel">Show backlinks</a></noscript></p>
 {% endif %}
 </details>
 {% if backlinks is none %}
 <script>
 const WIKI_BACKLINKS_PATH = {{ json_for_script(path) }};
+{{ m.page_url_script() }}
 {{ BACKLINKS_JS }}
 </script>
 {% endif %}

@@ -181,7 +181,7 @@ wiki_api/
     office.css                        # 오피스 미리보기 전용 시트 — 이 앱이 인라인하는 유일한 시트,
                                       #  view_page.html이 {% if needs_office %} 게이트에서만 인라인
     office_preview.html               # /assets/{path}/preview 응답 — 페이지가 아니라 조각(fragment)
-    js/edit_save.js, js/editor.js,     # 인라인 <script> 본문 — 보간 없는 순수 JS
+    js/edit_save.js, js/editor.js, js/page_url.js,     # 인라인 <script> 본문 — 보간 없는 순수 JS
       js/graph.js, js/mermaid_init.js,
       js/sidebar.js, js/office_preview.js,
       js/backlinks.js

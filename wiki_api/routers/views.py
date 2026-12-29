@@ -34,6 +34,9 @@ below cannot see them and neither can AGENTS.md's
 `test_every_html_sink_in_the_page_scripts_is_declared`, which walks
 templates/js/*.js.
 
+page_url.js builds page addresses for the other scripts, as `markup.page_url()`
+does for the templates.
+
 Two of the script files carry reasoning worth knowing from here: the
 edit page's Save button (edit_save.js), which just `fetch()`s the existing
 `PUT /pages/{path}` JSON API rather than duplicating write_page's logic
@@ -660,6 +663,7 @@ def edit_page_view(
     # so nothing publishes it; the prose lives at the use site below.
     from_version: Annotated[str | None, Query(alias="version")] = None,
 ) -> HTMLResponse:
+    path = markup.page_path_from_url(path)
     # `version`, alongside `content` -- found auditing this in round 31:
     # this was the ONLY thing `storage.read_page()`'s return value was
     # ever used for below (`content`), even though `page.version` was
@@ -806,7 +810,7 @@ def edit_page_view(
 
     return html_response(
         "edit_page.html",
-        title=f"Editing {path}",
+        title=f"Editing {markup.page_name(path)}",
         path=path,
         content=content,
         version=version,
@@ -873,6 +877,7 @@ def history_view(
     a: str | None = None,
     b: str | None = None,
 ) -> HTMLResponse:
+    path = markup.page_path_from_url(path)
     try:
         entries = storage.get_history(path)
     except PageNotFoundError as exc:
@@ -1007,7 +1012,7 @@ def history_view(
 
     return html_response(
         "history.html",
-        title=f"History: {path}",
+        title=f"History: {markup.page_name(path)}",
         path=path,
         entries=rows,
         a=a or "",
@@ -1019,6 +1024,7 @@ def history_view(
 
 @router.get("/wiki/{path:path}/versions/{version:version}")
 def version_view(path: str, version: str, storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
+    path = markup.page_path_from_url(path)
     page = _version_or_error_page(storage, path, version)
     if isinstance(page, HTMLResponse):
         return page
@@ -1029,7 +1035,7 @@ def version_view(path: str, version: str, storage: Annotated[WikiStorage, Depend
     path = page.path
     return html_response(
         "version.html",
-        title=f"{path} @ v{version}",
+        title=f"{markup.page_name(path)} @ v{version}",
         path=path,
         version=version,
         content=page.content,
@@ -1041,7 +1047,7 @@ def version_view(path: str, version: str, storage: Annotated[WikiStorage, Depend
 
 
 @router.get("/wiki/{path:path}")
-def view_page(
+def view_page(  # noqa: C901 -- one branch per storage error, plus the old-address redirect
     path: str,
     storage: Annotated[WikiStorage, Depends(get_storage)],
     # "Also compute this page's backlinks and render them into the panel."
@@ -1062,13 +1068,18 @@ def view_page(
     # be answering.
     backlinks: str | None = None,
 ) -> HTMLResponse:
+    if path.endswith(".md") and not (url := markup.page_url(path)).endswith(".md"):
+        # An address from before the URLs dropped `.md`, or a relative `[x](Page.md)`.
+        return RedirectResponse(f"{url}?backlinks=1" if backlinks is not None else url, status_code=307)
+    if ".md/versions/" not in path:  # else a malformed version, explained below
+        path = markup.page_path_from_url(path)
     try:
         page = storage.read_page(path)
     except PageNotFoundError:
         return html_response(
             "missing_page.html",
             status_code=404,
-            title=path,
+            title=markup.page_name(path),
             path=path,
             sidebar=_sidebar_model(storage, path),
         )
@@ -1221,7 +1232,7 @@ def view_page(
 
     return html_response(
         "view_page.html",
-        title=path,
+        title=markup.page_name(path),
         path=path,
         version=page.version,
         author=page.author,

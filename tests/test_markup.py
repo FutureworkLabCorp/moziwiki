@@ -13,6 +13,7 @@ from wiki_api.markup import (
     extract_tags,
     extract_wikilinks,
     normalize_wikilink_target,
+    page_url,
     resolve_target_path,
     split_frontmatter,
     unique_id,
@@ -617,7 +618,7 @@ def test_extract_wikilinks_treats_a_percent_sign_inside_a_target_as_literal_text
     html = render_page_html(content, ["Target.md"])
     assert "wikilink-new" in html  # unresolved -- never matches Target.md
     assert "Ta%%c%%rget" in html
-    assert "/wiki/Target.md" not in html
+    assert "/wiki/Target" not in html
 
 
 def test_extract_wikilinks_still_ignores_a_comment_that_fully_precedes_a_wikilink():
@@ -677,7 +678,7 @@ def test_extract_wikilinks_even_backslash_count_before_bracket_is_still_a_real_l
     assert links[0].target == "Target"
 
     html = render_page_html(content, ["Target.md"])
-    assert '<a class="wikilink" href="/wiki/Target.md">Target</a>' in html
+    assert '<a class="wikilink" href="/wiki/Target">Target</a>' in html
 
 
 def test_extract_wikilinks_finds_a_live_link_hidden_by_an_escaped_comment_opener():
@@ -696,7 +697,7 @@ def test_extract_wikilinks_finds_a_live_link_hidden_by_an_escaped_comment_opener
     assert links[0].target == "Target"
 
     html = render_page_html(content, ["Target.md"])
-    assert '<a class="wikilink" href="/wiki/Target.md">Target</a>' in html
+    assert '<a class="wikilink" href="/wiki/Target">Target</a>' in html
 
 
 def test_extract_wikilinks_even_backslash_count_before_percent_is_a_real_comment():
@@ -809,7 +810,7 @@ def test_extract_wikilinks_an_escaped_dollar_leaves_a_real_link_intact():
     assert links[0].target == "Target"
 
     html = render_page_html(content, ["Target.md"])
-    assert '<a class="wikilink" href="/wiki/Target.md">Target</a>' in html
+    assert '<a class="wikilink" href="/wiki/Target">Target</a>' in html
 
 
 def test_extract_wikilinks_and_tags_still_find_real_links_and_tags_alongside_math():
@@ -965,7 +966,7 @@ def test_extract_wikilinks_finds_a_link_spanning_two_blockquote_continuation_lin
     assert len(links) == 1
     assert links[0].target == "Related"
     html = render_page_html(content, ["Related.md"])
-    assert '<a class="wikilink" href="/wiki/Related.md">Related</a>' in html
+    assert '<a class="wikilink" href="/wiki/Related">Related</a>' in html
 
 
 def test_extract_tags_a_new_blockquote_after_a_blank_line_is_still_its_own_chunk():
@@ -1212,7 +1213,7 @@ def test_extract_wikilinks_a_nested_heading_does_not_hide_a_real_link_in_the_nex
     assert len(links) == 1
     assert links[0].target == "Real"
     html = render_page_html(content, ["Real.md"])
-    assert '<a class="wikilink" href="/wiki/Real.md">Real</a>' in html
+    assert '<a class="wikilink" href="/wiki/Real">Real</a>' in html
 
 
 def test_extract_tags_a_heading_on_a_repeated_blockquote_line_still_interrupts_correctly():
@@ -1717,7 +1718,7 @@ def test_extract_wikilinks_an_unclosed_block_with_only_fake_closers_falls_back_t
 
     content = "$$\n $$\nnever really closes\n[[Real]]\n"
     html = render_page_html(content, ["Real.md"])
-    assert '<a class="wikilink" href="/wiki/Real.md">Real</a>' in html
+    assert '<a class="wikilink" href="/wiki/Real">Real</a>' in html
     links = extract_wikilinks(content)
     assert [link.target for link in links] == ["Real"]
 
@@ -2641,7 +2642,7 @@ def test_wikilink_heading_may_contain_brackets():
     assert links[0].target == "Page"
     assert links[0].heading == "a `[x]` b"
     assert links[0].display == "shown"
-    assert _rendered_link_targets(content, ["Page.md"]) == ["/wiki/Page.md#a-x-b"]
+    assert _rendered_link_targets(content, ["Page.md"]) == ["/wiki/Page#a-x-b"]
 
 
 def test_wikilink_heading_still_ends_at_the_first_double_bracket():
@@ -2664,7 +2665,7 @@ def test_code_span_does_not_reach_across_a_block_boundary():
     for interrupter in ("# Head", "> quote", "- item", "---"):
         content = f"`\n{interrupter}\n[[Target]]\n`\n"
         assert [link.target for link in extract_wikilinks(content)] == ["Target"], interrupter
-        assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target.md"], interrupter
+        assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target"], interrupter
 
 
 def test_code_span_closer_must_be_a_run_of_exactly_the_same_length():
@@ -2673,7 +2674,7 @@ def test_code_span_closer_must_be_a_run_of_exactly_the_same_length():
     -- and swallowed a real link on the way there."""
     content = "a`b then [[Target]] then ``x``\n"
     assert [link.target for link in extract_wikilinks(content)] == ["Target"]
-    assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target.md"]
+    assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target"]
 
 
 def test_backslash_escaped_backtick_does_not_open_a_code_span():
@@ -2681,7 +2682,7 @@ def test_backslash_escaped_backtick_does_not_open_a_code_span():
     -- a real shape in a wiki that documents its own markup."""
     content = "type \\` then [[Target]] then ` alone\n"
     assert [link.target for link in extract_wikilinks(content)] == ["Target"]
-    assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target.md"]
+    assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target"]
 
 
 def test_escaped_link_and_tag_markers_are_not_extracted():
@@ -2727,11 +2728,11 @@ def test_a_list_fence_masks_only_when_it_is_properly_closed():
     """
     closed = "- ```\n  code\n  ```\ntext [[Target]] here\n"
     assert [link.target for link in extract_wikilinks(closed)] == ["Target"]
-    assert _rendered_link_targets(closed, ["Target.md"]) == ["/wiki/Target.md"]
+    assert _rendered_link_targets(closed, ["Target.md"]) == ["/wiki/Target"]
 
     ended = "- ```\ncode\n\ntext [[Target]] here\n"
     assert [link.target for link in extract_wikilinks(ended)] == ["Target"]
-    assert _rendered_link_targets(ended, ["Target.md"]) == ["/wiki/Target.md"]
+    assert _rendered_link_targets(ended, ["Target.md"]) == ["/wiki/Target"]
 
     # "Unmasked" is what this test's own name claims, and neither body
     # above could see the shape that broke it -- round 49. A list-opened
@@ -2749,7 +2750,7 @@ def test_a_list_fence_masks_only_when_it_is_properly_closed():
         "column-0 line lazily continuing it": "- ```\n  ~~~\n<pre>y</pre>\n  ~~~\n## Later [[Target]] #tone\n",
         "an explicit closer at column 0": "- ```\n5. item\nSee [[Target]] #tone\n```\n",
     }.items():
-        assert _rendered_link_targets(over, ["Target.md"]) == ["/wiki/Target.md"], name
+        assert _rendered_link_targets(over, ["Target.md"]) == ["/wiki/Target"], name
         assert [link.target for link in extract_wikilinks(over)] == ["Target"], name
         assert extract_tags(over) == {"tone"}, name
 
@@ -2759,7 +2760,7 @@ def test_leaving_a_blockquote_ends_its_fence():
     un-quoted line after it is ordinary content carrying a real link."""
     content = "> ```\n> code\nplain [[Target]] here\n"
     assert [link.target for link in extract_wikilinks(content)] == ["Target"]
-    assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target.md"]
+    assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target"]
 
 
 def test_wikilink_keeps_its_own_backticks_rather_than_being_masked_as_code():
@@ -3613,7 +3614,7 @@ def test_a_deeply_nested_blockquote_does_not_exhaust_the_stack():
     """
     content = ">" * 600 + " hi [[Target]]\n"
     assert [link.target for link in extract_wikilinks(content)] == ["Target"]
-    assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target.md"]
+    assert _rendered_link_targets(content, ["Target.md"]) == ["/wiki/Target"]
 
 
 def test_a_blockquote_inside_a_list_does_not_delete_the_next_indented_line():
@@ -3629,7 +3630,7 @@ def test_a_blockquote_inside_a_list_does_not_delete_the_next_indented_line():
     markers/gaps/indents alone, so no shape contains a blockquote.
     """
     content = "- item one\n  > quoted\n\n    [[Real Page]] still item content\n"
-    assert _rendered_link_targets(content, ["Real Page.md"]) == ["/wiki/Real%20Page.md"]
+    assert _rendered_link_targets(content, ["Real Page.md"]) == ["/wiki/Real%20Page"]
     assert [link.target for link in extract_wikilinks(content)] == ["Real Page"]
     # The same masking feeds tags and (via retarget_wikilinks) page moves.
     assert extract_tags("- item one\n  > quoted\n\n    text #realtag here\n") == {"realtag"}
@@ -3734,13 +3735,13 @@ def test_an_over_indented_line_does_not_close_a_fence():
     obvious move and the wrong one: it lets the mutation through.
     """
     content = "```\ncode line\n    ```\n[[Phantom]] here\n```\n[[Real Page]] after\n"
-    assert _rendered_link_targets(content, ["Real Page.md", "Phantom.md"]) == ["/wiki/Real%20Page.md"]
+    assert _rendered_link_targets(content, ["Real Page.md", "Phantom.md"]) == ["/wiki/Real%20Page"]
     assert [link.target for link in extract_wikilinks(content)] == ["Real Page"]
 
     # A closer indented three spaces is still a closer, so the link after
     # it is real -- the fix must not swallow the rest of the document.
     closed = "```\ncode line\n   ```\n[[Real Page]] here\n"
-    assert _rendered_link_targets(closed, ["Real Page.md"]) == ["/wiki/Real%20Page.md"]
+    assert _rendered_link_targets(closed, ["Real Page.md"]) == ["/wiki/Real%20Page"]
     assert [link.target for link in extract_wikilinks(closed)] == ["Real Page"]
 
 
@@ -3756,7 +3757,7 @@ def test_crlf_content_keeps_its_block_boundaries():
     `schemas.py` deliberately admits.
     """
     hidden = "%%note\r\n\r\nSee [[Real Page]] and %%\r\n"
-    assert _rendered_link_targets(hidden, ["Real Page.md"]) == ["/wiki/Real%20Page.md"]
+    assert _rendered_link_targets(hidden, ["Real Page.md"]) == ["/wiki/Real%20Page"]
     assert [link.target for link in extract_wikilinks(hidden)] == ["Real Page"]
     assert extract_wikilinks(hidden) == extract_wikilinks(hidden.replace("\r", ""))
 
@@ -3778,7 +3779,7 @@ def test_a_callout_marker_after_a_lazy_continuation_is_ordinary_paragraph_text()
     and tag LIVE.
     """
     content = "> quote\npara\n> [!note] [[Theta]] #theta\n"
-    assert _rendered_link_targets(content, ["Theta.md"]) == ["/wiki/Theta.md"]
+    assert _rendered_link_targets(content, ["Theta.md"]) == ["/wiki/Theta"]
     assert [link.target for link in extract_wikilinks(content)] == ["Theta"]
     assert extract_tags(content) == {"theta"}
 
@@ -3905,7 +3906,7 @@ _LIVE_AFTER_A_MASK = [
 @pytest.mark.parametrize("content", _LIVE_AFTER_A_MASK)
 def test_no_mask_deletes_a_link_or_tag_the_renderer_draws(content: str):
     links, tags = _renderer_link_and_tag_targets(content, _KNOWN)
-    assert (links, tags) == (["/wiki/Alpha.md"], ["realtag"]), f"premise: {content!r}"
+    assert (links, tags) == (["/wiki/Alpha"], ["realtag"]), f"premise: {content!r}"
     assert [link.target for link in extract_wikilinks(content)] == ["Alpha"]
     assert extract_tags(content) == {"realtag"}
 
@@ -3962,7 +3963,7 @@ def test_a_link_the_renderer_shows_is_never_dropped_by_fence_masking(content: st
     live payloads too: measured, it skips all 144 of them and would leave
     this test asserting nothing at all."""
     links, tags = _renderer_link_and_tag_targets(content, _KNOWN)
-    if (links, tags) != (["/wiki/Alpha.md"], ["realtag"]):
+    if (links, tags) != (["/wiki/Alpha"], ["realtag"]):
         return
     assert [link.target for link in markup.extract_wikilinks(content)] == ["Alpha"], content
     assert markup.extract_tags(content) == {"realtag"}, content
@@ -4157,21 +4158,21 @@ def test_a_backslash_a_wikilink_claims_reaches_link_parts_intact():
     this pass would otherwise have deleted before either side could read it.
     This test's own name said "is not an escape" until 2026-08-28, and the
     last two assertions asserted the bug: `[[Page\\|display]]` extracted as
-    `Page\\` and rendered a red `/wiki/Page%5C.md` beside a `Page.md` that
+    `Page\\` and rendered a red `/wiki/Page%5C` beside a `Page.md` that
     exists. Both now name `Page`, which is what the author wrote. Every
     OTHER backslash in a wikilink is still literal, and those cases are the
     ones this test keeps.
     """
     # A backslash no `|` follows is literal text, in every position.
     assert [link.target for link in extract_wikilinks("see [[Backup\\]] here\n")] == ["Backup\\"]
-    assert _rendered_link_targets("see [[Backup\\]] here\n", []) == ["/wiki/Backup%5C.md"]
+    assert _rendered_link_targets("see [[Backup\\]] here\n", []) == ["/wiki/Backup%5C"]
     assert [link.display for link in extract_wikilinks("[[Note|disp\\]]\n")] == ["disp\\"]
     assert [link.target for link in extract_wikilinks("[[Page\\_name]]\n")] == ["Page\\_name"]
 
     # ...and the one that IS an escape is removed, by both sides, in
     # whichever group abuts the pipe.
     assert [link.target for link in extract_wikilinks("[[Page\\|display]]\n")] == ["Page"]
-    assert _rendered_link_targets("[[Page\\|display]]\n", ["Page.md"]) == ["/wiki/Page.md"]
+    assert _rendered_link_targets("[[Page\\|display]]\n", ["Page.md"]) == ["/wiki/Page"]
     assert [link.heading for link in extract_wikilinks("[[Page#Heading\\|display]]\n")] == ["Heading"]
 
     # An escape NO wikilink claims is still blanked, exactly as rounds
@@ -4211,7 +4212,7 @@ def test_the_escaped_trigger_branches_in_the_scanner_still_run():
     backslash -- and both must agree with the renderer.
     """
     comment_case = "%%o [[q%%\\%%see [[Target]] end%%\n"
-    assert _rendered_link_targets(comment_case, ["Target.md"]) == ["/wiki/Target.md"]
+    assert _rendered_link_targets(comment_case, ["Target.md"]) == ["/wiki/Target"]
     assert [link.target for link in extract_wikilinks(comment_case)] == ["Target"]
 
     math_case = "%%o [[q%%\\$ #livetag $\n"
@@ -4230,7 +4231,7 @@ def test_an_html_block_opener_after_a_blockquote_is_not_a_lazy_continuation():
     renders live.
     """
     content = "> tail ` tick\n> quote #a1 [[Real Page]]\n<div>\n> tail ` tick\n"
-    assert _rendered_link_targets(content, ["Real Page.md"]) == ["/wiki/Real%20Page.md"]
+    assert _rendered_link_targets(content, ["Real Page.md"]) == ["/wiki/Real%20Page"]
     assert [link.target for link in extract_wikilinks(content)] == ["Real Page"]
     assert extract_tags(content) == {"a1"}
 
@@ -4239,7 +4240,7 @@ def test_an_html_block_opener_after_a_blockquote_is_not_a_lazy_continuation():
     # `markup._HTML_BLOCK_OPEN_RE` gets its tag list from mistune's own
     # `BLOCK_TAGS`/`PRE_TAGS`, which is what keeps that distinction honest.
     inline = "> quote\n<span>x</span>\n> [!note] [[Real Page]] #a1\n"
-    assert _rendered_link_targets(inline, ["Real Page.md"]) == ["/wiki/Real%20Page.md"]
+    assert _rendered_link_targets(inline, ["Real Page.md"]) == ["/wiki/Real%20Page"]
     assert [link.target for link in extract_wikilinks(inline)] == ["Real Page"]
     assert extract_tags(inline) == {"a1"}
 
@@ -4261,7 +4262,7 @@ def test_a_bare_blockquote_line_closes_the_paragraph_not_the_quote():
         "> quote\n>\n> [!note] Later [[Theta]] #theta\n",
         "> a\n>\n> b\n>\n> [!note] X [[Theta]] #theta\n",
     ):
-        assert _rendered_link_targets(content, ["Theta.md"]) == ["/wiki/Theta.md"], content
+        assert _rendered_link_targets(content, ["Theta.md"]) == ["/wiki/Theta"], content
         assert [link.target for link in extract_wikilinks(content)] == ["Theta"], content
         assert extract_tags(content) == {"theta"}, content
 
@@ -4380,7 +4381,7 @@ def test_a_link_inside_an_opaque_inline_html_token_is_not_a_link():
     # An OPEN/CLOSE TAG is only the tag: markdown between `<b>` and `</b>`
     # really is parsed, and blanking the tags must not touch it.
     live = "x <b>[[Kappa]] #alpha</b> y\n"
-    assert _rendered_link_targets(live, ["Kappa.md"]) == ["/wiki/Kappa.md"]
+    assert _rendered_link_targets(live, ["Kappa.md"]) == ["/wiki/Kappa"]
     assert [link.target for link in extract_wikilinks(live)] == ["Kappa"]
     assert extract_tags(live) == {"alpha"}
 
@@ -4445,7 +4446,7 @@ def test_a_line_that_leaves_the_quote_open_leaves_the_next_marker_ordinary_prose
     avoid.
     """
     content = f"> quote\n{interrupter}\n> [!note] Title [[Delta]] #tfive\n"
-    assert _rendered_link_targets(content, ["Delta.md"]) == ["/wiki/Delta.md"], interrupter
+    assert _rendered_link_targets(content, ["Delta.md"]) == ["/wiki/Delta"], interrupter
     assert [link.target for link in extract_wikilinks(content)] == ["Delta"], interrupter
     assert extract_tags(content) == {"tfive"}, interrupter
 
@@ -4470,7 +4471,7 @@ def test_a_raw_html_block_the_renderer_ends_also_ends_the_scan():
         "unbalanced attribute quote": 'See <b class="x\n<!DOCTYPE html>\n[[Real Page]] #realtag y">\n',
         "comment between two stray backticks": "text ` here [[Real Page]] #realtag\n<!-- c -->\nmore ` text\n",
     }.items():
-        assert _rendered_link_targets(body, ["Real Page.md"]) == ["/wiki/Real%20Page.md"], name
+        assert _rendered_link_targets(body, ["Real Page.md"]) == ["/wiki/Real%20Page"], name
         assert [link.target for link in extract_wikilinks(body)] == ["Real Page"], name
         assert extract_tags(body) == {"realtag"}, name
 
@@ -4496,7 +4497,7 @@ def test_a_block_math_span_written_on_one_line_is_a_block_boundary():
     opaque math, deleting a live wikilink and a live tag.
     """
     content = "cost is $$100 per #seat and [[Real Page]]\n$$E=mc^2$$\n"
-    assert _rendered_link_targets(content, ["Real Page.md"]) == ["/wiki/Real%20Page.md"]
+    assert _rendered_link_targets(content, ["Real Page.md"]) == ["/wiki/Real%20Page"]
     assert [link.target for link in extract_wikilinks(content)] == ["Real Page"]
     assert extract_tags(content) == {"seat"}
 
@@ -4540,7 +4541,7 @@ def test_an_unreferenced_footnote_definition_renders_nothing_and_yields_nothing(
         "blockquote": "> quote\n[^1]: def [[Kappa]] #kt\n",
         "callout body": "> [!note] T\n[^1]: def [[Kappa]] #kt\n",
     }.items():
-        assert _rendered_link_targets(body, ["Kappa.md"]) == ["/wiki/Kappa.md"], name
+        assert _rendered_link_targets(body, ["Kappa.md"]) == ["/wiki/Kappa"], name
         assert [link.target for link in extract_wikilinks(body)] == ["Kappa"], name
         assert extract_tags(body) == {"kt"}, name
 
@@ -4569,12 +4570,12 @@ def test_a_raw_html_block_that_ends_before_its_chunk_does_not_blank_the_rest():
     markdown inside it.
     """
     two_blocks = "<pre>\n</pre>\n<pre>\n</pre>\n[[Delta]] #dtag\n"
-    assert _rendered_link_targets(two_blocks, ["Delta.md"]) == ["/wiki/Delta.md"]
+    assert _rendered_link_targets(two_blocks, ["Delta.md"]) == ["/wiki/Delta"]
     assert [link.target for link in extract_wikilinks(two_blocks)] == ["Delta"]
     assert extract_tags(two_blocks) == {"dtag"}
 
     quoted = "> <pre>x</pre>\n#realtag [[Alpha]]\n"
-    assert _rendered_link_targets(quoted, ["Alpha.md"]) == ["/wiki/Alpha.md"]
+    assert _rendered_link_targets(quoted, ["Alpha.md"]) == ["/wiki/Alpha"]
     assert [link.target for link in extract_wikilinks(quoted)] == ["Alpha"]
     assert extract_tags(quoted) == {"realtag"}
 
@@ -4658,7 +4659,7 @@ def test_a_type_7_opener_may_not_interrupt_a_paragraph(opener):
     whole of the fix.
     """
     content = f"Intro para.\n{opener}\nSee [[Alpha]] and #realtag\n"
-    assert _rendered_link_targets(content, ["Alpha.md"]) == ["/wiki/Alpha.md"], opener
+    assert _rendered_link_targets(content, ["Alpha.md"]) == ["/wiki/Alpha"], opener
     assert [link.target for link in extract_wikilinks(content)] == ["Alpha"], opener
     assert extract_tags(content) == {"realtag"}, opener
 
@@ -4669,7 +4670,7 @@ def test_a_line_that_is_not_a_type_7_opener_leaves_the_next_line_live(opener):
     fix rather than a wider mask: none of these opens a block, so the
     markdown under them is parsed and must still be extracted."""
     content = f"{opener}\nSee [[Alpha]] and #realtag\n"
-    assert _rendered_link_targets(content, ["Alpha.md"]) == ["/wiki/Alpha.md"], opener
+    assert _rendered_link_targets(content, ["Alpha.md"]) == ["/wiki/Alpha"], opener
     assert [link.target for link in extract_wikilinks(content)] == ["Alpha"], opener
     assert extract_tags(content) == {"realtag"}, opener
 
@@ -4716,7 +4717,7 @@ def test_a_whole_line_embed_is_a_block_boundary_for_the_scan_too():
     from wiki_api.render import render_page_html  # noqa: PLC0415
 
     content = "%%\n![[Note]]\n%%\n"
-    assert '<a href="/wiki/Note.md">Note</a>' in render_page_html(content, ["Note.md"])
+    assert '<a href="/wiki/Note">Note</a>' in render_page_html(content, ["Note.md"])
     assert [link.target for link in extract_wikilinks(content)] == ["Note"]
 
     # The rule is registered on the DOCUMENT's block parser only, so inside
@@ -4756,7 +4757,7 @@ def test_a_link_reference_definition_renders_nothing_and_yields_nothing():
     # `state.append_paragraph()` first), so this one is ordinary text and
     # its link is live -- the direction the mask must never take.
     live = 'Intro\n[a]: /x "[[Guide]]"\n'
-    assert _rendered_link_targets(live, ["Guide.md"]) == ["/wiki/Guide.md"]
+    assert _rendered_link_targets(live, ["Guide.md"]) == ["/wiki/Guide"]
     assert [link.target for link in extract_wikilinks(live)] == ["Guide"]
 
 
@@ -4777,7 +4778,7 @@ def test_a_blanked_footnote_definition_is_not_a_blank_line_for_the_code_mask():
     """
     for name, indent in {"five spaces": "     ", "a tab": "\t"}.items():
         content = f"Some claim.[^1]\n[^1]: the source\n{indent}[[Alpha]] #realtag\n"
-        assert _rendered_link_targets(content, ["Alpha.md"]) == ["/wiki/Alpha.md"], name
+        assert _rendered_link_targets(content, ["Alpha.md"]) == ["/wiki/Alpha"], name
         assert [link.target for link in extract_wikilinks(content)] == ["Alpha"], name
         assert extract_tags(content) == {"realtag"}, name
 
@@ -4806,11 +4807,11 @@ def test_a_footnote_reference_the_masker_over_matched_still_counts_as_a_referenc
     from wiki_api.render import render_page_html  # noqa: PLC0415
 
     reference_in_a_list = "[^1]: [[Gamma]]\n- i\n[^1]: x"
-    assert 'href="/wiki/Gamma.md"' in render_page_html(reference_in_a_list, ["Gamma.md"])
+    assert 'href="/wiki/Gamma"' in render_page_html(reference_in_a_list, ["Gamma.md"])
     assert [link.target for link in extract_wikilinks(reference_in_a_list)] == ["Gamma"]
 
     chained_into_a_list = "1.\n[^a]: \n[^1]: [[a]]"
-    assert 'href="/wiki/a.md"' in render_page_html(chained_into_a_list, ["a.md"])
+    assert 'href="/wiki/a"' in render_page_html(chained_into_a_list, ["a.md"])
     assert [link.target for link in extract_wikilinks(chained_into_a_list)] == ["a"]
 
     # Round 49's own case is untouched: a definition nothing references
@@ -4876,7 +4877,7 @@ def test_the_table_pipe_escape_is_honoured_wherever_commonmark_honours_it(
 
     The wikilink rule was the ONE inline construct in this pipeline that
     ignored a backslash escape. `[[Page.md\\|shown]]` in a table cell linked
-    to `/wiki/Page.md%5C.md` -- red beside a `Page.md` that exists, a phantom
+    to `/wiki/Page.md%5C` -- red beside a `Page.md` that exists, a phantom
     node in `/graph` and `check_links`, and no backlink on the real page;
     `![[logo.png\\|label]]` stopped ending in an embeddable extension and left
     the attachment world entirely; and `[[Page.md#^blk\\|shown]]` resolved
@@ -4920,7 +4921,7 @@ def test_the_table_pipe_escape_is_honoured_wherever_commonmark_honours_it(
 
     html = render_page_html(content, known)
     href = unquote(re.findall(r'<a class="wikilink[^"]*" href="([^"]*)"', html)[0])
-    assert href == "/wiki/" + normalize_wikilink_target(target) + _heading_fragment(heading or ""), html
+    assert href == unquote(page_url(normalize_wikilink_target(target))) + _heading_fragment(heading or ""), html
     if context == "table cell":
         assert "<table" in html, html
 
@@ -4967,7 +4968,7 @@ def test_a_move_applies_the_escape_rule_to_the_new_name_and_not_only_to_the_old(
     became the escape: `[[Old|shown]]` -> `[[New\\\\|shown]]`, which
     `link_parts()` reads as the page `New`. Measured end to end through the
     real `move_page(..., rewrite_links=True)`: the cell rendered
-    `href="/wiki/New.md" class="wikilink wikilink-new"` -- a red link to a
+    `href="/wiki/New" class="wikilink wikilink-new"` -- a red link to a
     page that does not exist, beside the real one it was supposed to follow.
 
     The escape a move must not lose and the escape a move must ADD are the

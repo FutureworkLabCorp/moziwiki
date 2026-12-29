@@ -11,7 +11,7 @@
 <h1>Graph</h1>
 <p class="meta">{{ pages_count }} pages · {{ edges_count }} links{% if unresolved_count %} · {{ unresolved_count }} not created yet{% endif %}</p>
 {% if focus %}
-<p class="graph-focus-banner">Local graph around <strong>{{ focus }}</strong>
+<p class="graph-focus-banner">Local graph around <strong>{{ focus|page_name }}</strong>
   · <a href="/graph-page">Full graph</a></p>
 {% endif %}
 <div class="graph-legend">
@@ -61,6 +61,7 @@
 <script src="/static/vendor/cytoscape.min.js"></script>
 <script>
 const GRAPH_DATA = {{ json_for_script(graph_data) }};
+{{ m.page_url_script() }}
 </script>
 <script>{{ GRAPH_JS }}</script>
 {% endblock %}

@@ -119,7 +119,7 @@ async function saveWikiPage() {
       // string when the field was cleared is deliberate: blanking the box
       // is how someone tells this browser to stop offering a name.
       try { window.localStorage.setItem(WIKI_AUTHOR_KEY, author); } catch (e) {}
-      window.location.href = '/wiki/' + WIKI_PAGE_PATH.split('/').map(encodeURIComponent).join('/');
+      window.location.href = wikiPageUrl(WIKI_PAGE_PATH);
     } else if (resp.status === 412) {
       // A precondition failure specifically means someone else's edit (or
       // create) landed since this editor was opened -- a plain "Save

@@ -5,12 +5,16 @@
 import json
 import os
 import re
+import shutil
+import subprocess
 import unicodedata
 from pathlib import Path
 from urllib.parse import quote, unquote
 
 import pytest
 
+from wiki_api import markup, templating
+from wiki_api.markup import page_url
 from wiki_api.storage.exceptions import PageNotFoundError, StorageAccessError, StorageMisconfiguredError
 from wiki_api.storage.local import LocalFileStorage
 
@@ -165,12 +169,12 @@ def test_wiki_list_view(client):
     # lists "hello.md", so an unscoped "in resp.text" check would still
     # pass even if list_pages_view's own <ul class="page-list"> rendering
     # were completely broken.
-    assert "hello.md" in _page_list_html(resp.text)
+    assert ">hello<" in _page_list_html(resp.text)
 
 
 def test_wiki_list_view_new_page_button_links_to_an_unused_path(client):
     resp = client.get("/wiki")
-    assert 'href="/wiki/untitled.md/edit"' in resp.text
+    assert 'href="/wiki/untitled/edit"' in resp.text
 
 
 def test_wiki_list_view_new_page_button_avoids_a_real_untitled_page(client):
@@ -181,15 +185,15 @@ def test_wiki_list_view_new_page_button_avoids_a_real_untitled_page(client):
     # instead of a blank editor.
     client.put("/pages/untitled.md", json={"content": "Someone's real page, not a placeholder.\n"})
     resp = client.get("/wiki")
-    assert 'href="/wiki/untitled-2.md/edit"' in resp.text
-    assert 'href="/wiki/untitled.md/edit"' not in resp.text
+    assert 'href="/wiki/untitled-2/edit"' in resp.text
+    assert 'href="/wiki/untitled/edit"' not in resp.text
 
 
 def test_wiki_list_view_new_page_button_skips_multiple_taken_names(client):
     client.put("/pages/untitled.md", json={"content": "taken\n"})
     client.put("/pages/untitled-2.md", json={"content": "also taken\n"})
     resp = client.get("/wiki")
-    assert 'href="/wiki/untitled-3.md/edit"' in resp.text
+    assert 'href="/wiki/untitled-3/edit"' in resp.text
 
 
 def test_wiki_page_view_renders_markdown(client):
@@ -215,14 +219,14 @@ def test_wiki_page_view_missing_page_is_friendly_404(client):
 
 
 def test_wiki_page_view_invalid_path_is_html_not_json(client):
-    resp = client.get("/wiki/notes/readme.txt")
+    resp = client.get("/wiki/notes/.readme")
     assert resp.status_code == 400
     assert resp.headers["content-type"].startswith("text/html")
     assert '<div class="shell-layout' in resp.text
 
 
 def test_wiki_edit_view_invalid_path_is_html_not_json(client):
-    resp = client.get("/wiki/notes/readme.txt/edit")
+    resp = client.get("/wiki/notes/.readme/edit")
     assert resp.status_code == 400
     assert resp.headers["content-type"].startswith("text/html")
 
@@ -299,18 +303,18 @@ def test_tag_index_view_skips_a_non_utf8_page_instead_of_crashing(client, tmp_pa
 
     assert resp.status_code == 200  # not 500 -- whole-wiki tag index survives one bad file
     list_html = _page_list_html(resp.text)
-    assert "hello.md" in list_html
-    assert "bad.md" not in list_html
+    assert ">hello<" in list_html
+    assert ">bad<" not in list_html
 
 
 def test_wiki_history_view_invalid_path_is_html_not_json(client):
-    resp = client.get("/wiki/notes/readme.txt/history")
+    resp = client.get("/wiki/notes/.readme/history")
     assert resp.status_code == 400
     assert resp.headers["content-type"].startswith("text/html")
 
 
 def test_wiki_version_view_invalid_path_is_html_not_json(client):
-    resp = client.get("/wiki/notes/readme.txt/versions/1.0")
+    resp = client.get("/wiki/notes/.readme/versions/1.0")
     assert resp.status_code == 400
     assert resp.headers["content-type"].startswith("text/html")
 
@@ -370,7 +374,7 @@ def test_katex_auto_render_is_scoped_to_page_content_not_the_whole_document(clie
     # The unfortunate page name is indeed present in the sidebar, literal
     # and unescaped for KaTeX's own delimiter syntax -- confirming this
     # test actually exercises the hazard, not a scenario that can't occur.
-    assert "$$oops$$.md" in resp.text
+    assert ">$$oops$$</a>" in resp.text
     # The fix itself: renderMathInElement must be scoped to #page-content,
     # never called against the unscoped document.body.
     assert "renderMathInElement(document.body)" not in resp.text
@@ -386,7 +390,7 @@ def test_wiki_page_view_renders_block_reference_id_and_link(client):
     source_resp = client.get("/wiki/source.md")
 
     assert 'id="myblock"' in target_resp.text
-    assert 'href="/wiki/target.md#myblock"' in source_resp.text
+    assert 'href="/wiki/target#myblock"' in source_resp.text
 
 
 def test_wiki_edit_view_prefills_existing_content(client):
@@ -533,7 +537,7 @@ def _editor_links_on(html: str, path: str) -> list[str]:
     # property these tests are about is "from here you can REACH an editor
     # holding that version", which survives the link being reworded, moved,
     # or given a different position on the page.
-    return [href for href in re.findall(r'href="([^"]+)"', html) if href.startswith(f"/wiki/{path}/edit")]
+    return [href for href in re.findall(r'href="([^"]+)"', html) if href.startswith(f"{page_url(path)}/edit")]
 
 
 def test_the_version_screen_offers_a_way_back_to_that_version(client):
@@ -1048,8 +1052,8 @@ def test_tag_index_view(client):
     resp = client.get("/tags/greeting")
     assert resp.status_code == 200
     list_html = _page_list_html(resp.text)
-    assert "hello.md" in list_html
-    assert "other.md" not in list_html
+    assert ">hello<" in list_html
+    assert ">other<" not in list_html
 
 
 def test_tag_index_view_includes_frontmatter_tags(client):
@@ -1058,8 +1062,8 @@ def test_tag_index_view_includes_frontmatter_tags(client):
     resp = client.get("/tags/greeting")
     assert resp.status_code == 200
     list_html = _page_list_html(resp.text)
-    assert "hello.md" in list_html
-    assert "other.md" not in list_html
+    assert ">hello<" in list_html
+    assert ">other<" not in list_html
 
 
 def test_tag_index_view_ignores_a_tag_hidden_inside_a_comment(client):
@@ -1073,7 +1077,7 @@ def test_tag_index_view_ignores_a_tag_hidden_inside_a_comment(client):
     resp = client.get("/tags/secrettag")
     assert resp.status_code == 200
     list_html = _page_list_html(resp.text)
-    assert "hello.md" not in list_html
+    assert ">hello<" not in list_html
 
 
 def test_tag_index_view_works_for_nested_tag(client):
@@ -1087,7 +1091,7 @@ def test_tag_index_view_works_for_nested_tag(client):
     resp = client.get("/tags/project/sub")
     assert resp.status_code == 200
     list_html = _page_list_html(resp.text)
-    assert "hello.md" in list_html
+    assert ">hello<" in list_html
 
 
 def test_tag_index_view_rejects_an_empty_tag_segment(client):
@@ -1125,7 +1129,7 @@ def test_tag_index_view_rejects_a_trailing_slash_on_an_otherwise_real_tag(client
     client.put("/pages/hello.md", json={"content": "#realtag hi\n"})
     ok = client.get("/tags/realtag")
     assert ok.status_code == 200
-    assert "hello.md" in _page_list_html(ok.text)
+    assert ">hello<" in _page_list_html(ok.text)
 
     resp = client.get("/tags/realtag/")
     assert resp.status_code == 400
@@ -1188,8 +1192,8 @@ def test_tag_index_view_skips_a_page_deleted_mid_scan(client, monkeypatch: pytes
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("text/html")
     list_html = _page_list_html(resp.text)
-    assert "hello.md" in list_html
-    assert "vanishes.md" not in list_html
+    assert ">hello<" in list_html
+    assert ">vanishes<" not in list_html
 
 
 def test_recent_changes_page_view(client):
@@ -1198,7 +1202,7 @@ def test_recent_changes_page_view(client):
     assert resp.status_code == 200
     # Scoped for the same reason test_wiki_list_view is -- see
     # _page_list_html's docstring.
-    assert "hello.md" in _page_list_html(resp.text)
+    assert ">hello<" in _page_list_html(resp.text)
 
 
 def test_graph_page_view_embeds_node_and_edge_data(client):
@@ -1374,7 +1378,7 @@ def test_graph_page_view_focus_shows_banner_and_reveals_depth_control(client):
     client.put("/pages/hello.md", json={"content": "hi\n"})
     resp = client.get("/graph-page", params={"focus": "hello.md"})
     assert 'class="graph-focus-banner"' in resp.text
-    assert "hello.md" in resp.text.split('class="graph-focus-banner"', 1)[1].split("</p>", 1)[0]
+    assert ">hello<" in resp.text.split('class="graph-focus-banner"', 1)[1].split("</p>", 1)[0]
     # focus is valid, so unlike the no-focus case the depth stepper isn't
     # hidden -- see graph_view()'s `style="display: none"` only appearing
     # in the static shell, not the (empty at this point) JS-populated state.
@@ -1955,8 +1959,8 @@ def test_sidebar_lists_every_page_on_every_screen(client):
     ):
         resp = client.get(url)
         assert 'class="sidebar"' in resp.text, url
-        assert "hello.md" in resp.text, url
-        assert "world.md" in resp.text, url
+        assert ">hello<" in resp.text, url
+        assert ">world<" in resp.text, url
 
 
 def test_sidebar_highlights_current_page_only(client):
@@ -1964,8 +1968,8 @@ def test_sidebar_highlights_current_page_only(client):
     client.put("/pages/world.md", json={"content": "hi\n"})
     resp = client.get("/wiki/hello.md")
     sidebar = resp.text.split('class="sidebar" aria-label="Pages">', 1)[1].split("</nav>", 1)[0]
-    assert '<a class="active" aria-current="page" href="/wiki/hello.md">hello.md</a>' in sidebar
-    assert '<a href="/wiki/world.md">world.md</a>' in sidebar  # no active class
+    assert '<a class="active" aria-current="page" href="/wiki/hello">hello</a>' in sidebar
+    assert '<a href="/wiki/world">world</a>' in sidebar  # no active class
 
 
 def test_sidebar_current_page_link_has_aria_current_for_screen_readers(client):
@@ -1983,8 +1987,8 @@ def test_sidebar_current_page_link_has_aria_current_for_screen_readers(client):
     sidebar = resp.text.split('class="sidebar" aria-label="Pages">', 1)[1].split("</nav>", 1)[0]
     assert 'aria-current="page"' in sidebar
     assert sidebar.count('aria-current="page"') == 1
-    assert '<a class="active" aria-current="page" href="/wiki/hello.md">hello.md</a>' in sidebar
-    assert '<a href="/wiki/world.md">world.md</a>' in sidebar  # no aria-current
+    assert '<a class="active" aria-current="page" href="/wiki/hello">hello</a>' in sidebar
+    assert '<a href="/wiki/world">world</a>' in sidebar  # no aria-current
 
 
 def test_sidebar_groups_nested_pages_under_collapsible_folder(client):
@@ -1992,7 +1996,7 @@ def test_sidebar_groups_nested_pages_under_collapsible_folder(client):
     resp = client.get("/wiki")
     sidebar = resp.text.split('class="sidebar" aria-label="Pages">', 1)[1].split("</nav>", 1)[0]
     assert '<details open data-folder="notes"><summary>notes</summary>' in sidebar
-    assert '<a href="/wiki/notes/hello.md">hello.md</a>' in sidebar  # leaf shows filename, not full path
+    assert '<a href="/wiki/notes/hello">hello</a>' in sidebar  # leaf shows filename, not full path
 
 
 def test_sidebar_folder_carries_full_path_not_just_its_own_segment(client):
@@ -2389,7 +2393,7 @@ def test_storage_access_error_in_tag_view_scan_skips_the_bad_page_not_the_whole_
     try:
         resp = client.get("/tags/tagged")
         assert resp.status_code == 200
-        assert "open.md" in resp.text
+        assert ">open<" in resp.text
     finally:
         os.chmod(secret_file, 0o644)  # noqa: S103
 
@@ -2631,7 +2635,7 @@ def test_tag_view_nfc_normalizes_the_incoming_url_tag_before_matching(client):
     # lists hello.md whether or not the tag matched, and an unmatched tag
     # answers 200 with the empty state, so the bare check held even with the
     # normalization deleted (found auditing this in round 47).
-    assert "hello.md" in _page_list_html(resp.text)
+    assert ">hello<" in _page_list_html(resp.text)
 
 
 def test_history_view_diff_page_not_found_race_renders_html_not_json(client, monkeypatch, tmp_path):
@@ -2731,12 +2735,12 @@ def test_sidebar_active_highlight_matches_a_page_stored_under_an_nfd_name(client
     # The filesystems this project targets (APFS, ext4) preserve the
     # composition they are given; if that ever stops holding, this is the
     # assertion that says so rather than the ones below failing obscurely.
-    assert f'href="/wiki/{quote(nfd)}"' in client.get("/wiki").text
+    assert f'href="{page_url(nfd)}"' in client.get("/wiki").text
 
     resp = client.get(f"/wiki/{quote(nfd)}")
     assert resp.status_code == 200
     sidebar = resp.text.split('class="sidebar" aria-label="Pages">', 1)[1].split("</nav>", 1)[0]
-    assert f'<a class="active" aria-current="page" href="/wiki/{quote(nfd)}">' in sidebar
+    assert f'<a class="active" aria-current="page" href="{page_url(nfd)}">' in sidebar
 
 
 def test_graph_view_focus_matches_a_page_stored_under_an_nfd_name(client):
@@ -2756,7 +2760,7 @@ def test_graph_view_focus_matches_a_page_stored_under_an_nfd_name(client):
     # the bare class check held for the unscoped full graph as well; the
     # sheet is linked rather than inlined since round 56, and the banner
     # text is still the thing this test is about.
-    assert f"<strong>{nfd}</strong>" in resp.text
+    assert f"<strong>{markup.page_name(nfd)}</strong>" in resp.text
     # ...and the same as-stored spelling reached the client script, rather
     # than the page silently rendering the whole wiki with `focus=` still
     # visible in the URL.
@@ -2891,7 +2895,7 @@ def test_view_page_still_gets_a_fallback_heading_when_the_only_h1_is_nested_in_a
     assert resp.status_code == 200
     article_start = resp.text.index('<article id="page-content">')
     before_article = resp.text[: resp.text.index("<h1")]
-    assert "<h1>noh1.md</h1>" in resp.text[len(before_article) : article_start]
+    assert "<h1>noh1</h1>" in resp.text[len(before_article) : article_start]
     # And the nested heading itself must still render normally, untouched.
     assert '<h1 id="nested-title-inside-a-blockquote">' in resp.text
 
@@ -2909,7 +2913,7 @@ def test_view_page_still_gets_a_fallback_heading_when_the_only_h1_is_nested_in_a
     assert resp.status_code == 200
     article_start = resp.text.index('<article id="page-content">')
     before_article = resp.text[: resp.text.index("<h1")]
-    assert "<h1>callout_h1.md</h1>" in resp.text[len(before_article) : article_start]
+    assert "<h1>callout_h1</h1>" in resp.text[len(before_article) : article_start]
 
 
 def test_view_page_a_top_level_h1_after_a_closed_blockquote_still_suppresses_the_fallback(client):
@@ -2942,7 +2946,7 @@ def test_view_page_a_math_div_inside_a_callout_does_not_desync_the_container_sta
     assert resp.status_code == 200
     article_start = resp.text.index('<article id="page-content">')
     before_article = resp.text[: resp.text.index("<h1")]
-    assert "<h1>math_in_callout.md</h1>" in resp.text[len(before_article) : article_start]
+    assert "<h1>math_in_callout</h1>" in resp.text[len(before_article) : article_start]
 
 
 def test_view_page_still_gets_a_fallback_heading_when_the_only_h1_is_nested_in_a_bullet_list_item(client):
@@ -2963,7 +2967,7 @@ def test_view_page_still_gets_a_fallback_heading_when_the_only_h1_is_nested_in_a
     assert resp.status_code == 200
     article_start = resp.text.index('<article id="page-content">')
     before_article = resp.text[: resp.text.index("<h1")]
-    assert "<h1>listheading.md</h1>" in resp.text[len(before_article) : article_start]
+    assert "<h1>listheading</h1>" in resp.text[len(before_article) : article_start]
     # And the list-nested heading itself must still render normally.
     assert '<h1 id="nested-heading">Nested Heading</h1>' in resp.text
 
@@ -2977,7 +2981,7 @@ def test_view_page_still_gets_a_fallback_heading_when_the_only_h1_is_nested_in_a
     assert resp.status_code == 200
     article_start = resp.text.index('<article id="page-content">')
     before_article = resp.text[: resp.text.index("<h1")]
-    assert "<h1>orderedlistheading.md</h1>" in resp.text[len(before_article) : article_start]
+    assert "<h1>orderedlistheading</h1>" in resp.text[len(before_article) : article_start]
 
 
 def test_view_page_still_gets_a_fallback_heading_when_the_only_h1_came_from_a_transclusion(client):
@@ -2998,7 +3002,7 @@ def test_view_page_still_gets_a_fallback_heading_when_the_only_h1_came_from_a_tr
     assert '<div class="wiki-embed">' in resp.text  # the transclusion really happened
     article_start = resp.text.index('<article id="page-content">')
     before_article = resp.text[: resp.text.index("<h1")]
-    assert "<h1>host.md</h1>" in resp.text[len(before_article) : article_start]
+    assert "<h1>host</h1>" in resp.text[len(before_article) : article_start]
     # And the transcluded page's own heading must still render normally.
     assert "Inner Title" in _page_content(resp.text)
 
@@ -3991,7 +3995,7 @@ def test_graph_page_has_keyboard_accessible_fallback_list(client):
     resp = client.get("/graph-page")
     assert '<details class="graph-fallback-list">' in resp.text
     fallback = resp.text.split('<details class="graph-fallback-list">', 1)[1].split("</details>", 1)[0]
-    assert '<a href="/wiki/hello.md">hello.md</a>' in fallback
+    assert '<a href="/wiki/hello">hello</a>' in fallback
     assert 'href="/tags/greeting"' in fallback
     assert 'class="wikilink wikilink-new"' in fallback  # the unresolved [[missing]] target
 
@@ -4170,7 +4174,7 @@ def test_graph_page_fallback_sections_can_be_hidden_as_a_whole_when_empty(client
     # wrapper the client-side fix hides as one unit.
     section = resp.text.split('<section class="graph-fallback-section">', 1)[1].split("</section>", 1)[0]
     assert "<h3>Pages</h3>" in section
-    assert "hello.md" in section
+    assert ">hello<" in section
 
     sync_fn_body = resp.text.split("function syncFallbackListVisibility()", 1)[1].split("\n  }\n", 1)[0]
     assert "graph-fallback-section" in sync_fn_body
@@ -4324,7 +4328,7 @@ def test_alias_link_renders_as_a_real_link_not_a_red_one(client):
 
     html = client.get("/wiki/Intro.md").text
 
-    assert '<a class="wikilink" href="/wiki/System-Overview.md">System Overview</a>' in html
+    assert '<a class="wikilink" href="/wiki/System-Overview">System Overview</a>' in html
     assert "wikilink-new" not in _page_content(html)
 
 
@@ -4334,7 +4338,7 @@ def test_korean_alias_link_renders_as_a_real_link(client):
     _write(client, "System-Overview.md", '---\naliases: ["시스템 개요"]\n---\n# Overview\n')
     _write(client, "Intro.md", "Read [[시스템 개요]].\n")
 
-    assert '<a class="wikilink" href="/wiki/System-Overview.md">시스템 개요</a>' in client.get("/wiki/Intro.md").text
+    assert '<a class="wikilink" href="/wiki/System-Overview">시스템 개요</a>' in client.get("/wiki/Intro.md").text
 
 
 def test_a_genuinely_missing_page_is_still_a_red_link(client):
@@ -4413,7 +4417,7 @@ def test_search_page_renders_the_three_distinct_empty_states(client):
     hits = _page_wrap(client.get("/search-page?q=nightly").text)
     assert "1 page matching" in hits
     assert "The scheduler runs nightly." in hits
-    assert 'href="/wiki/Arch.md"' in hits
+    assert 'href="/wiki/Arch"' in hits
 
 
 def test_search_page_with_no_query_is_not_an_error(client):
@@ -4924,7 +4928,7 @@ def test_the_backlinks_panel_still_works_without_javascript(client):
 
     assert followed.status_code == 200
     opened = _panel(followed.text)
-    assert '<a href="/wiki/source.md">' in opened
+    assert '<a href="/wiki/source">' in opened
     # ...and the panel the reader lands on is OPEN, or the extra navigation
     # bought them a fold they have to click anyway.
     assert opened.startswith('<details class="backlinks-panel" id="backlinks-panel" open>')
@@ -4945,7 +4949,7 @@ def test_the_no_js_backlinks_panel_agrees_with_the_json_endpoint(client):
     client.put("/pages/unrelated.md", json={"content": "nothing here\n"})
 
     panel = _panel(client.get("/wiki/target.md?backlinks=1").text)
-    from_panel = {unquote(href[len("/wiki/") :]) for href in re.findall(r'<a href="(/wiki/[^"]+)">', panel)}
+    from_panel = {unquote(href[len("/wiki/") :]) + ".md" for href in re.findall(r'<a href="(/wiki/[^"]+)">', panel)}
     from_json = set(client.get("/pages/target.md/backlinks").json())
 
     assert from_panel == from_json
@@ -5070,3 +5074,42 @@ def test_the_page_view_survives_a_storage_failure_in_the_backlinks_panel(client,
     assert asked.status_code == 500
     assert asked.headers["content-type"].startswith("text/html")
     assert '<div class="shell-layout' in asked.text
+
+
+def test_page_addresses_and_lists_leave_out_md(client):
+    client.put("/pages/notes/Decision-Log.md", json={"content": "text\n"})
+
+    listing = client.get("/wiki").text
+    assert '<a href="/wiki/notes/Decision-Log">notes/Decision-Log</a>' in listing
+    for url in ("", "/edit", "/history", "/versions/1.0"):
+        screen = client.get(f"/wiki/notes/Decision-Log{url}", follow_redirects=False)
+        assert screen.status_code == 200, url
+        assert "Decision-Log.md<" not in screen.text, url
+
+
+def test_an_address_with_md_leads_to_the_short_one(client):
+    client.put("/pages/한글.md", json={"content": "text\n"})
+    old = client.get("/wiki/한글.md?backlinks=1", follow_redirects=False)
+    assert (old.status_code, old.headers["location"]) == (307, f"/wiki/{quote('한글')}?backlinks=1")
+
+
+def test_a_page_named_like_a_screen_stays_reachable(client):
+    client.put("/pages/a.md", json={"content": "the page a\n"})
+    client.put("/pages/a/edit.md", json={"content": "not an editor\n"})
+    href = re.search(r'href="([^"]*)">a/edit</a>', client.get("/wiki").text)[1]
+    assert "not an editor" in client.get(href).text
+    assert "<textarea" in client.get("/wiki/a/edit").text
+
+
+def test_page_scripts_build_the_address_the_server_does():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("needs node")
+    paths = ["a.md", "dir/한글 이름.md", "a/edit.md", "a/versions/1.0.md", "x.md.md", "Weird.MD", "edit.md"]
+    script = (
+        f"const WIKI_PAGE_URL_KEEPS_MD = {json.dumps(markup.PAGE_URL_KEEPS_MD)};\n"
+        + (templating.TEMPLATE_DIR / "js" / "page_url.js").read_text()
+        + f"console.log(JSON.stringify({json.dumps(paths)}.map(wikiPageUrl)));"
+    )
+    out = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout  # noqa: S603
+    assert json.loads(out) == [page_url(p) for p in paths]
