@@ -165,8 +165,9 @@
 
      Blank is a legitimate answer, not a validation failure -- the save
      goes through with no header at all and `dependencies.get_author()`
-     stays the single place that decides what "anonymous" means. Nothing
-     on this screen decides that a second time.
+     stays the single place that decides who that is recorded as
+     (`WIKI_DEFAULT_AUTHOR`). The placeholder shows that name, so nobody saves
+     as someone else without seeing it.
 
      `maxlength` is a courtesy, not the guard. The server's cap is 200
      CODE POINTS measured after mojibake recovery (see `get_author()`),
@@ -176,7 +177,7 @@
      422 is still what decides. -#}
   <label class="sr-only" for="wiki-author">Your name</label>
   <input id="wiki-author" type="text" maxlength="200" autocomplete="name"
-         placeholder="Your name (optional)">
+         placeholder="Your name (blank: {{ default_author }})">
   <label class="sr-only" for="wiki-message">Edit summary</label>
   {# Prefilled, not fixed: the summary is what the history will show for
      this write forever, and "Revert to v1.1" is the sentence someone reading

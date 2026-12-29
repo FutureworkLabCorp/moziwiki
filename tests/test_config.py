@@ -392,6 +392,7 @@ def test_explicit_kwargs_skip_actually_fires_even_for_a_near_typo_env_var(
             root=tmp_path / "wiki",
             history_dirname=".srcs",
             versioning="auto",
+            default_author="anonymous",
             mcp_token="",
             mcp_allowed_hosts="",
             require_write_preconditions=True,
@@ -903,3 +904,9 @@ def test_the_default_log_level_keeps_the_capture_line_that_is_the_only_mitigatio
     root.mkdir()
 
     assert Settings(root=root).log_level == "INFO"
+
+
+@pytest.mark.parametrize("value", ["", "   ", "two\nlines", "x" * 201])
+def test_an_unusable_default_author_is_refused_at_startup(value: str) -> None:
+    with pytest.raises(ValidationError, match="WIKI_DEFAULT_AUTHOR"):
+        Settings(default_author=value)

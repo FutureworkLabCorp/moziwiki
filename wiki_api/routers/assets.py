@@ -52,7 +52,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 
 from wiki_api import office
 from wiki_api.config import Settings, get_settings
-from wiki_api.dependencies import get_storage
+from wiki_api.dependencies import get_author, get_storage
 from wiki_api.render import EMBEDDABLE_EXTENSIONS, OFFICE_EXTENSIONS
 from wiki_api.schemas import AssetUploadRead, ErrorDetail
 from wiki_api.storage.base import WikiStorage
@@ -267,6 +267,7 @@ async def upload_asset(
     storage: Annotated[WikiStorage, Depends(get_storage)],
     settings: Annotated[Settings, Depends(get_settings)],
     file: Annotated[UploadFile, File(description="The attachment to store.")],
+    author: Annotated[str, Depends(get_author)],
 ) -> AssetUploadRead:
     """Stores an uploaded attachment under `attachments/` and says how to embed it.
 
@@ -335,7 +336,7 @@ async def upload_asset(
         chunks.append(chunk)
 
     try:
-        stored = storage.store_asset(filename, b"".join(chunks))
+        stored = storage.store_asset(filename, b"".join(chunks), author=author)
     except InvalidPagePathError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (StorageAccessError, StorageMisconfiguredError) as exc:

@@ -84,7 +84,7 @@ async function saveWikiPage() {
   if (!(await confirmUnresolvedLinks(content))) return;
   const headers = {'Content-Type': 'application/json'};
   // Sent only when there is a name. An absent header and an empty one both
-  // resolve to "anonymous" in `get_author()`, so sending it unconditionally
+  // resolve to the default author in `get_author()`, so sending it unconditionally
   // would work -- it isn't, so that a save with the field left blank looks
   // on the wire exactly like every other client that had no name to send.
   if (author) headers['X-Wiki-Author'] = authorHeaderValue(author);
