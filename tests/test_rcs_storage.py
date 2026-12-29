@@ -1,4 +1,4 @@
-"""`RcsFileStorage` with both of its engines, and `moziwiki.export_rcs`.
+"""`RcsFileStorage` with both of its engines, and `scripts/export_rcs.py`.
 
 The `rcs` cases need GNU RCS and are skipped without it.
 """
@@ -15,9 +15,9 @@ from pydantic import ValidationError
 from simple_rcs.simple_rcs import SimpleRCSCorruptionError
 from tests.test_git_storage import git
 
+from export_rcs import export, main
 from moziwiki.config import Settings
 from moziwiki.dependencies import _local_storage, get_storage
-from moziwiki.export_rcs import export, main
 from moziwiki.main import app
 from moziwiki.storage.exceptions import (
     InvalidPagePathError,
@@ -331,7 +331,7 @@ def test_what_is_not_an_rcs_file_is_refused(tmp_path: Path, data: bytes) -> None
         RcsLite(path).log()
 
 
-# -- moziwiki.export_rcs ---------------------------------------------------
+# -- scripts/export_rcs.py -------------------------------------------------
 
 
 def test_export_carries_a_git_wiki_over(root: Path, tmp_path: Path) -> None:

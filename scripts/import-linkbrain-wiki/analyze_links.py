@@ -33,7 +33,7 @@ def source_link_parts(inner: str) -> tuple[str, str]:
     `rpartition("|")` agrees with that once a tag has two pipes.
 
     A deliberate second copy of `convert_wiki.py`'s helper, like `github_key()`
-    just above it: this script is standalone -- `tools/` is not a package and
+    just above it: this script is standalone -- `scripts/` is not a package and
     this is run by path, before the converter, to decide whether an import is
     worth attempting at all.
 

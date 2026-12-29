@@ -16,14 +16,14 @@ git clone git@github.com:FutureworkLabCorp/linkBrain-server.wiki.git
 
 ```bash
 # 0) 무엇이 깨질지 먼저 본다 (선택이지만 권장)
-uv run python tools/import-linkbrain-wiki/analyze_links.py <위키_체크아웃>
+uv run python scripts/import-linkbrain-wiki/analyze_links.py <위키_체크아웃>
 
 # 1) 변환 — 원본은 건드리지 않고 출력 디렉토리에 쓴다
-uv run python tools/import-linkbrain-wiki/convert_wiki.py <위키_체크아웃> /tmp/converted
+uv run python scripts/import-linkbrain-wiki/convert_wiki.py <위키_체크아웃> /tmp/converted
 
 # 2) 적재 — 실행 중인 위키에 PUT (히스토리가 남는다)
 WIKI_ROOT=./wiki_data uv run python -m uvicorn moziwiki.main:app &
-uv run python tools/import-linkbrain-wiki/load_wiki.py /tmp/converted
+uv run python scripts/import-linkbrain-wiki/load_wiki.py /tmp/converted
 
 # 3) 검증 — 위키 자신의 링크 그래프로 확인한다
 curl -s localhost:8000/graph | python -c "import json,sys; g=json.load(sys.stdin); print(len(g['nodes']),'pages',len(g['edges']),'links',len(g['unresolved']),'unresolved')"

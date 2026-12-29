@@ -1,4 +1,4 @@
-"""Tests for `tools/import-linkbrain-wiki/convert_wiki.py`'s anchor pass.
+"""Tests for `scripts/import-linkbrain-wiki/convert_wiki.py`'s anchor pass.
 
 The converter is a one-shot import tool, not wiki engine code, and it had no
 automated coverage -- which is how a rewrite that injects wikilink markup into
@@ -24,7 +24,7 @@ Korean twin of the page their own label named. `unresolved_links()` and
 pages), so this file is where the property lives; see docs/SPEC.md §4.10 D6 for
 why no engine-side check was added.
 
-Loaded by path: `tools/` is not a package and the module is normally run as a
+Loaded by path: `scripts/` is not a package and the module is normally run as a
 script, so importing it any other way would be testing a copy of it.
 """
 
@@ -37,7 +37,7 @@ from types import ModuleType
 
 import pytest
 
-TOOL = Path(__file__).resolve().parent.parent / "tools" / "import-linkbrain-wiki" / "convert_wiki.py"
+TOOL = Path(__file__).resolve().parent.parent / "scripts" / "import-linkbrain-wiki" / "convert_wiki.py"
 
 
 @pytest.fixture(scope="module")
