@@ -60,6 +60,7 @@ from typing import Any
 
 import anyio.to_thread
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from moziwiki import __version__
 from moziwiki.config import _has_control_character, get_settings
@@ -285,9 +286,9 @@ def _checked_limit(limit: int, *, maximum: int | None = None) -> int:
     a model cannot recover from, where an explicit error is one it can.
     """
     if limit < 1:
-        raise RuntimeError(f"limit must be at least 1 (got {limit})")
+        raise ToolError(f"limit must be at least 1 (got {limit})")
     if maximum is not None and limit > maximum:
-        raise RuntimeError(f"limit must be at most {maximum} (got {limit})")
+        raise ToolError(f"limit must be at most {maximum} (got {limit})")
     return limit
 
 
@@ -334,7 +335,7 @@ def _checked_if_match(base_version: str, *, header: str | None = None) -> str:
     """
     for candidate in (base_version, base_version if header is None else header):
         if any(part.strip() == "*" for part in candidate.split(",")):
-            raise RuntimeError(
+            raise ToolError(
                 "base_version must be a real version from read_page, not '*' "
                 "(nor a list containing one, such as '1.0,*', nor a value whose "
                 "quotes and commas assemble one). A '*' would overwrite whatever "
@@ -378,9 +379,9 @@ def _checked_author(author: str) -> str:
     length measured here is already the caller's intended one.
     """
     if len(author) > _MAX_AUTHOR_CHARS:
-        raise RuntimeError(f"author must be at most {_MAX_AUTHOR_CHARS} characters (got {len(author)})")
+        raise ToolError(f"author must be at most {_MAX_AUTHOR_CHARS} characters (got {len(author)})")
     if _has_control_character(author):
-        raise RuntimeError("author must not contain control characters (including bidi overrides and line separators)")
+        raise ToolError("author must not contain control characters (including bidi overrides and line separators)")
     return author
 
 
@@ -407,13 +408,13 @@ def _checked_free_text(value: str, *, field: str, max_bytes: int | None = None) 
     if max_bytes is not None:
         size = len(value.encode("utf-8"))
         if size > max_bytes:
-            raise RuntimeError(f"{field} is too large ({size} UTF-8 bytes) -- the cap is {max_bytes} bytes")
+            raise ToolError(f"{field} is too large ({size} UTF-8 bytes) -- the cap is {max_bytes} bytes")
     if _has_dangerous_control_character(value):
-        raise RuntimeError(f"{field} must not contain control characters (other than newlines/carriage returns/tabs)")
+        raise ToolError(f"{field} must not contain control characters (other than newlines/carriage returns/tabs)")
     return value
 
 
-def _as_tool_error(exc: WikiStorageError) -> RuntimeError:
+def _as_tool_error(exc: WikiStorageError) -> ToolError:
     """Maps a storage exception to the error an agent actually sees.
 
     `errors.py` already does this for HTTP, but its output is a status code
@@ -457,7 +458,7 @@ def _as_tool_error(exc: WikiStorageError) -> RuntimeError:
             )
         elif exc.current_version is None and exc.expected_version is not None:
             message += " -- no page exists at that path, so there is no version to match. Use create_page to make it."
-    return RuntimeError(message)
+    return ToolError(message)
 
 
 @mcp.tool()
@@ -479,7 +480,7 @@ async def search_wiki(query: str, limit: int = 20) -> dict[str, Any]:
         # agent moves on and writes the duplicate page this tool exists to
         # prevent. Say what actually happened instead.
         if not query.strip():
-            raise RuntimeError("query must not be empty")
+            raise ToolError("query must not be empty")
         checked = _checked_limit(limit, maximum=_MAX_SEARCH_LIMIT)
         # One MORE than asked for, then trimmed back: `truncated` is
         # otherwise `len(hits) >= limit`, which cannot tell "there are
@@ -783,7 +784,7 @@ async def orphan_assets() -> dict[str, Any]:
         if not isinstance(storage, LocalFileStorage):
             # Same shape `_as_tool_error` produces: an agent reads the message
             # text, never a status code.
-            raise RuntimeError("Attachments aren't supported by the active storage backend")
+            raise ToolError("Attachments aren't supported by the active storage backend")
         try:
             report = storage.orphaned_assets()
         except WikiStorageError as exc:
@@ -903,7 +904,7 @@ async def external_changes() -> dict[str, Any]:
     def _external() -> dict[str, Any]:
         storage = _storage()
         if not isinstance(storage, LocalFileStorage):
-            raise RuntimeError("External-change detection needs a filesystem history mirror")
+            raise ToolError("External-change detection needs a filesystem history mirror")
         try:
             report = storage.external_changes()
         except WikiStorageError as exc:

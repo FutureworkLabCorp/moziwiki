@@ -23,6 +23,7 @@ import pytest
 from fastapi import FastAPI
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.mcpserver.exceptions import ToolError
 from starlette.testclient import TestClient
 
 from moziwiki.config import get_settings
@@ -192,7 +193,7 @@ def test_create_page_creates_and_reports_the_new_version(wiki: Path):
 def test_create_page_refuses_to_overwrite_an_existing_page(wiki: Path):
     run(create_page(path="Alpha.md", content="original\n", author="mingi"))
 
-    with pytest.raises(RuntimeError, match="PageConflictError"):
+    with pytest.raises(ToolError, match="PageConflictError"):
         run(create_page(path="Alpha.md", content="clobbered\n", author="someone-else"))
 
     assert run(read_page(path="Alpha.md"))["content"] == "original\n"
@@ -215,7 +216,7 @@ def test_update_page_rejects_a_stale_base_version(wiki: Path):
     stale = run(read_page(path="Alpha.md"))["version"]
     run(update_page(path="Alpha.md", content="alice's edit\n", base_version=stale, author="alice"))
 
-    with pytest.raises(RuntimeError, match="PageConflictError"):
+    with pytest.raises(ToolError, match="PageConflictError"):
         run(update_page(path="Alpha.md", content="bob's edit\n", base_version=stale, author="bob"))
 
     assert run(read_page(path="Alpha.md"))["content"] == "alice's edit\n"
@@ -251,7 +252,7 @@ def test_read_page_version_round_trips_into_update_page(wiki: Path):
 
 
 def test_read_page_of_a_missing_page_reports_why(wiki: Path):
-    with pytest.raises(RuntimeError, match="PageNotFoundError"):
+    with pytest.raises(ToolError, match="PageNotFoundError"):
         run(read_page(path="Nope.md"))
 
 
@@ -334,7 +335,7 @@ def test_external_changes_tool_refuses_a_backend_without_a_history_mirror(wiki: 
 
     monkeypatch.setattr(mcp_server, "_storage", lambda: MagicMock(spec=WikiStorage))
 
-    with pytest.raises(RuntimeError, match="history mirror"):
+    with pytest.raises(ToolError, match="history mirror"):
         run(external_changes())
 
 
@@ -414,7 +415,7 @@ def test_check_links_does_not_write_anything(wiki: Path):
     is to have it fix links itself."""
     run(check_links(content="[[Ghost.md]]\n", path="New.md"))
 
-    with pytest.raises(RuntimeError, match="PageNotFoundError"):
+    with pytest.raises(ToolError, match="PageNotFoundError"):
         run(read_page(path="New.md"))
 
 
@@ -453,7 +454,7 @@ def test_search_wiki_reports_truncation(wiki: Path):
 def test_search_wiki_rejects_an_empty_query(wiki: Path):
     """Without this an empty query matches every page -- an accidental
     whole-corpus dump into the agent's context."""
-    with pytest.raises(RuntimeError, match="must not be empty"):
+    with pytest.raises(ToolError, match="must not be empty"):
         run(search_wiki(query="   "))
 
 
@@ -527,7 +528,7 @@ def test_search_wiki_rejects_a_non_positive_limit(wiki: Path, limit: int):
     error is one it can."""
     run(create_page(path="Alpha.md", content="needle\n", author="m"))
 
-    with pytest.raises(RuntimeError, match="at least 1"):
+    with pytest.raises(ToolError, match="at least 1"):
         run(search_wiki(query="needle", limit=limit))
 
 
@@ -536,7 +537,7 @@ def test_search_wiki_rejects_a_limit_over_the_maximum(wiki: Path):
     to be restated here because this surface gets its arguments from a
     model, and nothing between the model and the storage call validates
     them."""
-    with pytest.raises(RuntimeError, match="at most 200"):
+    with pytest.raises(ToolError, match="at most 200"):
         run(search_wiki(query="needle", limit=201))
 
 
@@ -554,7 +555,7 @@ def test_get_recent_changes_rejects_a_non_positive_limit(wiki: Path, limit: int)
     meaningful, neither what a caller passing them could mean."""
     run(create_page(path="Alpha.md", content="x\n", author="m"))
 
-    with pytest.raises(RuntimeError, match="at least 1"):
+    with pytest.raises(ToolError, match="at least 1"):
         run(get_recent_changes(limit=limit))
 
 
@@ -1023,7 +1024,7 @@ def test_move_page_tool_refuses_a_taken_destination(wiki: Path):
     run(create_page(path="Old.md", content="a\n", author="m"))
     run(create_page(path="Taken.md", content="b\n", author="m"))
 
-    with pytest.raises(RuntimeError, match="DestinationExistsError"):
+    with pytest.raises(ToolError, match="DestinationExistsError"):
         run(move_page(path="Old.md", new_path="Taken.md", author="m"))
 
     assert run(read_page(path="Taken.md"))["content"] == "b\n"
@@ -1036,7 +1037,7 @@ def test_move_page_tool_honours_an_optional_base_version(wiki: Path):
     run(create_page(path="Old.md", content="v1\n", author="m"))
     run(update_page(path="Old.md", content="v2\n", base_version="1.0", author="m"))
 
-    with pytest.raises(RuntimeError, match="PageConflictError"):
+    with pytest.raises(ToolError, match="PageConflictError"):
         run(move_page(path="Old.md", new_path="New.md", author="m", base_version="1.0"))
 
     run(move_page(path="Old.md", new_path="New.md", author="m", base_version="1.1"))
@@ -1099,7 +1100,7 @@ def test_update_page_refuses_the_wildcard_base_version(wiki: Path, wildcard: str
     run(create_page(path="Alpha.md", content="alice's work\n", author="alice"))
     run(update_page(path="Alpha.md", content="alice's second edit\n", base_version="1.0", author="alice"))
 
-    with pytest.raises(RuntimeError, match=r"base_version"):
+    with pytest.raises(ToolError, match=r"base_version"):
         run(update_page(path="Alpha.md", content="clobbered\n", base_version=wildcard, author="bob"))
 
     assert run(read_page(path="Alpha.md"))["content"] == "alice's second edit\n"
@@ -1140,7 +1141,7 @@ def test_move_page_refuses_the_wildcard_base_version(wiki: Path, wildcard: str):
     run(create_page(path="Alpha.md", content="alice's work\n", author="alice"))
     run(update_page(path="Alpha.md", content="alice's second edit\n", base_version="1.0", author="alice"))
 
-    with pytest.raises(RuntimeError, match=r"base_version"):
+    with pytest.raises(ToolError, match=r"base_version"):
         run(move_page(path="Alpha.md", new_path="Renamed.md", author="bob", base_version=wildcard))
 
     assert run(read_page(path="Alpha.md"))["content"] == "alice's second edit\n"
@@ -1177,18 +1178,18 @@ def test_a_conflict_that_is_really_a_wrong_tool_choice_says_which_tool(wiki: Pat
     """
     run(create_page(path="E.md", content="a\n", author="m"))
 
-    with pytest.raises(RuntimeError) as created_twice:
+    with pytest.raises(ToolError) as created_twice:
         run(create_page(path="E.md", content="x\n", author="m"))
     assert "update_page" in str(created_twice.value)
 
-    with pytest.raises(RuntimeError) as updated_missing:
+    with pytest.raises(ToolError) as updated_missing:
         run(update_page(path="Nope.md", content="x\n", base_version="1.0", author="m"))
     assert "create_page" in str(updated_missing.value)
 
     # An ordinary stale read is left alone: both versions are real, the
     # existing message already describes it, and the remedy is the one
     # `update_page`'s own docstring gives.
-    with pytest.raises(RuntimeError) as stale:
+    with pytest.raises(ToolError) as stale:
         run(update_page(path="E.md", content="x\n", base_version="9.9", author="m"))
     assert "create_page" not in str(stale.value)
     assert "update_page" not in str(stale.value)
@@ -1217,7 +1218,7 @@ def test_the_move_marker_is_described_as_what_this_surface_can_actually_see(wiki
     # The marker exists -- in history, which is not on this surface.
     assert [entry.message for entry in mcp_storage().get_history("P.md")] == ["[moved to Q.md]"]
 
-    with pytest.raises(RuntimeError, match=r"Page not found: 'P.md'") as missing:
+    with pytest.raises(ToolError, match=r"Page not found: 'P.md'") as missing:
         run(read_page(path="P.md"))
     assert "Q.md" not in str(missing.value), "the old path does not forward"
 
@@ -1418,7 +1419,7 @@ def test_create_page_refuses_an_author_the_http_surface_refuses(wiki: Path, auth
     unguarded one -- confirmed by writing all five values below through
     `create_page` and reading them back out of `get_recent_changes`.
     """
-    with pytest.raises(RuntimeError, match=r"author must not contain control characters"):
+    with pytest.raises(ToolError, match=r"author must not contain control characters"):
         run(create_page(path="Spoof.md", content="body\n", author=author))
     # ...and nothing was written: the check runs before the storage call.
     assert run(list_pages())["paths"] == []
@@ -1427,7 +1428,7 @@ def test_create_page_refuses_an_author_the_http_surface_refuses(wiki: Path, auth
 @pytest.mark.parametrize("author", _REFUSED_AUTHORS)
 def test_update_page_refuses_an_author_the_http_surface_refuses(wiki: Path, author: str):
     run(create_page(path="Spoof.md", content="v1\n", author="alice"))
-    with pytest.raises(RuntimeError, match=r"author must not contain control characters"):
+    with pytest.raises(ToolError, match=r"author must not contain control characters"):
         run(update_page(path="Spoof.md", content="v2\n", base_version="1.0", author=author))
     assert run(read_page(path="Spoof.md"))["content"] == "v1\n"
 
@@ -1435,7 +1436,7 @@ def test_update_page_refuses_an_author_the_http_surface_refuses(wiki: Path, auth
 @pytest.mark.parametrize("author", _REFUSED_AUTHORS)
 def test_move_page_refuses_an_author_the_http_surface_refuses(wiki: Path, author: str):
     run(create_page(path="Old.md", content="v1\n", author="alice"))
-    with pytest.raises(RuntimeError, match=r"author must not contain control characters"):
+    with pytest.raises(ToolError, match=r"author must not contain control characters"):
         run(move_page(path="Old.md", new_path="New.md", author=author))
     assert run(list_pages())["paths"] == ["Old.md"]
 
@@ -1455,7 +1456,7 @@ def test_the_author_cap_is_the_same_two_hundred_characters_on_both_write_surface
 
     # MCP: 200 accepted, 201 refused.
     run(create_page(path="At.md", content="x\n", author="a" * 200))
-    with pytest.raises(RuntimeError, match=r"author must be at most 200 characters \(got 201\)"):
+    with pytest.raises(ToolError, match=r"author must be at most 200 characters \(got 201\)"):
         run(create_page(path="Over.md", content="x\n", author="a" * 201))
     assert run(list_pages())["paths"] == ["At.md"]
 
@@ -1474,9 +1475,9 @@ def test_create_page_refuses_content_and_message_control_characters(wiki: Path, 
     fields over HTTP -- `\\n`/`\\r`/`\\t` stay legal, everything else in the
     control range does not. Both fields went through this surface unchecked
     until round 51."""
-    with pytest.raises(RuntimeError, match=r"content must not contain control characters"):
+    with pytest.raises(ToolError, match=r"content must not contain control characters"):
         run(create_page(path="C.md", content=value, author="alice"))
-    with pytest.raises(RuntimeError, match=r"message must not contain control characters"):
+    with pytest.raises(ToolError, match=r"message must not contain control characters"):
         run(create_page(path="M.md", content="body\n", author="alice", message=value))
     assert run(list_pages())["paths"] == []
 
@@ -1514,9 +1515,9 @@ def test_the_message_cap_is_the_same_two_thousand_utf8_bytes_on_both_write_surfa
     assert len(("가" * 667).encode("utf-8")) == 2001
 
     run(create_page(path="At.md", content="x\n", author="alice", message="m" * 2000))
-    with pytest.raises(RuntimeError, match=r"message is too large \(2001 UTF-8 bytes\) -- the cap is 2000 bytes"):
+    with pytest.raises(ToolError, match=r"message is too large \(2001 UTF-8 bytes\) -- the cap is 2000 bytes"):
         run(create_page(path="Over.md", content="x\n", author="alice", message="m" * 2001))
-    with pytest.raises(RuntimeError, match=r"message is too large \(2001 UTF-8 bytes\) -- the cap is 2000 bytes"):
+    with pytest.raises(ToolError, match=r"message is too large \(2001 UTF-8 bytes\) -- the cap is 2000 bytes"):
         run(create_page(path="OverKo.md", content="x\n", author="alice", message="가" * 667))
     assert run(list_pages())["paths"] == ["At.md"]
 
