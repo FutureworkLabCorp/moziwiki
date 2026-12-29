@@ -159,6 +159,16 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
+## PyPI 패키지 만들기
+
+버전은 `src/moziwiki/moziwiki/__init__.py`의 `__version__` 한 곳에서 올린다. PyPI 소개 글은 `src/moziwiki/README.md`다.
+
+```bash
+rm -rf dist && uv build
+uvx twine check --strict dist/*
+uv publish                       # PyPI 토큰 필요 — 한 번 올린 버전은 다시 올릴 수 없다
+```
+
 ## 아키텍처 한눈에
 
 이 문서의 `moziwiki/…` 경로는 모두 `src/moziwiki/` 아래다.

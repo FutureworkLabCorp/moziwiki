@@ -61,6 +61,7 @@ from typing import Any
 import anyio.to_thread
 from mcp.server.mcpserver import MCPServer
 
+from moziwiki import __version__
 from moziwiki.config import _has_control_character, get_settings
 from moziwiki.dependencies import _local_storage
 from moziwiki.schemas import _MAX_MESSAGE_BYTES, _has_dangerous_control_character
@@ -231,7 +232,7 @@ mcp = MCPServer(
     name="moziwiki",
     title="MoziWiki",
     instructions=INSTRUCTIONS,
-    version="0.1.0",
+    version=__version__,
 )
 
 

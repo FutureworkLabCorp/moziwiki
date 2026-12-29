@@ -16,7 +16,7 @@ from fastapi import Depends, FastAPI
 from starlette.concurrency import run_in_threadpool
 from starlette.staticfiles import StaticFiles
 
-from moziwiki import templating
+from moziwiki import __version__, templating
 from moziwiki.config import Settings, get_settings
 from moziwiki.dependencies import _local_storage, get_storage
 from moziwiki.errors import register_exception_handlers
@@ -199,7 +199,7 @@ async def _reconcile_on_startup(settings: Settings) -> None:
 app = FastAPI(
     title="MoziWiki",
     description="File-system-backed wiki, version-controlled per page with git or SimpleRCS.",
-    version="0.1.0",
+    version=__version__,
     lifespan=_lifespan,
 )
 # Gives every GET route in this app (including /health, below) correct

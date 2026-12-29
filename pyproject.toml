@@ -1,8 +1,18 @@
 [project]
 name = "moziwiki"
-version = "0.1.0"
-description = "File-system-backed wiki, version-controlled per page with SimpleRCS (was GPC-188 POC in FutureworkLabCorp/SimpleRCS; split out once the POC proved out)."
-readme = "README.md"
+dynamic = ["version"]
+description = "A wiki server over a folder of Markdown files, with git or SimpleRCS history. Reads GitHub Wiki and Obsidian syntax."
+readme = "src/moziwiki/README.md"
+license = "Apache-2.0 AND MIT"
+license-files = ["LICENSE", "src/moziwiki/moziwiki/static/vendor/LICENSE-*"]
+authors = [{ name = "FutureworkLab" }]
+keywords = ["wiki", "markdown", "github-wiki", "obsidian", "git", "mcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: FastAPI",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP :: Dynamic Content :: Wiki",
+]
 requires-python = ">=3.13"
 dependencies = [
     # 0.2.6 is the floor: earlier releases return the wrong text for older
@@ -29,7 +39,9 @@ dependencies = [
     # releases (3.0.0-3.2.1) where the FIRST page render raises
     # AttributeError (measured against each wheel) -- the same lockfile-free
     # `pip install .` hazard the starlette floor below exists for.
-    "mistune>=3.3",
+    # Capped for the same reason: 3.4.0 dropped `INLINE_HTML`, which markup.py
+    # imports, and the app no longer starts.
+    "mistune>=3.3,<3.4",
     "pydantic-settings>=2.6",
     "pyyaml>=6.0",
     "uvicorn[standard]>=0.32",
@@ -44,6 +56,10 @@ dependencies = [
     "mcp>=2.0.0",
 ]
 
+[project.urls]
+Repository = "https://github.com/FutureworkLabCorp/simplercs-wiki"
+Issues = "https://github.com/FutureworkLabCorp/simplercs-wiki/issues"
+
 [dependency-groups]
 dev = [
     "ruff>=0.11.8",
@@ -55,6 +71,13 @@ dev = [
 [build-system]
 requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/moziwiki/moziwiki/__init__.py"
+
+# Without this the sdist carries the whole repository, tests and docs included.
+[tool.hatch.build.targets.sdist]
+only-include = ["src/moziwiki"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/moziwiki/moziwiki"]
