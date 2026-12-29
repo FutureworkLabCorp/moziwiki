@@ -30,7 +30,7 @@ from moziwiki.storage.exceptions import (
 )
 from moziwiki.storage.git import GitFileStorage
 from moziwiki.storage.local import LocalFileStorage
-from moziwiki.storage.rcs import GnuRcs, RcsFileStorage, RcsLite, append_revision
+from moziwiki.storage.rcs import GnuRcs, RcsFileStorage, RcsLite, _parse, append_revision
 
 needs_gnu_rcs = pytest.mark.skipif(not GnuRcs.is_installed(), reason="GNU RCS is not installed")
 ENGINES = [RcsLite, pytest.param(GnuRcs, marks=needs_gnu_rcs)]
@@ -148,6 +148,19 @@ def test_a_damaged_history_is_an_error_and_not_an_empty_one(storage: RcsFileStor
     with pytest.raises(StorageCorruptionError):
         storage.get_version("a.md", "1.1")
     assert storage.read_page("a.md").content == "three\n"
+
+
+def test_a_damaged_older_revision_stops_a_save(storage: RcsFileStorage, root: Path) -> None:
+    for text in ("one\n", "two\n", "three\n"):
+        storage.write_page("a.md", text, author="a")
+    path = rcs_file(root)
+    damaged = path.read_bytes()[:-20]
+    path.chmod(0o644)
+    path.write_bytes(damaged)
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("a.md", "four\n", author="a")
+    assert path.read_bytes() == damaged
+    assert (root / "a.md").read_text() == "three\n"
 
 
 def test_saving_waits_for_no_other_rcs_command(storage: RcsFileStorage, root: Path) -> None:
@@ -289,6 +302,15 @@ def test_a_revision_is_never_older_than_the_one_before(tmp_path: Path, engine: t
     engine(path).commit("y", author="a")
     newer, older = engine(path).log()
     assert newer["date"] == older["date"]
+
+
+@pytest.mark.parametrize("phrase", [b"", b"note\t@\ndesc\n@@\n@;\n"])
+def test_the_newest_revision_is_the_same_read_alone(phrase: bytes) -> None:
+    data = b""
+    for i in range(4):
+        data = append_revision(data, b"text %d\n" % i, author="a", log=f"log {i}\ndesc\n", commitid="c")
+    data = data.replace(b"commitid\tc;\n", b"commitid\tc;\n" + phrase)
+    assert _parse(data, head_only=True).trunk == _parse(data).trunk[:1]
 
 
 @pytest.mark.parametrize("data", [b"", b"head", b"head 1.1;\naccess;", b"not an rcs file", b"head 1.1; locks; desc @@"])

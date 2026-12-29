@@ -45,6 +45,7 @@ _COMMAND_TIMEOUT_SECONDS = 60
 #: A string (`@` doubled inside), a separator, or a word.
 _TOKEN = re.compile(rb"\s*(?:(@(?:[^@]++|@@)*+@)|([;:])|([^\s;:@]++))")
 _ONLY_SPACE_LEFT = re.compile(rb"\s*\Z")
+_DESC = re.compile(rb"\ndesc\s")
 _EDIT = re.compile(rb"([ad])(\d+) (\d+)\n?")
 #: `expand @o@` stops `co` from rewriting `$Id$` and the like in a page's text.
 _EMPTY_FILE = b"head\t;\naccess;\nsymbols;\nlocks; strict;\ncomment\t@# @;\nexpand\t@o@;\n\n\n\ndesc\n@@\n"
@@ -140,6 +141,10 @@ def _parse_tokens(data: bytes, *, head_only: bool) -> _RcsFile:
     while data[token] != b"desc":
         num = data[token].decode()
         deltas[num], token = tokens.phrases()
+        desc = _DESC.search(data, token.start) if head_only and len(deltas) == 1 else None
+        if desc and b"@" not in data[token.start : desc.start()]:  # not inside a string
+            tokens.pos = desc.start()
+            token = tokens.take()
     tokens.take()
     first_deltatext = tokens.pos
 
@@ -308,7 +313,7 @@ class RcsLite:
 
     def _text(self, version: str | None) -> bytes:
         data = self._read()
-        trunk = _parse(data).trunk
+        trunk = _parse(data, head_only=version is None).trunk
         if version not in (None, *(revision.num for revision in trunk)):
             raise KeyError(version)
         lines: list[bytes] = []
