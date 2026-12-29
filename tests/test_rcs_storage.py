@@ -30,7 +30,7 @@ from moziwiki.storage.exceptions import (
 )
 from moziwiki.storage.git import GitFileStorage
 from moziwiki.storage.local import LocalFileStorage
-from moziwiki.storage.rcs import GnuRcs, RcsFileStorage, RcsLite, append_revision
+from moziwiki.storage.rcs import GnuRcs, RcsFileStorage, RcsLite, _parse, append_revision
 
 needs_gnu_rcs = pytest.mark.skipif(not GnuRcs.is_installed(), reason="GNU RCS is not installed")
 ENGINES = [RcsLite, pytest.param(GnuRcs, marks=needs_gnu_rcs)]
@@ -150,6 +150,19 @@ def test_a_damaged_history_is_an_error_and_not_an_empty_one(storage: RcsFileStor
     assert storage.read_page("a.md").content == "three\n"
 
 
+def test_a_damaged_older_revision_stops_a_save(storage: RcsFileStorage, root: Path) -> None:
+    for text in ("one\n", "two\n", "three\n"):
+        storage.write_page("a.md", text, author="a")
+    path = rcs_file(root)
+    damaged = path.read_bytes()[:-20]
+    path.chmod(0o644)
+    path.write_bytes(damaged)
+    with pytest.raises(StorageCorruptionError):
+        storage.write_page("a.md", "four\n", author="a")
+    assert path.read_bytes() == damaged
+    assert (root / "a.md").read_text() == "three\n"
+
+
 def test_saving_waits_for_no_other_rcs_command(storage: RcsFileStorage, root: Path) -> None:
     storage.write_page("a.md", "x\n", author="a")
     before = rcs_file(root).read_bytes()
@@ -267,6 +280,20 @@ def test_gnu_rcs_takes_over_a_lock_left_by_somebody_else(tmp_path: Path) -> None
     assert b"other" not in path.read_bytes()
 
 
+@needs_gnu_rcs
+def test_a_command_that_takes_too_long_leaves_the_page_savable(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    storage = RcsFileStorage(root, GnuRcs)
+    rng = random.Random(3)  # noqa: S311
+    slow_to_compare = ["".join(f"{rng.randrange(130)}\n" for _ in range(300_000)) for _ in range(2)]
+    storage.write_page("a.md", slow_to_compare[0], author="a")
+    with monkeypatch.context() as patch:
+        patch.setattr("moziwiki.storage.rcs._COMMAND_TIMEOUT_SECONDS", 0.5)
+        with pytest.raises(StorageAccessError):
+            storage.write_page("a.md", slow_to_compare[1], author="a")
+    assert os.listdir(root / "RCS") == ["a.md,v"]
+    assert storage.write_page("a.md", "short\n", author="a").version == "1.2"
+
+
 @pytest.mark.parametrize("engine", ENGINES)
 def test_a_revision_is_never_older_than_the_one_before(tmp_path: Path, engine: type[RcsLite]) -> None:
     path = tmp_path / "a.md,v"
@@ -275,6 +302,25 @@ def test_a_revision_is_never_older_than_the_one_before(tmp_path: Path, engine: t
     engine(path).commit("y", author="a")
     newer, older = engine(path).log()
     assert newer["date"] == older["date"]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_only_the_newest_revision_holds_back_the_date(tmp_path: Path, engine: type[RcsLite]) -> None:
+    path = tmp_path / "a.md,v"
+    data = append_revision(b"", b"x\n", author="a", log="", date=datetime(2020, 1, 1, tzinfo=UTC))
+    data = append_revision(data, b"y\n", author="a", log="", date=datetime(2021, 1, 1, tzinfo=UTC))
+    path.write_bytes(data.replace(b"2020.01.01", b"2099.01.01"))
+    engine(path).commit("z", author="a")
+    assert not engine(path).log(limit=1)[0]["date"].startswith("2099")
+
+
+@pytest.mark.parametrize("phrase", [b"", b"note\t@\ndesc\n@@\n@;\n"])
+def test_the_newest_revision_is_the_same_read_alone(phrase: bytes) -> None:
+    data = b""
+    for i in range(4):
+        data = append_revision(data, b"text %d\n" % i, author="a", log=f"log {i}\ndesc\n", commitid="c")
+    data = data.replace(b"commitid\tc;\n", b"commitid\tc;\n" + phrase)
+    assert _parse(data, head_only=True).trunk == _parse(data).trunk[:1]
 
 
 @pytest.mark.parametrize("data", [b"", b"head", b"head 1.1;\naccess;", b"not an rcs file", b"head 1.1; locks; desc @@"])

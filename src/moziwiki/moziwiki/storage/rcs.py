@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 from collections.abc import Iterable
@@ -44,6 +45,7 @@ _COMMAND_TIMEOUT_SECONDS = 60
 #: A string (`@` doubled inside), a separator, or a word.
 _TOKEN = re.compile(rb"\s*(?:(@(?:[^@]++|@@)*+@)|([;:])|([^\s;:@]++))")
 _ONLY_SPACE_LEFT = re.compile(rb"\s*\Z")
+_DESC = re.compile(rb"\ndesc\s")
 _EDIT = re.compile(rb"([ad])(\d+) (\d+)\n?")
 #: `expand @o@` stops `co` from rewriting `$Id$` and the like in a page's text.
 _EMPTY_FILE = b"head\t;\naccess;\nsymbols;\nlocks; strict;\ncomment\t@# @;\nexpand\t@o@;\n\n\n\ndesc\n@@\n"
@@ -139,6 +141,10 @@ def _parse_tokens(data: bytes, *, head_only: bool) -> _RcsFile:
     while data[token] != b"desc":
         num = data[token].decode()
         deltas[num], token = tokens.phrases()
+        desc = _DESC.search(data, token.start) if head_only and len(deltas) == 1 else None
+        if desc and b"@" not in data[token.start : desc.start()]:  # not inside a string
+            tokens.pos = desc.start()
+            token = tokens.take()
     tokens.take()
     first_deltatext = tokens.pos
 
@@ -307,7 +313,7 @@ class RcsLite:
 
     def _text(self, version: str | None) -> bytes:
         data = self._read()
-        trunk = _parse(data).trunk
+        trunk = _parse(data, head_only=version is None).trunk
         if version not in (None, *(revision.num for revision in trunk)):
             raise KeyError(version)
         lines: list[bytes] = []
@@ -365,20 +371,26 @@ class GnuRcs(RcsLite):
     def _run(*command: str | Path) -> subprocess.CompletedProcess[bytes]:
         # RCSINIT holds a user's default options. The name is who holds the lock while saving.
         env = {k: v for k, v in os.environ.items() if k != "RCSINIT"} | {"LC_ALL": "C", "LOGNAME": "moziwiki"}
-        try:
-            return subprocess.run(  # noqa: S603 -- no shell; every file is an absolute path
-                command,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=_COMMAND_TIMEOUT_SECONDS,
-                env=env,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise OSError(f"{command[0]} did not finish") from exc
+        with subprocess.Popen(  # noqa: S603 -- no shell; every file is an absolute path
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+        ) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=_COMMAND_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired as exc:
+                # Not SIGKILL: RCS would leave its lock file, and the page could not be saved again.
+                os.killpg(process.pid, signal.SIGTERM)
+                process.communicate()
+                raise OSError(f"{command[0]} did not finish") from exc
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
     def _text(self, version: str | None) -> bytes:
-        # Not left to `co`, which answers a number that does not exist with the one below it.
+        # Not left to `co`, which answers a number that does not exist with the one below it
+        # and can crash on a damaged file.
         if version not in (None, *(entry["ver"] for entry in self.log())):
             raise KeyError(version)
         done = self._run("co", "-q", "-ko", f"-p{version or ''}", self.path)
@@ -395,8 +407,8 @@ class GnuRcs(RcsLite):
                 raise OSError(message)
 
         data = self._read()
-        rcs = _parse(data, head_only=True)
-        trunk = rcs.trunk
+        rcs = _parse(data)  # all of it: `rcs` and `ci` can crash on a damaged file
+        trunk = rcs.trunk[:1]
         if trunk:
             # `ci` wants the lock; one left by somebody else is broken first.
             if any(lock.endswith(f":{trunk[0].num}") for lock in data[rcs.locks].decode().split()):
