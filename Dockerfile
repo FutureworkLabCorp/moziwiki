@@ -44,7 +44,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # ---- runtime ---------------------------------------------------------------
 FROM python:3.13-slim-bookworm AS runtime
 
-# WIKI_VERSIONING=git runs it; a GitHub Wiki checkout fails at startup without it.
+# WIKI_ENGINE=git runs it; a GitHub Wiki checkout fails at startup without it.
 RUN apt-get update \
     && apt-get install --no-install-recommends -y git \
     && rm -rf /var/lib/apt/lists/*

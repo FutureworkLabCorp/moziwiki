@@ -6,7 +6,7 @@
 
 ## 핵심 원칙
 
-1. **버전관리는 SimpleRCS 또는 git으로만 한다.** `WIKI_ROOT`가 git 저장소(예: GitHub Wiki 체크아웃)면 git 커밋이 곧 버전이고, 아니면 SimpleRCS를 쓴다(`WIKI_VERSIONING`). 별도 DB/로그 포맷을 새로 들여오지 않는다.
+1. **버전관리는 SimpleRCS 또는 git으로만 한다.** `WIKI_ROOT`가 git 저장소(예: GitHub Wiki 체크아웃)면 git 커밋이 곧 버전이고, 아니면 SimpleRCS를 쓴다(`WIKI_ENGINE`). 별도 DB/로그 포맷을 새로 들여오지 않는다.
 2. **최대한 가볍게.** 빌드 스텝 없음, JS 프레임워크 없음, 별도 DB/캐시 서버 없음. 서버 렌더 HTML + 바닐라 JS(에디터 저장 버튼)뿐 — 예외는 JS 라이브러리 셋이다: 그래프 뷰의 Cytoscape.js(근거는 스펙 문서 §4.4 "결정 변경")와 다이어그램 렌더링의 mermaid(§5.3.3)는 CDN이 아니라 자체 서빙하고(`moziwiki/static/vendor/`), 수식 렌더링의 KaTeX(§5.3.2 Tier 3)는 CDN에서 받아온다.
 
    그래서 "외부 서비스 없음"은 정확히는 **서버 프로세스**의 성질이다 — 서버는 외부에 아무 요청도 하지 않는다. KaTeX 하나가 의도적 예외로, 수식이 있는 페이지를 열 때 **뷰어의 브라우저**가 버전 고정 + SRI 해시가 박힌 태그로 cdn.jsdelivr.net에서 스크립트를 받는다(`moziwiki/templates/katex_head.html`). 수식이 없는 페이지는 요청 자체가 안 나가지만, 이그레스가 막힌 망에 배포하면 수식만 스타일 없이 보인다 — 스펙 문서 §6이 기록한 그 예외다.

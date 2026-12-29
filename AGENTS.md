@@ -51,7 +51,7 @@ The package is `src/moziwiki/moziwiki/`; every `moziwiki/...` path below starts 
   YAGNI-until-it-hurts choice for this scale — don't "fix" it by adding a
   cache/index without discussing the tradeoff first.
 - **History lives in SimpleRCS files or in git, never anywhere else.**
-  `WIKI_VERSIONING` picks one per vault (`storage/local.py`, `storage/git.py`).
+  `WIKI_ENGINE` picks one per vault (`storage/local.py`, `storage/git.py`).
   Don't add another log format (DB table, jsonl, etc.) for anything
   history-shaped. A change to what `WikiStorage` promises has to hold in both.
 - **`simple-rcs` has a floor (0.2.6), not a pin.** Earlier releases return the

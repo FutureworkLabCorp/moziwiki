@@ -284,7 +284,7 @@ class Settings(BaseSettings):
     one SimpleRCS `.srcs` history file per page. Kept out of `root` itself so
     `root` stays a clean, browsable file tree — see GPC-185 (open decision)."""
 
-    versioning: Literal["auto", "srcs", "git"] = "auto"
+    engine: Literal["auto", "srcs", "git"] = "auto"
     """What keeps page history: SimpleRCS files (`srcs`) or the git repository
     `root` is the top of (`git`, for a GitHub Wiki checkout). `auto` picks git
     when `root` is a repository without a SimpleRCS history."""

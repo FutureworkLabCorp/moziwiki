@@ -223,10 +223,10 @@ class GitFileStorage(LocalFileStorage):
         try:
             prefix = self._git("rev-parse", "--show-prefix").strip()
         except StorageAccessError as exc:
-            logger.error("WIKI_VERSIONING=git, but %s is not a git repository (or git is not installed)", self.root)
+            logger.error("WIKI_ENGINE=git, but %s is not a git repository (or git is not installed)", self.root)
             raise StorageMisconfiguredError from exc
         if prefix:
-            logger.error("WIKI_VERSIONING=git needs WIKI_ROOT to be the top of the repository, not %r", prefix)
+            logger.error("WIKI_ENGINE=git needs WIKI_ROOT to be the top of the repository, not %r", prefix)
             raise StorageMisconfiguredError
 
     # -- reading -----------------------------------------------------------

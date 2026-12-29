@@ -1,4 +1,4 @@
-"""`GitFileStorage` and the `WIKI_VERSIONING` choice that selects it."""
+"""`GitFileStorage` and the `WIKI_ENGINE` choice that selects it."""
 
 import subprocess
 from pathlib import Path

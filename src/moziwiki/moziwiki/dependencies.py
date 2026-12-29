@@ -20,12 +20,12 @@ from moziwiki.storage.local import LocalFileStorage
 
 
 @lru_cache
-def _local_storage(root: str, history_dirname: str, versioning: str) -> LocalFileStorage:
-    if versioning == "auto":
+def _local_storage(root: str, history_dirname: str, engine: str) -> LocalFileStorage:
+    if engine == "auto":
         # An existing SimpleRCS history wins, so a vault someone also keeps in git does not lose it from view.
         has_srcs = (Path(root) / history_dirname).exists()
-        versioning = "git" if is_git_root(Path(root)) and not has_srcs else "srcs"
-    storage = GitFileStorage if versioning == "git" else LocalFileStorage
+        engine = "git" if is_git_root(Path(root)) and not has_srcs else "srcs"
+    storage = GitFileStorage if engine == "git" else LocalFileStorage
     return storage(root=root, history_dirname=history_dirname)
 
 
@@ -34,7 +34,7 @@ async def get_storage(settings: Annotated[Settings, Depends(get_settings)]) -> W
     # lookup), so it belongs on the event loop rather than costing a
     # threadpool slot. The blocking work happens later, inside the sync
     # route handlers that call into `storage`.
-    return _local_storage(str(settings.root), settings.history_dirname, settings.versioning)
+    return _local_storage(str(settings.root), settings.history_dirname, settings.engine)
 
 
 def _fix_latin1_mojibake(value: str) -> str:

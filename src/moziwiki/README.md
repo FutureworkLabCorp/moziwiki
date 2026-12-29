@@ -33,7 +33,7 @@ Settings are environment variables, also read from `.env` in the working directo
 | Variable | Default | Meaning |
 |---|---|---|
 | `WIKI_ROOT` | `./wiki_data` | Folder that holds the pages |
-| `WIKI_VERSIONING` | `auto` | `git`, `srcs`, or `auto` (git when the folder is a git repository) |
+| `WIKI_ENGINE` | `auto` | `git`, `srcs`, or `auto` (git when the folder is a git repository) |
 | `WIKI_DEFAULT_AUTHOR` | `anonymous` | Author of an edit saved without a name; `Name <mail>` is accepted |
 | `WIKI_ALLOW_UPLOAD` | `true` | Whether attachments can be uploaded |
 | `WIKI_MCP_TOKEN` | unset | Mounts the MCP server at `/mcp` when set |
