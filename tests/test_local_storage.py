@@ -5409,6 +5409,28 @@ def test_move_page_rewrites_backlinks_when_asked(storage: LocalFileStorage) -> N
     assert head.message == "[link] Old.md -> docs/New.md"
 
 
+def test_github_wiki_links_count_as_links_everywhere(storage: LocalFileStorage) -> None:
+    """`[text](Page)` is a page link on screen, so backlinks, the graph, the
+    missing-page report and a move all have to see it as one."""
+    storage.write_page("Decision-Log.md", "x\n", author="m")
+    storage.write_page("Hub.md", "| a | b |\n|---|---|\n| [결정](Decision-Log) |\n", author="m")
+    storage.write_page("Text.md", "[[결정 기록|Decision-Log#A]] and [x](Ghost)\n", author="m")
+
+    assert storage.get_backlinks("Decision-Log.md") == ["Hub.md", "Text.md"]
+    graph = storage.get_link_graph()
+    assert {(e.source, e.target) for e in graph.edges} == {
+        ("Hub.md", "Decision-Log.md"),
+        ("Text.md", "Decision-Log.md"),
+        ("Text.md", "Ghost.md"),
+    }
+    assert storage.unresolved_links(storage.read_page("Text.md").content) == ["Ghost.md"]
+
+    result = storage.move_page("Decision-Log.md", "Decisions.md", author="m", rewrite_links=True)
+    assert result.rewritten == ["Hub.md", "Text.md"]
+    assert "[결정](Decisions)" in storage.read_page("Hub.md").content
+    assert "[[결정 기록|Decisions#A]]" in storage.read_page("Text.md").content
+
+
 def test_move_page_link_rewriting_does_not_touch_code_spans(storage: LocalFileStorage) -> None:
     """A page that DOCUMENTS a link is the page most likely to mention a
     name being moved. Rewriting its examples would be silent corruption."""

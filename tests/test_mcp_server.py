@@ -768,7 +768,7 @@ def test_the_documented_resolution_ladder_is_the_one_the_code_uses(wiki: Path):
 
     assert markup.resolve_target_path("Deep", index) == "a/b/Deep.md", "by filename"
     assert markup.resolve_target_path("b/Deep", index) == "a/b/Deep.md", "by trailing path"
-    assert markup.resolve_target_path("System Overview", index) is None, "not by dash/space equivalence"
+    assert markup.resolve_target_path("System Overview", index) == "System-Overview.md", "by dash/space equivalence"
     assert markup.resolve_target_path("System Overview", index, storage.alias_index()) == "System-Overview.md", (
         "by declared alias"
     )
@@ -1348,22 +1348,17 @@ def test_the_table_pipe_rule_the_instructions_deploy_is_the_one_the_renderer_imp
     # `/graph`, `check_links` and the backlink list read.
     assert [link.target for link in extract_wikilinks(r"| [[Page.md\|shown]] |")] == ["Page.md"]
 
-    # The two spellings INSTRUCTIONS still warns about, and why: both put a
-    # LIVE pipe in the row, so the whole table falls back to a paragraph.
-    for still_broken in (r"[[Page.md\\|shown]]", "[[Page.md\\ |shown]]", r"[[Page.md|shown]]"):
-        assert "<table" not in cell(still_broken), still_broken
+    # A LIVE pipe no longer costs the table, whichever spelling left it there.
+    for live in (r"[[Page.md\\|shown]]", "[[Page.md\\ |shown]]", r"[[Page.md|shown]]"):
+        assert "<table" in cell(live), live
 
     # The ALIAS TEXT is the one position the escape is not removed, and the
     # paragraph opened with an unqualified "escape ANY pipe you mean as
     # content" for one round -- an over-broad rule in a string that is in
-    # every agent's context window. Escaped, the table lives and the target
-    # is right, but the backslash is on screen; live, the alias is right and
-    # the table is gone. Both halves are measured here because the
-    # instruction now names both.
+    # every agent's context window. Escaped, the backslash is on screen.
     escaped_alias = cell(r"[[Page.md\|a\|b]]")
     assert "<table" in escaped_alias
     assert '<a class="wikilink" href="/wiki/Page.md">a\\|b</a>' in escaped_alias, escaped_alias
-    assert "<table" not in cell(r"[[Page.md\|a|b]]")
     assert ">a|b</a>" in cell(r"[[Page.md\|a|b]]")
     # ...including an embed's label, which lands in the alt text.
     labelled = cell(r"![[logo.png\|a\|b]]", asset_paths=["attachments/logo.png"])

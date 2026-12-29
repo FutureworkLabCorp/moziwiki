@@ -17,15 +17,11 @@ non-functional requirements don't call out markdown rendering latency as a
 concern). If that stops being true, `build_markdown()` below is the one
 place a per-process cache keyed on `known_paths` would go.
 
-`[[Target|Display]]` (the pipe-display-text form) written UNESCAPED inside
-a GFM table cell still breaks the table, and always will: mistune's table
-plugin splits a row into cells on every unescaped `|` at the *block* level,
-before wikilinks are even inline-parsed, so the pipe meant to separate a
-wikilink's display text is misread as a cell boundary and the whole block
-falls back to literal paragraph text (see test_render.py's
-test_wikilink_pipe_display_breaks_table_cell — a pinning test, not a
-regression guard: an unescaped content pipe in a cell is GFM behaving as
-specified, not a defect).
+A GFM table keeps its shape when a body row has too many or too few cells
+(`_patch_table_rows()`), so an unescaped `[[Target|Display]]` in a cell no
+longer costs the table. Escaping that pipe is still the exact spelling: when a
+row happens to come out the right width anyway, GFM's split stands and the link
+is cut in two.
 
 **GFM's own escape now works, and this paragraph said the opposite until
 2026-08-28.** What it said was that a backslash before the pipe "avoids the
@@ -50,7 +46,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from html import escape
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import mistune
 from mistune.plugins.math import math_in_list, math_in_quote
@@ -74,9 +70,12 @@ from wiki_api.markup import (
     build_target_index,
     extend_past_combining_marks,
     link_parts,
+    markdown_link_stays_relative,
+    markdown_link_target,
     mask_fenced_blocks,
     normalize_wikilink_target,
     resolve_asset_path,
+    resolve_link_parts,
     resolve_target_path,
     split_frontmatter,
     unique_id,
@@ -1154,8 +1153,8 @@ def _make_wikilink_renderer(path_index: dict[str, list[str]], alias_index: Alias
     # otherwise been meticulous about eliminating. `build_markdown()` now
     # builds this ONCE and passes the same object to both factories.
     def render_wikilink(renderer, target: str, heading: str, display: str) -> str:
-        label = escape(display) if display else escape(f"{target}#{heading}" if heading else target)
         if not target:
+            label = escape(display or f"#{heading}")
             # Same-note anchor (`[[#Heading]]` / `[[#^block-id]]`, see
             # _parse_wikilink). No page to resolve and no page prefix on the
             # href: it points at an id inside the document being rendered, so
@@ -1164,7 +1163,8 @@ def _make_wikilink_renderer(path_index: dict[str, list[str]], alias_index: Alias
             # both forms -- slugified heading text, or a verbatim NFC block
             # id -- which is why this needs no fragment logic of its own.
             return f'<a class="wikilink" href="{escape(_heading_fragment(heading))}">{label}</a>'
-        resolved = resolve_target_path(target, path_index, alias_index)
+        resolved, heading, label = resolve_link_parts(target, heading, display, path_index, alias_index)
+        label = escape(label)
         if resolved is None:
             href = unresolved_page_href(target)
             return f'<a class="wikilink wikilink-new" href="{escape(href)}" title="Page not created yet">{label}</a>'
@@ -1362,6 +1362,48 @@ def _patch_inline_fast_trigger_chars() -> None:
     _inline_parser_module._get_rule_start_chars = _patched
 
 
+#: A whole `[[...]]`, whose display pipe is not a cell boundary.
+_LINK_SPAN_RE = re.compile(r"\[\[[^\[\]]*\]\]")
+
+
+def _patch_table_rows() -> None:
+    """Keeps a table whose body rows differ in width, as GFM does.
+
+    mistune gives up on the WHOLE table when one row has a cell too many or too
+    few. Here a short row is padded. Surplus cells are folded into the last one
+    rather than dropped as GFM does, so a stray `|` in the prose loses no text
+    and no link that the graph already counted. In such a row the pipe of a
+    `[[Page|text]]` is not taken for a cell boundary.
+
+    Patched the same way, and for the same reason, as
+    `_patch_inline_fast_trigger_chars()`: there is no hook for it.
+    """
+    import mistune.plugins.table as _table_module
+
+    original = _table_module._process_row
+    if getattr(original, "_wiki_patched", False):
+        return
+
+    def _patched(text: str, aligns: list[str | None]) -> dict | None:
+        row = original(text, aligns)
+        if row is not None:
+            return row
+        outside = _LINK_SPAN_RE.sub(lambda m: " " * len(m[0]), text)
+        pipes = [i for i, c in enumerate(outside) if c == "|" and not _table_module._is_escaped_pipe(outside, i)]
+        starts = [0, *(i + 1 for i in pipes)][: len(aligns)]
+        ends = [*pipes[: len(starts) - 1], len(text)]
+        cells = [text[start:end].strip() for start, end in zip(starts, ends, strict=True)]
+        cells += [""] * (len(aligns) - len(cells))
+        children = [
+            {"type": "table_cell", "text": cell, "attrs": {"align": align, "head": False}}
+            for cell, align in zip(cells, aligns, strict=True)
+        ]
+        return {"type": "table_row", "children": children}
+
+    _patched._wiki_patched = True  # type: ignore[attr-defined]
+    _table_module._process_row = _patched
+
+
 #: The exact opening tag `WikiHTMLRenderer.block_code` emits for a mermaid
 #: fence, and the substring `routers/views.py` tests `content_html` against to
 #: decide whether that page needs the (3.5 MB) vendored mermaid bundle.
@@ -1387,7 +1429,38 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
     `BaseRenderer._get_method` always prefers the built-in method over a
     registered callable for a name it already has, so registering would
     silently do nothing.
+
+    `link`/`image` are overridden for the same reason, to read a destination
+    the way GitHub Wiki does: `[text](Page-Name)` opens that page and
+    `![alt](images/x.png)` shows that attachment.
     """
+
+    #: Set by `build_markdown()`.
+    path_index: dict[str, list[str]] | None = None
+    alias_index: AliasIndex = None
+    asset_index: dict[str, list[str]] | None = None
+
+    def _asset_url(self, url: str) -> str:
+        """`url`, or the `/assets/` URL of the attachment it names in the vault."""
+        if not self.asset_index or not url.lower().endswith(EMBEDDABLE_EXTENSIONS) or url.startswith(("/", "../")):
+            return url
+        resolved = resolve_asset_path(unquote(url).removeprefix("./"), self.asset_index)
+        return f"/assets/{quote(resolved)}" if resolved else url
+
+    def image(self, text: str, url: str, title: str | None = None) -> str:
+        return super().image(text, self._asset_url(url), title)
+
+    def link(self, text: str, url: str, title: str | None = None) -> str:
+        page = markdown_link_target(url) if self.path_index is not None else None
+        if page is None or markdown_link_stays_relative(page[0], self.path_index):
+            return super().link(text, self._asset_url(url), title)
+        target, heading = page
+        resolved = resolve_target_path(target, self.path_index, self.alias_index)
+        if resolved is None:
+            css, href, title = "wikilink wikilink-new", unresolved_page_href(target), "Page not created yet"
+        else:
+            css, href = "wikilink", f"/wiki/{quote(resolved)}{_heading_fragment(heading)}"
+        return super().link(text, href, title).replace("<a ", f'<a class="{css}" ', 1)
 
     def block_code(self, code: str, info: str | None = None) -> str:
         """Renders ```mermaid fences into the container mermaid.js expects.
@@ -1714,6 +1787,7 @@ def build_markdown(
     fix that needs no new machinery.
     """
     _patch_inline_fast_trigger_chars()
+    _patch_table_rows()
 
     # Built ONCE here and shared by both plugins below, rather than each
     # independently calling `build_target_index(known_paths)` itself --
@@ -1819,6 +1893,8 @@ def build_markdown(
     used_ids, id_counters = _id_state(used_ids, id_counters)
     embed_ctx = embed or _EmbedContext()
 
+    renderer = WikiHTMLRenderer(escape=True)
+    renderer.path_index, renderer.alias_index, renderer.asset_index = path_index, alias_index, asset_index
     md = mistune.create_markdown(
         # WikiHTMLRenderer, not the default "html" -> HTMLRenderer(escape=True)
         # shorthand: blockref.py's paragraph-id support and this module's own
@@ -1826,7 +1902,7 @@ def build_markdown(
         # BlockRefHTMLRenderer's docstring for why `renderer.register()`
         # can't do this for a token type HTMLRenderer already has a method
         # for -- `paragraph` and `block_code` are both such names).
-        renderer=WikiHTMLRenderer(escape=True),
+        renderer=renderer,
         plugins=[
             *_GFM_PLUGINS,
             math_in_quote,

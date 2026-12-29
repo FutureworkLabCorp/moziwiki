@@ -8334,11 +8334,9 @@ class LocalFileStorage(WikiStorage):
                 # A page that genuinely exists and answers to this name
                 # has to win over a page that doesn't exist at all,
                 # whichever way each was matched.
-                resolved = markup.resolve_target_path(
-                    link.target,
-                    all_paths_index,
-                    alias_index,
-                ) or markup.resolve_target_path(link.target, rel_path_index)
+                resolved = markup.resolve_link(link, all_paths_index, alias_index) or markup.resolve_link(
+                    link, rel_path_index
+                )
                 # NFC-normalized comparison, not plain `==` -- `resolved`
                 # (when it comes from the `all_paths` branch above) is
                 # whatever Unicode composition the target page actually
@@ -8796,6 +8794,7 @@ class LocalFileStorage(WikiStorage):
         live_paths = self.list_page_paths()
         link_index = markup.build_target_index(live_paths)
         path_index = markup.build_target_index([*live_paths, source])
+        alias_index = self.alias_index()
         for other in backlinks:
             try:
                 page = self.read_page(other)
@@ -8805,6 +8804,7 @@ class LocalFileStorage(WikiStorage):
                     new_path=dest,
                     path_index=path_index,
                     link_index=link_index,
+                    alias_index=alias_index,
                 )
                 if content == page.content:
                     # Compared on CONTENT, not on the match count the
@@ -9147,7 +9147,7 @@ class LocalFileStorage(WikiStorage):
                     # the other end. Left in, every image in the wiki
                     # became its own dashed "missing page" node.
                     continue
-                resolved = markup.resolve_target_path(link.target, all_paths_index, alias_index)
+                resolved = markup.resolve_link(link, all_paths_index, alias_index)
                 # NFC-normalized BEFORE normalize_wikilink_target() (which
                 # only ever appends/case-fixes the trailing ".md" -- it
                 # never touches Unicode composition), on the unresolved

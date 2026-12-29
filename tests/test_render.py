@@ -8,6 +8,8 @@ import time
 import unicodedata
 from urllib.parse import quote, unquote
 
+import pytest
+
 from wiki_api.render import render_page_html
 
 
@@ -67,19 +69,46 @@ def test_table_inside_callout():
     assert "<td>1</td>" in html
 
 
-def test_wikilink_pipe_display_breaks_table_cell():
-    # Pinning test, not a regression guard: an UNESCAPED [[Target|Display]]
-    # wikilink's own "|" is misread as a GFM table cell separator, since
-    # mistune's table plugin splits cells at the block level before
-    # wikilinks are inline-parsed. That is GFM behaving as specified, not a
-    # defect -- a content pipe in a cell has to be escaped, and the escaped
-    # form is the test below. This one exists so a future change to either
-    # plugin doesn't silently swap which failure mode occurs without anyone
-    # noticing. A table with no pipe-display wikilinks (test_table, and
-    # test_wikilink_resolves_to_known_page's own [[hello]] without a
-    # display) is unaffected.
+def test_an_unescaped_display_pipe_keeps_both_the_table_and_the_link():
     html = render("| Col |\n|---|\n| [[Page|Display]] |\n", known_paths=["Page.md"])
-    assert "<table>" not in html
+    assert '<td><a class="wikilink" href="/wiki/Page.md">Display</a></td>' in html
+
+
+@pytest.mark.parametrize(
+    ("link", "href", "label"),
+    [
+        ("[text](Decision-Log)", "/wiki/Decision-Log.md", "text"),
+        ("[text](Decision-Log.md)", "/wiki/Decision-Log.md", "text"),
+        ("[text](./Decision-Log)", "/wiki/Decision-Log.md", "text"),
+        ("[text](Decision%20Log#My-Heading)", "/wiki/Decision-Log.md#my-heading", "text"),
+        ("[text](결정-로그)", "/wiki/" + quote("결정-로그.md"), "text"),
+        ("[text][ref]\n\n[ref]: Decision-Log", "/wiki/Decision-Log.md", "text"),
+        ("[[Decision Log]]", "/wiki/Decision-Log.md", "Decision Log"),
+        ("[[some text|Decision-Log]]", "/wiki/Decision-Log.md", "some text"),
+        ("[[Decision-Log|Home]]", "/wiki/Decision-Log.md", "Home"),  # both exist: Obsidian order
+    ],
+)
+def test_github_wiki_links_open_the_page(link: str, href: str, label: str):
+    html = render(link, known_paths=["Home.md", "Decision-Log.md", "결정-로그.md"])
+    assert f'<a class="wikilink" href="{href}">{label}</a>' in html
+
+
+def test_a_github_wiki_link_to_a_missing_page_is_red():
+    assert 'class="wikilink wikilink-new" href="/wiki/Nope.md"' in render("[x](Nope)", known_paths=["Home.md"])
+
+
+@pytest.mark.parametrize(
+    "dest", ["https://e.com/Home", "mailto:a@b.c", "/wiki/Home.md", "#h", "../issues", "src/a.py", "Home?raw=1", "b.md"]
+)
+def test_a_destination_that_is_not_a_wiki_page_is_left_alone(dest: str):
+    # `b.md` names two pages, so it stays relative to the current folder.
+    assert f'<a href="{dest}">x</a>' in render(f"[x]({dest})", known_paths=["Home.md", "b.md", "a/b.md"])
+
+
+def test_a_relative_markdown_image_shows_the_attachment():
+    html = render("![a](images/x.png) [f](images/x.png)", asset_paths=["images/x.png"])
+    assert '<img src="/assets/images/x.png"' in html
+    assert '<a href="/assets/images/x.png">' in html
 
 
 def test_the_escaped_form_of_that_pipe_keeps_both_the_table_and_the_link():
@@ -710,25 +739,13 @@ def test_two_spellings_of_one_recording_name_say_ambiguous_on_the_page():
     assert "<video" not in html
 
 
-def test_an_unescaped_pipe_in_a_table_cell_loses_the_whole_table():
-    """Pins the SYMPTOM, because two documents described the wrong one.
-
-    Both AGENTS.md and the MCP instructions said the parser "splits the cell
-    there first", which would send an author looking at that cell. Measured,
-    the table is not recognised at all and the block becomes a paragraph of
-    literal pipes -- so what you actually see is a missing table. And it is
-    not wikilink-specific: any content pipe does it."""
-    escaped = render("| a | b |\n|---|---|\n| [[P.md#H\\|shown]] | y |\n", known_paths=["P.md"])
-    assert "<table" in escaped
-    assert ">shown</a></td>" in escaped
-
-    for unescaped in (
-        "| a | b |\n|---|---|\n| [[P.md#H|shown]] | y |\n",
-        "| a | b |\n|---|---|\n| x|y | z |\n",
-    ):
-        html = render(unescaped, known_paths=["P.md"])
-        assert "<table" not in html, unescaped
-        assert "<p>| a | b |" in html.replace("\n", " "), "the whole block is literal text"
+def test_a_row_of_the_wrong_width_does_not_lose_the_table():
+    """GFM pads a short row. A wide one keeps its surplus in the last cell, so
+    no text and no link disappears."""
+    html = render("| a | b |\n|---|---|\n| 1 |\n| 1 | 2 | `x || y` |\n| [[P|t]] | [z](P) |\n", known_paths=["P.md"])
+    cells = re.findall(r"<td>(.*?)</td>", html)
+    link = '<a class="wikilink" href="/wiki/P.md">{}</a>'
+    assert cells == ["1", "", "1", "2 | <code>x || y</code>", link.format("t"), link.format("z")]
 
 
 def test_a_format_this_app_cannot_show_is_not_embedded():

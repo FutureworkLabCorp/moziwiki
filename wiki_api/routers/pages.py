@@ -302,7 +302,7 @@ def _page_read(storage: WikiStorage, page: PageContent) -> PageRead:
             {
                 resolved
                 for link in markup.extract_wikilinks(page.content)
-                if (resolved := markup.resolve_target_path(link.target, path_index, alias_index)) is not None
+                if (resolved := markup.resolve_link(link, path_index, alias_index)) is not None
             },
         )
     except (StorageAccessError, StorageMisconfiguredError) as exc:
