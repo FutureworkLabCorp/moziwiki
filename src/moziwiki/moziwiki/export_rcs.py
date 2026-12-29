@@ -37,10 +37,14 @@ def _revisions(git: GitFileStorage, path: str, *, is_live: bool) -> list[tuple[_
     for commit in reversed(git._page_log(path)):
         status, name = commit.files[0]
         revisions.append((commit, b"" if status == "D" else blob(commit.sha, name)))
-    if is_live and (text := blob("HEAD", path)) != revisions[-1][1]:
-        # Settled in a merge, which the page's own log leaves out.
-        merge = git._log("--max-count=1", "--first-parent", "-m", "--", path)[0]
-        revisions.append((merge, text))
+    text = blob("HEAD", path) if is_live else b""
+    if not revisions or text != revisions[-1][1]:
+        # Settled in a merge, which the page's own log leaves out. The commit that decided it goes
+        # last: the merge itself, or an earlier one whose side the merge took. A page that never
+        # reached the main line has only the merge that dropped it.
+        merges = ("--first-parent", "-m"), ("--full-history", "-m")
+        last = next(found[0] for flags in merges if (found := git._log("--max-count=1", *flags, "--", path)))
+        revisions = [(commit, was) for commit, was in revisions if commit.sha != last.sha] + [(last, text)]
     return revisions
 
 

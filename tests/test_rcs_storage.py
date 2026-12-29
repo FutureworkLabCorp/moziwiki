@@ -3,6 +3,7 @@
 The `rcs` cases need GNU RCS and are skipped without it.
 """
 
+import os
 import random
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -319,29 +320,74 @@ def test_export_carries_a_git_wiki_over(root: Path, tmp_path: Path) -> None:
     assert exported.reconcile().captured == []
 
 
-def test_export_ends_with_the_text_a_merge_settled_on(root: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("ours", "theirs", "settled", "history"),
+    [
+        # A side is the page's text there, or None where it has none.
+        ("main", "side", "both", ["merge", "side", "main", "base"]),
+        ("main", "side", "main", ["main", "side", "base"]),
+        (None, "side", None, ["[deleted]", "side", "base"]),
+        ("base", "side", None, ["[deleted]", "side", "base"]),
+    ],
+    ids=["new text", "our text", "our deletion", "deleted in the merge"],
+)
+def test_export_ends_the_way_a_merge_settled_it(
+    root: Path, tmp_path: Path, ours: str | None, theirs: str, settled: str | None, history: list[str]
+) -> None:
     git(root, "init", "--quiet", "--initial-branch=main")
     page = root / "a.md"
 
-    def commit(text: str, message: str) -> None:
-        page.write_text(text)
-        git(root, "add", "a.md")
-        git(root, "commit", "--quiet", f"--message={message}")
+    def commit(text: str | None, message: str, day: int) -> None:
+        if text is None:
+            page.unlink(missing_ok=True)
+        else:
+            page.write_text(f"{text}\n")
+        (root / "other.txt").write_text(message)
+        git(root, "add", "--all")
+        date = f"2026-01-0{day}T00:00:00"
+        subprocess.run(  # noqa: S603
+            ["git", "-c", "commit.gpgsign=false", "commit", "--quiet", f"--message={message}"],  # noqa: S607
+            cwd=root,
+            check=True,
+            env={**os.environ, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
+            | {f"GIT_{role}_{part}": "x" for role in ("AUTHOR", "COMMITTER") for part in ("NAME", "EMAIL")},
+        )
 
-    commit("base\n", "base")
+    commit("base", "base", 1)
     git(root, "switch", "--quiet", "--create", "side")
-    commit("side\n", "side")
+    commit(theirs, "side", 3)
     git(root, "switch", "--quiet", "main")
-    commit("main\n", "main")
+    commit(ours, "main", 2)
     with pytest.raises(subprocess.CalledProcessError):
         git(root, "merge", "side")
-    commit("both\n", "merge side")
+    commit(settled, "merge", 4)
 
     export(root, tmp_path / "out")
     exported = RcsFileStorage(tmp_path / "out")
-    assert exported.get_history("a.md")[0].message == "merge side"
+    assert [e.message for e in exported.get_history("a.md")] == history
     assert exported.external_changes().changes == []
     assert exported.reconcile().captured == []
+
+
+def test_export_takes_pages_that_only_a_merge_added_or_dropped(root: Path, tmp_path: Path) -> None:
+    git(root, "init", "--quiet", "--initial-branch=main")
+    wiki = GitFileStorage(root)
+    wiki.write_page("Home.md", "x\n", author="a")
+    git(root, "switch", "--quiet", "--create", "side")
+    wiki.write_page("dropped.md", "one side only\n", author="a")
+    git(root, "switch", "--quiet", "main")
+    wiki.write_page("Home.md", "y\n", author="a")
+    git(root, "merge", "--no-commit", "side")
+    (root / "dropped.md").unlink()
+    (root / "added.md").write_text("while merging\n")
+    git(root, "add", "--all")
+    git(root, "commit", "--quiet", "--message=merge")
+
+    export(root, tmp_path / "out")
+    exported = RcsFileStorage(tmp_path / "out")
+    assert [e.message for e in exported.get_history("added.md")] == ["merge"]
+    assert [e.message for e in exported.get_history("dropped.md")] == ["[deleted]", "Created dropped"]
+    assert exported.external_changes().changes == []
 
 
 def test_export_refuses_a_folder_in_use_and_a_clashing_name(root: Path, tmp_path: Path) -> None:
