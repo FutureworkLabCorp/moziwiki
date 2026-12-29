@@ -267,6 +267,20 @@ def test_gnu_rcs_takes_over_a_lock_left_by_somebody_else(tmp_path: Path) -> None
     assert b"other" not in path.read_bytes()
 
 
+@needs_gnu_rcs
+def test_a_command_that_takes_too_long_leaves_the_page_savable(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    storage = RcsFileStorage(root, GnuRcs)
+    rng = random.Random(3)  # noqa: S311
+    slow_to_compare = ["".join(f"{rng.randrange(130)}\n" for _ in range(300_000)) for _ in range(2)]
+    storage.write_page("a.md", slow_to_compare[0], author="a")
+    with monkeypatch.context() as patch:
+        patch.setattr("moziwiki.storage.rcs._COMMAND_TIMEOUT_SECONDS", 0.5)
+        with pytest.raises(StorageAccessError):
+            storage.write_page("a.md", slow_to_compare[1], author="a")
+    assert os.listdir(root / "RCS") == ["a.md,v"]
+    assert storage.write_page("a.md", "short\n", author="a").version == "1.2"
+
+
 @pytest.mark.parametrize("engine", ENGINES)
 def test_a_revision_is_never_older_than_the_one_before(tmp_path: Path, engine: type[RcsLite]) -> None:
     path = tmp_path / "a.md,v"
