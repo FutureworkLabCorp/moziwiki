@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "simplercs-wiki": {
+    "moziwiki": {
       "type": "http",
       "url": "${WIKI_MCP_URL:-http://localhost:8000/mcp/}",
       "headers": {

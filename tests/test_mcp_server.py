@@ -1,4 +1,4 @@
-"""Tests for the MCP surface (wiki_api/mcp_server.py).
+"""Tests for the MCP surface (moziwiki/mcp_server.py).
 
 Tools are exercised by calling them directly rather than over a live
 streamable-HTTP session: `@mcp.tool()` returns the function unchanged, so a
@@ -25,10 +25,10 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from starlette.testclient import TestClient
 
-from wiki_api.config import get_settings
-from wiki_api.dependencies import _local_storage
-from wiki_api.main import mcp_session_manager, mount_mcp
-from wiki_api.mcp_server import (
+from moziwiki.config import get_settings
+from moziwiki.dependencies import _local_storage
+from moziwiki.main import mcp_session_manager, mount_mcp
+from moziwiki.mcp_server import (
     BearerTokenMiddleware,
     ambiguous_targets,
     check_links,
@@ -45,7 +45,7 @@ from wiki_api.mcp_server import (
     search_wiki,
     update_page,
 )
-from wiki_api.mcp_server import _storage as mcp_storage
+from moziwiki.mcp_server import _storage as mcp_storage
 
 
 @pytest.fixture
@@ -329,8 +329,8 @@ def test_external_changes_tool_refuses_a_backend_without_a_history_mirror(wiki: 
     has to say what is wrong rather than return an empty, reassuring report."""
     from unittest.mock import MagicMock
 
-    from wiki_api import mcp_server
-    from wiki_api.storage.base import WikiStorage
+    from moziwiki import mcp_server
+    from moziwiki.storage.base import WikiStorage
 
     monkeypatch.setattr(mcp_server, "_storage", lambda: MagicMock(spec=WikiStorage))
 
@@ -341,8 +341,8 @@ def test_external_changes_tool_refuses_a_backend_without_a_history_mirror(wiki: 
 def test_external_changes_tool_maps_a_storage_error_to_a_tool_error(wiki: Path, monkeypatch):
     """Storage failures reach an agent as the tool's own error, not as an
     unhandled exception -- the same mapping every other tool here makes."""
-    from wiki_api.storage.exceptions import StorageAccessError
-    from wiki_api.storage.local import LocalFileStorage
+    from moziwiki.storage.exceptions import StorageAccessError
+    from moziwiki.storage.local import LocalFileStorage
 
     def boom(self):
         raise StorageAccessError("wiki_data")
@@ -486,7 +486,7 @@ def test_search_wiki_pays_for_the_extra_hit_in_pages_read_not_in_one_page_read(w
     Both halves are asserted: the extra read really is the whole vault, and
     the HTTP-shaped call at the same limit really does stop at the third
     match -- otherwise "confirmed" could mean the counting hook was broken."""
-    from wiki_api.storage.local import LocalFileStorage  # noqa: PLC0415
+    from moziwiki.storage.local import LocalFileStorage  # noqa: PLC0415
 
     for i in range(30):
         run(create_page(path=f"page{i:02d}.md", content="needle\n" if i < 3 else "filler\n", author="m"))
@@ -712,7 +712,7 @@ def test_a_real_client_can_initialize_and_list_every_tool(wiki: Path):
 
     init, names = asyncio.run(go())
 
-    assert init.server_info.name == "simplercs-wiki"
+    assert init.server_info.name == "moziwiki"
     assert sorted(names) == sorted(t.name for t in asyncio.run(mcp.list_tools()))
 
 
@@ -757,8 +757,8 @@ def test_the_documented_resolution_ladder_is_the_one_the_code_uses(wiki: Path):
     resolver, because prose about behaviour drifts from behaviour silently:
     the previous version claimed matching was by filename EXACTLY, which had
     been false since path-suffix resolution shipped, and nothing caught it."""
-    from wiki_api import markup  # noqa: PLC0415
-    from wiki_api.mcp_server import _storage  # noqa: PLC0415
+    from moziwiki import markup  # noqa: PLC0415
+    from moziwiki.mcp_server import _storage  # noqa: PLC0415
 
     storage = _storage()
     run(create_page(path="a/b/Deep.md", content="x\n", author="mingi"))
@@ -781,8 +781,8 @@ def test_the_documented_extension_list_is_the_constant_not_a_copy_of_it(wiki: Pa
     markup.EMBEDDABLE_EXTENSIONS left the suite green and the agent misinformed."""
     import re  # noqa: PLC0415
 
-    from wiki_api import markup  # noqa: PLC0415
-    from wiki_api.mcp_server import INSTRUCTIONS  # noqa: PLC0415
+    from moziwiki import markup  # noqa: PLC0415
+    from moziwiki.mcp_server import INSTRUCTIONS  # noqa: PLC0415
 
     listed = re.search(r"one of: ([a-z0-9\s]+?)\.", INSTRUCTIONS, re.S)
     assert listed, "the instructions must still enumerate the set"
@@ -900,7 +900,7 @@ def test_the_endpoint_answers_on_a_hostname_not_only_on_localhost(wiki: Path):
         async with _mcp_session() as session:  # base URL is http://test/, not localhost
             return (await session.initialize()).server_info.name
 
-    assert asyncio.run(go()) == "simplercs-wiki"
+    assert asyncio.run(go()) == "moziwiki"
 
 
 def test_allowed_hosts_can_be_configured_back_on(wiki: Path):
@@ -1247,8 +1247,8 @@ def test_the_embed_rule_the_instructions_deploy_is_the_one_the_renderer_implemen
     Pinned against the real renderer rather than by reading the prose, so
     the deployed instruction cannot drift from the behaviour it describes.
     """
-    from wiki_api.mcp_server import INSTRUCTIONS  # noqa: PLC0415
-    from wiki_api.render import embed_context, render_page_html  # noqa: PLC0415
+    from moziwiki.mcp_server import INSTRUCTIONS  # noqa: PLC0415
+    from moziwiki.render import embed_context, render_page_html  # noqa: PLC0415
 
     def html(markdown: str) -> str:
         return render_page_html(
@@ -1317,9 +1317,9 @@ def test_the_table_pipe_rule_the_instructions_deploy_is_the_one_the_renderer_imp
     revival of any of the three retired work-arounds, or of the unqualified
     opening sentence, fails here.
     """
-    from wiki_api.markup import extract_asset_embed_targets, extract_wikilinks  # noqa: PLC0415
-    from wiki_api.mcp_server import INSTRUCTIONS  # noqa: PLC0415
-    from wiki_api.render import render_page_html  # noqa: PLC0415
+    from moziwiki.markup import extract_asset_embed_targets, extract_wikilinks  # noqa: PLC0415
+    from moziwiki.mcp_server import INSTRUCTIONS  # noqa: PLC0415
+    from moziwiki.render import render_page_html  # noqa: PLC0415
 
     def cell(link: str, **kw) -> str:
         return render_page_html(f"| a | b |\n|---|---|\n| {link} | y |\n", ["Page.md"], **kw)

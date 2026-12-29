@@ -3,7 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
-from wiki_api.schemas import PageWriteRequest
+from moziwiki.schemas import PageWriteRequest
 
 
 def test_content_within_limit_is_accepted() -> None:
@@ -60,7 +60,7 @@ def test_content_field_has_openapi_description_of_its_byte_cap() -> None:
     unlike the sibling `message` field (fixed in round 31), leaving a
     codegen consumer with no way to discover the ~20,000,000-byte cap
     from the generated OpenAPI spec itself."""
-    from wiki_api.main import app
+    from moziwiki.main import app
 
     schema = app.openapi()["components"]["schemas"]["PageWriteRequest"]
     assert "description" in schema["properties"]["content"]
@@ -93,7 +93,7 @@ def test_the_content_byte_cap_is_inclusive_at_exactly_twenty_million() -> None:
 
     Fails rather than hangs either way: both rows are a single constructor
     call."""
-    from wiki_api.schemas import _MAX_CONTENT_BYTES
+    from moziwiki.schemas import _MAX_CONTENT_BYTES
 
     assert _MAX_CONTENT_BYTES == 20_000_000, "the published contract's number, pinned outright"
 
@@ -124,7 +124,7 @@ def test_check_links_content_carries_the_same_byte_cap_as_the_write_it_precedes(
     a body the write surface accepts has to be checkable, or the caller is
     sent to save the page unchecked. Both boundary values are absolute, for
     the reason the sibling test above states."""
-    from wiki_api.schemas import CheckLinksRequest
+    from moziwiki.schemas import CheckLinksRequest
 
     at_the_cap = CheckLinksRequest(content="a" * 20_000_000)
     assert len(at_the_cap.content) == 20_000_000
@@ -133,7 +133,7 @@ def test_check_links_content_carries_the_same_byte_cap_as_the_write_it_precedes(
         CheckLinksRequest(content="a" * 20_000_001)
     assert "20000001" in str(over.value)
 
-    from wiki_api.main import app
+    from moziwiki.main import app
 
     described = app.openapi()["components"]["schemas"]["CheckLinksRequest"]["properties"]["content"]["description"]
     assert "20000000" in described, "a codegen consumer has to be able to discover the cap from the spec"

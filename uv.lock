@@ -475,6 +475,51 @@ wheels = [
 ]
 
 [[package]]
+name = "moziwiki"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "fastapi" },
+    { name = "jinja2" },
+    { name = "mcp" },
+    { name = "mistune" },
+    { name = "pydantic-settings" },
+    { name = "pyyaml" },
+    { name = "simple-rcs" },
+    { name = "starlette" },
+    { name = "uvicorn", extra = ["standard"] },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "httpx" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "fastapi", specifier = ">=0.115" },
+    { name = "jinja2", specifier = ">=3.1" },
+    { name = "mcp", specifier = ">=2.0.0" },
+    { name = "mistune", specifier = ">=3.3" },
+    { name = "pydantic-settings", specifier = ">=2.6" },
+    { name = "pyyaml", specifier = ">=6.0" },
+    { name = "simple-rcs", specifier = ">=0.2.6,<0.3" },
+    { name = "starlette", specifier = ">=1.3.1" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.32" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "httpx", specifier = ">=0.27" },
+    { name = "pytest", specifier = ">=8.4.2" },
+    { name = "pytest-asyncio", specifier = ">=1.2.0" },
+    { name = "ruff", specifier = ">=0.11.8" },
+]
+
+[[package]]
 name = "opentelemetry-api"
 version = "1.44.0"
 source = { registry = "https://pypi.org/simple" }
@@ -843,51 +888,6 @@ name = "simple-rcs"
 version = "0.2.6"
 source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/15/e8/80a22e2487cebd84051a8bb2d26ff22eb621c072c35fd233441688d1452c/simple_rcs-0.2.6.tar.gz", hash = "sha256:6bdf6ecfd1b777ad81f6fb1efba6811fed827ae4ec310c8bf5a149bf83be5fc8", size = 122143, upload-time = "2026-08-28T05:49:56.644Z" }
-
-[[package]]
-name = "simplercs-wiki"
-version = "0.1.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "fastapi" },
-    { name = "jinja2" },
-    { name = "mcp" },
-    { name = "mistune" },
-    { name = "pydantic-settings" },
-    { name = "pyyaml" },
-    { name = "simple-rcs" },
-    { name = "starlette" },
-    { name = "uvicorn", extra = ["standard"] },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "httpx" },
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "fastapi", specifier = ">=0.115" },
-    { name = "jinja2", specifier = ">=3.1" },
-    { name = "mcp", specifier = ">=2.0.0" },
-    { name = "mistune", specifier = ">=3.3" },
-    { name = "pydantic-settings", specifier = ">=2.6" },
-    { name = "pyyaml", specifier = ">=6.0" },
-    { name = "simple-rcs", specifier = ">=0.2.6,<0.3" },
-    { name = "starlette", specifier = ">=1.3.1" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.32" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "httpx", specifier = ">=0.27" },
-    { name = "pytest", specifier = ">=8.4.2" },
-    { name = "pytest-asyncio", specifier = ">=1.2.0" },
-    { name = "ruff", specifier = ">=0.11.8" },
-]
 
 [[package]]
 name = "sse-starlette"

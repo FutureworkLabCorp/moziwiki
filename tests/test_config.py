@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from wiki_api.config import Settings
+from moziwiki.config import Settings
 
 
 def test_default_history_dirname_is_accepted() -> None:
@@ -697,11 +697,10 @@ def test_the_default_env_file_is_dotenv_and_wiki_env_file_overrides_it(tmp_path:
     behaviours come from the same one-line resolution."""
     (tmp_path / ".env").write_text("WIKI_MCP_TOKEN=default-path\n", encoding="utf-8")
     (tmp_path / "other.env").write_text("WIKI_MCP_TOKEN=named-path\n", encoding="utf-8")
-    program = "from wiki_api.config import Settings; print(Settings().mcp_token)"
-    repo_root = Path(__file__).resolve().parent.parent
+    program = "from moziwiki.config import Settings; print(Settings().mcp_token)"
 
     def run(env_file: str | None) -> str:
-        env = {**os.environ, "PYTHONPATH": str(repo_root)}
+        env = {**os.environ}
         env.pop("WIKI_MCP_TOKEN", None)
         if env_file is None:
             env.pop("WIKI_ENV_FILE", None)
@@ -820,7 +819,7 @@ def test_the_eight_bit_spelling_of_a_control_function_is_refused_like_the_seven_
     names repeatedly; U+0080-U+009F carries no assigned character in Unicode
     at all, so refusing all of it costs nothing. The ids above are a sample
     of the range, including both its ends."""
-    from wiki_api.config import _has_control_character
+    from moziwiki.config import _has_control_character
 
     bad_char = chr(codepoint)
     assert _has_control_character(bad_char), f"U+{codepoint:04X} is a C1 control character"
@@ -838,7 +837,7 @@ def test_the_printable_latin1_letters_next_to_the_c1_range_are_still_accepted() 
     U+0080-U+009F must not touch them. Measured against the vault this repo
     serves: 113 pages, zero filenames and zero bytes of page content
     anywhere in U+0080-U+009F."""
-    from wiki_api.config import _has_control_character
+    from moziwiki.config import _has_control_character
 
     assert not _has_control_character("Müller")
     assert not _has_control_character("café")

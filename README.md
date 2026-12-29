@@ -1,4 +1,4 @@
-# SimpleRCS Wiki
+# MoziWiki
 
 파일시스템 기반 Obsidian 스타일 위키. 버전 관리를 별도 DB나 로그 포맷 없이 [SimpleRCS](https://github.com/FutureworkLabCorp/SimpleRCS)(리버스-델타 버전관리 라이브러리) 하나로 해결한다 — 페이지 히스토리도, 위키 전역 "최근 변경"도, 전부 SimpleRCS의 `commit`/`log`/`diff`를 그대로 재사용.
 
@@ -7,11 +7,11 @@
 ## 핵심 원칙
 
 1. **버전관리는 SimpleRCS 또는 git으로만 한다.** `WIKI_ROOT`가 git 저장소(예: GitHub Wiki 체크아웃)면 git 커밋이 곧 버전이고, 아니면 SimpleRCS를 쓴다(`WIKI_VERSIONING`). 별도 DB/로그 포맷을 새로 들여오지 않는다.
-2. **최대한 가볍게.** 빌드 스텝 없음, JS 프레임워크 없음, 별도 DB/캐시 서버 없음. 서버 렌더 HTML + 바닐라 JS(에디터 저장 버튼)뿐 — 예외는 JS 라이브러리 셋이다: 그래프 뷰의 Cytoscape.js(근거는 스펙 문서 §4.4 "결정 변경")와 다이어그램 렌더링의 mermaid(§5.3.3)는 CDN이 아니라 자체 서빙하고(`wiki_api/static/vendor/`), 수식 렌더링의 KaTeX(§5.3.2 Tier 3)는 CDN에서 받아온다.
+2. **최대한 가볍게.** 빌드 스텝 없음, JS 프레임워크 없음, 별도 DB/캐시 서버 없음. 서버 렌더 HTML + 바닐라 JS(에디터 저장 버튼)뿐 — 예외는 JS 라이브러리 셋이다: 그래프 뷰의 Cytoscape.js(근거는 스펙 문서 §4.4 "결정 변경")와 다이어그램 렌더링의 mermaid(§5.3.3)는 CDN이 아니라 자체 서빙하고(`moziwiki/static/vendor/`), 수식 렌더링의 KaTeX(§5.3.2 Tier 3)는 CDN에서 받아온다.
 
-   그래서 "외부 서비스 없음"은 정확히는 **서버 프로세스**의 성질이다 — 서버는 외부에 아무 요청도 하지 않는다. KaTeX 하나가 의도적 예외로, 수식이 있는 페이지를 열 때 **뷰어의 브라우저**가 버전 고정 + SRI 해시가 박힌 태그로 cdn.jsdelivr.net에서 스크립트를 받는다(`wiki_api/templates/katex_head.html`). 수식이 없는 페이지는 요청 자체가 안 나가지만, 이그레스가 막힌 망에 배포하면 수식만 스타일 없이 보인다 — 스펙 문서 §6이 기록한 그 예외다.
+   그래서 "외부 서비스 없음"은 정확히는 **서버 프로세스**의 성질이다 — 서버는 외부에 아무 요청도 하지 않는다. KaTeX 하나가 의도적 예외로, 수식이 있는 페이지를 열 때 **뷰어의 브라우저**가 버전 고정 + SRI 해시가 박힌 태그로 cdn.jsdelivr.net에서 스크립트를 받는다(`moziwiki/templates/katex_head.html`). 수식이 없는 페이지는 요청 자체가 안 나가지만, 이그레스가 막힌 망에 배포하면 수식만 스타일 없이 보인다 — 스펙 문서 §6이 기록한 그 예외다.
 
-   HTML은 Jinja2 템플릿(`wiki_api/templates/`)으로 렌더한다. 원래는 f-string이었는데, 문제는 장황함이 아니라 **기본값**이었다 — f-string 보간은 그 자리에서 `html.escape()`를 부르는 걸 잊는 순간 조용히 XSS가 되고, 이 프로젝트는 실제로 그 버그를 한 번 낸 적이 있다(`templating.json_for_script` docstring 참고). Jinja2는 기본이 이스케이프고, 진짜 raw HTML이 필요한 자리(서버가 렌더한 마크다운, 자체 서빙 그래프 스크립트)는 명시적으로 표시해야 한다 — 리뷰가 봐야 할 곳이 정확히 그 자리다. 빌드 스텝도, JS 프레임워크도, 런타임 서비스도 늘지 않는다. 자세한 근거는 스펙 문서 §5.3.1 "결정 변경" 참고.
+   HTML은 Jinja2 템플릿(`moziwiki/templates/`)으로 렌더한다. 원래는 f-string이었는데, 문제는 장황함이 아니라 **기본값**이었다 — f-string 보간은 그 자리에서 `html.escape()`를 부르는 걸 잊는 순간 조용히 XSS가 되고, 이 프로젝트는 실제로 그 버그를 한 번 낸 적이 있다(`templating.json_for_script` docstring 참고). Jinja2는 기본이 이스케이프고, 진짜 raw HTML이 필요한 자리(서버가 렌더한 마크다운, 자체 서빙 그래프 스크립트)는 명시적으로 표시해야 한다 — 리뷰가 봐야 할 곳이 정확히 그 자리다. 빌드 스텝도, JS 프레임워크도, 런타임 서비스도 늘지 않는다. 자세한 근거는 스펙 문서 §5.3.1 "결정 변경" 참고.
 
 자세한 설계 근거는 [`docs/SPEC.md`](docs/SPEC.md) 참고.
 
@@ -20,7 +20,7 @@
 - 페이지 CRUD, 버전 히스토리, 버전 간 diff, **옛 버전으로 되돌리기**(버전 화면의 "이 버전으로 편집" — 옛 내용이 든 편집기가 열리고, 저장하면 **새 버전으로 덧붙는다**. 히스토리는 지워지지도 다시 쓰이지도 않는다) — 전부 SimpleRCS 위에서
 - **GitHub Wiki 저장소를 변환 없이 그대로 연다** — `[글자](페이지)`, `[글자](페이지#헤딩)`, `[[글자|페이지]]`, `-`와 공백을 같게 보는 페이지명, `![그림](images/x.png)`, 칸 수가 어긋난 표 (스펙 문서 §4.14)
 - 옵시디언 마크다운: `[[위키링크]]`(프론트매터 `aliases:`로 선언한 별칭으로도 해석 — 스펙 문서 §8), `[[페이지#헤딩]]`, `[[#헤딩]]`(같은 문서), `![[임베드]]`(실제 트랜스클루전), `#태그`, `%%코멘트%%`, YAML 프론트매터, `> [!type]` 콜아웃(`-`로 기본 접힘), `^블록참조`, 인라인/블록 수식(KaTeX), ` ```mermaid ` 다이어그램
-- 첨부: `![[diagram.png]]` 임베드(이미지·PDF·비디오·오디오), 그리고 **`![[report.xlsx]]` / `![[report.docx]]`는 클릭하면 파일 내용을 보여주는 다이얼로그가 열린다** — 다운로드 버튼과 함께. 미리보기는 서버가 표준 라이브러리만으로 읽고(`wiki_api/office.py`, 새 의존성 0개) 무엇이 빠졌는지 스스로 말한다. 못 읽는 파일이어도 다운로드는 언제나 된다 (스펙 문서 §4.10 D5 개정)
+- 첨부: `![[diagram.png]]` 임베드(이미지·PDF·비디오·오디오), 그리고 **`![[report.xlsx]]` / `![[report.docx]]`는 클릭하면 파일 내용을 보여주는 다이얼로그가 열린다** — 다운로드 버튼과 함께. 미리보기는 서버가 표준 라이브러리만으로 읽고(`moziwiki/office.py`, 새 의존성 0개) 무엇이 빠졌는지 스스로 말한다. 못 읽는 파일이어도 다운로드는 언제나 된다 (스펙 문서 §4.10 D5 개정)
 - 백링크, 최근 변경, 태그 인덱스, 링크 그래프 뷰, **전문 검색** — 전부 인덱스 없이 온더플라이로 계산 (설계 근거는 스펙 문서 §4 참고)
 - **첨부 업로드** — 편집 화면에 파일을 **드래그**하거나 **붙여넣거나**(스크린샷) 📎 버튼으로 고르면 `attachments/`에 저장되고 `![[이름]]`이 커서 자리에 들어간다. **절대 덮어쓰지 않는다** — 첨부는 버전관리 대상이 아니라(스펙 문서 §4.10 D10) 덮어쓰기가 곧 파괴이므로, 이름이 겹치면 `report-1.xlsx`로 저장하고 그렇게 알려준다. 허용 확장자는 서빙 허용목록과 같은 목록이고 상한은 25MB. **인증이 없는 배포에서는 `WIKI_ALLOW_UPLOAD=false`로 끈다** (스펙 문서 §4.10 D11 뒤집음)
 - **마크다운 에디터** — 서식 툴바(굵게/기울임/헤딩/목록/표/콜아웃), 단축키(`Ctrl+B/I/K/S`), 목록 자동 이어쓰기, `[[` 입력 시 실제 페이지·첨부 이름 자동완성, 그리고 **좌우 분할 실시간 미리보기**. 미리보기는 `POST /preview`가 **이 앱 자신의 렌더러**로 그린다 — 브라우저 쪽 마크다운 라이브러리는 이 Vault의 위키링크·트랜스클루전·콜아웃·블록참조·태그를 하나도 모르므로, 저장할 문서와 다른 것을 보여주게 된다. textarea는 그대로 두고 그 위에 얹었다(빌드 스텝·JS 프레임워크 0개, 스펙 문서 §5.3 결정 변경)
@@ -34,7 +34,7 @@
 
 ```bash
 uv sync
-WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
+WIKI_ROOT=./wiki_data uv run python -m uvicorn moziwiki.main:app --reload
 # http://localhost:8000
 ```
 
@@ -42,7 +42,7 @@ WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
 
 ```bash
 git clone git@github.com:<조직>/<저장소>.wiki.git
-WIKI_ROOT=./<저장소>.wiki uv run python -m uvicorn wiki_api.main:app
+WIKI_ROOT=./<저장소>.wiki uv run python -m uvicorn moziwiki.main:app
 ```
 
 변환도 설정도 필요 없다. 저장·삭제·이동·첨부가 각각 커밋 하나가 되고, 버전은 커밋 해시다. 작성자 이름을 `이름 <메일>`로 적으면 커밋에 메일까지 들어가 GitHub 계정과 연결된다. 이름을 비운 저장은 `WIKI_DEFAULT_AUTHOR="이름 <메일>"`로 지정한 기본 사용자로 남는다. **커밋은 로컬에만 쌓인다** — GitHub와 맞추는 `git pull`·`git push`는 운영자가 한다. 자세한 것은 스펙 문서 §4.15.
@@ -77,21 +77,21 @@ PUT /pages/existing.md  If-Match: "9.9" → 412   (전제조건을 말했는데 
 **대량 임포트/마이그레이션에서는 끈다** — blind upsert가 목적이고 잃을 동시 편집자가 없다(이 위키의 linkBrain 임포터가 정확히 그 형태다). 클라이언트가 헤더를 빠뜨려서 결정하는 게 아니라 설정으로 두는 이유가 이것이다:
 
 ```bash
-WIKI_REQUIRE_WRITE_PRECONDITIONS=false uv run python -m uvicorn wiki_api.main:app
+WIKI_REQUIRE_WRITE_PRECONDITIONS=false uv run python -m uvicorn moziwiki.main:app
 ```
 
 ## AI 에이전트로 위키 쓰기 (MCP)
 
-에이전트가 이 위키를 읽고 쓸 수 있게 MCP 서버를 같은 프로세스에 얹는다 (`wiki_api/mcp_server.py`). **토큰을 설정해야만 마운트된다** — 안 하면 엔드포인트 자체가 없다(404).
+에이전트가 이 위키를 읽고 쓸 수 있게 MCP 서버를 같은 프로세스에 얹는다 (`moziwiki/mcp_server.py`). **토큰을 설정해야만 마운트된다** — 안 하면 엔드포인트 자체가 없다(404).
 
 ```bash
 # .env 에 넣거나 (권장 — 셸 히스토리에 안 남는다)
 echo "WIKI_MCP_TOKEN=$(openssl rand -hex 32)" >> .env
-uv run python -m uvicorn wiki_api.main:app
+uv run python -m uvicorn moziwiki.main:app
 
 # 환경변수로 직접
 WIKI_ROOT=./wiki_data WIKI_MCP_TOKEN=$(openssl rand -hex 32) \
-  uv run python -m uvicorn wiki_api.main:app
+  uv run python -m uvicorn moziwiki.main:app
 # 엔드포인트: http://localhost:8000/mcp/  (Authorization: Bearer <토큰>)
 ```
 
@@ -149,7 +149,7 @@ docker compose up -d --build
 - **호스트에서 `uvicorn`을 같이 띄우지 말 것.** bind mount면 같은 파일에 대한 두 번째 프로세스고, 락은 프로세스 안에서만 유효하다.
 - **루트 파일시스템이 read-only다.** 이 앱은 `/data`에만 쓴다. 그 밖에 뭔가 쓰이면 조용히 사라지는 대신 바로 에러가 난다.
 - **호스트명으로 서비스하면** `WIKI_MCP_ALLOWED_HOSTS`를 검토할 것 (`compose.yaml`에 주석으로 있다). 비워두는 게 기본이고, 그게 맞다 — SDK 기본값은 localhost로 제한돼서 모든 MCP 요청이 421이 된다.
-- **리버스 프록시를 앞에 두면 `Sec-Fetch-*` 요청 헤더를 그대로 통과시킬 것.** 이 앱은 브라우저가 `Sec-Fetch-Site: same-origin`/`none`이 아니라고 보고한 쓰기 요청을 403으로 끊는다(교차 사이트 쓰기 차단, `wiki_api/routing.py`). **설정할 것은 하나도 없다** — 환경변수도, 허용목록도, 켜고 끄는 스위치도 없고 브라우저가 붙이는 헤더만 읽는다. 헤더가 아예 없는 요청은 **통과시킨다**(curl·임포터·MCP 클라이언트가 그렇다). 그래서 요청 헤더를 화이트리스트 방식으로 걸러 넘기는 프록시는 이 방어를 **아무 소리 없이 꺼버린다** — 그 통과 목록에 `Sec-Fetch-Site`를 넣어야 한다. 덤으로 알아둘 것: 거절은 본문을 읽기 전에 일어나므로, 큰 파일을 실은 교차 사이트 업로드는 403이 아니라 연결 리셋으로 끝날 수 있다.
+- **리버스 프록시를 앞에 두면 `Sec-Fetch-*` 요청 헤더를 그대로 통과시킬 것.** 이 앱은 브라우저가 `Sec-Fetch-Site: same-origin`/`none`이 아니라고 보고한 쓰기 요청을 403으로 끊는다(교차 사이트 쓰기 차단, `moziwiki/routing.py`). **설정할 것은 하나도 없다** — 환경변수도, 허용목록도, 켜고 끄는 스위치도 없고 브라우저가 붙이는 헤더만 읽는다. 헤더가 아예 없는 요청은 **통과시킨다**(curl·임포터·MCP 클라이언트가 그렇다). 그래서 요청 헤더를 화이트리스트 방식으로 걸러 넘기는 프록시는 이 방어를 **아무 소리 없이 꺼버린다** — 그 통과 목록에 `Sec-Fetch-Site`를 넣어야 한다. 덤으로 알아둘 것: 거절은 본문을 읽기 전에 일어나므로, 큰 파일을 실은 교차 사이트 업로드는 403이 아니라 연결 리셋으로 끝날 수 있다.
 
 ## 테스트
 
@@ -161,8 +161,10 @@ uv run ruff format --check .
 
 ## 아키텍처 한눈에
 
+이 문서의 `moziwiki/…` 경로는 모두 `src/moziwiki/` 아래다.
+
 ```
-wiki_api/
+src/moziwiki/moziwiki/
   main.py                  # FastAPI 앱 엔트리포인트 — get_settings() 즉시 호출(WIKI_* 설정 오류를 기동 시점에 fail-fast)
   config.py                 # Settings(WIKI_* 환경변수) — root/history_dirname/mcp_token 검증
   mcp_server.py              # AI 에이전트용 MCP 서버 — WIKI_MCP_TOKEN 있을 때만 /mcp 에 마운트
@@ -208,11 +210,11 @@ wiki_api/
 
 `tools/vault-snapshot/`도 엔진이 아니라 그 옆에서 도는 백업 잡이다 — Vault를 자기 자신의 git 저장소로 스냅샷한다(아래 "Vault 백업").
 
-`wiki_api/storage/local.py`가 SimpleRCS를 참조하는 유일한 지점 — `from simple_rcs.simple_rcs import SimpleRCS` 한 줄. 이 결합이 최소한이라 원래 저장소에서 분리하기 쉬웠고, 나중에 Linkbrain-server가 이 위키를 통합할 때도 같은 방식(git 의존성)으로 붙이면 된다.
+`moziwiki/storage/local.py`가 SimpleRCS를 참조하는 유일한 지점 — `from simple_rcs.simple_rcs import SimpleRCS` 한 줄. 이 결합이 최소한이라 원래 저장소에서 분리하기 쉬웠고, 나중에 Linkbrain-server가 이 위키를 통합할 때도 같은 방식(git 의존성)으로 붙이면 된다.
 
 ## 저장소 레이아웃 (`WIKI_ROOT`)
 
-`LocalFileStorage`(`wiki_api/storage/local.py`)는 페이지 본문과 버전 히스토리를 분리된 트리로 관리한다(GPC-185 — tentative):
+`LocalFileStorage`(`moziwiki/storage/local.py`)는 페이지 본문과 버전 히스토리를 분리된 트리로 관리한다(GPC-185 — tentative):
 
 ```
 <root>/foo/bar.md                          # 라이브 페이지 본문 — 평범한 파일
@@ -251,7 +253,7 @@ curl -X POST localhost:8000/pages/System-Overview.md/move \
 - **쓰기/삭제할 때 자동으로**: `PUT`/`DELETE`가 건드리는 페이지의 라이브 파일이 히스토리와 다르면, 그 내용을 **먼저 별도 버전으로 커밋**하고 나서 자기 일을 한다. 작성자는 `(external edit)` — 저장 버튼을 누른 사람이 그 편집을 한 게 아니기 때문이다.
 - **한 번도 안 건드린 페이지는 스윕으로**: `POST /reconcile`(MCP `reconcile` 툴)이 위키 전체를 훑어 같은 규칙을 적용한다. 여러 번 돌려도 안전하고, 이미 동기 상태면 아무것도 안 한다. 페이지 내용은 절대 바꾸지 않는다 — 히스토리만 쓴다.
 - **`WIKI_RECONCILE_ON_STARTUP=true`**: 앱 시작 시 스윕을 1회 돌린다. 앱이 꺼져 있는 동안의 편집이 정확히 이게 잡으려는 대상이다. **기본값은 꺼짐** — 아직 아무도 요청하지 않은 위키에 쓰기를 하는 동작이라, 오래 방치된 Vault에서 첫 스윕이 페이지 다수에 버전을 한꺼번에 추가할 수 있다. `POST /reconcile`로 무슨 일이 일어나는지 먼저 확인하고 켜는 걸 권한다.
-- **캡처했다는 사실은 로그 한 줄로만 남는다.** 캡처가 커밋에 성공하면 위키가 INFO 한 줄을 적는다 — 무엇을 몇 글자 커밋했는지, 그리고 이 요청이 그 파일을 곧 덮어쓰거나 지운다는 것. `docker logs`에서 `wiki_api.storage.local`로 찾으면 된다. 청크 사이에 쉬면서 쓰는 임포터처럼 위키가 막을 수도 경고할 수도 없는 외부 라이터에 대해서는 **이게 유일한 흔적**이라(스펙 문서 §4.5), `WIKI_LOG_LEVEL`을 `INFO` 위로 올리면 그 흔적도 같이 사라진다.
+- **캡처했다는 사실은 로그 한 줄로만 남는다.** 캡처가 커밋에 성공하면 위키가 INFO 한 줄을 적는다 — 무엇을 몇 글자 커밋했는지, 그리고 이 요청이 그 파일을 곧 덮어쓰거나 지운다는 것. `docker logs`에서 `moziwiki.storage.local`로 찾으면 된다. 청크 사이에 쉬면서 쓰는 임포터처럼 위키가 막을 수도 경고할 수도 없는 외부 라이터에 대해서는 **이게 유일한 흔적**이라(스펙 문서 §4.5), `WIKI_LOG_LEVEL`을 `INFO` 위로 올리면 그 흔적도 같이 사라진다.
 
 인덱스도 워처도 쓰지 않는다. 스윕은 파일 내용을 히스토리의 HEAD와 직접 비교하는데, 이 위키 110페이지 기준 **약 35ms**다 — `/recent-changes`·`/graph`와 같은 요청당 O(페이지 수) 비용 모델이다(스펙 문서 §4.1). mtime 비교로 더 싸게 만들 수는 없다: `.md`는 항상 `.srcs`보다 **나중에** 기록되므로 정상 저장된 페이지도 전부 "수정됨"으로 잡힌다(실측 110/110 오탐). 쓸모 있게 하려면 페이지별 mtime을 저장해야 하는데, 그게 바로 §4.1이 안 만들기로 한 인덱스다.
 

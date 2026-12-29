@@ -1,4 +1,4 @@
-"""Tests for `wiki_api.routing`'s two middlewares, which need opposite
+"""Tests for `moziwiki.routing`'s two middlewares, which need opposite
 techniques.
 
 `HeadAsGetMiddleware` is exercised at the raw ASGI-message level, and is
@@ -7,7 +7,7 @@ why): the client-side HEAD handling both `TestClient` and a real browser use
 masks exactly the gap that half of the module exists to catch.
 
 `CrossSiteWriteGuard` is exercised the opposite way -- through conftest's
-`client` fixture, against the REAL `wiki_api.main.app`, headers and all.
+`client` fixture, against the REAL `moziwiki.main.app`, headers and all.
 Building a throwaway app here and wrapping it in the middleware by hand
 would test the class and not the app: measured, that style stays green with
 `main.py`'s `add_middleware(CrossSiteWriteGuard)` line deleted, because the
@@ -20,9 +20,9 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from wiki_api.errors import register_exception_handlers
-from wiki_api.main import app as wiki_app
-from wiki_api.routing import _SAFE_METHODS, HeadAsGetMiddleware
+from moziwiki.errors import register_exception_handlers
+from moziwiki.main import app as wiki_app
+from moziwiki.routing import _SAFE_METHODS, HeadAsGetMiddleware
 
 
 def _run_head_request(app: FastAPI, path: str) -> tuple[list[dict], Exception | None]:
@@ -72,7 +72,7 @@ def test_unhandled_exception_on_head_request_still_gets_an_empty_body() -> None:
     `self.app(get_scope, receive, strip_body)` -- but
     `starlette.applications.Starlette.build_middleware_stack()`
     special-cases any exception handler registered for `Exception` (or
-    status code `500`, exactly what `wiki_api.errors.
+    status code `500`, exactly what `moziwiki.errors.
     register_exception_handlers()`'s own catch-all handler is): instead
     of adding it to `ExceptionMiddleware`'s per-type dict (which sits
     BELOW this middleware), it installs it as `ServerErrorMiddleware`'s

@@ -1,0 +1,223 @@
+{% extends "base.html" %}
+{%- import "_macros.html" as m -%}
+{#- `content_html` is this server's OWN rendered markdown (moziwiki/render.py,
+    which escapes as part of rendering) -- the one genuinely-trusted HTML on
+    this screen, hence `|safe`. Everything else here is escaped by default.
+
+    `id="page-content"`: katex_head.html's renderMathInElement() call is scoped
+    to THIS element specifically (round 28), not the unscoped document.body it
+    originally shipped with -- see that partial's own comment for why an
+    unscoped scan is a real, anonymously-reachable content-integrity bug for
+    this app (no auth, near-unrestricted page-path characters). This is the ONE
+    element that can ever contain a real class="math" span this server itself
+    rendered, so it's the only element KaTeX should ever be pointed at. -#}
+{% block extra_head %}{% if needs_katex %}{% include "katex_head.html" %}{% endif %}{% endblock %}
+{% block body %}
+{{ m.doc_header(path, badge=m.version_badge(version, head=True)) }}
+{# This comment's OPENING delimiter deliberately omits the
+   whitespace-stripping hyphen, while its closing one keeps it: the
+   comment sits between two emitted lines, so stripping before it would
+   swallow the newline after the doc header, and stripping after it is what keeps
+   the fallback heading below on the line it has always been on. Also note that a Jinja
+   comment ends at the first closing delimiter it sees, so no comment in
+   these templates may spell one out literally.
+
+   The fallback `<h1>` is added ONLY when the page's own rendered content
+    doesn't already supply a genuine TOP-LEVEL one -- found auditing this in
+    round 24. The "On this page" nav below deliberately starts at h2 (the
+    page's own title is already shown as the article heading), but nothing
+    GUARANTEED that assumption: an ordinary page whose markdown body is just
+    paragraphs/lists (no leading "# Title") left the entire rendered document,
+    chrome included, with zero heading elements at all -- a screen-reader user
+    navigating by heading (the standard SR page-orientation technique) found
+    nothing identifying the page. routers/views.py's
+    `_content_has_a_top_level_h1()` (round 38, replacing a naive `"<h1" in
+    content_html` substring check -- a heading nested inside a blockquote,
+    callout or list item also matches "<h1" but isn't the page's own title) is
+    what actually decides this. -#}
+{% if needs_fallback_h1 %}<h1>{{ path|page_name }}</h1>{% endif %}
+<article id="page-content">{{ content_html|safe }}</article>
+{# This comment's OPENING delimiter deliberately omits the
+   whitespace-stripping hyphen, while its closing one keeps it -- see the note
+   above the fallback heading for the full reasoning.
+
+   Mermaid loads at the END of the body, not in extra_head next to KaTeX, and
+   the difference is deliberate. KaTeX has to be in the head because its
+   stylesheet does; mermaid ships no stylesheet of its own to preload, and
+   putting a 3.5 MB `<script>` in the head buys nothing while making the
+   ordering harder to reason about. Here the article is already parsed by the
+   time these run, so the init script's DOMContentLoaded listener is just a
+   guard for the `defer`ed bundle rather than load-order plumbing.
+
+   Gated on `needs_mermaid` for the same reason `needs_katex` gates KaTeX:
+   this bundle is by far the heaviest asset this app can send, and a page
+   without diagrams must not pay for it. See moziwiki/static/vendor/README.md. -#}
+{% if needs_mermaid %}
+<script defer src="/static/vendor/mermaid.min.js"></script>
+<script>document.addEventListener("DOMContentLoaded", function () {
+{{ MERMAID_JS }}});</script>
+{% endif %}
+{# This comment's OPENING delimiter deliberately omits the
+   whitespace-stripping hyphen, while its closing one keeps it -- see the note
+   above the fallback heading for the full reasoning.
+
+   The Office attachment dialog, gated on `needs_office` for the same reason
+   the two blocks above are gated: a page with no `![[report.xlsx]]` on it
+   must not carry the markup or the script. The rule is that a page pays for
+   what it uses, and a gate applied only when the saving is large is a rule
+   nobody can rely on -- which is why this one was honoured when it saved
+   5,220 bytes of a 62,530-byte page. THOSE NUMBERS ARE HISTORY NOW, and
+   leaving them in the present tense inverted the argument they were making:
+   measured again (2026-08-28, the same page pair the suite builds), the gate
+   saves 120,718 bytes of a 174,649-byte page -- 70,477 of office.css and
+   49,710 of office_preview.js, both of which have more than doubled since --
+   so the gated payload is over two thirds of the page and the largest
+   saving in this app that is not a vendored bundle. `needs_mermaid`'s
+   3,566,058 is still exact (re-measured), and still the only bigger one.
+   Re-measure with `wc -c` on the two assets rather than trusting this
+   paragraph. `tests/test_office_preview.py` pins both directions.
+
+   THIS IS THE ONE PLACE THE SIZE IS WRITTEN DOWN IN BYTES, and it goes
+   stale every time either asset grows and nobody comes back here -- which
+   has now happened more than once, each time in a way that says something
+   about how to keep it (a COUNT of those times is the one thing not written
+   down, for the reason AGENTS.md gives about counts). First the totals were
+   added up from the parts instead of read off the pair -- 107,884/161,815
+   against a measured 107,896/161,827 -- which is why the instruction two
+   lines up is to re-measure and not to check the arithmetic. Then the
+   paragraph was re-measured correctly and the SAME commit went on to grow
+   office.css by 2,032 bytes (58,940 -> 60,972), so all three figures shipped
+   2,032 low: re-measuring is the LAST thing to do before the commit closes,
+   not the first. `views.py`'s `needs_office` comment carried the same three
+   numbers and the two copies contradicted each other on the same day --
+   44,620 bytes of script there against 47,464 here, for a file `wc -c` then
+   put at 48,425 and now at 49,710. It keeps the enumeration and its order
+   (stylesheet, script, markup -- largest first) and points here for the
+   bytes. Then it drifted a third way, with nothing to announce it and no
+   commit to blame it on: office.css had reached 65,798 bytes under a
+   paragraph still reading 60,972, 4,826 low, and it was round 52's own
+   +4,679 (the title's two-line clamp and the outline pane's budget) that
+   sent someone back to `wc -c` to find it. Nothing FAILED in between and
+   nothing could: the test below pins the gate against the two files' OWN
+   lengths, which is what makes it immune to this paragraph being wrong --
+   and is why the only defence this paragraph has is the habit two lines up.
+
+   The one other copy is a DIFFERENT UNIT and cannot rot into a wrong
+   assertion: `test_a_page_without_an_office_attachment_does_not_ship_the_office_stylesheet`'s
+   docstring records the same block in CHARACTERS (Python `len`, not `wc -c`,
+   111,197 of them when it was written) to explain why its bound stopped being
+   a constant, and the assertion under it reads both files' own lengths rather
+   than any number -- which is exactly why that docstring's own stated figure
+   went stale alongside this one with nothing failing, and is staler still
+   after the round that grew office_preview.js and the one that grew
+   office.css again. Correcting it takes a re-measure in CHARACTERS, not a
+   copy of the bytes above.
+
+   The DOWNLOAD LINK is server-rendered here, inside the shell, not fetched
+   with the preview. That is what makes "a file that cannot be previewed can
+   still be downloaded" a property of the markup instead of a promise about
+   error handling: whatever happens to the fetch -- a corrupt workbook, a 500,
+   no network -- this `<a>` is already on the page with its href set from the
+   attachment the reader clicked. `download` asks for a save rather than a
+   navigation; `/assets/*` also answers `Content-Disposition: attachment` for
+   these two types, so the download happens either way.
+
+   `<dialog>` rather than a hand-built overlay: focus trapping, ESC, inertness
+   of the page behind it and the top-layer stacking are all native, which is
+   the difference between a modal and a `<div>` that looks like one. No JS
+   framework is involved and none is wanted (AGENTS.md, "Lightweight by
+   construction"). -#}
+{% if needs_office %}
+{#- The office stylesheet rides the SAME gate as the script, and for the
+    same reason: it is 68 KB (70,477 bytes on 2026-08-28, up from the 23 KB
+    this line named when the file was split out) that only a page with an
+    attachment embed on it has anything to apply. It was in wiki.css -- which
+    base.html inlined into every page BACK THEN; round 56 moved that sheet out
+    to `/static/wiki.css` and a `<link>`, so the comparison is gone but the
+    gate is not -- until the pageless-document rendering made it dead weight
+    on ~110 pages. This is the one stylesheet still inlined into a response.
+    See templates/office.css's own header. -#}
+<style>{{ OFFICE_CSS }}</style>
+<dialog id="office-preview" class="office-preview-dialog" aria-labelledby="office-preview-title">
+<form method="dialog" class="office-preview-head">
+<h2 class="office-preview-title" id="office-preview-title"></h2>
+<a class="office-preview-download" href="#" download>Download</a>
+<button type="submit" class="office-preview-close" aria-label="Close preview">Close</button>
+</form>
+<div class="office-preview-body"></div>
+</dialog>
+<script>{{ OFFICE_PREVIEW_JS }}</script>
+{% endif %}
+{% endblock %}
+{#- The right-hand rail: this wiki's own addition (meta/edit-links/Backlinks)
+    stacked below the AxFlow/Nextra-shaped "on this page" TOC -- a real layout
+    column (base.html's `toc` block), not nested inside the body the way it
+    used to be (see wiki.css's .shell-layout comment for why that nesting was
+    the actual layout bug).
+
+    `item.text` is `|safe` for the same reason `content_html` above is: it's
+    already-rendered, already-escaped heading markup that routers/views.py's
+    `_toc_items()` merely strips tags out of -- re-escaping it here would
+    double-encode an `&amp;` in a heading into `&amp;amp;`. Inner markup (e.g.
+    a wikilink inside a heading) is stripped to plain text rather than
+    preserved: nesting an `<a>` inside this TOC's own `<a href="#...">` would
+    be invalid HTML, and text-only entries are the point of a TOC anyway. -#}
+{% block toc %}
+{% if toc_items %}<div class="page-toc"><h2>On this page</h2><ul class="toc-list">{% for item in toc_items %}<li{% if item.level == '3' %} class="toc-h3"{% endif %}><a href="#{{ item.id|urlpath }}">{{ item.text|safe }}</a></li>{% endfor %}</ul></div>{% endif %}
+<p>{{ m.meta_text(author, date) }}<br>
+  <a href="{{ path|page_url }}/edit">Edit</a>
+  · <a href="{{ path|page_url }}/history">History</a>
+  · <a href="/graph-page?focus={{ path|urlpath }}">Local graph</a>
+</p>
+{#- The backlinks rail, FOLDED, and it is the fold that carries the fix.
+
+    `storage.get_backlinks()` reads and parses every other page in the wiki.
+    Measured on the real 113-page vault (round 56): that one call was
+    80.6-96.7% of this route's wall clock -- 287.2 -> 55.6 ms on the largest
+    page, 364.8 -> 20.1 ms on the median, 297.0 -> 9.8 ms on a page whose body
+    is EMPTY. See routers/views.py's comment on the call, and docs/SPEC.md
+    §4.1 for the curve and the page-count trigger.
+
+    A `<details>` rather than a heading plus a list, and principle 3
+    (Obsidian) AGREES here rather than being traded against: Obsidian's own
+    backlinks pane is a collapsible pane, so the shape a reader coming from
+    Obsidian expects is exactly the shape that lets the scan wait.
+
+    `backlinks is none` means NOT COMPUTED -- the ordinary page view. It is
+    distinguishable from `[]` ("computed, and this page really has none")
+    precisely so this template can render two different things instead of
+    telling every reader their page has no backlinks.
+
+    The no-JS path is the `?backlinks` LINK, not the JSON endpoint: a reader
+    cannot use a `list[str]`, and `GET /pages/{path}/backlinks` is an API for
+    a script. Following the link re-renders this same screen with the panel
+    computed and open -- one extra navigation, recorded in SPEC §4.1 as a
+    deliberate cost.
+
+    `role="status"` is not decoration. backlinks.js writes "Loading…" and
+    "Could not load backlinks." into it, and without it a reader on a screen
+    reader gets a heading followed by silence -- the exact defect
+    `test_graph_page_fallback_sections_can_be_hidden_as_a_whole_when_empty`
+    was written for on the graph screen, whose comment names "page list, tag
+    view, backlinks all show an explicit empty-state" as the rule this app
+    already follows.
+
+    DO NOT make the script open this panel on load. That gives back the old
+    appearance and puts the cost back on the page load, a round-trip later. -#}
+<details class="backlinks-panel" id="backlinks-panel"{% if backlinks is not none %} open{% endif %}>
+<summary><h2>Backlinks</h2></summary>
+{% if backlinks is not none %}
+<ul class="backlinks">{% for b in backlinks %}<li>{{ m.page_link(b) }}</li>{% else %}<li class="empty-state">No backlinks.</li>{% endfor %}</ul>
+{% else %}
+<ul class="backlinks"></ul>
+<p class="backlinks-status" role="status"><noscript><a href="{{ path|page_url }}?backlinks=1#backlinks-panel">Show backlinks</a></noscript></p>
+{% endif %}
+</details>
+{% if backlinks is none %}
+<script>
+const WIKI_BACKLINKS_PATH = {{ json_for_script(path) }};
+{{ m.page_url_script() }}
+{{ BACKLINKS_JS }}
+</script>
+{% endif %}
+{% endblock %}

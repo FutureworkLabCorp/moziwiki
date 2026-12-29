@@ -5,7 +5,7 @@ What actually has to change, and why:
 1. **Wikilink targets.** GitHub Wiki treats `-` and ` ` as the same character
    in a page name, so `[[System Overview]]` and `[[System-Overview]]` both
    open `System-Overview.md`, and the source uses both spellings freely.
-   simplercs-wiki (like Obsidian) resolves by exact filename, so every link
+   moziwiki (like Obsidian) resolves by exact filename, so every link
    is rewritten to the spelling the file actually uses. Filenames themselves
    are left alone -- they are the page's identity, they are what AGENTS.md
    and the wiki's own prose refer to, and renaming them would be a second,

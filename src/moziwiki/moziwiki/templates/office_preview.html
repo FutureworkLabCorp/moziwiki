@@ -1,0 +1,49 @@
+{#- The `/assets/{path}/preview` response: a FRAGMENT, not a page.
+
+    It has no `{% extends %}` and no `<html>` on purpose -- `office_preview.js`
+    inserts it inside the dialog that already exists in `view_page.html`, and a
+    full document nested inside one is not a thing a browser can render.
+
+    Nothing here is `|safe`, and that is the entire security story of this
+    feature. Every string below came out of `moziwiki/office.py`, which reads
+    an attacker-supplied `.xlsx`/`.docx` and returns plain `str`/`int`/`bool`
+    -- so a cell whose literal text is `<script>alert(1)</script>` arrives here
+    as that string and leaves as `&lt;script&gt;alert(1)&lt;/script&gt;`,
+    because Jinja's autoescaping is on and nothing turns it off.
+
+    Every attribute VALUE in this fragment is an integer this server minted or
+    a literal out of a frozen set in this server's own source, and that set is
+    closed. On the spreadsheet path: `colspan`/`rowspan`,
+    `int`s computed by `_merge_map()`/`_apply_merges()`, and the sheet tab's
+    `value`, which is `loop.index0` and not the sheet's name -- see
+    `_macros.html`'s `office_sheets`, which argues that one where it is
+    written. On the document path:
+    a heading level clamped to 1..6, as the suffix of an `office-h{N}` /
+    `office-lv{N}` class, `Block.anchor` -- a block counter bounded by
+    `_MAX_BLOCKS` -- as the suffix of an `id`/`href`, and the paper's class
+    list, `office-pg-{paper} office-pmv-{N} office-pmh-{N}`, whose paper name
+    is a literal drawn from `office._PAPERS` and whose two margin steps are
+    integers 1..8. Not one character of any of them is copied out of the
+    file, and that last one is the reason the page geometry is a CLASS and not
+    a `style="--page-w: ..."`: autoescape closes the HTML container completely
+    and does nothing at all inside a CSS one, so a value there would rest on a
+    Python bound with nothing under it. This sentence used to name only
+    `colspan`/`rowspan`; the document viewer added the other two and left it
+    false, and the tab strip's `value` was missing from the spreadsheet half
+    for the same reason -- which is why the authority is a test rather than
+    this paragraph, ONE PER PATH and neither of them covering the other:
+    `tests/test_office_preview.py`'s `_DOCUMENT_ATTRIBUTE_SHAPES` enumerates
+    the document set and fails if a shape is added, and the same file's
+    `test_no_attribute_in_the_grid_is_built_from_the_file` enumerates the
+    spreadsheet set -- `value` included, asserted `.isdigit()` -- and fails
+    on a new attribute in the grid fragment.
+
+    That is why this feature adds no `Markup(...)` and no third `{{ x|safe }}`:
+    the alternative shape -- a library that returns an HTML string for a
+    template to trust -- is what AGENTS.md warns the `Markup(` guard cannot
+    see. -#}
+{%- import "_macros.html" as m -%}
+{% if unavailable %}{{ m.office_unavailable(unavailable) }}
+{%- elif preview.kind == 'spreadsheet' %}{{ m.office_sheets(preview) }}
+{%- else %}{{ m.office_document(preview) }}
+{%- endif %}

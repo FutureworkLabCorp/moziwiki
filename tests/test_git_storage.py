@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from wiki_api.config import Settings, get_settings
-from wiki_api.dependencies import _local_storage, get_storage
-from wiki_api.main import app
-from wiki_api.storage.exceptions import (
+from moziwiki.config import Settings, get_settings
+from moziwiki.dependencies import _local_storage, get_storage
+from moziwiki.main import app
+from moziwiki.storage.exceptions import (
     DestinationExistsError,
     LiveFileChangedError,
     PageConflictError,
@@ -19,8 +19,8 @@ from wiki_api.storage.exceptions import (
     StorageMisconfiguredError,
     VersionNotFoundError,
 )
-from wiki_api.storage.git import GitFileStorage
-from wiki_api.storage.local import LocalFileStorage
+from moziwiki.storage.git import GitFileStorage
+from moziwiki.storage.local import LocalFileStorage
 
 
 def git(root: Path, *args: str) -> str:

@@ -20,10 +20,10 @@ from pathlib import Path
 import pytest
 from simple_rcs.simple_rcs import SimpleRCS
 
-from wiki_api import markup, render
-from wiki_api.storage import local as local_storage
-from wiki_api.storage.base import PageContent, PageInfo, WikiStorage
-from wiki_api.storage.exceptions import (
+from moziwiki import markup, render
+from moziwiki.storage import local as local_storage
+from moziwiki.storage.base import PageContent, PageInfo, WikiStorage
+from moziwiki.storage.exceptions import (
     CompositionTwinError,
     DestinationExistsError,
     InvalidPagePathError,
@@ -39,7 +39,7 @@ from wiki_api.storage.exceptions import (
     VersionNotFoundError,
     WikiStorageError,
 )
-from wiki_api.storage.local import (
+from moziwiki.storage.local import (
     _ASCII_WITH_A_NON_ASCII_TWIN,
     _MAX_ORPHAN_EMBED_EXPANSIONS,
     _MAX_ORPHAN_RENDER_BYTES,
@@ -225,7 +225,7 @@ def test_delete_page_placed_directly_on_disk_with_non_utf8_content_still_deletes
     (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
     (tmp_path / "wiki" / "bad.md").write_bytes(b"\xff\xfe binary junk, not valid utf-8")
 
-    with caplog.at_level(logging.WARNING, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.WARNING, logger="moziwiki.storage.local"):
         storage.delete_page("bad.md", author="alice")
 
     assert not storage.page_exists("bad.md")
@@ -252,7 +252,7 @@ def test_write_page_over_a_non_utf8_live_file_warns_before_it_overwrites_the_byt
     (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
     (tmp_path / "wiki" / "notes.md").write_bytes("옵시디언에서 CP949로 저장된 회의록\n".encode("cp949"))
 
-    with caplog.at_level(logging.DEBUG, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.DEBUG, logger="moziwiki.storage.local"):
         storage.write_page("notes.md", "brand new content\n", author="bob", message="edit")
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
@@ -275,7 +275,7 @@ def test_reconcile_does_not_warn_about_a_non_utf8_page_it_leaves_alone(
     (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
     (tmp_path / "wiki" / "notes.md").write_bytes(b"\xff\xfe not utf-8")
 
-    with caplog.at_level(logging.DEBUG, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.DEBUG, logger="moziwiki.storage.local"):
         report = storage.reconcile()
 
     assert report.skipped == ["notes.md"]
@@ -1748,7 +1748,7 @@ def test_unique_id_amortized_cost_stays_flat_across_many_collisions() -> None:
     not quadruple it (quadratic)."""
     import time
 
-    from wiki_api.markup import unique_id
+    from moziwiki.markup import unique_id
 
     def time_n_collisions(n: int) -> float:
         used: set[str] = set()
@@ -1775,7 +1775,7 @@ def test_unique_id_still_detects_explicit_literal_id_collision_with_counters() -
     docstring documents -- an explicit literal id colliding with the
     counter's current position must still be detected and skipped past,
     not silently minted as a duplicate."""
-    from wiki_api.markup import unique_id
+    from moziwiki.markup import unique_id
 
     used: set[str] = set()
     counters: dict[str, int] = {}
@@ -4426,7 +4426,7 @@ def test_get_link_graph_respects_the_aggregate_scan_budget(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    import wiki_api.storage.local as local_module
+    import moziwiki.storage.local as local_module
 
     storage.root.mkdir(parents=True, exist_ok=True)
     # "a.md" is exactly `budget` bytes -- reading it exhausts the budget,
@@ -4460,7 +4460,7 @@ def test_get_backlinks_respects_the_aggregate_scan_budget(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    import wiki_api.storage.local as local_module
+    import moziwiki.storage.local as local_module
 
     storage.root.mkdir(parents=True, exist_ok=True)
     (storage.root / "target.md").write_text("the page backlinks are requested for")
@@ -4521,7 +4521,7 @@ def test_aggregate_scan_budget_bounds_a_single_oversized_file_not_just_the_runni
     (storage.root / "huge.md").write_text(huge_content)
     (storage.root / "normal.md").write_text("See [[huge]]")
 
-    import wiki_api.storage.local as local_module
+    import moziwiki.storage.local as local_module
 
     monkeypatch.setattr(local_module, "_MAX_AGGREGATE_SCAN_BYTES", 1000)  # smaller than huge.md alone
 
@@ -4981,7 +4981,7 @@ def test_alias_index_skips_pages_it_cannot_read(storage: LocalFileStorage, tmp_p
 
 # --- search / unresolved_links (lifted out of the MCP layer) --------------
 #
-# Both used to live in wiki_api/mcp_server.py, which meant an AI agent could
+# Both used to live in moziwiki/mcp_server.py, which meant an AI agent could
 # search this wiki and a human with a browser could not. They belong here,
 # where the HTML views, the JSON API and the MCP tools all reach them.
 
@@ -6566,7 +6566,7 @@ def test_orphaned_assets_is_incomplete_when_the_scan_budget_is_spent(
     (storage.root / "photo.png").write_bytes(b"x")
     storage.write_page("Big.md", "![[photo.png]]\n", author="alice")
 
-    monkeypatch.setattr("wiki_api.storage.local._MAX_AGGREGATE_SCAN_BYTES", 1)
+    monkeypatch.setattr("moziwiki.storage.local._MAX_AGGREGATE_SCAN_BYTES", 1)
 
     report = storage.orphaned_assets()
 
@@ -7254,7 +7254,7 @@ def test_orphaned_assets_says_so_when_transclusion_exhausts_its_budget(
     BEFORE reading it (`_embed_source_for_scan`'s own `stat()`-first fix), so
     a budget too small for even one read would raise on `a-host.md` too and
     never exercise the transition this test is actually about."""
-    monkeypatch.setattr("wiki_api.storage.local._MAX_ORPHAN_EMBED_BYTES", 50)
+    monkeypatch.setattr("moziwiki.storage.local._MAX_ORPHAN_EMBED_BYTES", 50)
 
     storage.root.mkdir(parents=True, exist_ok=True)
     (storage.root / "attachments").mkdir(exist_ok=True)
@@ -7282,7 +7282,7 @@ def test_orphaned_assets_stops_reading_embeds_once_the_budget_is_gone(
 ) -> None:
     """Counts the actual reads, because asserting on the report alone passed
     with the budget check and its decrement deleted outright."""
-    monkeypatch.setattr("wiki_api.storage.local._MAX_ORPHAN_EMBED_BYTES", 40)
+    monkeypatch.setattr("moziwiki.storage.local._MAX_ORPHAN_EMBED_BYTES", 40)
 
     storage.root.mkdir(parents=True, exist_ok=True)
     storage.write_page("Note.md", "x" * 30 + "\n", author="alice")
@@ -7316,7 +7316,7 @@ def test_orphaned_assets_never_reads_a_single_embed_too_big_for_the_budget(
     the report ends up incomplete -- a fixture actually large enough to
     matter would make this the slowest test in the suite for no extra
     coverage."""
-    monkeypatch.setattr("wiki_api.storage.local._MAX_ORPHAN_EMBED_BYTES", 10)
+    monkeypatch.setattr("moziwiki.storage.local._MAX_ORPHAN_EMBED_BYTES", 10)
 
     storage.root.mkdir(parents=True, exist_ok=True)
     storage.write_page("Note.md", "x" * 100 + "\n", author="alice")  # far over the 10-byte budget
@@ -7410,7 +7410,7 @@ def test_orphaned_assets_builds_each_target_index_once_for_the_whole_scan(
     # markup module leaves the render path using the original and the test
     # passes with prebuilt_indexes removed.
     monkeypatch.setattr(markup, "build_target_index", counting)
-    monkeypatch.setattr("wiki_api.render.build_target_index", counting)
+    monkeypatch.setattr("moziwiki.render.build_target_index", counting)
 
     storage.orphaned_assets()
 
@@ -7482,7 +7482,7 @@ def test_orphaned_assets_credits_both_files_that_collide_under_nfc_normalization
             return "attachments/COLLISION.png"
         return real_normalize(form, value)
 
-    monkeypatch.setattr("wiki_api.storage.local.unicodedata.normalize", colliding_normalize)
+    monkeypatch.setattr("moziwiki.storage.local.unicodedata.normalize", colliding_normalize)
 
     report = storage.orphaned_assets()
 
@@ -8085,7 +8085,7 @@ def test_get_backlinks_charges_its_own_targets_alias_read_to_the_scan_budget(
     aliases and calls the link unresolved while `get_backlinks()` resolved
     it.
     """
-    import wiki_api.storage.local as local_module
+    import moziwiki.storage.local as local_module
 
     storage.root.mkdir(parents=True, exist_ok=True)
     (storage.root / "huge.md").write_text("---\naliases: [Foo]\n---\n" + "x" * 5000)
@@ -8544,9 +8544,9 @@ def test_head_meta_reports_corrupted_history_as_corruption_not_a_generic_value_e
 #       `DestinationExistsError` before the new gate is ever reached -- fix
 #       or no fix. Run them with:
 #
-#           docker run --rm -v "$PWD":/w -w /w simplercs-wiki sh -c \
+#           docker run --rm -v "$PWD":/w -w /w moziwiki sh -c \
 #             'pip install -q --target /tmp/tp pytest;
-#              PYTHONPATH=/w:/tmp/tp /app/.venv/bin/python -m pytest tests/ -q -rs'
+#              PYTHONPATH=/w/src/moziwiki:/tmp/tp /app/.venv/bin/python -m pytest tests/ -q -rs'
 #
 #       pytest is installed on the side because `Dockerfile`'s `uv sync
 #       --frozen --no-dev` deliberately leaves it out of the runtime image,
@@ -9527,7 +9527,7 @@ def test_write_page_refuses_to_rename_over_an_external_save_that_landed_after_th
     external = "# Meeting notes\n\nEverything I typed in Obsidian at 14:32.\n"
     _save_externally_right_after_the_capture(monkeypatch, page, external)
 
-    with caplog.at_level(logging.ERROR, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.ERROR, logger="moziwiki.storage.local"):
         with pytest.raises(LiveFileChangedError) as exc_info:
             storage.write_page("p.md", "Bob's edit from the browser.\n", author="bob", message="fix typo")
 
@@ -9568,7 +9568,7 @@ def test_delete_page_refuses_to_unlink_an_external_save_that_landed_after_the_ca
     external = "# Meeting notes\n\nEverything I typed in Obsidian at 14:32.\n"
     _save_externally_right_after_the_capture(monkeypatch, page, external)
 
-    with caplog.at_level(logging.ERROR, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.ERROR, logger="moziwiki.storage.local"):
         with pytest.raises(LiveFileChangedError) as exc_info:
             storage.delete_page("p.md", author="bob")
 
@@ -10315,7 +10315,7 @@ def test_a_capture_that_read_a_half_written_file_commits_no_version_for_it(
     page.write_text(prefix, encoding="utf-8")
     _let_the_producer_write_between_the_captures_two_fstats(monkeypatch, page, rest)
 
-    with caplog.at_level(logging.WARNING, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.WARNING, logger="moziwiki.storage.local"):
         with pytest.raises(LiveFileChangedError) as exc_info:
             storage.write_page("p.md", "bob's browser edit\n", author="bob", message="fix")
 
@@ -10357,7 +10357,7 @@ def test_a_capture_that_empties_a_page_says_so_even_though_it_cannot_refuse(
     page = storage._page_fs_path("p.md")
     page.write_text("", encoding="utf-8")  # `> page.md`, before the command has written a word
 
-    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.INFO, logger="moziwiki.storage.local"):
         storage.write_page("p.md", "bob's browser edit\n", author="bob", message="fix")
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
@@ -10399,7 +10399,7 @@ def test_a_still_half_written_capture_is_neither_refused_nor_warned_about(
     prefix = "imported record 1\nimported record 2\n"
     page.write_text(prefix, encoding="utf-8")
 
-    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.INFO, logger="moziwiki.storage.local"):
         storage.write_page("p.md", "bob's browser edit\n", author="bob", message="fix")
 
     assert [(h.author, storage.get_version("p.md", h.version).content) for h in storage.get_history("p.md")] == [
@@ -10420,7 +10420,7 @@ def test_a_capture_that_destroys_what_it_read_leaves_a_record_of_having_done_so(
     """Round 54. The half-written capture above cannot be prevented and cannot
     be told apart from an honest edit -- but until this record it also left no
     trace at all: 10/10 trials of the real shell importer lost their whole
-    output with ZERO log records at any level from `wiki_api`.
+    output with ZERO log records at any level from `moziwiki`.
 
     INFO, not WARNING, and that is the whole design of it. A warning here
     would fire on every honest out-of-band edit, which is this storage's
@@ -10436,7 +10436,7 @@ def test_a_capture_that_destroys_what_it_read_leaves_a_record_of_having_done_so(
     storage.write_page("p.md", "# Report\n\nlast week's numbers\n", author="alice", message="seed")
     storage._page_fs_path("p.md").write_text("imported record 1\n", encoding="utf-8")
 
-    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.INFO, logger="moziwiki.storage.local"):
         storage.write_page("p.md", "bob's browser edit\n", author="bob", message="fix")
 
     records = [r for r in caplog.records if r.levelno == logging.INFO]
@@ -10452,7 +10452,7 @@ def test_a_capture_that_destroys_what_it_read_leaves_a_record_of_having_done_so(
     # branch beside it.
     storage._page_fs_path("p.md").write_text("imported record 2\n", encoding="utf-8")
     caplog.clear()
-    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.INFO, logger="moziwiki.storage.local"):
         storage.reconcile()
     swept = [r.getMessage() for r in caplog.records if "as an '(external edit)' version" in r.getMessage()]
     assert len(swept) == 1, f"one record per capture, whatever else the sweep logs, got {swept}"
@@ -10477,7 +10477,7 @@ def test_neither_torn_read_guard_fires_on_ordinary_traffic(
     likely to trip a naive version: an ordinary out-of-band edit, a page
     honestly emptied THROUGH this API, and `reconcile()` sweeping both.
     """
-    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.INFO, logger="moziwiki.storage.local"):
         for i in range(10):
             info = storage.write_page(f"n{i}.md", f"# Note {i}\n\nbody\n", author="alice", if_none_match="*")
             info = storage.write_page(f"n{i}.md", f"# Note {i}\n\nlonger body\n", author="alice", if_match=info.version)

@@ -1,5 +1,5 @@
 [project]
-name = "simplercs-wiki"
+name = "moziwiki"
 version = "0.1.0"
 description = "File-system-backed wiki, version-controlled per page with SimpleRCS (was GPC-188 POC in FutureworkLabCorp/SimpleRCS; split out once the POC proved out)."
 readme = "README.md"
@@ -52,13 +52,15 @@ dev = [
     "httpx>=0.27",
 ]
 
-[tool.uv]
-# This is an application (a FastAPI service), not a library meant to be
-# imported by anyone else -- there's nothing to build/install as a wheel.
-# `uv sync` should just resolve and install the dependencies above.
-package = false
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/moziwiki/moziwiki"]
 
 [tool.ruff]
+src = ["src/moziwiki"]
 line-length = 120
 target-version = "py313"
 
@@ -106,7 +108,7 @@ ignore = [
     "S106", # hardcoded password function argument
 ]
 # The whole point of this file is that it scrubs `WIKI_*` from the
-# environment BEFORE importing `wiki_api` -- an import-time side effect that
+# environment BEFORE importing `moziwiki` -- an import-time side effect that
 # has to happen first. E402 is exactly the rule that forbids that ordering,
 # so it is off here rather than pinned with a `noqa` on every import line
 # below the scrub.
@@ -115,7 +117,3 @@ ignore = [
 "tools/**/*.py" = [
     "T201", # print — these are one-shot CLI scripts whose stdout IS the interface
 ]
-
-[tool.pytest.ini_options]
-# Lets `import wiki_api...` resolve without installing it as a package.
-pythonpath = ["."]

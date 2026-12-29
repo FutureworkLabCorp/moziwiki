@@ -2,7 +2,7 @@
 
 GitHub Wiki treats spaces and hyphens as the same character in a page name,
 so `[[System Overview]]` and `[[System-Overview]]` both open
-`System-Overview.md`. simplercs-wiki resolves by EXACT filename instead, so
+`System-Overview.md`. moziwiki resolves by EXACT filename instead, so
 every link has to be rewritten to whichever spelling the file actually uses.
 This script builds that mapping and reports what cannot be resolved at all
 (i.e. links already broken in the source).

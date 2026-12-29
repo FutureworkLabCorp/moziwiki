@@ -13,10 +13,10 @@ from urllib.parse import quote, unquote
 
 import pytest
 
-from wiki_api import markup, templating
-from wiki_api.markup import page_url
-from wiki_api.storage.exceptions import PageNotFoundError, StorageAccessError, StorageMisconfiguredError
-from wiki_api.storage.local import LocalFileStorage
+from moziwiki import markup, templating
+from moziwiki.markup import page_url
+from moziwiki.storage.exceptions import PageNotFoundError, StorageAccessError, StorageMisconfiguredError
+from moziwiki.storage.local import LocalFileStorage
 
 
 def test_page_read_includes_resolved_links(client):
@@ -767,7 +767,7 @@ def test_format_date_trims_to_the_minute_and_hands_back_any_other_shape_whole(cl
     """The one filter every timestamp on every screen goes through, asserted.
 
     Regression test for a confirmed round-52 audit finding: `format_date()`
-    was the only function in `wiki_api/` with 100% mutation survival. All six
+    was the only function in `moziwiki/` with 100% mutation survival. All six
     of its mutants lived through the whole suite -- `>= 16` to `>` and to
     `<=`, `== "T"` to `!=`, `and` to `or`, and BOTH `return`s replaced by
     `return None`. The last pair is the load-bearing one: the function could
@@ -780,7 +780,7 @@ def test_format_date_trims_to_the_minute_and_hands_back_any_other_shape_whole(cl
     One case per mutant, and then the same value through a real response,
     because a unit test on a filter cannot see it being unregistered.
     """
-    from wiki_api.templating import format_date
+    from moziwiki.templating import format_date
 
     # The shape SimpleRCS's engine records, and the whole point of the filter:
     # microseconds are noise, so 26 characters become 16.
@@ -1243,7 +1243,7 @@ def test_graph_script_hreffor_md_suffix_check_is_case_insensitive():
     # under pytest) -- verified live via Playwright against a running
     # instance during development; see this fix's own comment in views.py
     # for the full reasoning.
-    from wiki_api.templating import _GRAPH_JS as _GRAPH_SCRIPT
+    from moziwiki.templating import _GRAPH_JS as _GRAPH_SCRIPT
 
     href_for_body = _GRAPH_SCRIPT.split("function hrefFor(node) {", 1)[1].split("\n  }\n", 1)[0]
     assert "path.toLowerCase().endsWith(" in href_for_body
@@ -1275,7 +1275,7 @@ def test_graph_script_hide_orphans_exempts_the_focus_node():
     # visible (both on the canvas and in the fallback list) after
     # checking "Hide orphans", while the SAME toggle on the whole-graph
     # (no-focus) view still correctly hid it as a genuine orphan.
-    from wiki_api.templating import _GRAPH_JS as _GRAPH_SCRIPT
+    from moziwiki.templating import _GRAPH_JS as _GRAPH_SCRIPT
 
     refresh_visibility_body = _GRAPH_SCRIPT.split("function refreshVisibility() {", 1)[1].split("\n  }\n", 1)[0]
     assert 'n.id() !== focusRootId && n.data("linkDegree") === 0' in refresh_visibility_body
@@ -1326,7 +1326,7 @@ def test_json_for_script_escapes_the_three_characters_a_script_block_ends_on():
     written out rather than derived from the replacements, so a "simplification"
     to `Markup(json.dumps(value))` fails here first.
     """
-    from wiki_api.templating import json_for_script
+    from moziwiki.templating import json_for_script
 
     assert str(json_for_script("</script><img src=x onerror=alert(1)>")) == (
         '"\\u003c/script\\u003e\\u003cimg src=x onerror=alert(1)\\u003e"'
@@ -1429,7 +1429,7 @@ def test_graph_page_view_non_integer_depth_renders_html_not_raw_422_json(client)
     # wasn't a plain `str` -- FastAPI/Pydantic validates a declared `int`
     # param BEFORE the route body ever runs, entirely bypassing this
     # file's own try/except machinery, so `?depth=abc` 422'd with a bare
-    # `{"detail": ...}` JSON body (wiki_api/errors.py's app-wide
+    # `{"detail": ...}` JSON body (moziwiki/errors.py's app-wide
     # RequestValidationError handler) -- no page_shell/nav/styling at
     # all, unlike every other error path in this file. Now parsed
     # manually with the same lenient "fall back to the default" (not a
@@ -1708,7 +1708,7 @@ def test_asset_still_refuses_a_format_the_wiki_cannot_show(client, tmp_path):
     different decision from embedding, and not one D5 made.
 
     `sheet.xlsx` used to be in this list. It left on 2026-08-26 because the
-    app learned to show one (`wiki_api/office.py`), which is D5's own test
+    app learned to show one (`moziwiki/office.py`), which is D5's own test
     being satisfied rather than relaxed -- see
     `test_a_format_this_app_cannot_show_is_still_not_an_attachment`. The two
     legacy Office containers replace it here: nothing in this app can read a
@@ -1872,7 +1872,7 @@ def test_get_asset_hands_file_response_its_own_stat_result(tmp_path):
     # (much later, wider-window) os.stat() call.
     from starlette.requests import Request
 
-    from wiki_api.routers.assets import get_asset
+    from moziwiki.routers.assets import get_asset
 
     wiki_root = tmp_path / "wiki"
     wiki_root.mkdir()
@@ -2053,7 +2053,7 @@ def test_sidebar_collapse_script_absent_when_no_sidebar_is_rendered(client):
     # The no-storage error degrade (see error_response's `sidebar=None`)
     # renders no nav at all, so the script has nothing to bind to and must
     # not ship either.
-    from wiki_api.templating import error_response
+    from moziwiki.templating import error_response
 
     html = error_response(404, "not found").body.decode()
     assert 'class="sidebar"' not in html
@@ -2136,7 +2136,7 @@ def test_page_toc_falls_back_to_a_later_images_alt_text_when_the_first_images_al
 # -- shell layout class wiring (templates.page_shell's has-sidebar/has-toc) ---
 # This exact wiring (which screens get which CSS layout classes, and how
 # .content-group nests page-wrap/page-aside) has broken in practice twice
-# already during development -- see `wiki_api/static/wiki.css`'s own
+# already during development -- see `moziwiki/static/wiki.css`'s own
 # `.shell-layout`/`.content-group` comment (it was quoted here as
 # "templates.py's _CSS comment" for two moves of that file: into
 # `templates/wiki.css` with the Jinja port, then out to `static/wiki.css` in
@@ -2189,7 +2189,7 @@ def test_shell_layout_has_no_sidebar_class_on_error_page_without_storage_context
     # -- pin the no-sidebar degrade path directly at the templating layer so
     # a future call site that legitimately has no storage in scope doesn't
     # silently need to fake one.
-    from wiki_api.templating import error_response
+    from moziwiki.templating import error_response
 
     # The raw error body, not a slice of it: since round 56 the shell links
     # the stylesheet instead of inlining it, so neither class name can reach
@@ -2226,7 +2226,7 @@ def test_the_stylesheet_the_page_links_is_the_stylesheet_this_process_read(clien
     impossible -- and that failure is SILENT, because a 404 on a stylesheet
     link renders an unstyled page rather than an error.
     """
-    from wiki_api import templating  # noqa: PLC0415
+    from moziwiki import templating  # noqa: PLC0415
 
     client.put("/pages/hello.md", json={"content": "#demo hi [[Missing Page]]\n"})
     link = f'<link rel="stylesheet" href="{templating.CSS_URL}">'
@@ -2272,7 +2272,7 @@ def test_the_global_stylesheet_answers_a_conditional_request(client):
     it depends on a header the mount is configured NOT to send plus one it
     sends by default.
     """
-    from wiki_api import templating  # noqa: PLC0415
+    from moziwiki import templating  # noqa: PLC0415
 
     first = client.get(templating.CSS_URL)
     assert first.status_code == 200
@@ -3057,7 +3057,7 @@ def test_wiki_edit_view_offers_a_visible_author_field_beside_save(client):
     declared here would quietly take this field out of the contrast guard's
     reach without failing it. Width declarations cannot do that.
     """
-    from wiki_api.templating import _CSS  # noqa: PLC0415
+    from moziwiki.templating import _CSS  # noqa: PLC0415
 
     client.put("/pages/hello.md", json={"content": "hi\n"})
     resp = client.get("/wiki/hello.md/edit")
@@ -3299,7 +3299,7 @@ def test_diff_hunk_text_clears_wcag_aa_contrast_against_its_real_backdrop():
     # floor for normal text. Computed against the actual shipped CSS
     # values (extracted from templates._CSS via regex), not hardcoded
     # duplicates that could silently drift from the real tokens.
-    from wiki_api.templating import _CSS
+    from moziwiki.templating import _CSS
 
     m_light = re.search(r"--diff-hunk-text:\s*(#[0-9A-Fa-f]{6})", _CSS)
     m_bg_raised_light = re.search(r"--bg-raised:\s*(#[0-9A-Fa-f]{6})", _CSS)
@@ -3318,7 +3318,7 @@ def test_wikitag_and_wiki_embed_note_clear_wcag_aa_contrast_against_their_real_b
     # markdown, no plugin needed) or a .callout body (also --bg-raised)
     # containing a #tag or an embed of a missing page puts either class
     # directly on that backdrop, at the same failing 4.434:1 ratio.
-    from wiki_api.templating import _CSS
+    from moziwiki.templating import _CSS
 
     assert "a.wikitag {" in _CSS
     assert "var(--diff-hunk-text)" in _CSS.split("a.wikitag {", 1)[1].split("}", 1)[0]
@@ -3343,7 +3343,7 @@ def test_wikilink_new_clears_wcag_aa_contrast_against_its_real_backdrop():
     # this backdrop (.callout-danger/-failure/-bug's icon+border) is fine
     # -- that's non-text UI, only needing the 3:1 floor, already
     # documented passing at this same ratio in round 16.
-    from wiki_api.templating import _CSS
+    from moziwiki.templating import _CSS
 
     assert "a.wikilink-new {" in _CSS
     assert "var(--diff-del-text)" in _CSS.split("a.wikilink-new {", 1)[1].split("}", 1)[0]
@@ -3368,7 +3368,7 @@ def test_callout_tip_success_icon_and_border_clear_wcag_non_text_contrast():
     # --bg-raised backdrop requirement, for .diff-add's own use) for
     # these two selectors instead. --del's identical callout use passes
     # by coincidence (4.20:1) and was intentionally left untouched.
-    from wiki_api.templating import _CSS
+    from moziwiki.templating import _CSS
 
     assert ".callout-tip .callout-title::before" in _CSS
     assert "var(--diff-add-text)" in _CSS.split(".callout-tip .callout-title::before", 1)[1].split("}", 1)[0]
@@ -3405,7 +3405,7 @@ def test_form_control_borders_clear_wcag_non_text_contrast_in_both_themes():
     # strip, so their border is not what tells a reader they are there -- the
     # strip is. What is listed is every control whose own boundary is the
     # only cue.
-    from wiki_api.templating import _CSS
+    from moziwiki.templating import _CSS
 
     for selector in (
         ".diff-form input",
@@ -3478,7 +3478,7 @@ def test_the_office_papers_light_locked_tokens_clear_wcag_contrast(client):
     #     comment describes, one surface further on.
     # Computed from the shipped values, resolving the one alias against
     # wiki.css rather than hardcoding a duplicate that could drift.
-    from wiki_api.templating import _CSS, _OFFICE_CSS
+    from moziwiki.templating import _CSS, _OFFICE_CSS
 
     surface = _OFFICE_CSS.split(".office-doc, .office-workbook {", 1)[1].split("}", 1)[0]
 
@@ -3558,7 +3558,7 @@ def test_the_office_paper_note_pair_cannot_swap_in_the_paged_state():
     # window's width -- the same contradiction the pair exists to prevent,
     # from the other side. Every rule that performs the swap has to say which
     # state it is for.
-    from wiki_api.templating import _OFFICE_CSS
+    from moziwiki.templating import _OFFICE_CSS
 
     css = re.sub(r"/\*.*?\*/", "", _OFFICE_CSS, flags=re.S)
     sheet = css.split("\n.office-sheet {", 1)[1].split("}", 1)[0]
@@ -3604,7 +3604,7 @@ def test_no_phone_rule_repaints_the_desk_in_the_paged_state():
     # only fill that marks a page boundary was 20px of white paper on a white
     # desk with a `--paper-rule` hairline at 1.24:1, in both themes, where one
     # pixel of window wider it was 19.80:1.
-    from wiki_api.templating import _OFFICE_CSS
+    from moziwiki.templating import _OFFICE_CSS
 
     css = re.sub(r"/\*.*?\*/", "", _OFFICE_CSS, flags=re.S)
     paged_page = css.split("\n.office-paged .office-page {", 1)[1].split("}", 1)[0]
@@ -3665,8 +3665,8 @@ def test_every_office_paper_is_the_same_sheet_in_office_py_and_in_office_css():
     every other test that opens `office.css` checks structure
     (`"width: var(--page-w)" in page`), so a rule could carry any number at all.
     """
-    from wiki_api import office
-    from wiki_api.templating import _OFFICE_CSS
+    from moziwiki import office
+    from moziwiki.templating import _OFFICE_CSS
 
     # 96dpi, integrally: 1440 twips to the inch and 96 pixels to it, so the
     # quarter-inch margin step is exactly 24px. Absolute, because everything
@@ -3726,7 +3726,7 @@ def test_no_office_paper_is_squeezed_in_a_window_that_is_wider_than_it_is():
     # only squeezed where the window really is no wider than the paper. Below
     # the phone breakpoint the dialog is `100vw` and the desk has no padding,
     # so the window width is the width the page has to fit in.
-    from wiki_api.templating import _OFFICE_CSS
+    from moziwiki.templating import _OFFICE_CSS
 
     css = re.sub(r"/\*.*?\*/", "", _OFFICE_CSS, flags=re.S)
     papers = {
@@ -3789,7 +3789,7 @@ def test_the_pagination_refusal_names_a_recovery_the_script_actually_performs():
     #
     # Either half may change, but not one without the other: if the crossing
     # ever retries, this test says the sentence has to stop naming reopening.
-    from wiki_api.templating import _OFFICE_PREVIEW_JS
+    from moziwiki.templating import _OFFICE_PREVIEW_JS
 
     code = re.sub(r"//[^\n]*", "", _OFFICE_PREVIEW_JS)
     retries = 'addEventListener("resize"' in code or code.count("matchMedia(") > 1
@@ -3835,7 +3835,7 @@ def test_the_preview_body_height_is_the_flex_columns_and_not_arithmetic_on_the_h
     #
     # The header is not a number this file can know, so it must not be written
     # down: the dialog is a flex column and the body takes what is left.
-    from wiki_api.templating import _OFFICE_CSS
+    from moziwiki.templating import _OFFICE_CSS
 
     rules = _office_css_rules(_OFFICE_CSS)
     bodies = [(query, selector, body) for query, selector, body in rules if ".office-preview-body" in selector]
@@ -3906,7 +3906,7 @@ def test_the_sticky_outline_pane_budgets_against_a_header_that_has_a_ceiling():
     # label, 48.5px with a one-line one. The label is
     # untouched in the DOM (252 and 1,998 characters read back), so the
     # accessible name is still the whole of it.
-    from wiki_api.templating import _OFFICE_CSS
+    from moziwiki.templating import _OFFICE_CSS
 
     rules = _office_css_rules(_OFFICE_CSS)
     panes = [
@@ -3974,7 +3974,7 @@ def test_unresolved_wikilink_has_non_color_marker(client):
     # reader who cannot see the colour. `test_the_stylesheet_the_page_links_
     # is_the_stylesheet_this_process_read` is what keeps that value tied to
     # the bytes a browser gets.
-    from wiki_api.templating import _CSS  # noqa: PLC0415
+    from moziwiki.templating import _CSS  # noqa: PLC0415
 
     client.put("/pages/hello.md", json={"content": "[[Missing Page]]\n"})
     resp = client.get("/wiki/hello.md")
@@ -4208,8 +4208,8 @@ def test_the_views_docstring_names_every_inline_script_this_app_ships():
       documented and dead, or a sixth script could be inlined from outside it
       with the docstring still passing the first check.
     """
-    from wiki_api import templating
-    from wiki_api.routers import views
+    from moziwiki import templating
+    from moziwiki.routers import views
 
     js_dir = templating.TEMPLATE_DIR / "js"
     files = sorted(path.name for path in js_dir.glob("*.js"))
@@ -4554,8 +4554,8 @@ def test_ambiguous_targets_endpoint_needs_no_filesystem_backend(client):
     listing, which every backend has to answer."""
     from unittest.mock import MagicMock
 
-    from wiki_api.dependencies import get_storage
-    from wiki_api.storage.base import WikiStorage
+    from moziwiki.dependencies import get_storage
+    from moziwiki.storage.base import WikiStorage
 
     stub = MagicMock(spec=WikiStorage)
     stub.list_page_paths.return_value = ["zeta/Dup.md", "alpha/Dup.md"]
@@ -4592,8 +4592,8 @@ def test_the_two_filesystem_only_reports_501_on_a_backend_without_one(client):
     reason for a second one to go without."""
     from unittest.mock import MagicMock
 
-    from wiki_api.dependencies import get_storage
-    from wiki_api.storage.base import WikiStorage
+    from moziwiki.dependencies import get_storage
+    from moziwiki.storage.base import WikiStorage
 
     client.app.dependency_overrides[get_storage] = lambda: MagicMock(spec=WikiStorage)
 
@@ -4851,7 +4851,7 @@ def test_move_route_is_declared_before_the_catch_all_page_route(client):
     request, so a future sub-path route added at the bottom of the file
     fails HERE, with this explanation, instead of as a puzzling 405.
     """
-    from wiki_api.routers.pages import router  # noqa: PLC0415
+    from moziwiki.routers.pages import router  # noqa: PLC0415
 
     paths = [route.path for route in router.routes]
     assert paths.index("/pages/{path:path}/move") < paths.index("/pages/{path:path}")
@@ -5036,7 +5036,7 @@ def test_the_backlinks_script_fetches_only_when_the_panel_is_opened(client):
     Read off the shipped source rather than a copy, so it fails if the file and
     the template drift apart.
     """
-    from wiki_api import templating  # noqa: PLC0415
+    from moziwiki import templating  # noqa: PLC0415
 
     source = templating._BACKLINKS_JS
     assert 'addEventListener("toggle"' in source

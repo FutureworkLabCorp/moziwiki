@@ -2,7 +2,7 @@
 
 [linkBrain-server](https://github.com/FutureworkLabCorp/linkBrain-server)의 아키텍처 문서(GitHub Wiki, 106편)를 이 위키로 가져오는 일회성 도구.
 
-**위키 엔진 코드가 아니다.** `wiki_api/`는 범용 위키이고, 이 디렉토리는 특정 프로젝트 문서를 옮기기 위한 변환기다. 위키 기능을 고칠 때 여기를 볼 일은 없다.
+**위키 엔진 코드가 아니다.** `moziwiki/`는 범용 위키이고, 이 디렉토리는 특정 프로젝트 문서를 옮기기 위한 변환기다. 위키 기능을 고칠 때 여기를 볼 일은 없다.
 
 ## 원본은 별도 저장소다
 
@@ -22,7 +22,7 @@ uv run python tools/import-linkbrain-wiki/analyze_links.py <위키_체크아웃>
 uv run python tools/import-linkbrain-wiki/convert_wiki.py <위키_체크아웃> /tmp/converted
 
 # 2) 적재 — 실행 중인 위키에 PUT (히스토리가 남는다)
-WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app &
+WIKI_ROOT=./wiki_data uv run python -m uvicorn moziwiki.main:app &
 uv run python tools/import-linkbrain-wiki/load_wiki.py /tmp/converted
 
 # 3) 검증 — 위키 자신의 링크 그래프로 확인한다
