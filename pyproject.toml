@@ -1,27 +1,24 @@
 [project]
-name = "simplercs-wiki"
-version = "0.1.0"
-description = "File-system-backed wiki, version-controlled per page with SimpleRCS (was GPC-188 POC in FutureworkLabCorp/SimpleRCS; split out once the POC proved out)."
-readme = "README.md"
+name = "moziwiki"
+dynamic = ["version"]
+description = "A wiki server over a folder of Markdown files, with git or SimpleRCS history. Reads GitHub Wiki and Obsidian syntax."
+readme = "src/moziwiki/README.md"
+license = "Apache-2.0 AND MIT"
+license-files = ["LICENSE", "src/moziwiki/moziwiki/static/vendor/LICENSE-*"]
+authors = [{ name = "FutureworkLab" }]
+keywords = ["wiki", "markdown", "github-wiki", "obsidian", "git", "mcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: FastAPI",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP :: Dynamic Content :: Wiki",
+]
 requires-python = ">=3.13"
 dependencies = [
-    # Pinned to a specific commit, not a branch, for reproducible installs --
-    # and held at THIS commit on purpose. `storage/local.py`'s whole
-    # corruption-defence layer, and 21 tests behind it (measured 2026-09-01),
-    # are built around this build's HEAD-detection false positive; upstream
-    # has since fixed exactly that, so a bump is 21 red tests, not a version
-    # number. docs/SPEC.md section 10 records the measurement and what has to
-    # be re-derived before the bump can start.
-    #
-    # This is a FORK, and it carries no tags of its own -- the tags and the
-    # PyPI package `simple-rcs` are cut on the parent (wkpark/SimpleRCS),
-    # which the fork is itself behind. So "move to a tagged ref once SimpleRCS
-    # starts cutting them", which this comment used to say, named a condition
-    # this ref can never meet: the eventual move is likelier to be a change of
-    # SOURCE than of ref. The installed distribution reports `0.1.0` whichever
-    # commit it was built from, so it hides both gaps --
-    # `tools/simplercs_drift.py` is what prints them.
-    "simple_rcs @ git+https://github.com/FutureworkLabCorp/SimpleRCS.git@9a1990f1886de656ea74f4bb2a1c245b1a483b77",
+    # 0.2.6 is the floor: earlier releases return the wrong text for older
+    # versions without raising (tests/test_simple_rcs.py, docs/SPEC.md section
+    # 10). Capped because `storage/local.py` depends on its on-disk format.
+    "simple-rcs>=0.2.6,<0.3",
     "fastapi>=0.115",
     # Autoescaping HTML templates. The reason this is worth a dependency in
     # a project that otherwise refuses them (README "핵심 원칙" 2): the HTML
@@ -42,7 +39,9 @@ dependencies = [
     # releases (3.0.0-3.2.1) where the FIRST page render raises
     # AttributeError (measured against each wheel) -- the same lockfile-free
     # `pip install .` hazard the starlette floor below exists for.
-    "mistune>=3.3",
+    # Capped for the same reason: 3.4.0 dropped `INLINE_HTML`, which markup.py
+    # imports, and the app no longer starts.
+    "mistune>=3.3,<3.4",
     "pydantic-settings>=2.6",
     "pyyaml>=6.0",
     "uvicorn[standard]>=0.32",
@@ -57,6 +56,10 @@ dependencies = [
     "mcp>=2.0.0",
 ]
 
+[project.urls]
+Repository = "https://github.com/FutureworkLabCorp/moziwiki"
+Issues = "https://github.com/FutureworkLabCorp/moziwiki/issues"
+
 [dependency-groups]
 dev = [
     "ruff>=0.11.8",
@@ -65,13 +68,22 @@ dev = [
     "httpx>=0.27",
 ]
 
-[tool.uv]
-# This is an application (a FastAPI service), not a library meant to be
-# imported by anyone else -- there's nothing to build/install as a wheel.
-# `uv sync` should just resolve and install the dependencies above.
-package = false
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/moziwiki/moziwiki/__init__.py"
+
+# Without this the sdist carries the whole repository, tests and docs included.
+[tool.hatch.build.targets.sdist]
+only-include = ["src/moziwiki"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/moziwiki/moziwiki"]
 
 [tool.ruff]
+src = ["src/moziwiki"]
 line-length = 120
 target-version = "py313"
 
@@ -119,7 +131,7 @@ ignore = [
     "S106", # hardcoded password function argument
 ]
 # The whole point of this file is that it scrubs `WIKI_*` from the
-# environment BEFORE importing `wiki_api` -- an import-time side effect that
+# environment BEFORE importing `moziwiki` -- an import-time side effect that
 # has to happen first. E402 is exactly the rule that forbids that ordering,
 # so it is off here rather than pinned with a `noqa` on every import line
 # below the scrub.
@@ -130,5 +142,6 @@ ignore = [
 ]
 
 [tool.pytest.ini_options]
-# Lets `import wiki_api...` resolve without installing it as a package.
+# `tests/test_main.py` imports from `tests.test_editor`, and a bare `pytest`
+# does not put the repository root on `sys.path`.
 pythonpath = ["."]

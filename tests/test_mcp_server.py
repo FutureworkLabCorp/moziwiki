@@ -1,4 +1,4 @@
-"""Tests for the MCP surface (wiki_api/mcp_server.py).
+"""Tests for the MCP surface (moziwiki/mcp_server.py).
 
 Tools are exercised by calling them directly rather than over a live
 streamable-HTTP session: `@mcp.tool()` returns the function unchanged, so a
@@ -23,12 +23,13 @@ import pytest
 from fastapi import FastAPI
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.mcpserver.exceptions import ToolError
 from starlette.testclient import TestClient
 
-from wiki_api.config import get_settings
-from wiki_api.dependencies import _local_storage
-from wiki_api.main import mcp_session_manager, mount_mcp
-from wiki_api.mcp_server import (
+from moziwiki.config import get_settings
+from moziwiki.dependencies import _local_storage
+from moziwiki.main import mcp_session_manager, mount_mcp
+from moziwiki.mcp_server import (
     BearerTokenMiddleware,
     ambiguous_targets,
     check_links,
@@ -45,7 +46,7 @@ from wiki_api.mcp_server import (
     search_wiki,
     update_page,
 )
-from wiki_api.mcp_server import _storage as mcp_storage
+from moziwiki.mcp_server import _storage as mcp_storage
 
 
 @pytest.fixture
@@ -192,7 +193,7 @@ def test_create_page_creates_and_reports_the_new_version(wiki: Path):
 def test_create_page_refuses_to_overwrite_an_existing_page(wiki: Path):
     run(create_page(path="Alpha.md", content="original\n", author="mingi"))
 
-    with pytest.raises(RuntimeError, match="PageConflictError"):
+    with pytest.raises(ToolError, match="PageConflictError"):
         run(create_page(path="Alpha.md", content="clobbered\n", author="someone-else"))
 
     assert run(read_page(path="Alpha.md"))["content"] == "original\n"
@@ -215,7 +216,7 @@ def test_update_page_rejects_a_stale_base_version(wiki: Path):
     stale = run(read_page(path="Alpha.md"))["version"]
     run(update_page(path="Alpha.md", content="alice's edit\n", base_version=stale, author="alice"))
 
-    with pytest.raises(RuntimeError, match="PageConflictError"):
+    with pytest.raises(ToolError, match="PageConflictError"):
         run(update_page(path="Alpha.md", content="bob's edit\n", base_version=stale, author="bob"))
 
     assert run(read_page(path="Alpha.md"))["content"] == "alice's edit\n"
@@ -251,7 +252,7 @@ def test_read_page_version_round_trips_into_update_page(wiki: Path):
 
 
 def test_read_page_of_a_missing_page_reports_why(wiki: Path):
-    with pytest.raises(RuntimeError, match="PageNotFoundError"):
+    with pytest.raises(ToolError, match="PageNotFoundError"):
         run(read_page(path="Nope.md"))
 
 
@@ -329,20 +330,20 @@ def test_external_changes_tool_refuses_a_backend_without_a_history_mirror(wiki: 
     has to say what is wrong rather than return an empty, reassuring report."""
     from unittest.mock import MagicMock
 
-    from wiki_api import mcp_server
-    from wiki_api.storage.base import WikiStorage
+    from moziwiki import mcp_server
+    from moziwiki.storage.base import WikiStorage
 
     monkeypatch.setattr(mcp_server, "_storage", lambda: MagicMock(spec=WikiStorage))
 
-    with pytest.raises(RuntimeError, match="history mirror"):
+    with pytest.raises(ToolError, match="history mirror"):
         run(external_changes())
 
 
 def test_external_changes_tool_maps_a_storage_error_to_a_tool_error(wiki: Path, monkeypatch):
     """Storage failures reach an agent as the tool's own error, not as an
     unhandled exception -- the same mapping every other tool here makes."""
-    from wiki_api.storage.exceptions import StorageAccessError
-    from wiki_api.storage.local import LocalFileStorage
+    from moziwiki.storage.exceptions import StorageAccessError
+    from moziwiki.storage.local import LocalFileStorage
 
     def boom(self):
         raise StorageAccessError("wiki_data")
@@ -414,7 +415,7 @@ def test_check_links_does_not_write_anything(wiki: Path):
     is to have it fix links itself."""
     run(check_links(content="[[Ghost.md]]\n", path="New.md"))
 
-    with pytest.raises(RuntimeError, match="PageNotFoundError"):
+    with pytest.raises(ToolError, match="PageNotFoundError"):
         run(read_page(path="New.md"))
 
 
@@ -453,7 +454,7 @@ def test_search_wiki_reports_truncation(wiki: Path):
 def test_search_wiki_rejects_an_empty_query(wiki: Path):
     """Without this an empty query matches every page -- an accidental
     whole-corpus dump into the agent's context."""
-    with pytest.raises(RuntimeError, match="must not be empty"):
+    with pytest.raises(ToolError, match="must not be empty"):
         run(search_wiki(query="   "))
 
 
@@ -486,7 +487,7 @@ def test_search_wiki_pays_for_the_extra_hit_in_pages_read_not_in_one_page_read(w
     Both halves are asserted: the extra read really is the whole vault, and
     the HTTP-shaped call at the same limit really does stop at the third
     match -- otherwise "confirmed" could mean the counting hook was broken."""
-    from wiki_api.storage.local import LocalFileStorage  # noqa: PLC0415
+    from moziwiki.storage.local import LocalFileStorage  # noqa: PLC0415
 
     for i in range(30):
         run(create_page(path=f"page{i:02d}.md", content="needle\n" if i < 3 else "filler\n", author="m"))
@@ -527,7 +528,7 @@ def test_search_wiki_rejects_a_non_positive_limit(wiki: Path, limit: int):
     error is one it can."""
     run(create_page(path="Alpha.md", content="needle\n", author="m"))
 
-    with pytest.raises(RuntimeError, match="at least 1"):
+    with pytest.raises(ToolError, match="at least 1"):
         run(search_wiki(query="needle", limit=limit))
 
 
@@ -536,7 +537,7 @@ def test_search_wiki_rejects_a_limit_over_the_maximum(wiki: Path):
     to be restated here because this surface gets its arguments from a
     model, and nothing between the model and the storage call validates
     them."""
-    with pytest.raises(RuntimeError, match="at most 200"):
+    with pytest.raises(ToolError, match="at most 200"):
         run(search_wiki(query="needle", limit=201))
 
 
@@ -554,7 +555,7 @@ def test_get_recent_changes_rejects_a_non_positive_limit(wiki: Path, limit: int)
     meaningful, neither what a caller passing them could mean."""
     run(create_page(path="Alpha.md", content="x\n", author="m"))
 
-    with pytest.raises(RuntimeError, match="at least 1"):
+    with pytest.raises(ToolError, match="at least 1"):
         run(get_recent_changes(limit=limit))
 
 
@@ -712,7 +713,7 @@ def test_a_real_client_can_initialize_and_list_every_tool(wiki: Path):
 
     init, names = asyncio.run(go())
 
-    assert init.server_info.name == "simplercs-wiki"
+    assert init.server_info.name == "moziwiki"
     assert sorted(names) == sorted(t.name for t in asyncio.run(mcp.list_tools()))
 
 
@@ -757,8 +758,8 @@ def test_the_documented_resolution_ladder_is_the_one_the_code_uses(wiki: Path):
     resolver, because prose about behaviour drifts from behaviour silently:
     the previous version claimed matching was by filename EXACTLY, which had
     been false since path-suffix resolution shipped, and nothing caught it."""
-    from wiki_api import markup  # noqa: PLC0415
-    from wiki_api.mcp_server import _storage  # noqa: PLC0415
+    from moziwiki import markup  # noqa: PLC0415
+    from moziwiki.mcp_server import _storage  # noqa: PLC0415
 
     storage = _storage()
     run(create_page(path="a/b/Deep.md", content="x\n", author="mingi"))
@@ -781,8 +782,8 @@ def test_the_documented_extension_list_is_the_constant_not_a_copy_of_it(wiki: Pa
     markup.EMBEDDABLE_EXTENSIONS left the suite green and the agent misinformed."""
     import re  # noqa: PLC0415
 
-    from wiki_api import markup  # noqa: PLC0415
-    from wiki_api.mcp_server import INSTRUCTIONS  # noqa: PLC0415
+    from moziwiki import markup  # noqa: PLC0415
+    from moziwiki.mcp_server import INSTRUCTIONS  # noqa: PLC0415
 
     listed = re.search(r"one of: ([a-z0-9\s]+?)\.", INSTRUCTIONS, re.S)
     assert listed, "the instructions must still enumerate the set"
@@ -900,7 +901,7 @@ def test_the_endpoint_answers_on_a_hostname_not_only_on_localhost(wiki: Path):
         async with _mcp_session() as session:  # base URL is http://test/, not localhost
             return (await session.initialize()).server_info.name
 
-    assert asyncio.run(go()) == "simplercs-wiki"
+    assert asyncio.run(go()) == "moziwiki"
 
 
 def test_allowed_hosts_can_be_configured_back_on(wiki: Path):
@@ -1023,7 +1024,7 @@ def test_move_page_tool_refuses_a_taken_destination(wiki: Path):
     run(create_page(path="Old.md", content="a\n", author="m"))
     run(create_page(path="Taken.md", content="b\n", author="m"))
 
-    with pytest.raises(RuntimeError, match="DestinationExistsError"):
+    with pytest.raises(ToolError, match="DestinationExistsError"):
         run(move_page(path="Old.md", new_path="Taken.md", author="m"))
 
     assert run(read_page(path="Taken.md"))["content"] == "b\n"
@@ -1036,7 +1037,7 @@ def test_move_page_tool_honours_an_optional_base_version(wiki: Path):
     run(create_page(path="Old.md", content="v1\n", author="m"))
     run(update_page(path="Old.md", content="v2\n", base_version="1.0", author="m"))
 
-    with pytest.raises(RuntimeError, match="PageConflictError"):
+    with pytest.raises(ToolError, match="PageConflictError"):
         run(move_page(path="Old.md", new_path="New.md", author="m", base_version="1.0"))
 
     run(move_page(path="Old.md", new_path="New.md", author="m", base_version="1.1"))
@@ -1099,7 +1100,7 @@ def test_update_page_refuses_the_wildcard_base_version(wiki: Path, wildcard: str
     run(create_page(path="Alpha.md", content="alice's work\n", author="alice"))
     run(update_page(path="Alpha.md", content="alice's second edit\n", base_version="1.0", author="alice"))
 
-    with pytest.raises(RuntimeError, match=r"base_version"):
+    with pytest.raises(ToolError, match=r"base_version"):
         run(update_page(path="Alpha.md", content="clobbered\n", base_version=wildcard, author="bob"))
 
     assert run(read_page(path="Alpha.md"))["content"] == "alice's second edit\n"
@@ -1140,7 +1141,7 @@ def test_move_page_refuses_the_wildcard_base_version(wiki: Path, wildcard: str):
     run(create_page(path="Alpha.md", content="alice's work\n", author="alice"))
     run(update_page(path="Alpha.md", content="alice's second edit\n", base_version="1.0", author="alice"))
 
-    with pytest.raises(RuntimeError, match=r"base_version"):
+    with pytest.raises(ToolError, match=r"base_version"):
         run(move_page(path="Alpha.md", new_path="Renamed.md", author="bob", base_version=wildcard))
 
     assert run(read_page(path="Alpha.md"))["content"] == "alice's second edit\n"
@@ -1177,18 +1178,18 @@ def test_a_conflict_that_is_really_a_wrong_tool_choice_says_which_tool(wiki: Pat
     """
     run(create_page(path="E.md", content="a\n", author="m"))
 
-    with pytest.raises(RuntimeError) as created_twice:
+    with pytest.raises(ToolError) as created_twice:
         run(create_page(path="E.md", content="x\n", author="m"))
     assert "update_page" in str(created_twice.value)
 
-    with pytest.raises(RuntimeError) as updated_missing:
+    with pytest.raises(ToolError) as updated_missing:
         run(update_page(path="Nope.md", content="x\n", base_version="1.0", author="m"))
     assert "create_page" in str(updated_missing.value)
 
     # An ordinary stale read is left alone: both versions are real, the
     # existing message already describes it, and the remedy is the one
     # `update_page`'s own docstring gives.
-    with pytest.raises(RuntimeError) as stale:
+    with pytest.raises(ToolError) as stale:
         run(update_page(path="E.md", content="x\n", base_version="9.9", author="m"))
     assert "create_page" not in str(stale.value)
     assert "update_page" not in str(stale.value)
@@ -1217,7 +1218,7 @@ def test_the_move_marker_is_described_as_what_this_surface_can_actually_see(wiki
     # The marker exists -- in history, which is not on this surface.
     assert [entry.message for entry in mcp_storage().get_history("P.md")] == ["[moved to Q.md]"]
 
-    with pytest.raises(RuntimeError, match=r"Page not found: 'P.md'") as missing:
+    with pytest.raises(ToolError, match=r"Page not found: 'P.md'") as missing:
         run(read_page(path="P.md"))
     assert "Q.md" not in str(missing.value), "the old path does not forward"
 
@@ -1247,8 +1248,8 @@ def test_the_embed_rule_the_instructions_deploy_is_the_one_the_renderer_implemen
     Pinned against the real renderer rather than by reading the prose, so
     the deployed instruction cannot drift from the behaviour it describes.
     """
-    from wiki_api.mcp_server import INSTRUCTIONS  # noqa: PLC0415
-    from wiki_api.render import embed_context, render_page_html  # noqa: PLC0415
+    from moziwiki.mcp_server import INSTRUCTIONS  # noqa: PLC0415
+    from moziwiki.render import embed_context, render_page_html  # noqa: PLC0415
 
     def html(markdown: str) -> str:
         return render_page_html(
@@ -1317,9 +1318,9 @@ def test_the_table_pipe_rule_the_instructions_deploy_is_the_one_the_renderer_imp
     revival of any of the three retired work-arounds, or of the unqualified
     opening sentence, fails here.
     """
-    from wiki_api.markup import extract_asset_embed_targets, extract_wikilinks  # noqa: PLC0415
-    from wiki_api.mcp_server import INSTRUCTIONS  # noqa: PLC0415
-    from wiki_api.render import render_page_html  # noqa: PLC0415
+    from moziwiki.markup import extract_asset_embed_targets, extract_wikilinks  # noqa: PLC0415
+    from moziwiki.mcp_server import INSTRUCTIONS  # noqa: PLC0415
+    from moziwiki.render import render_page_html  # noqa: PLC0415
 
     def cell(link: str, **kw) -> str:
         return render_page_html(f"| a | b |\n|---|---|\n| {link} | y |\n", ["Page.md"], **kw)
@@ -1418,7 +1419,7 @@ def test_create_page_refuses_an_author_the_http_surface_refuses(wiki: Path, auth
     unguarded one -- confirmed by writing all five values below through
     `create_page` and reading them back out of `get_recent_changes`.
     """
-    with pytest.raises(RuntimeError, match=r"author must not contain control characters"):
+    with pytest.raises(ToolError, match=r"author must not contain control characters"):
         run(create_page(path="Spoof.md", content="body\n", author=author))
     # ...and nothing was written: the check runs before the storage call.
     assert run(list_pages())["paths"] == []
@@ -1427,7 +1428,7 @@ def test_create_page_refuses_an_author_the_http_surface_refuses(wiki: Path, auth
 @pytest.mark.parametrize("author", _REFUSED_AUTHORS)
 def test_update_page_refuses_an_author_the_http_surface_refuses(wiki: Path, author: str):
     run(create_page(path="Spoof.md", content="v1\n", author="alice"))
-    with pytest.raises(RuntimeError, match=r"author must not contain control characters"):
+    with pytest.raises(ToolError, match=r"author must not contain control characters"):
         run(update_page(path="Spoof.md", content="v2\n", base_version="1.0", author=author))
     assert run(read_page(path="Spoof.md"))["content"] == "v1\n"
 
@@ -1435,7 +1436,7 @@ def test_update_page_refuses_an_author_the_http_surface_refuses(wiki: Path, auth
 @pytest.mark.parametrize("author", _REFUSED_AUTHORS)
 def test_move_page_refuses_an_author_the_http_surface_refuses(wiki: Path, author: str):
     run(create_page(path="Old.md", content="v1\n", author="alice"))
-    with pytest.raises(RuntimeError, match=r"author must not contain control characters"):
+    with pytest.raises(ToolError, match=r"author must not contain control characters"):
         run(move_page(path="Old.md", new_path="New.md", author=author))
     assert run(list_pages())["paths"] == ["Old.md"]
 
@@ -1455,7 +1456,7 @@ def test_the_author_cap_is_the_same_two_hundred_characters_on_both_write_surface
 
     # MCP: 200 accepted, 201 refused.
     run(create_page(path="At.md", content="x\n", author="a" * 200))
-    with pytest.raises(RuntimeError, match=r"author must be at most 200 characters \(got 201\)"):
+    with pytest.raises(ToolError, match=r"author must be at most 200 characters \(got 201\)"):
         run(create_page(path="Over.md", content="x\n", author="a" * 201))
     assert run(list_pages())["paths"] == ["At.md"]
 
@@ -1474,9 +1475,9 @@ def test_create_page_refuses_content_and_message_control_characters(wiki: Path, 
     fields over HTTP -- `\\n`/`\\r`/`\\t` stay legal, everything else in the
     control range does not. Both fields went through this surface unchecked
     until round 51."""
-    with pytest.raises(RuntimeError, match=r"content must not contain control characters"):
+    with pytest.raises(ToolError, match=r"content must not contain control characters"):
         run(create_page(path="C.md", content=value, author="alice"))
-    with pytest.raises(RuntimeError, match=r"message must not contain control characters"):
+    with pytest.raises(ToolError, match=r"message must not contain control characters"):
         run(create_page(path="M.md", content="body\n", author="alice", message=value))
     assert run(list_pages())["paths"] == []
 
@@ -1514,9 +1515,9 @@ def test_the_message_cap_is_the_same_two_thousand_utf8_bytes_on_both_write_surfa
     assert len(("가" * 667).encode("utf-8")) == 2001
 
     run(create_page(path="At.md", content="x\n", author="alice", message="m" * 2000))
-    with pytest.raises(RuntimeError, match=r"message is too large \(2001 UTF-8 bytes\) -- the cap is 2000 bytes"):
+    with pytest.raises(ToolError, match=r"message is too large \(2001 UTF-8 bytes\) -- the cap is 2000 bytes"):
         run(create_page(path="Over.md", content="x\n", author="alice", message="m" * 2001))
-    with pytest.raises(RuntimeError, match=r"message is too large \(2001 UTF-8 bytes\) -- the cap is 2000 bytes"):
+    with pytest.raises(ToolError, match=r"message is too large \(2001 UTF-8 bytes\) -- the cap is 2000 bytes"):
         run(create_page(path="OverKo.md", content="x\n", author="alice", message="가" * 667))
     assert run(list_pages())["paths"] == ["At.md"]
 

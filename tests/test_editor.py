@@ -31,7 +31,7 @@ def _test_settings(client):
     `tests/conftest.py::_the_suite_must_not_touch_the_real_vault` is the
     tripwire that now catches the same mistake made another way.
     """
-    from wiki_api.config import get_settings
+    from moziwiki.config import get_settings
 
     return client.app.dependency_overrides[get_settings]()
 
@@ -41,7 +41,7 @@ def _settings_patched(client, **changes):
     """Swaps in modified settings for the duration, then RESTORES the
     fixture's override rather than popping it -- popping leaves the app
     pointed at the real vault for whatever runs next inside the same test."""
-    from wiki_api.config import get_settings
+    from moziwiki.config import get_settings
 
     original = client.app.dependency_overrides[get_settings]
     patched = _test_settings(client).model_copy(update=changes)
@@ -235,7 +235,7 @@ def test_the_preview_cap_is_lower_than_the_write_cap(client):
     cannot afford, and the page must still SAVE afterwards. An author whose
     page outgrows the preview loses the preview, not the page.
     """
-    from wiki_api.schemas import _MAX_CONTENT_BYTES, _MAX_PREVIEW_BYTES
+    from moziwiki.schemas import _MAX_CONTENT_BYTES, _MAX_PREVIEW_BYTES
 
     assert _MAX_PREVIEW_BYTES < _MAX_CONTENT_BYTES
 
@@ -310,7 +310,7 @@ def test_the_edit_screen_gates_the_office_assets_on_the_whole_vault(client, tmp_
     an Office attachment" IS the condition under which this screen can ever
     display one.
     """
-    from wiki_api import templating
+    from moziwiki import templating
 
     client.put("/pages/Plain.md", json={"content": "no attachment here\n"})
     before = client.get("/wiki/Plain.md/edit").text
@@ -361,7 +361,7 @@ def test_a_backend_that_cannot_list_attachments_is_the_one_case_the_gate_misses(
     disagree. This pins the asymmetry the comment in `edit_page_view` claims,
     because that claim is the reason the editor still carries that branch.
     """
-    from wiki_api import render
+    from moziwiki import render
 
     verbatim = render.render_page_html("![[report.xlsx]]\n", ["Note.md"], asset_paths=None)
     enumerated = render.render_page_html("![[report.xlsx]]\n", ["Note.md"], asset_paths=[])
@@ -434,7 +434,7 @@ def test_arrowing_through_the_completion_list_does_not_reset_the_highlight():
     it pins is narrow on purpose: that the keyup path asks whether the list
     is open before it reopens it.
     """
-    from wiki_api import templating
+    from moziwiki import templating
 
     source = templating._EDITOR_JS
     keyup = source.split('addEventListener("keyup"', 1)
@@ -551,7 +551,7 @@ def test_the_upload_allowlist_is_the_serving_allowlist(client):
     Checked against the same OBJECT's contents rather than a copied literal,
     which is the discipline §4.8 established for exactly this pair.
     """
-    from wiki_api.render import EMBEDDABLE_EXTENSIONS
+    from moziwiki.render import EMBEDDABLE_EXTENSIONS
 
     refused = _upload(client, "bundle.zip", b"PK\x03\x04", "application/zip")
     assert refused.status_code == 415
@@ -602,7 +602,7 @@ def test_uploads_can_be_switched_off_for_a_deployment(client, tmp_path):
 
 
 def test_the_edit_screen_offers_the_upload_affordance_and_its_bounds(client):
-    from wiki_api.render import EMBEDDABLE_EXTENSIONS
+    from moziwiki.render import EMBEDDABLE_EXTENSIONS
 
     client.put("/pages/Note.md", json={"content": "# Note\n"})
     served = client.get("/wiki/Note.md/edit").text

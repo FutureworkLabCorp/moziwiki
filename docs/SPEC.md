@@ -43,7 +43,7 @@
 
   **어디가 실제로 열려 있었나 — 열거가 정본이다.** 스키마가 선언하는 상태 변경 오퍼레이션은 `PUT /pages/{path}`, `DELETE /pages/{path}`, `POST /pages/{path}/move`, `POST /check-links`, `POST /preview`, `POST /reconcile`, `POST /assets` 일곱이다(이 중 Vault를 바꾸는 것은 앞의 셋과 `/reconcile`·`/assets`이고, `check-links`·`preview`는 계산만 한다). 브라우저가 프리플라이트 없이 보내는 것은 "단순 요청"뿐이다 — 메서드가 GET/HEAD/POST이고 `Content-Type`이 `application/x-www-form-urlencoded`·`multipart/form-data`·`text/plain`인 경우. `PUT`과 `DELETE`는 **메서드**에서 걸리고, `move`·`check-links`·`preview`는 **JSON 본문**에서 걸린다 — 이 앱에는 CORS 미들웨어가 아예 없으므로 그 프리플라이트는 그냥 거절되고 본 요청은 나가지도 않는다. 남는 둘이 문제였다: `POST /reconcile`은 **본문이 없어서** `<form method="post">` 하나로 보내지고(스크립트도 필요 없다), `POST /assets`는 `multipart/form-data`라 안전목록에 **이름으로** 올라 있다. 실측(`Origin: https://evil.example`, `Sec-Fetch-Site: cross-site`): `/assets`는 **201**과 함께 `attachments/evil.png`가 Vault에 저장됐고, `/reconcile`은 **200**과 함께 `(external edit)` 버전이 커밋됐다. 공격 페이지가 그 응답을 읽지 못한다는 것(`Access-Control-Allow-Origin`이 돌아오지 않는다)은 위안이 못 된다 — 쓰기는 이미 일어났고, 이 둘은 눈 감고 해도 이득인 종류다.
 
-  **막는 방법은 설정이 아니라 기본값이다.** `wiki_api/routing.py`의 `CrossSiteWriteGuard`(앱 전역 ASGI 미들웨어)가 안전하지 않은 메서드에서 `Sec-Fetch-Site`를 읽고, 값이 `same-origin`/`none`이 아니면 **라우터에 닿기 전에** 403으로 끊는다. `Settings` 필드도, 환경변수도, 허용목록도 **없다**. 라우터 앞이라는 위치가 곧 성질이다 — 거절된 업로드는 Vault에 바이트를 남기지 않고, 거절된 sweep은 커밋을 남기지 않는다. 새 쓰기 라우트는 누가 기억해서가 아니라 **작성된 날부터** 덮인다(`POST /assets` 자신이 그 논거다). 마운트된 `/mcp`도 같은 이유로 덮인다 — 라우트 의존성이었다면 닿지 못했을 자리다.
+  **막는 방법은 설정이 아니라 기본값이다.** `moziwiki/routing.py`의 `CrossSiteWriteGuard`(앱 전역 ASGI 미들웨어)가 안전하지 않은 메서드에서 `Sec-Fetch-Site`를 읽고, 값이 `same-origin`/`none`이 아니면 **라우터에 닿기 전에** 403으로 끊는다. `Settings` 필드도, 환경변수도, 허용목록도 **없다**. 라우터 앞이라는 위치가 곧 성질이다 — 거절된 업로드는 Vault에 바이트를 남기지 않고, 거절된 sweep은 커밋을 남기지 않는다. 새 쓰기 라우트는 누가 기억해서가 아니라 **작성된 날부터** 덮인다(`POST /assets` 자신이 그 논거다). 마운트된 `/mcp`도 같은 이유로 덮인다 — 라우트 의존성이었다면 닿지 못했을 자리다.
 
   **왜 `Origin`이 아닌가.** `Sec-Fetch-*`는 forbidden header name이라 페이지가 넣지도, 바꾸지도, 지우지도 못한다. 그리고 그 값은 **주소가 아니라 관계**다 — 앱이 자기 scheme/host/port를 몰라도 된다. TLS를 끊는 프록시 뒤에서는 앱이 자기 오리진을 셋 다 모른다(앱은 `http` + 내부 호스트/포트를 보는데 브라우저는 공개 `https://wiki.example.com`을 보낸다). 그러니 `Origin` 허용목록은 **기본 꺼짐 설정**으로만 출하될 수 있고, 기본 꺼진 방어는 아무도 지키지 않는다. 이 프로젝트는 그 수업료를 이미 한 번 냈다 — 라운드 47이 `/mcp` 마운트에서 호스트 목록을 그대로 `allowed_origins`로 넘겨 **거절만 할 수 있는 검사**를 켜둔 것을 잡았다(`docs/AUDIT-ROUND-47.md`, `main.mount_mcp()`에서 수정됨). 거기서 고칠 수 있었던 이유는 MCP가 애초에 `WIKI_MCP_ALLOWED_HOSTS`를 **요구**하기 때문이고, 익명 브라우저 라우트에는 오리진을 매달 그런 설정이 없다.
 
@@ -61,7 +61,7 @@
 ## 4. 아키텍처 (기존 대비 추가되는 부분)
 
 ```
-wiki_api/
+moziwiki/
   storage/local.py        # (기존) SimpleRCS 래핑 — 위키링크 인덱싱에 재사용
   routers/pages.py         # (기존) /pages API
   routers/wiki.py          # (신규) 위키링크 조회, 최근 변경, HTML 뷰
@@ -69,7 +69,7 @@ wiki_api/
   templates/                # (신규) 서버렌더 HTML (Jinja2 없이 최소 f-string 또는 단일 템플릿)
 ```
 
-**실제 구현은 이 스케치와 다르다** (POC 착수 전 계획이라 확정이 아니었고, 사후 정정 없이 방치돼 있던 부분 — 여기서 정정): `wikilink.py`라는 별도 모듈은 만들어지지 않았고, 위키링크 파싱/렌더링은 `wiki_api/markup.py`(순수 함수: `extract_wikilinks`, `extract_tags` 등)와 `wiki_api/render.py`(mistune 플러그인 등록)에 나뉘어 구현됐다. `templates/` 디렉토리는 처음엔 없었고 단일 파일 `wiki_api/templates.py`(f-string 기반, §5.3.1의 원래 계획대로 템플릿 엔진 없음)로 구현됐으나, 이후 §5.3.1의 "결정 변경"대로 Jinja2로 옮기면서 결국 이 스케치가 그린 `templates/` 디렉토리 형태가 됐다(+ 환경 설정용 `wiki_api/templating.py`). 라우터도 `wiki.py`(JSON API)와 `views.py`(서버렌더 HTML)로 나뉘었다 — §7 작업 순서의 5번 항목이 예견한 대로. README.md의 "아키텍처 한눈에" 절이 실제 구조를 정확히 반영한다.
+**실제 구현은 이 스케치와 다르다** (POC 착수 전 계획이라 확정이 아니었고, 사후 정정 없이 방치돼 있던 부분 — 여기서 정정): `wikilink.py`라는 별도 모듈은 만들어지지 않았고, 위키링크 파싱/렌더링은 `moziwiki/markup.py`(순수 함수: `extract_wikilinks`, `extract_tags` 등)와 `moziwiki/render.py`(mistune 플러그인 등록)에 나뉘어 구현됐다. `templates/` 디렉토리는 처음엔 없었고 단일 파일 `moziwiki/templates.py`(f-string 기반, §5.3.1의 원래 계획대로 템플릿 엔진 없음)로 구현됐으나, 이후 §5.3.1의 "결정 변경"대로 Jinja2로 옮기면서 결국 이 스케치가 그린 `templates/` 디렉토리 형태가 됐다(+ 환경 설정용 `moziwiki/templating.py`). 라우터도 `wiki.py`(JSON API)와 `views.py`(서버렌더 HTML)로 나뉘었다 — §7 작업 순서의 5번 항목이 예견한 대로. README.md의 "아키텍처 한눈에" 절이 실제 구조를 정확히 반영한다.
 
 ### 4.1 위키링크/백링크 — 상태 없이
 
@@ -172,9 +172,9 @@ Slack 원문의 미결 사항("편집 로그를 DB/jsonl/text log 중 뭘로?")�
 
 옵시디언의 그래프 뷰처럼 위키 전체를 노드(페이지)/엣지([[위키링크]])로 시각화. 4.1의 백링크와 완전히 같은 계산을 "특정 페이지 하나"가 아니라 "전체"에 대해 한 번에 수행하는 것뿐이라 별도 인덱스 없이 그대로 확장된다 — `get_link_graph()`가 전체 페이지를 한 번만 훑어서(페이지당 `get_backlinks()`를 N번 부르는 것보다 저렴) 노드/엣지를 만든다(`storage/local.py`). 존재하지 않는 페이지로의 링크도 옵시디언처럼 별도 노드(점선)로 그려서 "만들기" 진입점이 되게 한다.
 
-렌더링은 새 의존성 없이 순수 SVG + 바닐라 JS로 만든 최소 force-directed layout(`wiki_api/templates/js/graph.js`, 당시엔 `views.py`의 `_GRAPH_SCRIPT` 상수) — D3/vis.js 같은 그래프 라이브러리를 새로 들이지 않는다(원칙 2). 원래 §5.3의 핵심 4개 화면에는 없던 추가 화면(`GET /graph-page`, JSON은 `GET /graph`)이지만 스코프 확장 비용이 낮아(로직 재사용 + 신규 의존성 0) 포함하기로 결정.
+렌더링은 새 의존성 없이 순수 SVG + 바닐라 JS로 만든 최소 force-directed layout(`moziwiki/templates/js/graph.js`, 당시엔 `views.py`의 `_GRAPH_SCRIPT` 상수) — D3/vis.js 같은 그래프 라이브러리를 새로 들이지 않는다(원칙 2). 원래 §5.3의 핵심 4개 화면에는 없던 추가 화면(`GET /graph-page`, JSON은 `GET /graph`)이지만 스코프 확장 비용이 낮아(로직 재사용 + 신규 의존성 0) 포함하기로 결정.
 
-**결정 변경 (그래프 뷰 리뉴얼)**: 위 "새 의존성 없이"는 이후 뒤집혔다. 옵시디언 그래프 뷰의 로컬 그래프/줌·팬/필터/그룹(태그)/힘 조절/고아 노드 토글까지 채우려면 순수 SVG+바닐라 JS 손코딩 비용이 기능 대비 너무 커졌고, 검증된 그래프 라이브러리(Cytoscape.js, 선택자 기반 필터링·순회 API가 이 용도에 정확히 맞음)로 교체했다. 원칙 2("새 의존성 없이") 자체를 폐기한 게 아니라 좁게 예외를 둔 것 — CDN이 아니라 `wiki_api/static/vendor/`에 self-host(제공 근거는 그 디렉토리의 README 참고)해서 "외부 서비스 없음" 원칙은 유지한다. `LinkGraph`/`GraphRead`에 `page_tags`(태그를 그래프 노드로 그리기 위한 페이지→태그 맵, `markup.extract_tags` 재사용)가 추가됐고, `GET /graph-page`가 `?focus=<path>&depth=N` 쿼리 파라미터로 로컬(N-hop) 그래프를 지원한다.
+**결정 변경 (그래프 뷰 리뉴얼)**: 위 "새 의존성 없이"는 이후 뒤집혔다. 옵시디언 그래프 뷰의 로컬 그래프/줌·팬/필터/그룹(태그)/힘 조절/고아 노드 토글까지 채우려면 순수 SVG+바닐라 JS 손코딩 비용이 기능 대비 너무 커졌고, 검증된 그래프 라이브러리(Cytoscape.js, 선택자 기반 필터링·순회 API가 이 용도에 정확히 맞음)로 교체했다. 원칙 2("새 의존성 없이") 자체를 폐기한 게 아니라 좁게 예외를 둔 것 — CDN이 아니라 `moziwiki/static/vendor/`에 self-host(제공 근거는 그 디렉토리의 README 참고)해서 "외부 서비스 없음" 원칙은 유지한다. `LinkGraph`/`GraphRead`에 `page_tags`(태그를 그래프 노드로 그리기 위한 페이지→태그 맵, `markup.extract_tags` 재사용)가 추가됐고, `GET /graph-page`가 `?focus=<path>&depth=N` 쿼리 파라미터로 로컬(N-hop) 그래프를 지원한다.
 
 ### 4.5 Vault 밖에서 들어온 편집 — 캡처 커밋 (2026-08-14)
 
@@ -203,7 +203,7 @@ Slack 원문의 미결 사항("편집 로그를 DB/jsonl/text log 중 뭘로?")�
 2. **네트워크 파일시스템이 그 다시읽기를 클라이언트 캐시로 답하는 경우.** 라운드 52는 "여기서는 재지 못했으므로 숫자로 주장하지 않는다"고만 적었고, 라운드 53이 실제 NFS 서버를 세워서 쟀다(ext4 볼륨을 export, NFSv3/TCP, `nolock`, `actimeo=60`, 라운드 51의 그 경합 하네스, 셀당 100회). 다른 클라이언트가 **길이가 같은 제자리 덮어쓰기**를 하면 write 32/100·delete 33/100이 파괴됐고, NFS 없는 같은 볼륨 대조군은 0/100이었다. 원자적 저장(임시파일+rename — 옵시디언·Dropbox·`--inplace` 없는 `rsync`)은 양쪽 다 0/100이라 실무에서 이보다 나쁘지 않다. `noac`/`actimeo=0`은 답이 아니고(그건 stat하는 코드의 답이다), open 앞의 `stat()`도 아니다(한 컨테이너 안 A/B에서 32→24, 33→27 — 노이즈라서 트리에 넣지 않았다). **Vault를 `nocto`로 마운트하면 안 된다** — 그러면 부분이 아니라 전부다(랜딩 후 0.0/0.5/2.0초 각각 20/20, 60 대 60). 나머지를 닫으려면 mtime 눈금보다 고운 변경 속성(NFSv4.2)이나 진짜 락이 필요하고, 그건 GPC-189 영역이다.
 3. **캡처의 읽기 창 안에서 쓰면서 `st_size`나 `st_mtime_ns`를 움직이는 외부 라이터 — 그 모양은 2026-08-28에 닫혔다.** 위 다섯째 갈래가 그것이다: 4MB를 연속으로 쏟는 프로듀서에서 읽은 앞부분을 커밋하던 것이 10/10에서 0/10이 됐고, 오탐은 13,573회·13,575회 실행에 0회다. **이 항목은 하루 동안 그냥 "닫혔다"고 적혀 있었다** — 검사가 보는 것은 "쓰는 중인 라이터"가 아니라 "수십 마이크로초짜리 읽기 창을 포화시키는 라이터"이므로, 그 문장은 코드보다 강한 주장이었다. 닫힌 것은 연속 프로듀서 한 모양이고, 평범한 임포터는 4번이 아니라 5번이다. **그리고 2026-08-29에 한 겹 더 좁혀졌다**: 길이도 타임스탬프도 바꾸지 않는 라이터는 `stat()`으로도, 읽은 바이트로도 볼 수 없다. `mmap`으로 1,000,001바이트 페이지를 제자리에서 고쳐 쓰는 라이터에 대고 캡처의 `open -> fstat -> read -> fstat`을 그대로 돌려 확인했다 — `st_size` 동일, `st_mtime_ns`가 **나노초까지 동일**, 읽은 길이도 크기와 일치해서 `moved`도 `grew`도 False인데, 읽힌 바이트는 두 상태가 섞인 것이었다. 다이제스트도 소용없다: 찢어진 읽기는 그 자체로 일관적이다. **그러므로 이 잔여물 목록은 분할이 아니라 실측된 예시들이고, 목록에 없는 모양이 그래서 커버된다는 뜻이 아니다.**
 4. **파일을 truncate한 채 창 전체를 붙들고 있는 외부 라이터 — 닫히지 않았고, 닫을 수 없다.** 셸 리다이렉션이 명령의 계산이 끝날 때까지 그러고 있으면 파일은 **전혀 움직이지 않으므로**, 그 순간 관측 가능한 어떤 것도 이것을 "누가 정말 비운 페이지"와 구별하지 못한다. 재실측: `write_page()` 10/10, `delete_page()` 10/10(라운드 52의 4/4 하네스는 4/4 그대로). 원리상 상한도 없다 — 라이터가 더 오래 멈춰 있으면 창이 그만큼 넓어질 뿐이다. 0바이트 캡처를 전부 거부하면 정직한 비우기까지 거부하게 되어 버그보다 나쁘다. 그래서 **막는 대신 말한다**: 라운드 52가 INFO 이상 로그 **0건**으로 쟀던 그 경로를 `_warn_if_the_capture_looks_torn()`이 이제 전부 WARNING으로 알린다(10/10, 10/10). 문서화된 위험과 숨은 위험의 차이가 그것이다.
-5. **청크 사이에 쉬는 외부 라이터(평범한 임포터) — 닫히지 않았고, 이 라운드가 바꾼 것은 없다.** 라운드 54 실측, 가장 평범한 셸 임포터 (`/bin/sh -c 'for i in $(seq 1 40); do echo "imported record $i"; sleep 0.02; done > p.md'`, 측정 케이던스 31.6ms, 캡처는 200ms 지점, 셀당 10회): 거부 **0/10**, 임포터 출력 전부 소실 **10/10**, 반쯤 쓰인 `(external edit)` 버전이 히스토리에 영구히 남는 것 **10/10** — `write_page()`·`delete_page()` 둘 다. 케이던스를 좁히면 라운드 52의 rename 직전 위트니스가 몇 번 걸리지만(4.8ms에서 1/10·2/10, 9.6ms에서 2/10·1/10) 5번 검사 자신은 어느 셀에서도 0/10이다 — 캡처 경로를 도는 `write_page()` 한 번이 30ms 쉼 안에 통째로 들어간다(라운드 54 실측, 1KB 페이지 200회: 중앙값 0.47ms, p95 0.61ms, 최악 1.63ms). 4번의 WARNING도 이것을 보지 못한다: 그 신호는 캡처 내용이 **비었을 때**만 울리고 여기 캡처는 킬로바이트다(라운드 54 실측 — 어떤 레벨에서도 로그 0건이었다). **rename 뒤에 한 번 더 stat하는 검사**를 재기 전에 쓰지 않고 재봤고, 답은 아니다: 호출이 끝나는 순간의 stat 한 번은 31.6ms 셸 임포터에 0/10, 청크마다 이름으로 다시 여는 임포터(`echo ... >> p.md`)에 0/10, 외부 라이터가 없을 때 0/10 — 조용하지만 아무것도 못 본다. 구조적인 이유가 있다: `>`는 리다이렉션 설정 때 truncate한 fd를 쥐고 있고 우리 rename이 그 아이노드를 **고아로 만들므로**, 프로듀서는 더 이상 어떤 경로에도 없는 파일에 계속 쓴다. 50ms 기다렸다 stat해도 셸 임포터는 여전히 0/10·0/10이고(이름으로 다시 여는 쪽만 9/10·10/10), 대신 **정직한 외부 저장**(임시파일+rename, 즉 옵시디언)이 호출 5ms 뒤든 30ms 뒤든 **네 셀 전부 10/10**으로 울린다. Vault 밖 편집은 이 저장소의 정상 경로이므로(§4.5 첫 문단), 그걸 전부 짖는 신호는 침묵보다 나쁘다. 막지도 알리지도 못하는 대신 **남기기는 한다**: 라운드 54부터 캡처가 커밋에 성공하면 INFO 한 줄을 남긴다(무엇을 몇 글자 커밋했는지, 그리고 이 호출이 그 파일을 곧 덮어쓰거나 지운다는 것). WARNING이 아닌 이유는 위와 같다 — 정직한 외부 편집마다 울리게 된다. 실측: 같은 셀이 로그 0건에서 10/10 기록으로 바뀌었고, WARNING은 여전히 0건이다. **그 10/10은 `caplog`의 핸들러 아래에서 잰 것이고, 배포되는 프로세스에서는 0건이었다** — 라운드 56 재측정. uvicorn의 기본 `LOGGING_CONFIG`는 `uvicorn`/`uvicorn.error`/`uvicorn.access` 셋만 선언하므로 루트 로거는 핸들러 0개·레벨 WARNING인 채로 남는다. 그래서 사라진 것은 하필 **이 항목이 고른 레벨**이다 — 4번의 WARNING은 `logging.lastResort`로 포맷 없이나마 나갔고, 이 완화만 통째로 없었다. 게다가 그 한 줄이 보이느냐가 `WIKI_MCP_TOKEN`에 달려 있었다: `mount_mcp()`가 import하는 `wiki_api.mcp_server`의 모듈 스코프 `MCPServer(...)`가 MCP SDK의 `configure_logging()`을 부르고, 그것이 부수효과로 `basicConfig`를 호출한다(실측, 이 잔여물 모양을 그대로 돌려서: MCP 꺼짐 0/1, 켜짐 1/1). 무언의 데이터 손실에 대한 이 항목의 유일한 감사 흔적이 무관한 설정 하나에 매달려 있었다는 뜻이다. 라운드 56부터 `main.py`의 `_configure_logging()`이 `mount_mcp()`보다 **먼저** 루트를 잡고, `WIKI_LOG_LEVEL`(기본 `INFO`)이 유일한 다이얼이다 — 실제 `uvicorn wiki_api.main:app` 프로세스에서 MCP 꺼짐·켜짐 양쪽 모두 캡처 줄이 stderr에 나오는 것을 확인했다. **대가는 정직하게 적어둔다: `WIKI_LOG_LEVEL`을 INFO 위로 올리면 이 잔여물의 유일한 완화가 꺼진다**(실측 — `WARNING`으로 두면 같은 시나리오에서 캡처 줄이 사라진다).
+5. **청크 사이에 쉬는 외부 라이터(평범한 임포터) — 닫히지 않았고, 이 라운드가 바꾼 것은 없다.** 라운드 54 실측, 가장 평범한 셸 임포터 (`/bin/sh -c 'for i in $(seq 1 40); do echo "imported record $i"; sleep 0.02; done > p.md'`, 측정 케이던스 31.6ms, 캡처는 200ms 지점, 셀당 10회): 거부 **0/10**, 임포터 출력 전부 소실 **10/10**, 반쯤 쓰인 `(external edit)` 버전이 히스토리에 영구히 남는 것 **10/10** — `write_page()`·`delete_page()` 둘 다. 케이던스를 좁히면 라운드 52의 rename 직전 위트니스가 몇 번 걸리지만(4.8ms에서 1/10·2/10, 9.6ms에서 2/10·1/10) 5번 검사 자신은 어느 셀에서도 0/10이다 — 캡처 경로를 도는 `write_page()` 한 번이 30ms 쉼 안에 통째로 들어간다(라운드 54 실측, 1KB 페이지 200회: 중앙값 0.47ms, p95 0.61ms, 최악 1.63ms). 4번의 WARNING도 이것을 보지 못한다: 그 신호는 캡처 내용이 **비었을 때**만 울리고 여기 캡처는 킬로바이트다(라운드 54 실측 — 어떤 레벨에서도 로그 0건이었다). **rename 뒤에 한 번 더 stat하는 검사**를 재기 전에 쓰지 않고 재봤고, 답은 아니다: 호출이 끝나는 순간의 stat 한 번은 31.6ms 셸 임포터에 0/10, 청크마다 이름으로 다시 여는 임포터(`echo ... >> p.md`)에 0/10, 외부 라이터가 없을 때 0/10 — 조용하지만 아무것도 못 본다. 구조적인 이유가 있다: `>`는 리다이렉션 설정 때 truncate한 fd를 쥐고 있고 우리 rename이 그 아이노드를 **고아로 만들므로**, 프로듀서는 더 이상 어떤 경로에도 없는 파일에 계속 쓴다. 50ms 기다렸다 stat해도 셸 임포터는 여전히 0/10·0/10이고(이름으로 다시 여는 쪽만 9/10·10/10), 대신 **정직한 외부 저장**(임시파일+rename, 즉 옵시디언)이 호출 5ms 뒤든 30ms 뒤든 **네 셀 전부 10/10**으로 울린다. Vault 밖 편집은 이 저장소의 정상 경로이므로(§4.5 첫 문단), 그걸 전부 짖는 신호는 침묵보다 나쁘다. 막지도 알리지도 못하는 대신 **남기기는 한다**: 라운드 54부터 캡처가 커밋에 성공하면 INFO 한 줄을 남긴다(무엇을 몇 글자 커밋했는지, 그리고 이 호출이 그 파일을 곧 덮어쓰거나 지운다는 것). WARNING이 아닌 이유는 위와 같다 — 정직한 외부 편집마다 울리게 된다. 실측: 같은 셀이 로그 0건에서 10/10 기록으로 바뀌었고, WARNING은 여전히 0건이다. **그 10/10은 `caplog`의 핸들러 아래에서 잰 것이고, 배포되는 프로세스에서는 0건이었다** — 라운드 56 재측정. uvicorn의 기본 `LOGGING_CONFIG`는 `uvicorn`/`uvicorn.error`/`uvicorn.access` 셋만 선언하므로 루트 로거는 핸들러 0개·레벨 WARNING인 채로 남는다. 그래서 사라진 것은 하필 **이 항목이 고른 레벨**이다 — 4번의 WARNING은 `logging.lastResort`로 포맷 없이나마 나갔고, 이 완화만 통째로 없었다. 게다가 그 한 줄이 보이느냐가 `WIKI_MCP_TOKEN`에 달려 있었다: `mount_mcp()`가 import하는 `moziwiki.mcp_server`의 모듈 스코프 `MCPServer(...)`가 MCP SDK의 `configure_logging()`을 부르고, 그것이 부수효과로 `basicConfig`를 호출한다(실측, 이 잔여물 모양을 그대로 돌려서: MCP 꺼짐 0/1, 켜짐 1/1). 무언의 데이터 손실에 대한 이 항목의 유일한 감사 흔적이 무관한 설정 하나에 매달려 있었다는 뜻이다. 라운드 56부터 `main.py`의 `_configure_logging()`이 `mount_mcp()`보다 **먼저** 루트를 잡고, `WIKI_LOG_LEVEL`(기본 `INFO`)이 유일한 다이얼이다 — 실제 `uvicorn moziwiki.main:app` 프로세스에서 MCP 꺼짐·켜짐 양쪽 모두 캡처 줄이 stderr에 나오는 것을 확인했다. **대가는 정직하게 적어둔다: `WIKI_LOG_LEVEL`을 INFO 위로 올리면 이 잔여물의 유일한 완화가 꺼진다**(실측 — `WARNING`으로 두면 같은 시나리오에서 캡처 줄이 사라진다).
 
 ### 4.6 reconcile 스윕 — 아무도 다시 저장하지 않는 페이지 (2026-08-14)
 
@@ -337,7 +337,7 @@ notes/Foo.md 와 a/notes/Foo.md 가 둘 다 있을 때
 
   **무엇이 바뀌었나.** 위 문장의 `.xlsx`는 이제 404가 아니다. `EMBEDDABLE_EXTENSIONS`에 다섯 번째 종류 `OFFICE_EXTENSIONS = (".xlsx", ".docx")`가 붙었고, `![[report.xlsx]]`는 파일 링크로 렌더되며, 클릭하면 파일 내용을 읽어 보여주는 다이얼로그가 열린다(다운로드 버튼 포함). `.xls`·`.doc`는 **계속 404다** — 이건 봐주기가 아니라 같은 규칙의 같은 답이다(아래).
 
-  **왜.** ④가 이 집합의 판정 기준을 "브라우저가 인라인으로 그리느냐"가 아니라 **"이 앱이 보여줄 방법이 있느냐"**로 적어뒀다. 2026-08-18에 `.xlsx`의 답이 "없다"였던 것은 스프레드시트를 읽는 코드가 없었기 때문이지 형식 때문이 아니었다. `wiki_api/office.py`(표준 라이브러리만; `zipfile` + `xml.etree`)가 OOXML을 **데이터로** 읽고 `_macros.html`이 그리는 지금, 답은 "있다"로 바뀌었다. 그래서 이것은 **④의 규칙을 뒤집는 게 아니라 그 규칙을 새 사실에 적용한 결과**다. `.zip`·`.csv`·`.xls`·`.doc`가 그대로 404인 이유도 같은 문장 하나다 — 읽는 코드가 없다.
+  **왜.** ④가 이 집합의 판정 기준을 "브라우저가 인라인으로 그리느냐"가 아니라 **"이 앱이 보여줄 방법이 있느냐"**로 적어뒀다. 2026-08-18에 `.xlsx`의 답이 "없다"였던 것은 스프레드시트를 읽는 코드가 없었기 때문이지 형식 때문이 아니었다. `moziwiki/office.py`(표준 라이브러리만; `zipfile` + `xml.etree`)가 OOXML을 **데이터로** 읽고 `_macros.html`이 그리는 지금, 답은 "있다"로 바뀌었다. 그래서 이것은 **④의 규칙을 뒤집는 게 아니라 그 규칙을 새 사실에 적용한 결과**다. `.zip`·`.csv`·`.xls`·`.doc`가 그대로 404인 이유도 같은 문장 하나다 — 읽는 코드가 없다.
 
   **그래서 `SERVABLE_EXTENSIONS`를 만들지 않았다.** D5 원문이 예고한 그 분할은 "보여줄 수 없는 파일을 내려받게 해주려면" 필요한 것인데, 여기서는 보여줄 수 있게 되었다. 분할을 지금 도입하면 **내용이 같은 상수 둘**을 만들게 되고, 그게 정확히 §4.8이 "조용히 어긋나는 방법 그 자체"라고 부른 것이다. 분할이 필요해지는 시점은 따로 있다: **읽을 수는 없지만 내려받게는 해주고 싶은 형식**(예: `.zip`)이 처음 생기는 날. 그날이 오기 전까지 이 예고는 열려 있고, 그날 이 문단이 근거가 된다.
 
@@ -739,7 +739,7 @@ GitHub Wiki 저장소를 `WIKI_ROOT`로 두면 변환 없이 열려야 한다. �
 GitHub Wiki는 그 자체가 git 저장소다. 거기에 SimpleRCS 이력을 따로 쌓으면 같은 페이지의 과거가 둘로 갈린다. 그래서 `GitFileStorage`(`storage/git.py`)가 `LocalFileStorage`의 이력 부분만 git으로 바꾼다. 링크·검색·첨부·경로 검사는 그대로 물려받는다.
 
 - **선택은 `WIKI_VERSIONING`.** `auto`(기본)는 `WIKI_ROOT`가 git 저장소이고 `.srcs` 이력이 없을 때만 git을 쓴다. 이미 SimpleRCS 이력이 있는 Vault를 git으로도 백업하던 경우, 그 이력이 화면에서 사라지면 안 되기 때문이다.
-- **버전은 커밋 해시 앞 12자리.** 순번(1.0, 1.1)은 pull로 앞선 커밋이 들어오면 밀리고, 그러면 `If-Match`가 오래된 편집을 통과시킨다.
+- **버전은 커밋 해시 앞 12자리.** 순번(1.0, 1.1)은 pull로 앞선 커밋이 들어오면 밀리고, 그러면 `If-Match`가 오래된 편집을 통과시킨다. 화면에는 GitHub처럼 7자리만 보이고, 주소와 `If-Match`는 12자리를 쓴다.
 - **저장 하나가 커밋 하나이고, 그 페이지만 담는다.** 다른 파일이 스테이징돼 있어도 건드리지 않는다. 위키 밖에서 고친 내용은 §4.5와 같이 `(external edit)` 커밋으로 먼저 남긴다. 커밋이 실패하면 파일을 되돌린다.
 - **작성자와 커미터는 같은 사람이다.** GitHub Wiki를 웹에서 고쳤을 때와 같은 모양이다(gollum 위키의 웹 편집 177건 모두 둘이 같고 서명이 없었다). 이름을 비운 저장은 `WIKI_DEFAULT_AUTHOR`로 남는다. 로그인은 아직 없으므로 본인 확인이 아니다.
 - **이동은 한 커밋에서 지우고 더한다.** `git log --follow`가 이력을 이어 가려면 그래야 한다. SimpleRCS와 달리, 지워진 페이지가 있던 경로로도 옮길 수 있다. 옛 커밋은 저장소에 남는다.
@@ -801,7 +801,7 @@ GET /recent-changes?limit=50   # 위키 전역, 최신순
 
 **결정 추가 (편집 화면이 누가 쓰는지 묻는다, 2026-09-01)**: 편집 화면에 이름 칸 하나를 넣는다 — 툴바의 편집 요약 왼쪽, 라벨 있는 평범한 `<input>`.
 
-**이 화면은 이 앱에서 유일하게 안 묻는 쓰기 표면이었다.** `PUT /pages/{path}`는 처음부터 `X-Wiki-Author`를 받았고, curl 호출자는 손으로 붙이고, MCP는 저자를 **필수로 요구하고 검증까지 한다**(`mcp_server._checked_author`). 그 검증의 근거로 적혀 있는 문장이 "`.srcs` 히스토리는 사후에 amend할 수 없다"인데, **그 논거가 아예 안 보내지고 있던 이름에는 한 번도 적용되지 않았다** — `edit_save.js`는 헤더를 `Content-Type`과 `If-Match` 계열로만 만들었고(`grep X-Wiki-Author wiki_api/templates/` 결과 0건), 그래서 `get_author()`의 폴백이 브라우저로 한 모든 사람의 편집을 `anonymous`로 만들었다. 라이브 vault 실측: `mingi` 이름이 붙은 커밋은 전부 API·MCP 경로이고, 이 에디터가 출하된 **뒤에** 브라우저로 쓴 것까지 `anonymous`다.
+**이 화면은 이 앱에서 유일하게 안 묻는 쓰기 표면이었다.** `PUT /pages/{path}`는 처음부터 `X-Wiki-Author`를 받았고, curl 호출자는 손으로 붙이고, MCP는 저자를 **필수로 요구하고 검증까지 한다**(`mcp_server._checked_author`). 그 검증의 근거로 적혀 있는 문장이 "`.srcs` 히스토리는 사후에 amend할 수 없다"인데, **그 논거가 아예 안 보내지고 있던 이름에는 한 번도 적용되지 않았다** — `edit_save.js`는 헤더를 `Content-Type`과 `If-Match` 계열로만 만들었고(`grep X-Wiki-Author moziwiki/templates/` 결과 0건), 그래서 `get_author()`의 폴백이 브라우저로 한 모든 사람의 편집을 `anonymous`로 만들었다. 라이브 vault 실측: `mingi` 이름이 붙은 커밋은 전부 API·MCP 경로이고, 이 에디터가 출하된 **뒤에** 브라우저로 쓴 것까지 `anonymous`다.
 
 **보이고, 매 저장마다 편집 가능해야 한다 — 기억해서 찍는 값이 아니다.** 근거는 이 문서에 이미 적혀 있다: §4.5의 캡처 커밋은 작성자가 `(external edit)`이고 **"저장을 누른 사람 이름이 아니다"**, 그 사람이 한 편집이 아니기 때문이다. §9.5의 스냅샷도 같은 이유로 사람이 아니라 도구에 귀속된다. 저자 모르게 스토리지에서 꺼내 요청에 붙이는 이름은 **그 실수를 한 층 위에서 되풀이하는 것**이다 — 공용 브라우저라면 앞사람 이름이 남의 편집에 서명된다. 그래서 기억된 값은 **칸을 프리필**하고(저장을 누르려는 사람 눈앞에서, 언제든 지울 수 있게), 그 밖의 어떤 경로로도 요청에 붙지 않는다. `edit_save.js`가 읽는 것은 이 `<input>` 하나다.
 
@@ -817,7 +817,7 @@ GET /recent-changes?limit=50   # 위키 전역, 최신순
 
 **결정 추가 (되돌리기: 버전 화면의 "이 버전으로 편집", 2026-09-01)**: 버전 관리가 이 프로젝트의 전부인데, 옛 버전으로 되돌리는 방법이 어느 표면에도 없었다. 그걸 링크 하나와 쿼리 파라미터 하나로 넣는다 — `GET /wiki/{path}/edit?version=1.0`.
 
-**없던 것은 기능이 아니라 출구였다.** SimpleRCS는 이 프로젝트의 유일한 버전 관리(원칙 1)이고, §4.2의 히스토리·diff부터 §5.3의 화면 목록까지 이 문서의 상당 부분이 페이지별 히스토리 위에 서 있다. 그런데 `revert`/`restore`/`rollback`은 **라우트 0개, 템플릿 0개, MCP 도구 0개**였다. `version.html`은 옛 내용을 `<pre>`에 그려놓고 링크 둘(페이지로, 히스토리로)만 내줬을 뿐 `<form>`도 `<button>`도 없었다 — 즉 되돌리기란 브라우저에서 텍스트를 긁어 편집 화면에 손으로 붙여넣는 일이었다. 그 상태가 특히 나빴던 이유는 이 문서가 되돌릴 **필요**를 이미 스스로 적어뒀기 때문이다: §4.5 잔여물 5는 캡처 커밋이 잃은 내용 없이도 **"없던 일을 적은 버전"을 영구히** 남길 수 있다고 재놓고, 사람이 그걸 지우는 방법은 한 줄도 두지 않았다. 그리고 `wiki_api/routers/pages.py`의 `_VERSION_ETAG_RESPONSE_HEADER`는 그 사이 내내 OpenAPI 스펙에서 클라이언트에게 "이 내용을 **되돌리기로 다시 PUT**할 때는 라이브 페이지의 ETag가 필요하다"고 설명하고 있었다 — 공개된 계약이 이 앱 어디에도 없는 절차를 안내하고 있었다는 뜻이다.
+**없던 것은 기능이 아니라 출구였다.** SimpleRCS는 이 프로젝트의 유일한 버전 관리(원칙 1)이고, §4.2의 히스토리·diff부터 §5.3의 화면 목록까지 이 문서의 상당 부분이 페이지별 히스토리 위에 서 있다. 그런데 `revert`/`restore`/`rollback`은 **라우트 0개, 템플릿 0개, MCP 도구 0개**였다. `version.html`은 옛 내용을 `<pre>`에 그려놓고 링크 둘(페이지로, 히스토리로)만 내줬을 뿐 `<form>`도 `<button>`도 없었다 — 즉 되돌리기란 브라우저에서 텍스트를 긁어 편집 화면에 손으로 붙여넣는 일이었다. 그 상태가 특히 나빴던 이유는 이 문서가 되돌릴 **필요**를 이미 스스로 적어뒀기 때문이다: §4.5 잔여물 5는 캡처 커밋이 잃은 내용 없이도 **"없던 일을 적은 버전"을 영구히** 남길 수 있다고 재놓고, 사람이 그걸 지우는 방법은 한 줄도 두지 않았다. 그리고 `moziwiki/routers/pages.py`의 `_VERSION_ETAG_RESPONSE_HEADER`는 그 사이 내내 OpenAPI 스펙에서 클라이언트에게 "이 내용을 **되돌리기로 다시 PUT**할 때는 라이브 페이지의 ETag가 필요하다"고 설명하고 있었다 — 공개된 계약이 이 앱 어디에도 없는 절차를 안내하고 있었다는 뜻이다.
 
 **화면이 아니라 링크다.** 늘어난 것: `version.html`의 meta 줄에 세 번째 `<a>` 하나, `edit_page_view`에 `Query(alias="version")` 파라미터 하나, `edit_page.html`에 배너 한 줄과 편집 요약 프리필. **새 화면 0개, 새 쓰기 경로 0개, 새 스토리지 메서드 0개, 새 JS 0바이트.** JS 없이 그대로 동작한다(§5.3의 서버렌더 원칙) — 링크와 폼 필드일 뿐이고, 스크립트를 꺼도 편집 화면은 옛 내용이 든 textarea로 열린다. 오히려 `views.py`는 이 커밋으로 **줄어들었다**: `version_view`가 인라인으로 갖고 있던 여섯 갈래 에러 사다리(라운드 7·8·10·12가 각각 한 갈래씩 채운 것)를 `_version_or_error_page` 하나로 옮겨 두 화면이 공유한다. 사다리 사본을 만들지 않은 것이 이 배치에서 실제로 가장 조심한 부분이다.
 
@@ -833,7 +833,7 @@ GET /recent-changes?limit=50   # 위키 전역, 최신순
 
 **§5.3의 "화면 4개만 ... 이 이상 UI에 시간 쓰지 않는다 — 원칙 2"는 이 항목을 거절할 근거가 아니었다.** 세 가지 이유이고 세 번째가 핵심이다. 첫째, 그 문장은 이 절에서 **2026-08-31에 이미 뒤집혔다**(바로 위 블록). 둘째, 실제로 출하된 것을 세면 그 예산은 오래전에 다 쓰였다 — 서버렌더 화면 **9개**(목록, 보기, 편집, 히스토리, 버전, 태그 인덱스, 최근 변경, 검색, 그래프), 거기에 Office 첨부 미리보기 모달, 그리고 `templates/js/editor.js` **43,228바이트**(툴바·`[[` 자동완성·좌우 분할 실시간 미리보기·드래그앤드롭 첨부 업로드)와 `templates/js/office_preview.js` **49,710바이트**. 셋째, 그래서 남는 사실은 이것이다: **그 예산은 원칙 1을 사람이 실제로 쓸 수 있게 만드는 단 하나의 화면만 빼고 어디에나 쓰였다.** 이 위키가 SimpleRCS 위에 서 있다는 것이 저자에게 실질적으로 의미하는 바는 "잘못 쓰인 것을 되돌릴 수 있다"인데, 표 서식 버튼과 실시간 미리보기가 들어가는 동안 그 하나가 없었다. 이번 항목의 비용은 링크 1개·쿼리 파라미터 1개·배너 1줄이고, 이미 지출된 어느 항목보다도 작다.
 
-**남는 격차 1 — MCP 비대칭이 거꾸로 돌고 있고, 이번 라운드가 그걸 더 벌렸다.** 에이전트 표면(`wiki_api/mcp_server.py`, 도구 13개)에는 `create_page`·`update_page`·`move_page`·`reconcile`이 있는데 **히스토리를 나열하는 도구도, 특정 버전을 읽는 도구도 없다.** 즉 §4.5가 경고하는 그 나쁜 `(external edit)` 캡처를 실제로 **유발할 수 있는** 표면이 그걸 되돌릴 수는 없다. `external_changes`가 문제 항목마다 `version`을 보고하면서도 그 문자열로 내용을 가져올 방법을 주지 않는 것이 이 격차의 가장 선명한 모양이다. 닫으려면 `get_history` + `read_version`이 **쌍이어야 한다** — 반쪽은 쓸모없는 정도가 아니라 **함정이다.** 목록만 있으면 무엇을 되돌릴지 고를 수 없고, `read_version`만 있으면 에이전트가 손에 쥔 버전 문자열은 `read_page`·`get_recent_changes`·`external_changes`가 주는 것뿐인데 **그 셋은 전부 HEAD만 이름 부른다**(실측). 즉 반쪽만 넣으면 에이전트가 할 수 있는 "되돌리기"는 HEAD로 되돌리는 것, 곧 아무것도 바꾸지 않으면서 "되돌렸다"고 적는 커밋이다 — 이번 배치가 `from_version != version` 조건으로 사람 쪽에서 막은 바로 그 거짓 기록을, 에이전트 쪽에 다시 만드는 셈이다. **이번 라운드에는 넣지 않았다**: MCP 도구는 에이전트가 보는 표면 계약이라 도구 설명·에러 매핑·인자 검증까지 딸린 별도 작업이고, 이 배치는 링크 한 줄짜리 UI 변경이다. 격차로 적어두는 쪽이 반쪽 도구를 서둘러 넣는 것보다 낫다.
+**남는 격차 1 — MCP 비대칭이 거꾸로 돌고 있고, 이번 라운드가 그걸 더 벌렸다.** 에이전트 표면(`moziwiki/mcp_server.py`, 도구 13개)에는 `create_page`·`update_page`·`move_page`·`reconcile`이 있는데 **히스토리를 나열하는 도구도, 특정 버전을 읽는 도구도 없다.** 즉 §4.5가 경고하는 그 나쁜 `(external edit)` 캡처를 실제로 **유발할 수 있는** 표면이 그걸 되돌릴 수는 없다. `external_changes`가 문제 항목마다 `version`을 보고하면서도 그 문자열로 내용을 가져올 방법을 주지 않는 것이 이 격차의 가장 선명한 모양이다. 닫으려면 `get_history` + `read_version`이 **쌍이어야 한다** — 반쪽은 쓸모없는 정도가 아니라 **함정이다.** 목록만 있으면 무엇을 되돌릴지 고를 수 없고, `read_version`만 있으면 에이전트가 손에 쥔 버전 문자열은 `read_page`·`get_recent_changes`·`external_changes`가 주는 것뿐인데 **그 셋은 전부 HEAD만 이름 부른다**(실측). 즉 반쪽만 넣으면 에이전트가 할 수 있는 "되돌리기"는 HEAD로 되돌리는 것, 곧 아무것도 바꾸지 않으면서 "되돌렸다"고 적는 커밋이다 — 이번 배치가 `from_version != version` 조건으로 사람 쪽에서 막은 바로 그 거짓 기록을, 에이전트 쪽에 다시 만드는 셈이다. **이번 라운드에는 넣지 않았다**: MCP 도구는 에이전트가 보는 표면 계약이라 도구 설명·에러 매핑·인자 검증까지 딸린 별도 작업이고, 이 배치는 링크 한 줄짜리 UI 변경이다. 격차로 적어두는 쪽이 반쪽 도구를 서둘러 넣는 것보다 낫다.
 
 **남는 격차 2 — 되돌리기가 가장 필요한 손상에서 막다른 길이다.** 라이브 `.md`가 유효한 UTF-8이 아니면 `edit_page_view`의 `PageEncodingError` 분기가 `?version=`을 보기도 전에 **422**를 돌려준다. 버전 화면은 그때도 멀쩡히 열리고(`get_version()`은 `.srcs` 히스토리를 `errors="replace"`로 디코드한다) 이 링크를 제안하는데, 편집기는 거절한다 — 즉 **되돌릴 이유가 가장 큰 손상이 이 경로가 못 다루는 유일한 경우**다. 지금으로선 422가 정직한 답이기는 하다: 이 화면의 저장은 라이브 페이지의 ETag로 쓰는데, 아무도 디코드할 수 없는 내용에는 줄 ETag가 없다. 가드 테스트 하나가 이 막다른 길을 통째로 못박아 둔다(버전 화면 200 + 링크 있음, 편집 422, `<textarea>` 없음) — 나중에 이걸 정상 동작으로 오해하지 않게.
 
@@ -846,9 +846,9 @@ GET /recent-changes?limit=50   # 위키 전역, 최신순
 
 이 결정으로 늘어나는 의존성은 `mistune` 1개뿐이다(프로젝트 전체의 순증가 목록은 §6).
 
-**결정 변경 (템플릿 엔진 도입)**: §5.3의 "템플릿 엔진 없이 f-string"은 이후 뒤집혔다. HTML은 이제 Jinja2 템플릿(`wiki_api/templates/`, 환경 설정은 `wiki_api/templating.py`)으로 렌더한다.
+**결정 변경 (템플릿 엔진 도입)**: §5.3의 "템플릿 엔진 없이 f-string"은 이후 뒤집혔다. HTML은 이제 Jinja2 템플릿(`moziwiki/templates/`, 환경 설정은 `moziwiki/templating.py`)으로 렌더한다.
 
-뒤집은 이유는 코드량이나 가독성이 아니라 **이스케이프의 기본값**이다. f-string 보간은 그 자리에서 `html.escape()`를 호출해야만 안전하고, 안 하면 조용히 XSS가 된다 — 리뷰에서도 브라우저에서도 멀쩡해 보이는 종류의 실패다. 이 프로젝트는 실제로 그 버그를 냈다: 페이지 경로에 `</script><img src=x onerror=...>`를 넣으면 편집 화면의 인라인 스크립트 블록을 조기 종료시키고 페이로드가 실행됐다(`templating.json_for_script` docstring에 전말). 감사 라운드에서 반복적으로 잡힌 이스케이프 누락 계열 이슈들도 같은 뿌리다. Jinja2는 기본이 이스케이프이고, 진짜 raw HTML이 필요한 자리는 명시적으로 표시해야 한다 — 결과적으로 "신뢰한다"고 선언하는 지점이 한 파일(`wiki_api/templating.py`)로 모였고, 전부 `# noqa: S704` + 근거 주석이 붙어 있다. 이 문장은 원래 그 지점을 "4곳"으로 셌고 실측해서 "6곳"으로 고쳤는데, 그 6도 정적 자산 두 개(`OFFICE_CSS`, `OFFICE_PREVIEW_JS`)가 늘면서 같이 썩었다 — "정적 자산이 하나 늘 때마다 숫자만 썩는다"고 써 놓고 숫자를 남겨 둔 문장이 두 번째로 자기 예측대로 틀린 것이다. **그래서 이제 여기에 개수를 적지 않는다**: 세야 하면 `grep -c "Markup(" wiki_api/templating.py`이고, 강제되는 것은 개수가 아니라 그 성질이다 — `tests/test_main.py::test_every_markup_call_is_a_declared_trust_boundary`. 템플릿 쪽에는 같은 일을 하는 `|safe`가 `view_page.html`에 둘 있고(렌더된 본문 HTML, TOC 항목 텍스트) 각각 바로 위 주석에 근거가 적혀 있는데, 파이썬만 훑는 위 테스트는 그 둘을 보지 못한다.
+뒤집은 이유는 코드량이나 가독성이 아니라 **이스케이프의 기본값**이다. f-string 보간은 그 자리에서 `html.escape()`를 호출해야만 안전하고, 안 하면 조용히 XSS가 된다 — 리뷰에서도 브라우저에서도 멀쩡해 보이는 종류의 실패다. 이 프로젝트는 실제로 그 버그를 냈다: 페이지 경로에 `</script><img src=x onerror=...>`를 넣으면 편집 화면의 인라인 스크립트 블록을 조기 종료시키고 페이로드가 실행됐다(`templating.json_for_script` docstring에 전말). 감사 라운드에서 반복적으로 잡힌 이스케이프 누락 계열 이슈들도 같은 뿌리다. Jinja2는 기본이 이스케이프이고, 진짜 raw HTML이 필요한 자리는 명시적으로 표시해야 한다 — 결과적으로 "신뢰한다"고 선언하는 지점이 한 파일(`moziwiki/templating.py`)로 모였고, 전부 `# noqa: S704` + 근거 주석이 붙어 있다. 이 문장은 원래 그 지점을 "4곳"으로 셌고 실측해서 "6곳"으로 고쳤는데, 그 6도 정적 자산 두 개(`OFFICE_CSS`, `OFFICE_PREVIEW_JS`)가 늘면서 같이 썩었다 — "정적 자산이 하나 늘 때마다 숫자만 썩는다"고 써 놓고 숫자를 남겨 둔 문장이 두 번째로 자기 예측대로 틀린 것이다. **그래서 이제 여기에 개수를 적지 않는다**: 세야 하면 `grep -c "Markup(" moziwiki/templating.py`이고, 강제되는 것은 개수가 아니라 그 성질이다 — `tests/test_main.py::test_every_markup_call_is_a_declared_trust_boundary`. 템플릿 쪽에는 같은 일을 하는 `|safe`가 `view_page.html`에 둘 있고(렌더된 본문 HTML, TOC 항목 텍스트) 각각 바로 위 주석에 근거가 적혀 있는데, 파이썬만 훑는 위 테스트는 그 둘을 보지 못한다.
 
 원칙 2에 대한 예외로 볼 필요는 없다. 원칙 2가 막는 건 무게(빌드 스텝, JS 프레임워크, 별도 런타임 서비스)인데 Jinja2는 그중 어느 것도 늘리지 않는다 — §4.4의 Cytoscape.js와 달리 여기서 늘어난 건 순수 파이썬 의존성 1개뿐이다. 부수적으로 CSS가 f-string 밖으로 나와 실제 `.css` 파일이 되면서 중괄호 이중화(`{{`/`}}`)가 사라졌고, 인라인 JS 두 개도 실제 `.js` 파일이 됐다.
 
@@ -881,19 +881,19 @@ GET /recent-changes?limit=50   # 위키 전역, 최신순
 - `%%comment%%` — 렌더링에서 제거
 - `![[Page Name]]` 노트 임베드, `![[image.png]]` 이미지 임베드 (정적 파일 서빙 라우트 하나 필요)
 
-**정정(2026-08-10, 전수조사 4차)**: 이 절 헤더에 예전에 "정규식 전/후처리로 저비용 구현 (위키링크와 같은 패턴)"이라는 문구가 있었는데, 실제 구현과 반대다. `wiki_api/render.py`/`wiki_api/markup.py`의 모듈 docstring이 명시하듯, 위키링크/임베드/태그/코멘트는 **mistune 인라인 플러그인**으로 구현됐다 — 순수 텍스트 정규식 치환은 mistune이 코드펜스를 인식하기 *전에* 돌기 때문에 코드펜스 안의 `[[not a link]]`까지 잘못 치환하는 정확성 버그이지, 스타일 선택 문제가 아니라는 게 그 docstring의 요지. (`markup.py`의 `extract_wikilinks`/`extract_tags`만 정규식 패스인데, 이건 렌더링용이 아니라 백링크/`links` 필드 계산용 별도 목적 함수라 무관.) 문구를 실제 구현에 맞게 수정.
+**정정(2026-08-10, 전수조사 4차)**: 이 절 헤더에 예전에 "정규식 전/후처리로 저비용 구현 (위키링크와 같은 패턴)"이라는 문구가 있었는데, 실제 구현과 반대다. `moziwiki/render.py`/`moziwiki/markup.py`의 모듈 docstring이 명시하듯, 위키링크/임베드/태그/코멘트는 **mistune 인라인 플러그인**으로 구현됐다 — 순수 텍스트 정규식 치환은 mistune이 코드펜스를 인식하기 *전에* 돌기 때문에 코드펜스 안의 `[[not a link]]`까지 잘못 치환하는 정확성 버그이지, 스타일 선택 문제가 아니라는 게 그 docstring의 요지. (`markup.py`의 `extract_wikilinks`/`extract_tags`만 정규식 패스인데, 이건 렌더링용이 아니라 백링크/`links` 필드 계산용 별도 목적 함수라 무관.) 문구를 실제 구현에 맞게 수정.
 
-`![[Page Name]]` 노트 임베드는 애초 계획("재귀 렌더 + 순환 참조 가드 필요")과 달리, 실제로는 재귀 렌더링 없이 "임베드된 노트로 이동" 링크만 렌더하는 것으로 결정이 바뀌었다 — 순환 참조 가드까지 포함한 진짜 재귀 렌더는 POC 스코프 대비 비용이 커서(`wiki_api/render.py`의 `_make_embed_renderer` 주석 참고), §4.4의 그래프 뷰 라이브러리 교체처럼 "결정 변경"으로 명시했어야 했는데 누락돼 있었다 — 지금 정정.
+`![[Page Name]]` 노트 임베드는 애초 계획("재귀 렌더 + 순환 참조 가드 필요")과 달리, 실제로는 재귀 렌더링 없이 "임베드된 노트로 이동" 링크만 렌더하는 것으로 결정이 바뀌었다 — 순환 참조 가드까지 포함한 진짜 재귀 렌더는 POC 스코프 대비 비용이 커서(`moziwiki/render.py`의 `_make_embed_renderer` 주석 참고), §4.4의 그래프 뷰 라이브러리 교체처럼 "결정 변경"으로 명시했어야 했는데 누락돼 있었다 — 지금 정정.
 
 **Tier 2.5 — 콜아웃 (결정: 포함)**
-- `> [!note]`, `> [!abstract]`, `> [!info]`, `> [!tip]`, `> [!success]`, `> [!question]`, `> [!warning]`, `> [!failure]`, `> [!danger]`, `> [!bug]`, `> [!example]`, `> [!quote]`, `> [!todo]` 13종 지원 — Obsidian 기본 제공 타입 사실상 전체(`wiki_api/callout.py`의 `_KNOWN_TYPES`). 미지정 타입은 `note` 스타일로 폴백(파싱 자체는 자유 텍스트 허용).
+- `> [!note]`, `> [!abstract]`, `> [!info]`, `> [!tip]`, `> [!success]`, `> [!question]`, `> [!warning]`, `> [!failure]`, `> [!danger]`, `> [!bug]`, `> [!example]`, `> [!quote]`, `> [!todo]` 13종 지원 — Obsidian 기본 제공 타입 사실상 전체(`moziwiki/callout.py`의 `_KNOWN_TYPES`). 미지정 타입은 `note` 스타일로 폴백(파싱 자체는 자유 텍스트 허용).
 - mistune 커스텀 block 플러그인으로 구현: 블록쿼트 첫 줄이 `[!타입]` (옵션: `+`/`-` 접기 상태, 제목)인지 감지해서 `<div class="callout callout-{type}">`로 렌더
 - 접기(`[!note]+`)는 JS 없이 HTML `<details>`/`<summary>`로 처리 (공짜)
 - 타입별 최소 CSS, 파싱 유닛 테스트(제목 없음/중첩 마크다운/여러 콜아웃) 포함
 
 **Tier 3 — 결정: 포함 (구현 완료)**
-- **블록 참조** `^block-id`, `[[Page#^block-id]]` — `mistune.toc.add_toc_hook`가 헤딩 id에 쓰는 것과 동일한 `before_render_hook` 확장점을 문단(paragraph) 블록에도 적용 (`wiki_api/blockref.py`). **범위는 문단만**: tight list(빈 줄 없는 리스트)의 아이템은 `<p>` 래핑이 아예 없는 `block_text` 토큰이 되어 id 붙일 자리가 없음 — 별도 후속 작업으로 명시적으로 뺌 (테스트로 핀 고정). 헤딩 id와 블록 id는 문서 전체에서 하나의 id 네임스페이스를 공유하므로 `markup.unique_id`(리터럴 후보 문자열을 "사용된 id 전체 집합"과 대조 — mistune 자체의 `toc._unique_id`와 동일한 접근)로 중복을 막고, 헤딩이 먼저 훅에 등록되어 충돌 시 항상 헤딩이 원래 슬러그를 가져감(`[[Page#Heading]]`이 실제 헤딩을 가리키도록). 개발 중 실제로 두 차례(단순 충돌 → 그 수정이 불완전해서 생긴 리터럴 id와 자동생성 접미사 간 교차 충돌) 버그를 리뷰가 잡아서 고침.
-- **수식(LaTeX)** — mistune 내장 `math`/`math_in_quote`/`math_in_list` 플러그인 사용 (신규 파이썬 의존성 0개, 콘텐츠는 이미 안전하게 escape됨). 서버는 `$...$`/`$$...$$`를 KaTeX 호환 delimiter(`\(...\)`, `$$...$$`)로 감싸기만 하고, 실제 렌더링은 **뷰어 브라우저에서 KaTeX CDN 스크립트**가 담당 — §1의 "외부 서비스 없음" 원칙에 대한 유일한 의도적 예외(서버 프로세스 자체는 외부에 아무것도 요청하지 않음). 버전 고정 + SRI 해시 필수(`wiki_api/templates/katex_head.html`). 수식이 없는 페이지는 KaTeX를 아예 안 불러옴(`class="math"` 존재 여부로 조건부 삽입).
+- **블록 참조** `^block-id`, `[[Page#^block-id]]` — `mistune.toc.add_toc_hook`가 헤딩 id에 쓰는 것과 동일한 `before_render_hook` 확장점을 문단(paragraph) 블록에도 적용 (`moziwiki/blockref.py`). **범위는 문단만**: tight list(빈 줄 없는 리스트)의 아이템은 `<p>` 래핑이 아예 없는 `block_text` 토큰이 되어 id 붙일 자리가 없음 — 별도 후속 작업으로 명시적으로 뺌 (테스트로 핀 고정). 헤딩 id와 블록 id는 문서 전체에서 하나의 id 네임스페이스를 공유하므로 `markup.unique_id`(리터럴 후보 문자열을 "사용된 id 전체 집합"과 대조 — mistune 자체의 `toc._unique_id`와 동일한 접근)로 중복을 막고, 헤딩이 먼저 훅에 등록되어 충돌 시 항상 헤딩이 원래 슬러그를 가져감(`[[Page#Heading]]`이 실제 헤딩을 가리키도록). 개발 중 실제로 두 차례(단순 충돌 → 그 수정이 불완전해서 생긴 리터럴 id와 자동생성 접미사 간 교차 충돌) 버그를 리뷰가 잡아서 고침.
+- **수식(LaTeX)** — mistune 내장 `math`/`math_in_quote`/`math_in_list` 플러그인 사용 (신규 파이썬 의존성 0개, 콘텐츠는 이미 안전하게 escape됨). 서버는 `$...$`/`$$...$$`를 KaTeX 호환 delimiter(`\(...\)`, `$$...$$`)로 감싸기만 하고, 실제 렌더링은 **뷰어 브라우저에서 KaTeX CDN 스크립트**가 담당 — §1의 "외부 서비스 없음" 원칙에 대한 유일한 의도적 예외(서버 프로세스 자체는 외부에 아무것도 요청하지 않음). 버전 고정 + SRI 해시 필수(`moziwiki/templates/katex_head.html`). 수식이 없는 페이지는 KaTeX를 아예 안 불러옴(`class="math"` 존재 여부로 조건부 삽입).
 
 **리서치 노트**: 이 두 기능을 시작하기 전 "pymdown-extensions로 갈아타면 콜아웃이 공짜가 되는데, 그럼 최선의 선택 아니었나?"라는 질문이 나와서 확인함 — 실제로 pymdown-extensions 10.20+는 `pymdownx.blocks.quotes`로 옵시디언 콜아웃을 기본 지원하지만, python-markdown은 mistune의 `escape=True`와 달리 **raw HTML을 기본적으로 이스케이프하지 않아서**(공식 문서: "안전하려면 별도 sanitizer를 통과시켜라") 갈아타려면 `nh3` 같은 sanitizer를 새로 추가하고 allowlist를 직접 관리해야 함 — 콜아웃 코드 몇 줄 아끼려다 새 보안 표면을 떠안는 셈이라 mistune 유지로 최종 결정.
 
@@ -996,7 +996,7 @@ GET /recent-changes?limit=50   # 위키 전역, 최신순
 
 **왜 추가했나.** linkBrain-server GitHub Wiki 106개 문서를 이 위키로 옮기면서 mermaid 블록 164개(flowchart 98 · sequenceDiagram 49 · erDiagram 15 · stateDiagram-v2 2)가 들어왔다. 아키텍처 문서에서 다이어그램은 장식이 아니라 본문이고, 코드 블록으로만 보이면 문서의 상당 부분이 읽히지 않는다.
 
-**원칙 2와의 관계.** §4.4가 Cytoscape.js에 세운 선례를 그대로 따른다 — CDN이 아니라 `wiki_api/static/vendor/`에 self-host하므로 "외부 서비스 없음"은 유지되고, 빌드 스텝도 늘지 않는다(배포된 IIFE 번들을 `<script>` 태그로 그대로 읽는다). 늘어난 것은 vendored 파일 하나뿐이고, 파이썬 의존성은 0이다.
+**원칙 2와의 관계.** §4.4가 Cytoscape.js에 세운 선례를 그대로 따른다 — CDN이 아니라 `moziwiki/static/vendor/`에 self-host하므로 "외부 서비스 없음"은 유지되고, 빌드 스텝도 늘지 않는다(배포된 IIFE 번들을 `<script>` 태그로 그대로 읽는다). 늘어난 것은 vendored 파일 하나뿐이고, 파이썬 의존성은 0이다.
 
 **비용과 그에 대한 대응.** `mermaid.min.js`는 **3.5MB**로 cytoscape의 약 9배이며 이 앱이 브라우저에 보낼 수 있는 가장 무거운 자산이다. 그래서 KaTeX와 동일하게 **페이지 단위로 게이팅**한다 — `view_page`가 렌더된 본문에 `<pre class="mermaid">`가 실제로 있을 때만 `needs_mermaid`를 세운다(`render.MERMAID_BLOCK_MARKER`). 다이어그램이 없는 페이지는 아무 비용도 치르지 않는다. 이 게이트를 없애고 전역 로드로 바꾸면 안 된다.
 
@@ -1012,17 +1012,17 @@ GET /recent-changes?limit=50   # 위키 전역, 최신순
 
 ```
 uv sync
-WIKI_ROOT=./wiki_data uv run python -m uvicorn wiki_api.main:app --reload
+WIKI_ROOT=./wiki_data uv run python -m uvicorn moziwiki.main:app --reload
 # http://localhost:8000 접속 (/wiki로 리다이렉트)
 ```
 
 ## 6. 비기능 요구사항
 
-- 의존성 순증가: 셋 — `mistune`(§5.3.1), `jinja2`(§5.3.1 "결정 변경 (템플릿 엔진 도입)"), MCP SDK(`mcp` — AI 에이전트 표면 `wiki_api/mcp_server.py`용, 토큰이 없으면 `main.py`가 import조차 하지 않는다). 이 줄은 원래 "`mistune` 1개뿐"이었고 뒤의 둘이 그 숫자를 지나쳐 늘었다 — 기준 목록은 `pyproject.toml`의 `dependencies`다. fastapi/uvicorn/pydantic-settings는 이미 GPC-188에서 추가됨. PyYAML은 신규 설치 없음(§5.3.2). `starlette`는 fastapi가 이미 끌어오는 것에 하한만 명시한 것이라 신규 설치 0(근거는 `pyproject.toml` 주석).
+- 의존성 순증가: 셋 — `mistune`(§5.3.1), `jinja2`(§5.3.1 "결정 변경 (템플릿 엔진 도입)"), MCP SDK(`mcp` — AI 에이전트 표면 `moziwiki/mcp_server.py`용, 토큰이 없으면 `main.py`가 import조차 하지 않는다). 이 줄은 원래 "`mistune` 1개뿐"이었고 뒤의 둘이 그 숫자를 지나쳐 늘었다 — 기준 목록은 `pyproject.toml`의 `dependencies`다. fastapi/uvicorn/pydantic-settings는 이미 GPC-188에서 추가됨. PyYAML은 신규 설치 없음(§5.3.2). `starlette`는 fastapi가 이미 끌어오는 것에 하한만 명시한 것이라 신규 설치 0(근거는 `pyproject.toml` 주석).
 - **서버 프로세스 자체는** 외부 서비스 요구 없음 (DB 서버, 캐시 서버, 오브젝트 스토리지 전부 없음). 유일한 예외는 수식이 있는 페이지를 볼 때 **뷰어의 브라우저가** KaTeX CDN에서 스크립트를 받아오는 것(§5.3.2 Tier 3) — 서버는 관여하지 않고, 수식 없는 페이지는 아예 요청 자체가 안 나감.
 - 단일 프로세스, 단일 워커 가정 유지 (GPC-189 크로스 프로세스 락 문제는 여전히 범위 밖).
-- **알려진 제약(전수조사 3차, 2026-08-10)**: `wiki_api/main.py`는 bare `uvicorn`으로 실행되고 요청 타임아웃 설정이 없다 — 클라이언트가 실제보다 큰 `Content-Length`를 보내고 몸체를 다 보내지 않으면 해당 연결이 응답 없이 무기한 걸린다(다른 연결/이벤트 루프 전체는 영향 없음, 확인됨). 리버스 프록시(nginx 등) 뒤에 배치하면 프록시 쪽 타임아웃으로 자연히 막히는 문제라 프로덕션에서는 일반적으로 앱 레이어가 신경 쓸 일이 아니고, 이 프로젝트는 프록시 없이 단독 실행되는 POC이므로 지금 단계에서 별도 타임아웃 미들웨어를 추가하지 않기로 결정 — 실제 배포 시 프록시를 앞에 두거나(권장) `uvicorn --timeout-keep-alive`/`h11` 레벨 설정을 검토.
-- **로깅(2026-09-01)**: 로깅 설정은 `wiki_api/main.py`가 import 시점에 `logging.basicConfig()`를 **한 번** 부르는 것이 전부다(`_configure_logging()`). 의존성 순증가 0 — 표준 라이브러리다. uvicorn의 기본 `LOGGING_CONFIG`는 `uvicorn*` 로거만 다루고 루트는 손대지 않으므로, 이 한 줄이 없으면 이 앱 자신의 로그는 아무 데도 가지 않는다(§4.5 잔여물 5). 레벨은 `WIKI_LOG_LEVEL`, 기본 `INFO`. **루트 레벨**이라는 것이 의식적인 거래이고 대가가 있다: 라이브러리 INFO도 함께 나온다. 실측으로 오늘 그 전부는 `mcp.server.streamable_http_manager`의 프로세스당 2줄(매니저 시작·종료)과 MCP 세션이 열릴 때마다 1줄이다. uvicorn 자신의 요청 줄은 중복되지 않고(`propagate: false`), `--reload`의 `watchfiles`도 이 설정과 무관하다(리로더는 부모 프로세스여서 이 모듈을 import하지 않는다 — 실측). 호출 위치는 `mount_mcp()`보다 **앞**이어야 한다: `basicConfig`는 루트에 핸들러가 생기는 순간 no-op이고, MCP SDK가 import 시점에 자기 `basicConfig`를 부른다.
+- **알려진 제약(전수조사 3차, 2026-08-10)**: `moziwiki/main.py`는 bare `uvicorn`으로 실행되고 요청 타임아웃 설정이 없다 — 클라이언트가 실제보다 큰 `Content-Length`를 보내고 몸체를 다 보내지 않으면 해당 연결이 응답 없이 무기한 걸린다(다른 연결/이벤트 루프 전체는 영향 없음, 확인됨). 리버스 프록시(nginx 등) 뒤에 배치하면 프록시 쪽 타임아웃으로 자연히 막히는 문제라 프로덕션에서는 일반적으로 앱 레이어가 신경 쓸 일이 아니고, 이 프로젝트는 프록시 없이 단독 실행되는 POC이므로 지금 단계에서 별도 타임아웃 미들웨어를 추가하지 않기로 결정 — 실제 배포 시 프록시를 앞에 두거나(권장) `uvicorn --timeout-keep-alive`/`h11` 레벨 설정을 검토.
+- **로깅(2026-09-01)**: 로깅 설정은 `moziwiki/main.py`가 import 시점에 `logging.basicConfig()`를 **한 번** 부르는 것이 전부다(`_configure_logging()`). 의존성 순증가 0 — 표준 라이브러리다. uvicorn의 기본 `LOGGING_CONFIG`는 `uvicorn*` 로거만 다루고 루트는 손대지 않으므로, 이 한 줄이 없으면 이 앱 자신의 로그는 아무 데도 가지 않는다(§4.5 잔여물 5). 레벨은 `WIKI_LOG_LEVEL`, 기본 `INFO`. **루트 레벨**이라는 것이 의식적인 거래이고 대가가 있다: 라이브러리 INFO도 함께 나온다. 실측으로 오늘 그 전부는 `mcp.server.streamable_http_manager`의 프로세스당 2줄(매니저 시작·종료)과 MCP 세션이 열릴 때마다 1줄이다. uvicorn 자신의 요청 줄은 중복되지 않고(`propagate: false`), `--reload`의 `watchfiles`도 이 설정과 무관하다(리로더는 부모 프로세스여서 이 모듈을 import하지 않는다 — 실측). 호출 위치는 `mount_mcp()`보다 **앞**이어야 한다: `basicConfig`는 루트에 핸들러가 생기는 순간 no-op이고, MCP SDK가 import 시점에 자기 `basicConfig`를 부른다.
 - **페이지 뷰는 Vault 전수 스캔을 하지 않는다.** 인덱스를 만들지 않는다는 원칙(§4.1)은
   스캔을 **가장 많이 맞는 라우트에 놓아도 된다**는 뜻이 아니다. 전수 스캔은 그것을
   요청한 화면(`/graph`, 검색, 태그, `?backlinks`)에서만 일어난다. 라운드 56 실측:
@@ -1216,7 +1216,7 @@ G2를 먼저 두는 이유는 우선순위가 높아서가 아니라 **나머지
 
 **① 상태 파일.** `snapshot.sh`가 매 실행마다 `WIKI_ROOT/.vault-snapshot-status.json`에 기록한다 — `last_success`/`last_run`/`last_error`/`consecutive_failures`/`last_verified`/`last_verify_error`, 그리고 검증의 백오프가 쓰는 `last_verify_attempt`/`consecutive_verify_failures`(③). 성공만이 아니라 **실패도** 기록한다. 락 경합으로 건너뛴 틱은 **성공으로 기록하지 않는다**: 아무것도 백업하지 않은 실행을 성공으로 적으면, 상태 파일이 존재 이유인 그 거짓말을 하게 된다. 점 파일이라 페이지로 새지 않고, Vault `.gitignore`에 있어 타임스탬프가 매 틱 움직여도 스냅샷마다 diff가 생기지 않는다.
 
-**② 검사자는 검사 대상과 달라야 한다.** 이게 결정적이다 — **웨지된 스크립트는 자기가 웨지됐다고 알릴 수 없다.** 계속 돌고 있고 사람이 이미 매일 보는 것이 알려야 하고, 그건 위키 자신이다. `wiki_api/snapshot_status.py`가 그 파일 하나를 읽고, `GET /health`와 모든 페이지 상단 배너(`base.html`)가 보고한다.
+**② 검사자는 검사 대상과 달라야 한다.** 이게 결정적이다 — **웨지된 스크립트는 자기가 웨지됐다고 알릴 수 없다.** 계속 돌고 있고 사람이 이미 매일 보는 것이 알려야 하고, 그건 위키 자신이다. `moziwiki/snapshot_status.py`가 그 파일 하나를 읽고, `GET /health`와 모든 페이지 상단 배너(`base.html`)가 보고한다.
 
 - **위키가 추가로 배우는 건 없다.** git도, 백업이 뭔지도 모른다. JSON 파일 하나를 읽고 얼마나 오래됐는지 말할 뿐이다. 원칙 2(의존성)는 그대로다.
 - **`/health`의 상태 코드는 절대 바뀌지 않는다.** 헬스는 "이 프로세스가 위키를 서빙할 수 있는가"이고, 백업이 밀렸다고 200을 깨면 서빙과 무관한 이유로 멀쩡한 위키를 로드밸런서에서 빼낸다 — §4.6이 "시작 시 reconcile 실패가 기동을 막지 않는다"고 한 것과 같은 논리다.
@@ -1415,127 +1415,37 @@ _is_tombstone_log(...)` **세 조건의 곱**이고, 그 라운드들이 지키�
 
 ---
 
-## 10. 의존성 고정 — SimpleRCS 핀이 얼마나 뒤처졌는지 어떻게 아는가 (2026-09-01)
+## 10. SimpleRCS 의존성 — 포크 커밋 고정에서 PyPI 0.2.6으로 (2026-12-29)
 
-`pyproject.toml`의 `simple_rcs`는 **포크의 한 커밋**에 고정되어 있다 —
-`FutureworkLabCorp/SimpleRCS@9a1990f1`(2026-08-04). 이 절은 그 고정이 **결정**이라는 것과,
-그 결정의 비용을 어떻게 재는지를 적어둔다.
+`simple-rcs>=0.2.6,<0.3`을 PyPI에서 받는다. 그 전에는 포크의 한 커밋(`9a1990f1`)에 고정했다. PyPI는 git 주소
+의존성이 든 패키지를 받지 않으므로, 이 위키를 배포하려면 고정을 풀어야 했다.
 
-### 10.1 이 핀은 방치가 아니라 결정이다
+### 10.1 옛 판은 이전 버전을 틀리게 읽었다
 
-`wiki_api/storage/local.py`의 손상 방어층 전체가 이 빌드의 **HEAD 탐지 오탐**을 살아남기 위해
-존재한다. SimpleRCS는 HEAD 블록을 원시 바이트에서 `ver @` 리터럴로 찾는데 `@`는 `@@`로 이스케이프
-저장되므로, "…ver"로 끝나는 낱말 뒤에 `@mention`이 오면 **내용 필드 안에서** 마커가 걸린다.
-그리고 그 방어층을 **21개 테스트**가 붙들고 있다.
+옛 고정은 "HEAD 탐지 오탐" 때문에 둔 것이었다(§4.11). 올리면서 재 보니 **더 흔한 결함이 따로 있었다.** 옛 판은
+역델타의 마지막 빈 줄을 잃고, 같은 자리에 넣는 줄의 순서를 뒤집었다. 예외 없이 틀린 글이 나온다.
 
-**실측 2026-09-01.** 기준선 `2426 passed, 6 skipped`. 상류(포크 `main` = `32477ac2`)로 바꿔 돌리면
-`2405 passed, 21 failed`. e4cc028 순정 트리에 해당 세 파일만 상류로 돌린 확인값은
-`21 failed, 835 passed`로 같은 21개다. 21개 전부:
+| 실측 (원문과 다르게 읽힌 버전 수) | 옛 고정 | 0.2.6 |
+|---|---|---|
+| 짧은 두 버전 조합 1,482개 (`"\n"` → `"a\n"` 포함) | 389 | 0 |
+| 무작위 편집 히스토리 400개, 2,751버전 | 457 | 0 |
+| 블록 머리처럼 보이는 글과 메타데이터, 2,400버전 | 2,368 | 0 |
 
-`tests/test_local_storage.py` (18개)
+**틀린 것은 읽기였다.** 옛 판이 쓴 두 번째 줄의 파일을 0.2.6으로 읽으면 2,751버전이 모두 원문과 같다. 그래서
+기존 `.srcs`는 변환하지 않는다. 반대 방향은 안 된다: 0.2.6이 쓴 파일을 옛 판으로 읽으면 여전히 틀린다.
 
-- `test_write_page_seed_commit_corruption_aborts_without_losing_content`
-- `test_delete_page_seed_commit_corruption_aborts_without_losing_content`
-- `test_get_version_of_ambiguous_colliding_version_number_raises_storage_corruption`
-- `test_get_history_of_ambiguous_colliding_version_number_raises_storage_corruption`
-- `test_get_history_with_limit_still_catches_corruption_older_than_the_window`
-- `test_write_page_does_not_trust_a_corrupted_head_peek_for_if_match`
-- `test_write_page_does_not_silently_collide_versions_after_a_corrupted_write`
-- `test_diff_versions_of_two_uncorrupted_looking_versions_still_detects_a_tainted_chain`
-- `test_write_page_content_that_triggers_simplercs_head_detection_bug_raises_storage_corruption`
-- `test_get_version_of_corrupted_delta_raises_storage_corruption`
-- `test_get_version_and_diff_versions_map_malformed_delta_block_to_storage_corruption`
-- `test_read_page_does_not_trust_a_corrupted_head_entry`
-- `test_list_pages_does_not_trust_a_corrupted_head_entry`
-- `test_delete_page_without_if_match_still_refuses_a_known_corrupted_head`
-- `test_delete_page_with_if_match_still_refuses_a_known_corrupted_head`
-- `test_delete_page_refuses_when_the_tombstone_commit_itself_is_corrupted`
-- `test_write_page_refuses_a_blank_content_write_corrupted_via_the_author_field`
-- `test_write_page_refuses_a_blank_content_write_corrupted_via_the_message_field`
+### 10.2 그대로 둔 방어층
 
-`tests/test_pages.py` (1개)
+`storage/local.py`의 손상 검사(빈 작성자와 날짜, 겹치는 버전 번호, 커밋 뒤 되읽기)는 남긴다. 옛 판이 이미 망가뜨린
+파일은 라이브러리를 올려도 낫지 않기 때문이다. 테스트는 이제 의존성의 결함을 부르는 대신 파일을 직접 고쳐 그 상태를
+만든다.
 
-- `test_write_page_content_triggering_simplercs_bug_returns_clean_500`
+§4.11의 커밋 전 거절(`"whoever @admin"` → 422)도 그대로다. 0.2.6은 그 글을 바르게 저장하므로 **이제는 불필요한
+거절**이고, 푸는 것은 별도 변경으로 한다.
 
-`tests/test_wiki_views.py` (2개)
+`\r` 접기(`_without_cr()`)는 계속 필요하다. 0.2.6도 `\r`이 든 이전 버전을 바이트 그대로 되돌리지 못한다.
 
-- `test_wiki_version_view_of_corrupted_history_is_html_500`
-- `test_wiki_history_view_diff_of_corrupted_history_degrades_in_place`
+### 10.3 판을 올릴 때
 
-**상류가 고친 것은 정확히 이것이다.** 핀과 포크 `main` 사이 35 커밋 안에 `87a4cab7`
-(`fix(_load_head,_get_prev_block): validate block boundary, not just marker text`), `64f4e1d8`
-(`fix: stop parsing at the next block, and never accept a delta as HEAD`), `f4d3666a`
-(`refactor(scan): locate blocks by one marker, decide them by '@' parity`)가 있고, 새 테스트
-`tests/unit_tests/test_head_scan_false_positive.py`와 `tests/unit_tests/test_boundary_scan_hardening.py`가
-같이 들어왔다. **그래서 범프는 버전 숫자가 아니라 21개의 빨간 테스트다.**
-
-### 10.2 거버넌스 — "뒤처졌다"가 무엇에 대해서인지
-
-한 숫자만 적으면 오독된다. 실측 2026-09-01:
-
-| | |
-|---|---|
-| 핀 → 포크 `main` | **35 커밋 뒤** (`9a1990f1` 2026-08-04 → `32477ac2`) |
-| 포크 `main` → 부모 `main` | **11 커밋 뒤** (`wkpark/SimpleRCS@325592ef`) |
-| 포크의 태그 | **0개** |
-| 부모의 태그 | `v0.1.0`, `v0.2.0`, `v0.2.5`, `v0.2.6` |
-| PyPI `simple-rcs` | `0.2.6` |
-| 설치된 dist가 보고하는 버전 | **`0.1.0`** |
-
-`FutureworkLabCorp/SimpleRCS`는 `wkpark/SimpleRCS`의 **포크**이고, 릴리스 라인은 **부모 쪽**에 있다.
-그래서 "35 커밋 뒤"만 적으면 "릴리스보다 35 뒤"로 읽히는데 그건 양쪽 다 틀리다 — 포크는 릴리스를
-자르지 않고, 포크 자신도 부모보다 11 뒤다. **두 숫자가 다 있어야 문장이 참이 된다.**
-
-그리고 설치된 배포판은 어느 커밋에서 빌드됐든 `0.1.0`을 보고한다. **`pip show`로는 두 격차가 전부
-안 보인다** — 이 절이 존재하는 이유가 그것이다. 발견될 수 없는 사실은 적어둬야 한다.
-
-**`pyproject.toml`의 옛 주석이 틀렸던 지점도 여기다.** "move to a tagged ref once SimpleRCS starts
-cutting them"은 **이 ref가 절대 만족할 수 없는 조건**을 걸어둔 것이었다. 태그는 포크에서 잘리지
-않는다. 결국의 이동은 ref의 변경이 아니라 **소스의 변경**(부모 또는 PyPI)일 가능성이 크고, 주석은
-그렇게 고쳐 썼다.
-
-### 10.3 재는 방법은 둘로 나뉜다
-
-**① `tools/simplercs_drift.py` — 손으로 부르는 도구.** 표준 라이브러리만 쓰고(원칙 2), 위 두 거리와
-최신 5개 커밋 제목, 그리고 "포크에 태그가 없다"는 사실을 **가정이 아니라 조회로** 확인해 찍는다.
-네트워크 실패는 어느 측정이 실패했는지 라벨과 함께 한 줄로 말하고 **exit 0**이다 — 캡티브 포털에서
-터지는 보고서는 사람에게 그 보고서를 안 돌리도록 가르친다. `GITHUB_TOKEN`은 익명 60/hr 제한을
-푸는 용도로만 쓰고 필수가 아니다.
-
-`snapshot.sh`의 "step 5: size" 블록이 다른 임계값에 대해 같은 말을 이미 해뒀다 — **"아무도 재지 않는
-임계값은 결정 기준이 아니라 문서에 적힌 한 문장이다"**(§4.10 D12). 이 도구는 핀에 대한 그
-측정이고, **두 숫자를 내는 이유**도 같은 블록의 논거를 그대로 따른다(Vault 크기와 저장소 크기가
-서로 다른 질문에 답하듯, 위 두 거리도 서로 다른 질문에 답한다).
-
-**② `tests/test_simplercs_pin.py` — 네트워크를 전혀 타지 않는 3개 테스트.** 매 스위트 실행마다 돈다.
-핀이 움직이면 21개가 `assert 201 == 500`으로 우는 대신, **이름이 무슨 일이 벌어졌는지 말하는 자리**
-하나가 먼저 실패한다. 셋 다 "결함이 있어야 한다"고 단언하지 않는다 — 이 저장소의 가드와 의존성이
-**가드가 가정하는 방향으로 여전히 엇갈려 있다**고 단언할 뿐이고, 둘이 일치하는 순간 가드는 죽은
-무게이며 그걸 붙든 테스트들은 허구를 단언하고 있는 것이다.
-
-**이 호출을 `snapshot.sh`에 넣지 않은 것은 의도다.** 그 잡은 15분마다 무인으로 돌고, §9.6은 그런
-잡이 **멈췄다고 말하지 않고 멈추는** 방식 8개의 목록이다. 거기에 github.com 호출을 넣으면 백업과
-아무 상관 없는 실패 모양(캡티브 포털, DNS, 60/hr 제한)이 붙고, **백업과 무관한 이유로 빨개지는
-백업은 사람에게 그 경고를 안 읽도록 가르친다** — §9.6이 배너 예산에 대해 내린 판단 그대로다.
-
-### 10.4 범프의 전제조건
-
-**21개 테스트를 지우는 것은 "더는 안 망가진다"의 증명이 아니다.** 범프를 시작할 수 있으려면 그 전에
-**바이트 비교 오라클**이 필요하다: 라이브 Vault의 모든 `.srcs`에 대해 두 빌드로 `checkout()`을
-돌리고 결과 바이트를 비교하는 것. 그게 있어야 "상류가 오탐을 고쳤다"가 "이 Vault의 히스토리를
-상류가 우리와 똑같이 읽는다"로 바뀐다. 두 문장은 다른 주장이고, 뒤엣것만이 범프의 근거가 된다.
-
-**핀의 소스가 바뀌면 `tests/test_simplercs_pin.py`의 3번 테스트(`test_pyproject_and_uv_lock_name_the_same_simple_rcs_commit`)를
-다시 유도해야 한다.** 그 테스트는 **git 커밋 ref만** 비교할 수 있다 — `uv.lock`에서 맨 40-hex sha를
-찾는 방식이라(uv가 태그 ref를 `?tag=…#<sha>`로 정규화하므로 sha만이 모든 형태에서 불변이다),
-요구사항이 `simple_rcs>=0.2.6` 같은 모양이 되면 비교할 대상 자체가 없어진다. 그때 이 테스트는
-**추측하지 않고 일부러 크게 실패한다** — 무엇이 바뀌었고 무엇을 다시 유도해야 하는지 말하면서.
-`tools/simplercs_drift.py`도 같은 모양을 같은 방식으로 관용한다(측정 대신 "소스가 옮겨갔다"를 찍고
-exit 0).
-
-### 10.5 남는 격차
-
-- **①은 부를 때만 돈다.** 아무것도 이걸 타이머에 걸지 않는다(§10.3이 그 이유다). 핀이 조용히
-  1년 더 늙는 것을 막는 것은 이 문서와 `AGENTS.md`의 한 줄뿐이다.
-- **②는 결함이 사라지는 것만 알아챈다.** 상류가 오탐과 무관한 커밋을 100개 더 쌓아도 세 테스트는
-  전부 초록이다. 평범한 드리프트에 대해 이 스위트는 **침묵한다** — 그 질문의 답은 ①에만 있다.
+`tests/test_simple_rcs.py`가 이 앱이 SimpleRCS에 기대는 것을 의존성에 직접 묻는다. 0.3으로 상한을 올리기 전에 라이브
+Vault의 모든 `.srcs`를 두 판으로 읽어 바이트를 비교한다.

@@ -1,4 +1,4 @@
-"""Tests for wiki_api.errors's exception-handler registration itself, as
+"""Tests for moziwiki.errors's exception-handler registration itself, as
 opposed to tests/test_pages.py etc. which exercise it indirectly through
 real routes. Some registered exceptions (ResponseValidationError) aren't
 reachable through any route this app actually ships today, so testing them
@@ -11,8 +11,8 @@ from fastapi import FastAPI, Header
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, field_validator
 
-from wiki_api.errors import register_exception_handlers
-from wiki_api.storage.exceptions import CompositionTwinError
+from moziwiki.errors import register_exception_handlers
+from moziwiki.storage.exceptions import CompositionTwinError
 
 
 def test_response_validation_error_is_normalized_to_detail_string() -> None:
@@ -393,9 +393,9 @@ def test_a_storage_access_failure_does_not_put_the_servers_path_in_the_response(
     which is what made the difference visible."""
     import os
 
-    from wiki_api.config import Settings, get_settings
-    from wiki_api.dependencies import _local_storage
-    from wiki_api.main import app
+    from moziwiki.config import Settings, get_settings
+    from moziwiki.dependencies import _local_storage
+    from moziwiki.main import app
 
     root = tmp_path / "wiki"
     (root / "locked").mkdir(parents=True)
@@ -480,10 +480,10 @@ def test_a_composition_twin_refusal_does_not_put_the_servers_path_in_the_respons
     folds Unicode composition, so the collision cannot be staged on disk on
     the machine this is developed on (see `tests/test_local_storage.py`'s
     composition-twin section header)."""
-    from wiki_api.config import Settings, get_settings
-    from wiki_api.dependencies import _local_storage
-    from wiki_api.main import app
-    from wiki_api.storage import local as local_storage
+    from moziwiki.config import Settings, get_settings
+    from moziwiki.dependencies import _local_storage
+    from moziwiki.main import app
+    from moziwiki.storage import local as local_storage
 
     root = tmp_path / "wiki"
     (root / "notes").mkdir(parents=True)
@@ -546,7 +546,7 @@ def test_the_unhandled_500_is_the_same_representation_on_head_as_on_get() -> Non
     Wired exactly the way `main.py` wires it (`add_middleware` then
     `register_exception_handlers`), because the whole finding is about which
     of those two ends up above the other."""
-    from wiki_api.routing import HeadAsGetMiddleware
+    from moziwiki.routing import HeadAsGetMiddleware
 
     app = FastAPI()
     app.add_middleware(HeadAsGetMiddleware)
@@ -605,7 +605,7 @@ def test_a_live_file_collision_is_a_conflict_and_not_a_server_error() -> None:
 
     The `StorageCorruptionError` row is asserted alongside it, because the
     two rows overlap and the whole point is which one wins."""
-    from wiki_api.storage.exceptions import LiveFileChangedError, StorageCorruptionError
+    from moziwiki.storage.exceptions import LiveFileChangedError, StorageCorruptionError
 
     app = FastAPI()
     register_exception_handlers(app)
@@ -653,7 +653,7 @@ def test_the_simple_handler_rows_are_resolved_by_mro_and_not_by_registration_ord
     break each wrong reading in turn."""
     from fastapi.responses import JSONResponse
 
-    from wiki_api.storage.exceptions import LiveFileChangedError, StorageCorruptionError
+    from moziwiki.storage.exceptions import LiveFileChangedError, StorageCorruptionError
 
     rows = {StorageCorruptionError: 500, LiveFileChangedError: 409}
     for order in ([StorageCorruptionError, LiveFileChangedError], [LiveFileChangedError, StorageCorruptionError]):
@@ -706,10 +706,10 @@ def test_the_catch_all_cannot_answer_an_asset_that_vanishes_after_the_headers_go
     import anyio
     import starlette.responses
 
-    from wiki_api.config import Settings, get_settings
-    from wiki_api.dependencies import _local_storage
-    from wiki_api.main import app as real_app
-    from wiki_api.routers.assets import get_asset
+    from moziwiki.config import Settings, get_settings
+    from moziwiki.dependencies import _local_storage
+    from moziwiki.main import app as real_app
+    from moziwiki.routers.assets import get_asset
 
     source = inspect.getsource(get_asset)
     assert "stat_result=stat_result," in source, "the dead-branch half of the correction"

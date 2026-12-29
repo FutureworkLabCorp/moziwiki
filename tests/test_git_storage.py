@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from wiki_api.config import Settings, get_settings
-from wiki_api.dependencies import _local_storage, get_storage
-from wiki_api.main import app
-from wiki_api.storage.exceptions import (
+from moziwiki.config import Settings, get_settings
+from moziwiki.dependencies import _local_storage, get_storage
+from moziwiki.main import app
+from moziwiki.storage.exceptions import (
     DestinationExistsError,
     LiveFileChangedError,
     PageConflictError,
@@ -19,8 +19,8 @@ from wiki_api.storage.exceptions import (
     StorageMisconfiguredError,
     VersionNotFoundError,
 )
-from wiki_api.storage.git import GitFileStorage
-from wiki_api.storage.local import LocalFileStorage
+from moziwiki.storage.git import GitFileStorage
+from moziwiki.storage.local import LocalFileStorage
 
 
 def git(root: Path, *args: str) -> str:
@@ -336,3 +336,26 @@ def test_the_screens_accept_commit_hashes(storage: GitFileStorage) -> None:
         assert client.get("/recent-changes").json()[0]["version"] == b
     finally:
         app.dependency_overrides.clear()
+
+
+def test_screens_show_a_short_hash_and_link_to_the_full_version(storage: GitFileStorage) -> None:
+    version = storage.write_page("a.md", "x\n", author="a").version
+    storage.write_page("a.md", "y\n", author="a")
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
+        client = TestClient(app)
+        history = client.get("/wiki/a/history").text
+        assert f'class="version-badge">{version[:7]}<' in history
+        assert f"/wiki/a/versions/{version}" in history
+        assert f"@ {version[:7]}</h1>" in client.get(f"/wiki/a/versions/{version}").text
+        editor = client.get(f"/wiki/a/edit?version={version}").text
+        assert f">{version[:7]}</a>" in editor and f'value="Revert to {version[:7]}"' in editor
+        # The short form is what a reader copies into the diff form.
+        assert "+y" in client.get(f"/wiki/a/history?a={version[:7]}&b={storage.read_page('a.md').version[:7]}").text
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_simplercs_versions_keep_their_prefix(client: TestClient) -> None:
+    client.put("/pages/a.md", json={"content": "x\n"})
+    assert 'class="version-badge head">v1.0<' in client.get("/wiki/a").text

@@ -1,0 +1,436 @@
+{#
+  Shared fragments, previously the `_page_link`/`_meta_text`/`_doc_header`/
+  `version_badge`/`_render_sidebar_tree` helpers in routers/views.py and
+  templates.py that returned hand-escaped HTML strings.
+
+  What has to hold is that a macro's expansion adds no whitespace the old
+  f-string version didn't -- these get interpolated mid-line (inside
+  `<li>`s, next to `·` separators), where a stray newline is a real
+  rendering change. Two ways to satisfy it, both in use: write the macro on
+  a single line between `{% macro ... -%}` and `{%- endmacro %}` (most of
+  them), or write it multi-line and strip the breaks with `{%-`/`-%}`
+  markers (`sidebar_tree`). Pick one for anything added here.
+
+  `search_form` is the deliberate exception: five source lines, no stripping
+  markers, so it really does expand with four literal newlines. They are all
+  INSIDE the `<form>`, between its own block-level children -- nothing is
+  added at either seam, so the interpolation sites (base.html's site header,
+  and search.html mid-line between `<h1>Search</h1>` and the results) see
+  the same boundaries a one-line expansion would give them.
+
+  Corrected in round 47: this header used to say every macro here is written
+  on a single line, which was false for two of the eight and made
+  `search_form` read as precedent for writing a genuinely mid-line macro the
+  same way.
+#}
+{% macro version_badge(version, head=False) -%}
+{#- An empty `version` is storage/local.py's established "live file present,
+    no history yet" shape (see `meta_text` below, populated from the same
+    `PageInfo`/`_head_meta()` source) -- found auditing this in round 43:
+    before that fix this rendered as a bare, content-less
+    `<span class="version-badge">v</span>`, a single stray "v" with no
+    version number after it, on every wiki-wide listing screen and the
+    page's own header. -#}
+<span class="version-badge{% if head %} head{% endif %}">{% if not version %}unversioned{% else %}{{ version|version_label }}{% endif %}</span>
+{%- endmacro %}
+
+{% macro page_url_script() -%}
+{#- `wikiPageUrl()` for the page scripts, under the same exceptions as `markup.page_url()`. -#}
+const WIKI_PAGE_URL_KEEPS_MD = {{ json_for_script(PAGE_URL_KEEPS_MD) }};
+{{ PAGE_URL_JS }}
+{%- endmacro %}
+
+{% macro page_link(path) -%}
+<a href="{{ path|page_url }}">{{ path|page_name }}</a>
+{%- endmacro %}
+
+{% macro search_form(query='', autofocus=false) -%}
+{#- Rendered in two places (the site header on every screen, and the search
+    screen itself), so it lives here rather than being written twice and
+    drifting. A plain GET form with no JS: search has to keep working with
+    scripting off, same as every other navigation surface in this app, and
+    a GET means a result page is a URL a reader can bookmark or paste to a
+    colleague. `name="q"` matches the /search JSON endpoint's own parameter
+    so the two never drift apart. -#}
+<form class="search-form" action="/search-page" method="get" role="search">
+<label class="sr-only" for="site-search{{ '-page' if autofocus else '' }}">Search pages</label>
+<input type="search" id="site-search{{ '-page' if autofocus else '' }}" name="q" value="{{ query }}" placeholder="Search…" autocomplete="off"{% if autofocus %} autofocus{% endif %}>
+<button type="submit">Search</button>
+</form>
+{%- endmacro %}
+
+{% macro meta_text(author, date, message='') -%}
+{#- `author`/`date` both empty -- storage/local.py's own established "live
+    file present, no history yet" shape (a page's `.md` file placed directly
+    on disk, bypassing write_page() entirely -- see that module's own module
+    docstring, an explicitly first-class scenario, not a contrived one) OR a
+    corrupted HEAD entry `_head_meta()` deliberately degrades to look the
+    same (see that method's own "Degrading to 'unknown metadata' here
+    instead... means a corrupted page instead reads with an empty
+    version/ETag/author/date -- matching this API's own existing 'live file
+    present, no history yet' shape" comment). `_head_meta()` returns EITHER
+    a full dict or `{}` -- never a partial one -- so `author`/`date`/
+    `message` are always empty TOGETHER for this state, never independently.
+    Found auditing this in round 43: before that fix this rendered as a
+    bare, confusing `<span class="meta"> · </span>` -- both fields empty,
+    joined by the separator with nothing readable on either side -- on every
+    wiki-wide listing screen (list_pages_view/recent_changes_view) and the
+    page's own header (view_page), instead of explaining what's going on. -#}
+{% if not author and not date %}<span class="meta">no history recorded yet</span>{% else %}<span class="meta">{{ author }} · {{ date|format_date }}{% if message %} — {{ message }}{% endif %}</span>{% endif %}
+{%- endmacro %}
+
+{% macro doc_header(path, badge='') -%}
+<div class="doc-header"><span class="doc-path">{{ path|page_name }}</span>{{ badge }}</div>
+{%- endmacro %}
+
+{% macro sidebar_tree(node, current, prefix='') -%}
+{#- Folders render as native `<details open>` (zero JS, same collapse
+    affordance the callout plugin already uses) so nested pages don't need a
+    click-handler to reveal; `open` by default keeps every page reachable
+    even before any JS-free interaction, at the cost of a long list for a
+    very deep/wide wiki -- acceptable at the page counts this app targets
+    (§6 of docs/SPEC.md).
+
+    `open` stays in the MARKUP rather than being set by script, so the no-JS
+    render is the fully-expanded one; templates/js/sidebar.js re-collapses
+    whatever the reader collapsed last, keyed by the `data-folder` path
+    below. That path is the full slash-joined one (`prefix` accumulates it
+    down the recursion), not the bare `key` shown in the summary, because two
+    folders at different depths can share a leaf name.
+
+    `""` is the leaf-list key at each level (a real folder segment can never
+    be empty -- LocalFileStorage._normalize_rel_path rejects empty path
+    segments -- so it can't collide with one); `if key` below is what skips
+    it while iterating folders. -#}
+<ul class="sidebar-tree">
+{%- for key in node.keys()|sort if key -%}
+<li><details open data-folder="{{ prefix }}{{ key }}"><summary>{{ key }}</summary>{{ sidebar_tree(node[key], current, prefix ~ key ~ '/') }}</details></li>
+{%- endfor -%}
+{%- for path in node['']|sort -%}
+{#- `aria-current="page"` alongside the `active` CSS class -- found auditing
+    this in round 44. The `active` class is CSS-only (its visual highlight
+    means nothing to assistive tech), so a screen-reader user browsing this
+    sidebar had no way to tell which link -- if any -- was the page they were
+    already on, unlike a sighted user glancing at the highlighted row. This
+    is the standard WAI-ARIA way to expose that same "you are here" state
+    (https://www.w3.org/TR/wai-aria-1.1/#aria-current). -#}
+<li><a{% if path == current %} class="active" aria-current="page"{% endif %} href="{{ path|page_url }}">{{ (path|page_name).rsplit('/', 1)[-1] }}</a></li>
+{%- endfor -%}
+</ul>
+{%- endmacro %}
+
+{% macro graph_fallback(pages, unresolved, tags) -%}
+{#- A plain, real-`<a>`-tag list of every page/unresolved-link/tag the graph
+    shows -- keyboard- and screen-reader-reachable alternative navigation,
+    since the Cytoscape canvas itself only responds to a mouse/touch tap
+    gesture (graph.js's `cy.on("tap", "node", ...)`) with no keyboard
+    equivalent and no tabindex on any node: a keyboard-only or screen-reader
+    user could not reach a single page/tag from this view at all. Collapsed by
+    default via `<details>` -- the same zero-JS disclosure widget
+    `sidebar_tree` uses for folders -- so it doesn't visually compete with the
+    canvas for sighted mouse users who don't need it, but (unlike
+    `display: none`, which would also hide it from assistive tech) stays fully
+    keyboard-reachable either way.
+
+    Every row is rendered even when it's outside the current local/`?focus=`
+    neighborhood -- `hidden` is set on those rather than dropping them from
+    the DOM -- so graph.js's syncFallbackListVisibility() has an `<li>` to
+    UNHIDE when the user later widens the depth with the +/- buttons; a
+    filtered-out `<li>` would leave it nothing to find. That function keeps
+    this list in sync with the canvas by reusing each row's `data-node`
+    attribute, which carries the EXACT SAME element id graph.js's own
+    cytoscape elements use (`page:`/`unresolved:`/`tag:`-prefixed) -- one
+    source of truth for visibility, rather than a second reimplementation of
+    the BFS/filtering logic in JS.
+
+    Each section is wrapped in `<section class="graph-fallback-section">` --
+    found auditing this in round 33: these `<h3>` headings are decided ONCE,
+    here, at server-render time, based on whether each category is non-empty
+    for the WHOLE graph, but syncFallbackListVisibility() only ever toggles
+    `hidden` on individual `<li>` elements, with no way to notice a whole
+    section's `<ul>` just became empty as a result. A screen-reader user
+    typing a search query that matches nothing landed on a "Pages" heading
+    followed by silence -- unlike every other list surface in this app (page
+    list, tag view, backlinks all render an explicit empty-state `<li>`
+    instead). This wrapper gives that function something to hide as a whole. -#}
+{% if pages or unresolved or tags %}<details class="graph-fallback-list"><summary>List view (keyboard-accessible alternative to the graph canvas)</summary>{% if pages %}<section class="graph-fallback-section"><h3>Pages</h3><ul>{% for p in pages %}<li data-node="page:{{ p.path }}"{% if p.hidden %} hidden{% endif %}>{{ page_link(p.path) }}</li>{% endfor %}</ul></section>{% endif %}{% if unresolved %}<section class="graph-fallback-section"><h3>Not created yet</h3><ul>{% for u in unresolved %}<li data-node="unresolved:{{ u.target }}"{% if u.hidden %} hidden{% endif %}><a class="wikilink wikilink-new" href="{{ u.href }}">{{ u.target|page_name }}</a></li>{% endfor %}</ul></section>{% endif %}{% if tags %}<section class="graph-fallback-section"><h3>Tags</h3><ul>{% for t in tags %}<li data-node="tag:{{ t.tag }}"{% if t.hidden %} hidden{% endif %}><a class="wikitag" href="/tags/{{ t.tag|urlpath }}">#{{ t.tag }}</a></li>{% endfor %}</ul></section>{% endif %}</details>{% endif %}
+{%- endmacro %}
+
+{% macro sidebar_nav(sb) -%}
+{#- `sb` is routers/views.py's `_sidebar_model()` result. The "error" state
+    is a deliberate degrade, not an oversight -- see that function's own
+    comment for why a storage failure here renders an empty-state sidebar
+    instead of propagating past the route's own error handling. -#}
+{% if sb.state == 'error' %}<div class="sidebar-section-label">Pages</div><p class="empty-state">Unable to load the page list.</p>{% elif sb.state == 'empty' %}<div class="sidebar-section-label">Pages</div><p class="empty-state">No pages yet.</p>{% else %}<div class="sidebar-section-label">Pages ({{ sb.count }})</div>{{ sidebar_tree(sb.tree, sb.current) }}{% endif %}
+{%- endmacro %}
+
+{% macro office_notes(preview) -%}
+{#- The caveats `moziwiki/office.py` attached to this preview: what was
+    dropped (colours, images, link targets), what was truncated, what a blank
+    cell means. Rendered rather than suppressed because a preview that
+    silently omits half a spreadsheet's meaning teaches a reader that the
+    wiki is wrong about the file, which is worse than the omission -- the
+    same rule `wiki.css`'s `.wiki-embed-missing` comment already states for a
+    missing embed.
+
+    FIVE GROUPS, because four of them are true in only one state of the sheet
+    they are describing, and the two PAIRS are swapped by different machinery
+    for different reasons.
+
+    `preview.notes` is true in every state.
+
+    `office-note-flat` is true while the document is one continuous sheet --
+    which is what is on screen until `office_preview.js` has laid the pages
+    out, and forever if that script never runs -- and `office-note-paged` is
+    true only once it has. The un-scripted state ships COMPLETE and visible
+    and the scripted one ships `hidden`, the same rule `office_sheets` follows
+    with its panes and its tab strip: a note promising "this preview's pages"
+    beside a document that has none is the same invented fact as a page
+    boundary the file cannot support, and it is the one a broken script would
+    leave behind. `office.css` carries the `[hidden]` rule these need, because
+    `[hidden]` loses to any author rule that sets `display`.
+
+    `office-note-paper`/`office-note-squeezed` are the file's own page size
+    against the window's, and they are swapped by a MEDIA QUERY in
+    `office.css` and not by script -- deliberately, because a reader whose
+    script is dead still has to get the true one. "The page size is the file's
+    own" is a claim about what is on screen, and where the window is narrower
+    than the paper `--page-squeeze` overrides the width and both margins; it
+    shipped through that state unconditionally for one round. WHERE that is
+    true is `office.css`'s business, not this macro's: it is one query per
+    paper band (A5 is narrower than the phone breakpoint, so it has its own)
+    and never in the PAGED state, where the sheets keep the file's paper
+    whatever the window does. Neither is `hidden`: `[hidden]` is what the
+    script toggles, and a rule that hides one of these has to be able to win
+    at a breakpoint without a script running at all. -#}
+{% if preview.notes or preview.paper_notes or preview.squeezed_notes or preview.flat_notes or preview.paged_notes %}<ul class="office-preview-notes">{% for note in preview.notes %}<li>{{ note }}</li>{% endfor %}{% for note in preview.paper_notes %}<li class="office-note-paper">{{ note }}</li>{% endfor %}{% for note in preview.squeezed_notes %}<li class="office-note-squeezed">{{ note }}</li>{% endfor %}{% for note in preview.flat_notes %}<li class="office-note-flat">{{ note }}</li>{% endfor %}{% for note in preview.paged_notes %}<li class="office-note-paged" hidden>{{ note }}</li>{% endfor %}</ul>{% endif %}
+{%- endmacro %}
+
+{% macro office_cells(rows) -%}
+{#- One `<tr>` per row, including EMPTY ones: a row whose every cell is
+    covered by a `rowspan` from above renders as `<tr></tr>`, and it has to
+    exist or the span has no row to reach into and the table shears.
+
+    THAT IS A RULE ABOUT THIS MACRO, NOT A DESCRIPTION OF ITS INPUT, and this
+    comment read as the latter for a round. Since the spreadsheet moved to
+    `office_grid` this macro has exactly one caller -- `office_document`'s
+    `table` block -- fed by `_table_block()`, which builds every cell as
+    `Cell(text=..., colspan=...)` (so `rowspan` is always its default 1) and
+    appends a row only `if cells`. Word's own vertical merge, `<w:vMerge>`,
+    is not read anywhere in `moziwiki/`. So today no empty `<tr>` and no
+    `rowspan=` can come out of here at all: both stay because they are what
+    the shared shape costs, and because reading `<w:vMerge>` would land in
+    exactly this branch. `_DOCUMENT_ATTRIBUTE_SHAPES` already enumerates
+    `rowspan` on the document path for the same reason. -#}
+{% for row in rows %}<tr>{% for cell in row %}<td{% if cell.colspan > 1 %} colspan="{{ cell.colspan }}"{% endif %}{% if cell.rowspan > 1 %} rowspan="{{ cell.rowspan }}"{% endif %}{% if cell.bold or cell.numeric %} class="{% if cell.bold %}office-b{% endif %}{% if cell.bold and cell.numeric %} {% endif %}{% if cell.numeric %}office-n{% endif %}"{% endif %}>{{ cell.text }}</td>{% endfor %}</tr>{% endfor %}
+{%- endmacro %}
+
+{% macro office_grid(sheet) -%}
+{#- One sheet as a SPREADSHEET rather than as a table: an A/B/C header row, the
+    file's own row numbers down the left, and both frozen by `position: sticky`
+    (office.css) with no JS at all. That gutter is the whole difference between
+    "a table" and "a sheet" -- it is what lets a reader name the cell they are
+    looking at and find it again in Excel.
+
+    Deliberately NOT `office_cells`, which stays exactly as it was: that macro
+    is shared with the Word document's `table` block, and a Word table has no
+    column letters, no sheet row numbers and no fixed column width. Two callers
+    with different requirements are two macros.
+
+    Nothing here is built from file content except `cell.text` (text position,
+    autoescaped) and the two integer spans, exactly as before:
+
+      * the column letters come from `office.column_label()`, a fixed
+        26-letter alphabet indexed by an `int` -- a workbook cannot influence
+        one character of the header row;
+      * the row numbers are `int`s off `<row r="...">`;
+      * the padding cells are empty;
+      * the sheet NAME is in `<caption>`, which is text position and gives the
+        table its accessible name for free. It is deliberately not an
+        `aria-label`, so THIS macro still emits no attribute value derived
+        from the file at all.
+
+    That last claim is scoped to `office_grid` on purpose, and it used to say
+    "see office_preview.html's comment, which stays true word for word". That
+    stopped being true when the document branch landed: `office_document`
+    below emits `class="office-h office-h{N}"`, `class="office-lv{N}"`,
+    `id="office-hN"`, `href="#office-hN"` and the paper's
+    `office-pg-{paper} office-pmv-{N} office-pmh-{N}`. The PROPERTY still holds
+    everywhere -- every one of those is an integer this server counted, a
+    heading level clamped to 1..6 or a block counter bounded by `_MAX_BLOCKS`,
+    and not one character of any of them is copied out of the file -- but the
+    SET is no longer two integers. `office_preview.html`'s header was
+    corrected in the same commit and names all four shapes; this sentence said
+    it "still describes the two-integer version", which was wrong the moment
+    it was written and left the two prose copies contradicting each other
+    about the same file. `tests/test_office_preview.py`'s
+    `_DOCUMENT_ATTRIBUTE_SHAPES` is the enumerated, enforced copy of the real
+    set; treat it as the one that cannot rot. -#}
+<div class="office-grid-scroll" tabindex="0" role="region" aria-label="Sheet grid">
+<table class="office-grid"><caption class="sr-only">{{ sheet.name }}</caption>
+<thead><tr><td class="office-corner"></td>{% for column in range(sheet.columns) %}<th scope="col">{{ column|column_letter }}</th>{% endfor %}</tr></thead>
+<tbody>{% for row in sheet.rows %}<tr><th scope="row" class="office-rownum">{{ row.number }}</th>{% for cell in row.cells %}<td{% if cell.colspan > 1 %} colspan="{{ cell.colspan }}"{% endif %}{% if cell.rowspan > 1 %} rowspan="{{ cell.rowspan }}"{% endif %}{% if cell.bold or cell.numeric %} class="{% if cell.bold %}office-b{% endif %}{% if cell.bold and cell.numeric %} {% endif %}{% if cell.numeric %}office-n{% endif %}"{% endif %}>{{ cell.text }}</td>{% endfor %}{% for _ in range(row.padding) %}<td></td>{% endfor %}</tr>{% endfor %}</tbody>
+</table>
+</div>
+{%- endmacro %}
+
+{% macro office_sheets(preview) -%}
+{#- `cell.text` is a plain `str` off an attacker-supplied workbook and is
+    interpolated with no filter at all, which is the point: autoescape turns
+    `<script>alert(1)</script>` into visible text. The only attributes built
+    from the file are the two integer spans.
+
+    Sheets are TABS, not a vertical stack. A real `<input type="radio">` per
+    sheet inside its `<label>`, so the group is a native radiogroup: arrow
+    keys move between sheets, a screen reader announces "3 of 4", and the
+    checked state is the browser's, not a class this file has to keep in sync.
+    `value` is the loop index, not the sheet name: a radio in a group needs a
+    value, and the file's own text must not be it. It is INERT here, and this
+    comment claimed for a round that `office_preview.js` reads it to decide
+    which pane to show -- the script never touches a radio's `value`. Both
+    places that pick a pane use DOM position (`show(radios.indexOf(this))` on
+    `change`, `show(checked ? radios.indexOf(checked) : 0)` at init), and the
+    radios are not inside the dialog's `<form method="dialog">`, so nothing
+    submits it either. The coupling between this macro and that script is
+    therefore ORDER: the radios and the panes are emitted from the same
+    `preview.sheets` loop, and anything that reorders or filters one has to do
+    the same to the other -- changing `value` would change nothing.
+
+    **Every pane is VISIBLE in this markup, and every pane carries its own
+    name**, and `office_preview.js` hides all but the first as it initialises
+    -- the same rule `sidebar_tree` follows with `<details open>`. Shipping
+    `hidden` on the panes instead would mean that any failure in that script
+    leaves a reader looking at one sheet of four with no way to reach the
+    others; this way the failure mode is the vertical stack this feature
+    replaced, which is what they had yesterday.
+
+    The `<h3>` used to be emitted only for a single-sheet workbook, which
+    meant the degraded state was WORSE than that stack rather than equal to
+    it: for four sheets the name existed only in the tab and in the `sr-only`
+    caption, so un-hiding the panes gave four stacked grids a sighted reader
+    could not tell apart. It ships for every sheet and the script hides it
+    once the tabs are wired, which is the same shipping rule as the panes.
+
+    The TAB STRIP is the mirror image and ships `hidden`, because it is the
+    one part of this fragment that does nothing without the script: the radios
+    still check and restyle on click with no `change` listener behind them, so
+    an inert tab bar looks live and changes nothing. `initGrid` reveals it
+    only once it has wired it -- and `.office-tabs[hidden]` needs a CSS rule
+    of its own, since this file's `display: flex` would otherwise beat the
+    UA sheet's `[hidden] { display: none }`. -#}
+<div class="office-preview office-workbook">{% if preview.sheets|length > 1 %}<div class="office-tabs" role="radiogroup" aria-label="Sheets" hidden>{% for sheet in preview.sheets %}<label class="office-tab"><input type="radio" name="office-sheet" value="{{ loop.index0 }}"{% if loop.first %} checked{% endif %}><span>{{ sheet.name }}</span></label>{% endfor %}</div>{% endif %}<div class="office-panes">{% for sheet in preview.sheets %}<section class="office-pane"><h3 class="office-sheet-name">{{ sheet.name }}</h3>{% if sheet.rows %}{{ office_grid(sheet) }}{% else %}<p class="empty-state">This sheet is empty.</p>{% endif %}</section>{% endfor %}</div>{{ office_notes(preview) }}</div>
+{%- endmacro %}
+
+{% macro office_runs(runs) -%}
+{#- `white-space: pre-wrap` on the paragraph (see office.css) is what makes a
+    run's own `\n` -- a Word soft break, and the line break half of a
+    `<w:br w:type="page">` -- render as a line break without any element being
+    built from file content. `office.py` trims the whitespace at a
+    paragraph's two ENDS (`_trim_runs`) so that never becomes a leading blank
+    line, and never the other way either: a break BETWEEN two runs stays a
+    separator, because dropping it glued `before`/`after` into a word that is
+    in no document. -#}
+{% for run in runs %}{% if run.bold %}<strong>{% endif %}{% if run.italic %}<em>{% endif %}{{ run.text }}{% if run.italic %}</em>{% endif %}{% if run.bold %}</strong>{% endif %}{% endfor %}
+{%- endmacro %}
+
+{% macro office_list(items) -%}
+{#- A real `<ul>` tree, recursive over `office.Item` -- the same shape
+    `sidebar_tree` above uses, and for the same reason: the nesting is built
+    by the TEMPLATE opening and closing literal tags, so no element name is
+    ever assembled as a string in Python. What the file chose is how deep an
+    item sits, and `office._list_tree()` has already clamped that to at most
+    one level below its parent.
+
+    `<ul>` for every list, ordered or not, and the marker for an ordered one
+    is a class rather than an `<ol>`. That is deliberate and `notes` says so:
+    Word keeps a list's start value, its restarts and its format in
+    `word/numbering.xml`, which `office.py` does not open -- so an `<ol>`
+    here would print `1.` where Word prints `5.`, and a wrong number on
+    screen is exactly the failure this feature's notes exist to refuse. A
+    bullet claims nothing. -#}
+<ul class="office-list">{% for item in items %}<li{% if item.ordered %} class="office-li-num"{% endif %}>{{ office_runs(item.runs) }}{% if item.children %}{{ office_list(item.children) }}{% endif %}</li>{% endfor %}</ul>
+{%- endmacro %}
+
+{% macro office_outline(outline) -%}
+{#- The document outline, the way Docs' outline pane works, and it needs no
+    new parsing at all: `office.py` already had every heading: level, text and
+    an anchor NUMBER it minted itself.
+
+    Server-rendered, real `<a href="#...">`, and `<details open>` -- the
+    `sidebar_tree` rule again: the un-scripted state is the COMPLETE one, and
+    office_preview.js collapses it on a narrow viewport rather than the markup
+    shipping collapsed. Fetch `/assets/{path}/preview` on its own with no
+    stylesheet and this is still a `navigation` landmark holding an ordered
+    list of working links.
+
+    `href`/`id` carry `office.Block.anchor`, an `int` this server counted and
+    `_MAX_BLOCKS` bounds -- not a slug of the heading's text. So there is no
+    normalisation to get wrong, no dedup for two identically-named headings,
+    and no collision rule against `render.slugify_heading()`. What it CAN
+    collide with is an id the host page already minted, which would make the
+    row dead rather than dangerous; office_preview.js closes that by looking
+    the target up scoped to the panel. -#}
+<nav class="office-outline" aria-label="Document outline"><details class="office-outline-box" open><summary>Outline <span class="office-outline-count">{{ outline|length }}</span></summary><ol class="office-outline-list">{% for entry in outline %}<li class="office-lv{{ entry.level }}"><a href="#office-h{{ entry.anchor }}">{{ entry.text }}</a></li>{% endfor %}</ol></details></nav>
+{%- endmacro %}
+
+{% macro office_document(preview) -%}
+{#- A Word `Heading 1` renders as an `h3` here, not an `h1`. The fragment is
+    inserted into a dialog whose own title is an `h2` on a page whose title is
+    the `h1`, so a document's headings are subordinate to both -- emitting an
+    `h1` would put a second top-level heading on the page and break heading
+    navigation for a screen-reader user, the same failure `needs_fallback_h1`
+    exists to prevent in the other direction. `office.py` clamps `level` to
+    1..6; `min` clamps the result to a tag that exists, since 6 + 2 does not.
+
+    The heading's SIZE comes from `office-h{{ level }}`, not from the tag,
+    precisely because the tag is shifted down by two: without it a Word
+    `Heading 4` is an `h6` and would render as a footnote purely because the
+    dialog owns `h2`. Levels 5 and 6 both land on `h6` for the same reason,
+    and only the class tells them apart.
+
+    A `<article class="office-page">` on a `<div class="office-desk">` is the
+    paper: a sheet with real margins on a darker backdrop. It ships as ONE
+    continuous sheet and `office_preview.js` cuts it into `.office-sheet`
+    elements once it has measured them -- so the un-scripted state is Google
+    Docs' PAGELESS mode, exactly as it was, and the paged state is the same
+    markup with boundaries this browser computed. No `.office-sheet` exists in
+    anything this macro emits.
+
+    `preview.page_class` is the ONE new thing in this attribute, and it is a
+    class list, never a number: `office.py` bounds `<w:sectPr><w:pgSz>`/
+    `<w:pgMar>`, then quantizes them to paper `office.css` has a rule for, and
+    what arrives here is `office-pg-a4-land office-pmv-4 office-pmh-5` -- a
+    literal drawn from `office._PAPERS` plus two quarter-inch counts this
+    server computed. A `style="--page-w: ..."` would have been the obvious
+    alternative and is the one shape refused outright: autoescape closes the
+    HTML container completely and does nothing whatever inside a CSS one, so
+    that value's whole safety would rest on a Python bound with nothing under
+    it. It is empty for a page setup this preview cannot draw, and `notes`
+    says which of the two the reader got.
+
+    `title`/`subtitle` are `<p>`, not headings. Promoting the title to a
+    heading tag would mean shifting Word's `Heading1..6` down one to make room
+    and flattening levels 3-6 into a single `h6`, which makes heading
+    navigation worse, not better -- the document's own title is worth less
+    than the six levels under it. -#}
+<div class="office-preview office-doc">{% if preview.outline %}{{ office_outline(preview.outline) }}{% endif %}<div class="office-desk"><article class="office-page{% if preview.page_class %} {{ preview.page_class }}{% endif %}">{% for block in preview.blocks %}
+{%- if block.kind == 'heading' %}{% set tag = 'h' ~ [block.level + 2, 6]|min %}<{{ tag }} id="office-h{{ block.anchor }}" class="office-h office-h{{ block.level }}">{{ office_runs(block.runs) }}</{{ tag }}>
+{%- elif block.kind == 'title' %}<p class="office-title">{{ office_runs(block.runs) }}</p>
+{%- elif block.kind == 'subtitle' %}<p class="office-subtitle">{{ office_runs(block.runs) }}</p>
+{%- elif block.kind == 'quote' %}<blockquote class="office-quote">{{ office_runs(block.runs) }}</blockquote>
+{%- elif block.kind == 'list' %}{{ office_list(block.items) }}
+{%- elif block.kind == 'table' %}<div class="office-scroll"><table class="office-table">{{ office_cells(block.rows) }}</table></div>
+{%- else %}<p class="office-p">{{ office_runs(block.runs) }}</p>
+{%- endif %}
+{%- endfor %}</article></div>{{ office_notes(preview) }}</div>
+{%- endmacro %}
+
+{% macro office_unavailable(reason) -%}
+{#- The whole reason the download button lives in the DIALOG SHELL rather than
+    in this fragment: this branch is what a reader sees for a corrupt, huge,
+    password-protected or renamed file, and the button next to it has to be
+    there whether or not this fragment ever arrived. `reason` is one of
+    `office.py`'s fixed sentences -- it never contains a filesystem path, and
+    it is escaped here regardless. -#}
+<div class="office-preview"><p class="wiki-embed-missing office-unavailable">{{ reason }}</p><p class="office-unavailable-hint">The file itself is unchanged and can still be downloaded.</p></div>
+{%- endmacro %}

@@ -11,7 +11,7 @@
 !uv.lock
 
 # The application itself.
-!wiki_api/
+!src/moziwiki/moziwiki/
 
 # NOT copied, and each for a specific reason rather than by omission:
 #

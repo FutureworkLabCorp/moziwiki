@@ -9,6 +9,7 @@ the storage layer directly, bypassing the HTTP client entirely.
 import errno
 import logging
 import os
+import re
 import shutil
 import stat
 import threading
@@ -19,10 +20,10 @@ from pathlib import Path
 import pytest
 from simple_rcs.simple_rcs import SimpleRCS
 
-from wiki_api import markup, render
-from wiki_api.storage import local as local_storage
-from wiki_api.storage.base import PageContent, PageInfo, WikiStorage
-from wiki_api.storage.exceptions import (
+from moziwiki import markup, render
+from moziwiki.storage import local as local_storage
+from moziwiki.storage.base import PageContent, PageInfo, WikiStorage
+from moziwiki.storage.exceptions import (
     CompositionTwinError,
     DestinationExistsError,
     InvalidPagePathError,
@@ -38,7 +39,7 @@ from wiki_api.storage.exceptions import (
     VersionNotFoundError,
     WikiStorageError,
 )
-from wiki_api.storage.local import (
+from moziwiki.storage.local import (
     _ASCII_WITH_A_NON_ASCII_TWIN,
     _MAX_ORPHAN_EMBED_EXPANSIONS,
     _MAX_ORPHAN_RENDER_BYTES,
@@ -224,7 +225,7 @@ def test_delete_page_placed_directly_on_disk_with_non_utf8_content_still_deletes
     (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
     (tmp_path / "wiki" / "bad.md").write_bytes(b"\xff\xfe binary junk, not valid utf-8")
 
-    with caplog.at_level(logging.WARNING, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.WARNING, logger="moziwiki.storage.local"):
         storage.delete_page("bad.md", author="alice")
 
     assert not storage.page_exists("bad.md")
@@ -251,7 +252,7 @@ def test_write_page_over_a_non_utf8_live_file_warns_before_it_overwrites_the_byt
     (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
     (tmp_path / "wiki" / "notes.md").write_bytes("옵시디언에서 CP949로 저장된 회의록\n".encode("cp949"))
 
-    with caplog.at_level(logging.DEBUG, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.DEBUG, logger="moziwiki.storage.local"):
         storage.write_page("notes.md", "brand new content\n", author="bob", message="edit")
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
@@ -274,7 +275,7 @@ def test_reconcile_does_not_warn_about_a_non_utf8_page_it_leaves_alone(
     (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
     (tmp_path / "wiki" / "notes.md").write_bytes(b"\xff\xfe not utf-8")
 
-    with caplog.at_level(logging.DEBUG, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.DEBUG, logger="moziwiki.storage.local"):
         report = storage.reconcile()
 
     assert report.skipped == ["notes.md"]
@@ -1556,16 +1557,7 @@ def test_get_version_of_ambiguous_colliding_version_number_raises_storage_corrup
     200 and no error at all."""
     storage.write_page("a.md", "placeholder\n", author="alice", message="v1")
 
-    # This specific corrupted string is required to reproduce the SILENT
-    # version-number-collision failure mode (verified directly): other
-    # trigger strings can instead make SimpleRCS raise its own loud
-    # SimpleRCSCorruptionError on the very next commit, which is a
-    # different, already-handled code path (see the "except
-    # SimpleRCSCorruptionError" branches) -- not the silent case this
-    # test targets.
     srcs_path = storage.root / ".srcs" / "a.md.srcs"
-    corrupted = srcs_path.read_text().replace("placeholder", "ask whoever @@admin about this change")
-    srcs_path.write_text(corrupted)
 
     # The two follow-up commits go straight through SimpleRCS, NOT
     # storage.write_page() -- round 19 taught write_page() to refuse to
@@ -1580,6 +1572,13 @@ def test_get_version_of_ambiguous_colliding_version_number_raises_storage_corrup
         rcs.commit("v3, final content\n", author="alice", log="v3")
     finally:
         LocalFileStorage._close(rcs, "a.md")
+
+    # simple_rcs before 0.2.0 numbered two entries alike after misreading a
+    # HEAD block; the version in use does not, so the file is edited into that
+    # state.
+    raw = srcs_path.read_text()
+    assert raw.count("ver @1.1@;") == 1
+    srcs_path.write_text(raw.replace("ver @1.1@;", "ver @1.0@;"))
 
     with pytest.raises(StorageCorruptionError):
         storage.get_version("a.md", "1.0")
@@ -1749,7 +1748,7 @@ def test_unique_id_amortized_cost_stays_flat_across_many_collisions() -> None:
     not quadruple it (quadratic)."""
     import time
 
-    from wiki_api.markup import unique_id
+    from moziwiki.markup import unique_id
 
     def time_n_collisions(n: int) -> float:
         used: set[str] = set()
@@ -1776,7 +1775,7 @@ def test_unique_id_still_detects_explicit_literal_id_collision_with_counters() -
     docstring documents -- an explicit literal id colliding with the
     counter's current position must still be detected and skipped past,
     not silently minted as a duplicate."""
-    from wiki_api.markup import unique_id
+    from moziwiki.markup import unique_id
 
     used: set[str] = set()
     counters: dict[str, int] = {}
@@ -1808,9 +1807,6 @@ def test_get_history_of_ambiguous_colliding_version_number_raises_storage_corrup
     storage.write_page("test.md", "Hello world, benign content.\n", author="alice", message="v1")
 
     srcs_path = storage.root / ".srcs" / "test.md.srcs"
-    corrupted = srcs_path.read_text().replace("v1", "ask whoever @@admin about this change")
-    srcs_path.write_text(corrupted)
-
     # Straight through SimpleRCS, NOT storage.write_page() -- round 19
     # taught write_page() to refuse to build on top of a corrupted HEAD
     # peek (this is exactly that scenario: the corruption was injected by
@@ -1821,6 +1817,7 @@ def test_get_history_of_ambiguous_colliding_version_number_raises_storage_corrup
         rcs.commit("v2, totally unrelated content\n", author="alice", log="v2")
     finally:
         LocalFileStorage._close(rcs, "test.md")
+    _blank_the_author_and_date(srcs_path, "1.0")
 
     with pytest.raises(StorageCorruptionError):
         storage.get_history("test.md")
@@ -1846,9 +1843,6 @@ def test_get_history_with_limit_still_catches_corruption_older_than_the_window(
     storage.write_page("test.md", "Hello world, benign content.\n", author="alice", message="v1")
 
     srcs_path = storage.root / ".srcs" / "test.md.srcs"
-    corrupted = srcs_path.read_text().replace("v1", "ask whoever @@admin about this change")
-    srcs_path.write_text(corrupted)
-
     rcs = SimpleRCS(str(srcs_path))
     try:
         rcs.commit("v2, totally unrelated content\n", author="alice", log="v2")
@@ -1863,6 +1857,7 @@ def test_get_history_with_limit_still_catches_corruption_older_than_the_window(
             rcs.commit(f"healthy content {i}\n", author="alice", log=f"v{i + 3}")
         finally:
             LocalFileStorage._close(rcs, "test.md")
+    _blank_the_author_and_date(srcs_path, "1.0")
 
     with pytest.raises(StorageCorruptionError):
         storage.get_history("test.md")  # unlimited -- already correctly raises
@@ -1933,37 +1928,33 @@ def test_list_page_paths_per_entry_is_file_permission_error_raises_storage_acces
 # -- regression tests for round-19 audit findings ------------------------
 
 
+def _blank_the_author_and_date(srcs_path: Path, version: str) -> None:
+    """Edits one block of a `.srcs` into the corruption signature the storage
+    guards look for: an entry with neither an author nor a date."""
+    raw = srcs_path.read_text(encoding="utf-8")
+    start = raw.index(f"ver @{version}@;")
+    head, block = raw[:start], raw[start:]
+    damaged = re.sub(r"^(date|author) @.*@;$", r"\1 @@;", block, count=2, flags=re.MULTILINE)
+    assert damaged != block, "corruption target not found -- SimpleRCS's on-disk format changed"
+    srcs_path.write_text(head + damaged, encoding="utf-8")
+
+
 def _poison_the_history_out_of_band(storage: LocalFileStorage, rel_path: str) -> None:
-    """Commits, straight through SimpleRCS, the corrupted HEAD entry (blank
-    author AND date) that `write_page()` itself no longer lets anyone
-    create.
+    """Gives `rel_path` a HEAD entry with a blank author AND date.
 
-    Round 56 taught `write_page()`/`delete_page()`/`move_page()` to refuse
-    a marker-carrying field BEFORE opening SimpleRCS, so the tests below
-    can no longer manufacture their own damage by passing
-    `message="whoever @admin"` and swallowing the error -- that call now
-    raises `UnstorableTextError` with nothing written, which is the fix
-    working.
-
-    The property each of those tests asserts is unchanged and still worth
-    asserting: a corrupted HEAD is something the READ and WRITE paths must
-    refuse to build on. Such histories still exist -- restored from a
-    backup, migrated from elsewhere, or written by a build of this app
-    from before round 56 -- and the pre-commit refusal deliberately does
-    not inspect existing history (doing so would lock a damaged page with
-    no way to fix it; see docs/SPEC.md §4.11's residual gaps). So the
-    damage is now injected the way the world actually delivers it, by
-    something that is not this codebase's `write_page()`.
-
-    This is the idiom
-    `test_get_version_of_ambiguous_colliding_version_number_raises_storage_corruption`
-    above already uses, for the same reason and since round 19.
+    simple_rcs before 0.2.0 produced this state by itself from ordinary text
+    ("whoever @admin"). The version in use does not, so the damage is written
+    into the file. Such histories still exist -- restored from a backup,
+    migrated from elsewhere, or written by an older build -- and the READ and
+    WRITE paths must refuse to build on one.
     """
-    rcs = SimpleRCS(str(storage._history_fs_path(rel_path)))
+    srcs_path = storage._history_fs_path(rel_path)
+    rcs = SimpleRCS(str(srcs_path))
     try:
-        rcs.commit("second content\n", author="bob", log="whoever @admin")
+        rcs.commit("second content\n", author="bob", log="second")
     finally:
         LocalFileStorage._close(rcs, rel_path)
+    _blank_the_author_and_date(srcs_path, "1.1")
 
 
 def test_write_page_does_not_trust_a_corrupted_head_peek_for_if_match(
@@ -2156,7 +2147,7 @@ def test_get_version_of_corrupted_delta_raises_storage_corruption(
 
     history_path = tmp_path / "wiki" / ".srcs" / "a.md.srcs"
     content = history_path.read_text()
-    corrupted = content.replace("delta @d3 1@;", "delta @d3 abc@;")
+    corrupted = content.replace("delta @d3 1\n@;", "delta @d3 abc\n@;")
     assert corrupted != content, "corruption target string not found -- SimpleRCS's on-disk format changed"
     history_path.write_text(corrupted)
 
@@ -2610,9 +2601,9 @@ def test_get_version_and_diff_versions_map_malformed_delta_block_to_storage_corr
     # closing unescaped '@' before the next block's marker -- the exact
     # malformed-block shape simple_rcs.py's own commit() comment
     # documents guarding against with .get(), but checkout()/diff() don't.
-    marker = "delta @d1 1\na1 1\nv2 content@;"
+    marker = "delta @d1 1\na1 1\nv2 content\n@;"
     assert marker in raw
-    srcs_path.write_text(raw.replace(marker, "delta @d1 1\na1 1\nv2 contentX;"))
+    srcs_path.write_text(raw.replace(marker, "delta @d1 1\na1 1\nv2 content\nX;"))
 
     # get_history() sees nothing wrong -- the corruption is scoped to
     # content reconstruction, not any metadata get_history() itself reads.
@@ -4435,7 +4426,7 @@ def test_get_link_graph_respects_the_aggregate_scan_budget(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    import wiki_api.storage.local as local_module
+    import moziwiki.storage.local as local_module
 
     storage.root.mkdir(parents=True, exist_ok=True)
     # "a.md" is exactly `budget` bytes -- reading it exhausts the budget,
@@ -4469,7 +4460,7 @@ def test_get_backlinks_respects_the_aggregate_scan_budget(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    import wiki_api.storage.local as local_module
+    import moziwiki.storage.local as local_module
 
     storage.root.mkdir(parents=True, exist_ok=True)
     (storage.root / "target.md").write_text("the page backlinks are requested for")
@@ -4530,7 +4521,7 @@ def test_aggregate_scan_budget_bounds_a_single_oversized_file_not_just_the_runni
     (storage.root / "huge.md").write_text(huge_content)
     (storage.root / "normal.md").write_text("See [[huge]]")
 
-    import wiki_api.storage.local as local_module
+    import moziwiki.storage.local as local_module
 
     monkeypatch.setattr(local_module, "_MAX_AGGREGATE_SCAN_BYTES", 1000)  # smaller than huge.md alone
 
@@ -4990,7 +4981,7 @@ def test_alias_index_skips_pages_it_cannot_read(storage: LocalFileStorage, tmp_p
 
 # --- search / unresolved_links (lifted out of the MCP layer) --------------
 #
-# Both used to live in wiki_api/mcp_server.py, which meant an AI agent could
+# Both used to live in moziwiki/mcp_server.py, which meant an AI agent could
 # search this wiki and a human with a browser could not. They belong here,
 # where the HTML views, the JSON API and the MCP tools all reach them.
 
@@ -6575,7 +6566,7 @@ def test_orphaned_assets_is_incomplete_when_the_scan_budget_is_spent(
     (storage.root / "photo.png").write_bytes(b"x")
     storage.write_page("Big.md", "![[photo.png]]\n", author="alice")
 
-    monkeypatch.setattr("wiki_api.storage.local._MAX_AGGREGATE_SCAN_BYTES", 1)
+    monkeypatch.setattr("moziwiki.storage.local._MAX_AGGREGATE_SCAN_BYTES", 1)
 
     report = storage.orphaned_assets()
 
@@ -7263,7 +7254,7 @@ def test_orphaned_assets_says_so_when_transclusion_exhausts_its_budget(
     BEFORE reading it (`_embed_source_for_scan`'s own `stat()`-first fix), so
     a budget too small for even one read would raise on `a-host.md` too and
     never exercise the transition this test is actually about."""
-    monkeypatch.setattr("wiki_api.storage.local._MAX_ORPHAN_EMBED_BYTES", 50)
+    monkeypatch.setattr("moziwiki.storage.local._MAX_ORPHAN_EMBED_BYTES", 50)
 
     storage.root.mkdir(parents=True, exist_ok=True)
     (storage.root / "attachments").mkdir(exist_ok=True)
@@ -7291,7 +7282,7 @@ def test_orphaned_assets_stops_reading_embeds_once_the_budget_is_gone(
 ) -> None:
     """Counts the actual reads, because asserting on the report alone passed
     with the budget check and its decrement deleted outright."""
-    monkeypatch.setattr("wiki_api.storage.local._MAX_ORPHAN_EMBED_BYTES", 40)
+    monkeypatch.setattr("moziwiki.storage.local._MAX_ORPHAN_EMBED_BYTES", 40)
 
     storage.root.mkdir(parents=True, exist_ok=True)
     storage.write_page("Note.md", "x" * 30 + "\n", author="alice")
@@ -7325,7 +7316,7 @@ def test_orphaned_assets_never_reads_a_single_embed_too_big_for_the_budget(
     the report ends up incomplete -- a fixture actually large enough to
     matter would make this the slowest test in the suite for no extra
     coverage."""
-    monkeypatch.setattr("wiki_api.storage.local._MAX_ORPHAN_EMBED_BYTES", 10)
+    monkeypatch.setattr("moziwiki.storage.local._MAX_ORPHAN_EMBED_BYTES", 10)
 
     storage.root.mkdir(parents=True, exist_ok=True)
     storage.write_page("Note.md", "x" * 100 + "\n", author="alice")  # far over the 10-byte budget
@@ -7419,7 +7410,7 @@ def test_orphaned_assets_builds_each_target_index_once_for_the_whole_scan(
     # markup module leaves the render path using the original and the test
     # passes with prebuilt_indexes removed.
     monkeypatch.setattr(markup, "build_target_index", counting)
-    monkeypatch.setattr("wiki_api.render.build_target_index", counting)
+    monkeypatch.setattr("moziwiki.render.build_target_index", counting)
 
     storage.orphaned_assets()
 
@@ -7491,7 +7482,7 @@ def test_orphaned_assets_credits_both_files_that_collide_under_nfc_normalization
             return "attachments/COLLISION.png"
         return real_normalize(form, value)
 
-    monkeypatch.setattr("wiki_api.storage.local.unicodedata.normalize", colliding_normalize)
+    monkeypatch.setattr("moziwiki.storage.local.unicodedata.normalize", colliding_normalize)
 
     report = storage.orphaned_assets()
 
@@ -7899,18 +7890,13 @@ def test_every_version_of_a_crlf_page_reconstructs_to_what_was_committed(
 
 
 @pytest.mark.parametrize(
-    ("pre_fold_bodies", "then_a_clean_save"),
-    [
-        (["a\r\nb\r\n", "a\r\nB\r\n"], False),
-        (["a\rb\nc\n", "a\rB\nc\n"], False),
-        (["a\rb\nc\n", "a\rB\nc\n"], True),
-    ],
-    ids=["crlf", "bare-cr", "bare-cr-then-a-clean-save"],
+    "pre_fold_bodies",
+    [["a\r\nb\r\n", "a\r\nB\r\n"], ["a\rb\nc\n", "a\rB\nc\n"]],
+    ids=["crlf", "bare-cr"],
 )
 def test_a_history_written_before_the_carriage_return_fold_is_refused_whole(
     storage: LocalFileStorage,
     pre_fold_bodies: list[str],
-    then_a_clean_save: bool,
 ) -> None:
     """A `.srcs` written before round 47 can still hold `\\r`, and nothing
     can recover the right bytes from such a chain -- the information is not
@@ -7923,10 +7909,7 @@ def test_a_history_written_before_the_carriage_return_fold_is_refused_whole(
     docstring calls "the one that decides this" -- the guard fired only for
     HEAD, the one version SimpleRCS reconstructs correctly, while 1.0 came
     back as text that was never committed and 1.1 came back as 1.2's text,
-    both 200. The `bare-cr-then-a-clean-save` case is the one no test
-    downstream of `checkout()` can ever catch: with a post-fold commit on
-    top, no reconstruction and no HEAD holds a `\\r` at all, and every older
-    version is still silently wrong. `diff_versions()` was named as a victim
+    both 200. `diff_versions()` was named as a victim
     by `_without_cr`'s own docstring and guarded by nothing -- measured, it
     reported line 1 changing from `a` to `a\\r` and said nothing about the
     one line that really changed.
@@ -7936,18 +7919,31 @@ def test_a_history_written_before_the_carriage_return_fold_is_refused_whole(
     for body in pre_fold_bodies:
         rcs.commit(body, author="a", log="pre-fold")
     rcs.stream.close()
-    if then_a_clean_save:
-        storage.write_page("legacy.md", "clean\n", author="a", message="saved after the upgrade")
 
-    # `>=`, not `==`: the clean save also captures the out-of-band `.md`
-    # content it finds on disk, which is a second commit.
     versions = [entry.version for entry in storage.get_history("legacy.md")]
-    assert len(versions) >= len(pre_fold_bodies) + 1
+    assert len(versions) == len(pre_fold_bodies) + 1
     for version in versions:
         with pytest.raises(StorageCorruptionError):
             storage.get_version("legacy.md", version)
     with pytest.raises(StorageCorruptionError):
         storage.diff_versions("legacy.md", versions[-1], versions[0])
+
+
+def test_a_clean_save_on_a_carriage_return_history_never_serves_wrong_text(storage: LocalFileStorage) -> None:
+    """A clean save rewrites HEAD as a delta, which can drop the last `\\r` from
+    the file and so lift the refusal above. Every version served from then on
+    has to be the text that was committed, with its `\\r` folded."""
+    storage.write_page("legacy.md", "a\n", author="a")
+    rcs = SimpleRCS(str(storage._history_fs_path("legacy.md")))
+    for body in ("a\rb\nc\n", "a\rB\nc\n"):
+        rcs.commit(body, author="a", log="pre-fold")
+    rcs.stream.close()
+
+    storage.write_page("legacy.md", "clean\n", author="a", message="saved after the upgrade")
+
+    # 1.3 is the out-of-band `.md` content the save captured first.
+    committed = {"1.0": "a\n", "1.1": "a\nb\nc\n", "1.2": "a\nB\nc\n", "1.3": "a\n", "1.4": "clean\n"}
+    assert {v: storage.get_version("legacy.md", v).content for v in committed} == committed
 
 
 def test_a_carriage_return_in_a_commit_message_does_not_condemn_a_clean_history(
@@ -8089,7 +8085,7 @@ def test_get_backlinks_charges_its_own_targets_alias_read_to_the_scan_budget(
     aliases and calls the link unresolved while `get_backlinks()` resolved
     it.
     """
-    import wiki_api.storage.local as local_module
+    import moziwiki.storage.local as local_module
 
     storage.root.mkdir(parents=True, exist_ok=True)
     (storage.root / "huge.md").write_text("---\naliases: [Foo]\n---\n" + "x" * 5000)
@@ -8548,14 +8544,13 @@ def test_head_meta_reports_corrupted_history_as_corruption_not_a_generic_value_e
 #       `DestinationExistsError` before the new gate is ever reached -- fix
 #       or no fix. Run them with:
 #
-#           docker run --rm -v "$PWD":/w -w /w simplercs-wiki sh -c \
+#           docker run --rm -v "$PWD":/w -w /w moziwiki sh -c \
 #             'pip install -q --target /tmp/tp pytest;
-#              PYTHONPATH=/w:/tmp/tp /app/.venv/bin/python -m pytest tests/ -q -rs'
+#              PYTHONPATH=/w/src/moziwiki:/tmp/tp /app/.venv/bin/python -m pytest tests/ -q -rs'
 #
 #       pytest is installed on the side because `Dockerfile`'s `uv sync
 #       --frozen --no-dev` deliberately leaves it out of the runtime image,
-#       and a plain `python:3.13-slim` cannot resolve this project's deps at
-#       all (`simple-rcs` is a git dependency and that image has no git).
+#       and a plain `python:3.13-slim` has none of this project's deps.
 #       The `-rs` is not optional either: this repo has no CI, so a skip
 #       nobody prints is a skip nobody ever notices.
 
@@ -9531,7 +9526,7 @@ def test_write_page_refuses_to_rename_over_an_external_save_that_landed_after_th
     external = "# Meeting notes\n\nEverything I typed in Obsidian at 14:32.\n"
     _save_externally_right_after_the_capture(monkeypatch, page, external)
 
-    with caplog.at_level(logging.ERROR, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.ERROR, logger="moziwiki.storage.local"):
         with pytest.raises(LiveFileChangedError) as exc_info:
             storage.write_page("p.md", "Bob's edit from the browser.\n", author="bob", message="fix typo")
 
@@ -9572,7 +9567,7 @@ def test_delete_page_refuses_to_unlink_an_external_save_that_landed_after_the_ca
     external = "# Meeting notes\n\nEverything I typed in Obsidian at 14:32.\n"
     _save_externally_right_after_the_capture(monkeypatch, page, external)
 
-    with caplog.at_level(logging.ERROR, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.ERROR, logger="moziwiki.storage.local"):
         with pytest.raises(LiveFileChangedError) as exc_info:
             storage.delete_page("p.md", author="bob")
 
@@ -10319,7 +10314,7 @@ def test_a_capture_that_read_a_half_written_file_commits_no_version_for_it(
     page.write_text(prefix, encoding="utf-8")
     _let_the_producer_write_between_the_captures_two_fstats(monkeypatch, page, rest)
 
-    with caplog.at_level(logging.WARNING, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.WARNING, logger="moziwiki.storage.local"):
         with pytest.raises(LiveFileChangedError) as exc_info:
             storage.write_page("p.md", "bob's browser edit\n", author="bob", message="fix")
 
@@ -10361,7 +10356,7 @@ def test_a_capture_that_empties_a_page_says_so_even_though_it_cannot_refuse(
     page = storage._page_fs_path("p.md")
     page.write_text("", encoding="utf-8")  # `> page.md`, before the command has written a word
 
-    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.INFO, logger="moziwiki.storage.local"):
         storage.write_page("p.md", "bob's browser edit\n", author="bob", message="fix")
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
@@ -10403,7 +10398,7 @@ def test_a_still_half_written_capture_is_neither_refused_nor_warned_about(
     prefix = "imported record 1\nimported record 2\n"
     page.write_text(prefix, encoding="utf-8")
 
-    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.INFO, logger="moziwiki.storage.local"):
         storage.write_page("p.md", "bob's browser edit\n", author="bob", message="fix")
 
     assert [(h.author, storage.get_version("p.md", h.version).content) for h in storage.get_history("p.md")] == [
@@ -10424,7 +10419,7 @@ def test_a_capture_that_destroys_what_it_read_leaves_a_record_of_having_done_so(
     """Round 54. The half-written capture above cannot be prevented and cannot
     be told apart from an honest edit -- but until this record it also left no
     trace at all: 10/10 trials of the real shell importer lost their whole
-    output with ZERO log records at any level from `wiki_api`.
+    output with ZERO log records at any level from `moziwiki`.
 
     INFO, not WARNING, and that is the whole design of it. A warning here
     would fire on every honest out-of-band edit, which is this storage's
@@ -10440,7 +10435,7 @@ def test_a_capture_that_destroys_what_it_read_leaves_a_record_of_having_done_so(
     storage.write_page("p.md", "# Report\n\nlast week's numbers\n", author="alice", message="seed")
     storage._page_fs_path("p.md").write_text("imported record 1\n", encoding="utf-8")
 
-    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.INFO, logger="moziwiki.storage.local"):
         storage.write_page("p.md", "bob's browser edit\n", author="bob", message="fix")
 
     records = [r for r in caplog.records if r.levelno == logging.INFO]
@@ -10456,7 +10451,7 @@ def test_a_capture_that_destroys_what_it_read_leaves_a_record_of_having_done_so(
     # branch beside it.
     storage._page_fs_path("p.md").write_text("imported record 2\n", encoding="utf-8")
     caplog.clear()
-    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.INFO, logger="moziwiki.storage.local"):
         storage.reconcile()
     swept = [r.getMessage() for r in caplog.records if "as an '(external edit)' version" in r.getMessage()]
     assert len(swept) == 1, f"one record per capture, whatever else the sweep logs, got {swept}"
@@ -10481,7 +10476,7 @@ def test_neither_torn_read_guard_fires_on_ordinary_traffic(
     likely to trip a naive version: an ordinary out-of-band edit, a page
     honestly emptied THROUGH this API, and `reconcile()` sweeping both.
     """
-    with caplog.at_level(logging.INFO, logger="wiki_api.storage.local"):
+    with caplog.at_level(logging.INFO, logger="moziwiki.storage.local"):
         for i in range(10):
             info = storage.write_page(f"n{i}.md", f"# Note {i}\n\nbody\n", author="alice", if_none_match="*")
             info = storage.write_page(f"n{i}.md", f"# Note {i}\n\nlonger body\n", author="alice", if_match=info.version)

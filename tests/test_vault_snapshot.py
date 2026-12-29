@@ -159,7 +159,7 @@ def test_the_run_records_its_own_status_for_the_wiki_to_read(vault: Path) -> Non
     status = vault / ".vault-snapshot-status.json"
     assert status.exists()
 
-    from wiki_api.snapshot_status import read_snapshot_status
+    from moziwiki.snapshot_status import read_snapshot_status
 
     assert read_snapshot_status(vault, stale_after_hours=24).state == "ok"
 
@@ -769,7 +769,7 @@ def _status(vault: Path) -> dict[str, object]:
 
 
 def _alarming(vault: Path) -> bool:
-    from wiki_api.snapshot_status import read_snapshot_status
+    from moziwiki.snapshot_status import read_snapshot_status
 
     return read_snapshot_status(vault, stale_after_hours=24).alarming
 

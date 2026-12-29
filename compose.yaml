@@ -9,13 +9,13 @@
 services:
   wiki:
     build: .
-    image: simplercs-wiki
+    image: moziwiki
     restart: unless-stopped
     ports:
       - "8000:8000"
 
     # The same `.env` the app reads directly when run outside a container
-    # (see wiki_api/config.py) -- one file, one place to put the token,
+    # (see moziwiki/config.py) -- one file, one place to put the token,
     # whichever way it's started. Compose reads it and injects real
     # environment variables, which is also the precedence the app documents:
     # a value here overrides one in a `.env` baked into an image, and there
@@ -122,7 +122,7 @@ services:
       - no-new-privileges:true
 
     # NO `deploy.replicas` and no `--workers`. LocalFileStorage's per-page
-    # lock table is per-process (wiki_api/dependencies.py), so a second
+    # lock table is per-process (moziwiki/dependencies.py), so a second
     # process sharing this volume has no lock against the first. Scale by
     # running separate wikis, not separate workers over one WIKI_ROOT.
     #

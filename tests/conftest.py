@@ -1,11 +1,11 @@
-"""Shared fixtures for wiki_api tests."""
+"""Shared fixtures for moziwiki tests."""
 
-# BEFORE importing anything from `wiki_api`: the suite runs against DEFAULT
+# BEFORE importing anything from `moziwiki`: the suite runs against DEFAULT
 # configuration, and nothing a developer has set for their own machine may
 # reach it.
 #
 # The failure this prevents is specific and loud. A configured
-# `WIKI_MCP_TOKEN` makes `wiki_api.main` mount the MCP app at import time,
+# `WIKI_MCP_TOKEN` makes `moziwiki.main` mount the MCP app at import time,
 # after which the second `TestClient` in the session dies on
 # "StreamableHTTPSessionManager .run() can only be called once per instance"
 # -- ~300 errors. Tests would pass on CI and fail on the machine that has a
@@ -32,10 +32,10 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from wiki_api import templating
-from wiki_api.config import Settings, get_settings
-from wiki_api.dependencies import _local_storage
-from wiki_api.main import app
+from moziwiki import templating
+from moziwiki.config import Settings, get_settings
+from moziwiki.dependencies import _local_storage
+from moziwiki.main import app
 
 
 @pytest.fixture(scope="session", autouse=True)

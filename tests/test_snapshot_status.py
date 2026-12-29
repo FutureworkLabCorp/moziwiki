@@ -1,4 +1,4 @@
-"""Tests for the vault-snapshot status report (`wiki_api/snapshot_status.py`).
+"""Tests for the vault-snapshot status report (`moziwiki/snapshot_status.py`).
 
 The point of this feature is that a backup which stops gets NOTICED, so the
 tests that matter most here are the ones about staying quiet when there is
@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from wiki_api.snapshot_status import STATUS_FILENAME, read_snapshot_status
+from moziwiki.snapshot_status import STATUS_FILENAME, read_snapshot_status
 
 NOW = datetime(2026, 8, 18, 12, 0, tzinfo=UTC)
 
@@ -253,7 +253,7 @@ def test_a_bare_client_does_not_read_the_real_vault(tmp_path: Path) -> None:
     day that vault's backup went stale -- confirmed by making it stale."""
     from fastapi.testclient import TestClient  # noqa: PLC0415
 
-    from wiki_api.main import app  # noqa: PLC0415
+    from moziwiki.main import app  # noqa: PLC0415
 
     resp = TestClient(app, raise_server_exceptions=False).get("/wiki/does-not-exist.md")
     assert resp.status_code == 404

@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{#- The styled error shell every route in routers/views.py falls back to,
+    rather than letting moziwiki/errors.py's app-wide JSON handlers dump
+    `application/json` into an HTML view (correct for the JSON API, but it
+    breaks straight out of the wiki UI -- no nav, no styling). Rendered via
+    templating.error_response().
+
+    No newlines inside the block: unlike every other screen here, the
+    f-string this replaced built its body with no leading/trailing line
+    break, and base.html already supplies the ones around `.page-wrap`. -#}
+{% block body %}<h1>Error {{ status }}</h1><p>{{ detail }}</p>{% endblock %}

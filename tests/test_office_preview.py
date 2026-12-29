@@ -5,7 +5,7 @@ rather than with `openpyxl`/`python-docx`. That is not asceticism -- it is the
 only way to write the hostile cases at all (a zip bomb, a part that declares a
 DTD, a member that keeps going past the read cap are all things a well-behaved
 writer will not produce), and it keeps the suite free of the dependencies
-`wiki_api/office.py` exists in order not to take.
+`moziwiki/office.py` exists in order not to take.
 
 The shapes below were checked against real files first: `report.xlsx` written
 by openpyxl (inline strings, no `sharedStrings.xml`) and `report.docx` written
@@ -24,14 +24,14 @@ from pathlib import Path
 
 import pytest
 
-from wiki_api import office, render, templating
+from moziwiki import office, render, templating
 
 #: The template directory, for the tests that assert on a stylesheet or a
 #: script as a FILE -- a comment pointing at the wrong file, or a rule the
 #: fragment silently inherits from the other stylesheet, is a bug here.
 _CHUNK = office._CHUNK_BYTES
 
-_TEMPLATES = Path(__file__).resolve().parent.parent / "wiki_api" / "templates"
+_TEMPLATES = Path(__file__).resolve().parent.parent / "src" / "moziwiki" / "moziwiki" / "templates"
 
 # -- fixture builders ----------------------------------------------------------
 
@@ -243,7 +243,7 @@ def test_every_html_sink_in_the_page_scripts_is_declared():
     """The JS half of the trust boundary `test_every_markup_call_is_a_declared_
     trust_boundary` enforces for Python.
 
-    That guard walks `wiki_api/**/*.py` for unescaped-markup constructors, and
+    That guard walks `moziwiki/**/*.py` for unescaped-markup constructors, and
     `test_every_safe_filter_in_a_template_is_argued_for` covers the template
     half -- but an `innerHTML =` inside `templates/js/*.js` is neither, and it
     puts a string into the page unescaped exactly as the other two do. This
@@ -271,7 +271,7 @@ def test_every_html_sink_in_the_page_scripts_is_declared():
     fetched HTML into the page through `insertAdjacentHTML` passed this guard
     in silence -- the exact hole it exists to close, one method name over.
     """
-    scripts = Path(__file__).resolve().parent.parent / "wiki_api" / "templates" / "js"
+    scripts = Path(__file__).resolve().parent.parent / "src" / "moziwiki" / "moziwiki" / "templates" / "js"
     declared = {("office_preview.js", "innerHTML"), ("editor.js", "innerHTML")}
 
     found = set()
@@ -1123,7 +1123,7 @@ def test_a_filename_cannot_inject_a_header():
     to start a header line, or quietly break `filename=` parsing with a quote
     or a semicolon.
     """
-    from wiki_api.routers.assets import _content_disposition  # noqa: PLC0415
+    from moziwiki.routers.assets import _content_disposition  # noqa: PLC0415
 
     header = _content_disposition('a\r\nX-Evil: 1"; b;.xlsx')
 
@@ -5262,7 +5262,7 @@ def test_every_office_macro_comment_names_the_stylesheet_that_holds_the_rule():
     really did stay behind.
 
     Reads `templating._CSS` rather than `_TEMPLATES / "wiki.css"` since round
-    56: that file lives at `wiki_api/static/wiki.css` now (`base.html` links
+    56: that file lives at `moziwiki/static/wiki.css` now (`base.html` links
     it instead of inlining it), and `templating` is where its one canonical
     path is spelled -- a second hard-coded path here is what just broke.
     """
@@ -5587,7 +5587,7 @@ def test_the_document_surface_is_light_in_both_themes_and_its_frame_is_not(tmp_p
     # mode only.
     assert "--paper-accent: var(--accent-solid)" in tokens
     # `templating._CSS`, not a second hard-coded path: the global sheet moved
-    # to `wiki_api/static/wiki.css` in round 56 and `templating` owns where it
+    # to `moziwiki/static/wiki.css` in round 56 and `templating` owns where it
     # is. The value is byte-identical to what the browser gets -- see
     # `test_the_stylesheet_the_page_links_is_the_stylesheet_this_process_read`,
     # which is the one thread tying this string to the served response.
@@ -5676,7 +5676,7 @@ def test_no_global_rule_colours_anything_on_the_light_locked_surface(tmp_path):
     tags this fragment emits onto the paper, has to be enumerated and each one
     neutralised -- and the test's real job is to FAIL when either set grows.
 
-    Round 56 moved that sheet out of the response (`wiki_api/static/wiki.css`,
+    Round 56 moved that sheet out of the response (`moziwiki/static/wiki.css`,
     reached by a `<link>` in `base.html`) and NOTHING here changes: a linked
     stylesheet cascades exactly as an inlined one does, so the premise is the
     same sentence with one word swapped. Only the path moved, which is why

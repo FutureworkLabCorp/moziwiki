@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from wiki_api.storage.exceptions import StorageAccessError
-from wiki_api.storage.local import LocalFileStorage
+from moziwiki.storage.exceptions import StorageAccessError
+from moziwiki.storage.local import LocalFileStorage
 
 
 def test_get_non_utf8_page_returns_422_not_500(client, tmp_path: Path):
@@ -13,7 +13,7 @@ def test_get_non_utf8_page_returns_422_not_500(client, tmp_path: Path):
     page whose .md file isn't valid UTF-8 text used to crash with an
     unhandled 500 (read_page() didn't catch UnicodeDecodeError). Now mapped
     to PageEncodingError -> 422 (resource identifiable, content
-    unprocessable) via wiki_api/errors.py."""
+    unprocessable) via moziwiki/errors.py."""
     (tmp_path / "wiki").mkdir(parents=True, exist_ok=True)
     (tmp_path / "wiki" / "bad.md").write_bytes(b"\xff\xfe binary junk, not valid utf-8")
 
@@ -39,7 +39,7 @@ def test_write_page_content_triggering_simplercs_bug_returns_a_clean_422(client)
     ordinary, non-adversarial content used to crash write_page() with an
     unmapped pydantic ValidationError (PageRead(author=None, ...) against
     non-Optional str fields) instead of any JSON error shape this API
-    normally produces -- see wiki_api/storage/local.py's write_page for
+    normally produces -- see moziwiki/storage/local.py's write_page for
     the SimpleRCS HEAD-detection bug this defends against.
 
     A 422 rather than round 6's 500 since round 56: the request is now
@@ -105,7 +105,7 @@ def test_validation_error_detail_is_a_plain_string_not_fastapis_error_list(clien
     400/412/422-PageEncodingError all use {"detail": <string>}), so a
     client couldn't uniformly read `detail` as a display string (this
     app's own edit-page JS does exactly that -- see routers/views.py's
-    saveWikiPage()). wiki_api/errors.py now normalizes FastAPI's own
+    saveWikiPage()). moziwiki/errors.py now normalizes FastAPI's own
     validation-error shape to match."""
     resp = client.put("/pages/x.md", json={"content": "x" * 20_000_001})  # over PageWriteRequest's content cap
     assert resp.status_code == 422
@@ -375,7 +375,7 @@ def test_two_concurrent_unconditional_creates_do_not_both_report_201(permissive_
     # clobbered someone else's page, with no hint a collision happened.
     import threading
 
-    from wiki_api.storage.local import LocalFileStorage
+    from moziwiki.storage.local import LocalFileStorage
 
     barrier = threading.Barrier(2)
     real_write_page = LocalFileStorage.write_page
@@ -673,7 +673,7 @@ def test_diff_calls_storage_diff_versions_exactly_once_not_twice_independently(c
     # test above already covers the single-resolution-is-correct output)
     # by spying on the storage instance's own `diff_versions()` AND
     # `get_version()` methods.
-    from wiki_api.dependencies import _local_storage
+    from moziwiki.dependencies import _local_storage
 
     client.put("/pages/notes/foo.md", json={"content": "hello world", "message": "init"})
     client.put("/pages/notes/foo.md", json={"content": "hello world v2", "message": "edit"}, headers={"If-Match": "*"})
@@ -980,7 +980,7 @@ def test_health_responds_to_head_not_just_get(client):
     # fastapi.routing.APIRoute -- unlike starlette.routing.Route, its own
     # base class -- does NOT auto-add HEAD support to a route declared
     # with GET. Every @app.get(...)/@router.get(...) in this app is sugar
-    # for methods=["GET"], so without wiki_api.routing.HeadAsGetMiddleware
+    # for methods=["GET"], so without moziwiki.routing.HeadAsGetMiddleware
     # (see main.py's app.add_middleware(...)), EVERY GET route -- including
     # /health, the endpoint HEAD-based load-balancer/uptime-monitor health
     # checks specifically target to save bandwidth -- silently 405'd on a
@@ -998,7 +998,7 @@ def test_health_responds_to_head_not_just_get(client):
 
 def test_a_representative_set_of_get_routes_all_respond_to_head(client):
     # Companion to the test above: the fix is a single piece of ASGI
-    # middleware (wiki_api/routing.py's HeadAsGetMiddleware, wired into
+    # middleware (moziwiki/routing.py's HeadAsGetMiddleware, wired into
     # main.py's `app`) rather than anything per-router, so it covers every
     # route in the app uniformly -- verified here across one GET route
     # from each router, including error responses (a HEAD request that
@@ -1172,7 +1172,7 @@ def test_very_long_path_segment_rejected(client):
 
 def test_openapi_422_schema_matches_the_actual_runtime_response_shape(client):
     """Regression test for a confirmed major round-23 audit finding:
-    wiki_api/errors.py's RequestValidationError handler deliberately
+    moziwiki/errors.py's RequestValidationError handler deliberately
     rewrites every 422 body to this API's usual `{"detail": "<string>"}`
     shape -- but FastAPI's automatic OpenAPI generation still declared the
     422 response for every parameterized route using its own default
@@ -1218,7 +1218,7 @@ def test_openapi_documents_412_for_put_and_delete(client):
 
 def test_openapi_documents_the_x_wiki_author_length_cap(client):
     """Regression test for a confirmed minor round-28 audit finding:
-    get_author() (wiki_api/dependencies.py) enforces its 200-character
+    get_author() (moziwiki/dependencies.py) enforces its 200-character
     cap manually in the function body -- deliberately not via
     `Header(max_length=200)`, since that declarative constraint would run
     BEFORE the mojibake-recovery fix gets a chance to run (round 16) --
@@ -1738,7 +1738,7 @@ def test_openapi_documents_409_for_put_and_all_three_of_moves_own_cases(client, 
     composition-twin section header for the full argument."""
     import unicodedata
 
-    from wiki_api.storage import local as local_storage
+    from moziwiki.storage import local as local_storage
 
     root = tmp_path / "wiki"
     root.mkdir(parents=True, exist_ok=True)
@@ -1872,8 +1872,8 @@ def test_a_delete_refused_by_the_live_file_guard_is_a_409_the_spec_declares(clie
     to declare it. Raised from `delete_page` rather than raced for, because
     the timing of the real collision is exactly what the storage layer's own
     tests own; what this file owns is what the HTTP surface does with it."""
-    from wiki_api.storage import local as local_storage
-    from wiki_api.storage.exceptions import LiveFileChangedError
+    from moziwiki.storage import local as local_storage
+    from moziwiki.storage.exceptions import LiveFileChangedError
 
     client.put("/pages/P.md", json={"content": "body\n"}, headers={"If-None-Match": "*"})
 

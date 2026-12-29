@@ -1,4 +1,4 @@
-"""Tests for wiki_api.render: the mistune pipeline (Tier 1 GFM, callouts,
+"""Tests for moziwiki.render: the mistune pipeline (Tier 1 GFM, callouts,
 wikilinks/embeds/tags/comments, block references, math) — see
 docs/SPEC.md §5.3.
 """
@@ -10,8 +10,8 @@ from urllib.parse import quote, unquote
 
 import pytest
 
-from wiki_api.markup import page_url
-from wiki_api.render import render_page_html
+from moziwiki.markup import page_url
+from moziwiki.render import render_page_html
 
 
 def render(md: str, known_paths: list[str] | None = None, asset_paths: list[str] | None = None) -> str:
@@ -596,7 +596,7 @@ def test_a_transcluded_note_resolves_its_own_image_embeds():
     has to carry the attachment list the same way it already carries
     `known_paths`, or an image resolves on the page it lives on and breaks
     everywhere it is transcluded into."""
-    from wiki_api.render import embed_context
+    from moziwiki.render import embed_context
 
     pages = {"Target.md": "# Target\n\n![[diagram.png]]\n"}
     html = render_page_html(
@@ -1162,7 +1162,7 @@ def test_mistune_inline_fast_trigger_chars_is_not_permanently_disabled():
     # deterministic, non-timing-based check of the actual root cause
     # (render.py's _patch_inline_fast_trigger_chars), more reliable than
     # a wall-clock assertion alone.
-    from wiki_api.render import build_markdown
+    from moziwiki.render import build_markdown
 
     md = build_markdown([])
     assert md.inline._get_fast_trigger_chars() is not None
@@ -1611,7 +1611,7 @@ def test_build_target_index_is_called_exactly_once_per_render(monkeypatch):
     # instead of the one build_target_index()'s own docstring says this
     # class of call site should amortize down to. build_markdown() now
     # builds the index ONCE and shares it with both factories.
-    import wiki_api.render as render_module
+    import moziwiki.render as render_module
 
     calls = []
     real_build_target_index = render_module.build_target_index
@@ -1672,7 +1672,7 @@ def test_mermaid_marker_constant_matches_what_the_renderer_emits():
     # routers/views.py gates the 3.5 MB bundle on this exact substring. The
     # constant and the emitted tag drifting apart would silently either stop
     # loading mermaid on diagram pages or load it on every page.
-    from wiki_api.render import MERMAID_BLOCK_MARKER
+    from moziwiki.render import MERMAID_BLOCK_MARKER
 
     html = render_page_html("```mermaid\nflowchart TD\n  A --> B\n```\n", [])
     assert MERMAID_BLOCK_MARKER in html
@@ -1750,7 +1750,7 @@ def test_same_note_links_are_not_page_links_for_the_graph():
     # same-note anchor is not a relationship between two pages, so it must
     # not become a graph edge or a backlink. If it did, every page citing its
     # own sections would link to itself.
-    from wiki_api.markup import extract_wikilinks
+    from moziwiki.markup import extract_wikilinks
 
     links = extract_wikilinks("[[#Sec]] ![[#Sec]] [[#^blk]] [[RealPage]]")
     assert [link.target for link in links] == ["RealPage"]
@@ -1760,7 +1760,7 @@ def test_same_note_links_are_not_page_links_for_the_graph():
 
 
 def _embed_pages():
-    from wiki_api.render import embed_context
+    from moziwiki.render import embed_context
 
     pages = {
         "Target.md": (
@@ -1829,7 +1829,7 @@ def test_indirect_embed_cycle_is_broken_too():
 
 
 def test_embed_depth_is_capped():
-    from wiki_api.render import MAX_EMBED_DEPTH, embed_context
+    from moziwiki.render import MAX_EMBED_DEPTH, embed_context
 
     # A chain longer than the cap, with no repeated page, so only the depth
     # guard can stop it.
@@ -1882,7 +1882,7 @@ def test_a_block_embed_consumes_its_own_line():
 
 
 def embed_context_for(pages: dict[str, str]):
-    from wiki_api.render import embed_context
+    from moziwiki.render import embed_context
 
     return embed_context(pages.get)
 
@@ -1894,7 +1894,7 @@ def test_a_section_embed_stops_at_its_own_heading_when_the_source_has_a_stray_fe
     it and ran the transclusion past its own boundary, splicing a later
     section into the host page.
     """
-    from wiki_api.render import _extract_section  # noqa: PLC0415
+    from moziwiki.render import _extract_section  # noqa: PLC0415
 
     source = "# Top\n\n## Sec A\n\n- item\n  ```\n\n## Sec B\n\nconfidential draft [[Beta]]\n"
     section = _extract_section(source, "Sec A")
@@ -1923,7 +1923,7 @@ def test_the_embed_depth_cap_is_three_and_a_literal_six_deep_chain_stops_at_it()
     the page-view path and is pinned by a test of its own; a caller of
     `render_page_html()` that does not carry that counter has only this.
     """
-    from wiki_api.render import MAX_EMBED_DEPTH, embed_context
+    from moziwiki.render import MAX_EMBED_DEPTH, embed_context
 
     assert MAX_EMBED_DEPTH == 3
     pages = {
@@ -1974,8 +1974,8 @@ def test_a_transcluded_note_resolves_its_own_alias_links():
 
     The reader sees two different answers for the same link depending on which
     page they are looking at."""
-    from wiki_api.markup import build_alias_index  # noqa: PLC0415
-    from wiki_api.render import embed_context  # noqa: PLC0415
+    from moziwiki.markup import build_alias_index  # noqa: PLC0415
+    from moziwiki.render import embed_context  # noqa: PLC0415
 
     pages = {
         "System-Overview.md": '---\naliases: ["System Overview"]\n---\n\nbody\n',
@@ -2027,7 +2027,7 @@ def test_a_transclusion_does_not_end_at_a_hash_line_inside_a_fenced_block():
     opening fence and its closer, the fragment carried an UNCLOSED fence
     into the host document, where it swallows everything after the embed.
     """
-    from wiki_api.render import embed_context
+    from moziwiki.render import embed_context
 
     pages = {
         "Note.md": "# Alpha\n\n```python\n# not a heading\nx = 1\n```\n\nafter fence\n\n# Beta\n\nbeta body\n",
@@ -2051,7 +2051,7 @@ def test_a_whole_line_embed_still_transcludes_when_it_carries_a_display_alias():
     `![[Note]]` transcluded and `![[Note|Alias]]` silently degraded to a
     labeled link, an asymmetry docs/SPEC.md §5.3.5 does not have.
     """
-    from wiki_api.render import embed_context  # noqa: PLC0415
+    from moziwiki.render import embed_context  # noqa: PLC0415
 
     pages = {"Target.md": "# Target\n\n## Sec A\n\nSection A body.\n"}
     ctx = embed_context(pages.get)
@@ -2077,7 +2077,7 @@ def test_a_block_embed_finds_a_marker_containing_a_combining_mark():
     `[[Page#^id]]` navigated to it, while `![[Page#^id]]` reported "No such
     block" for a block that plainly exists.
     """
-    from wiki_api.render import embed_context  # noqa: PLC0415
+    from moziwiki.render import embed_context  # noqa: PLC0415
 
     # NFD -- how macOS types it, base "e" plus a separate combining acute.
     marker = unicodedata.normalize("NFD", "café")
@@ -2102,7 +2102,7 @@ def test_a_block_embed_transcludes_the_whole_paragraph_not_just_its_last_line():
     notice that anything was missing, while `[[Note#^blk]]` highlights all of
     it.
     """
-    from wiki_api.render import embed_context  # noqa: PLC0415
+    from moziwiki.render import embed_context  # noqa: PLC0415
 
     pages = {"Target.md": "# Target\n\nFirst line of the paragraph\nsecond line of the same one. ^blk\n"}
     html = render_page_html("![[Target#^blk]]", list(pages), embed=embed_context(pages.get))
@@ -2119,7 +2119,7 @@ def test_a_block_embed_does_not_reach_a_marker_inside_a_fenced_block():
     # into the host -- the same failure
     # test_a_transclusion_does_not_end_at_a_hash_line_inside_a_fenced_block
     # closed for sections. blockref.py assigns no id there either.
-    from wiki_api.render import embed_context  # noqa: PLC0415
+    from moziwiki.render import embed_context  # noqa: PLC0415
 
     pages = {"Target.md": "# Target\n\n```python\nx = 1  # ^blk\n```\n"}
     html = render_page_html("![[Target#^blk]]\n\nhost text after\n", list(pages), embed=embed_context(pages.get))
@@ -2141,7 +2141,7 @@ def test_a_transclusion_does_not_shear_on_a_line_break_splitlines_sees_and_the_r
     silently emitted the wrong source lines. mistune itself splits on `\n`
     and nothing else, which is the split both now use.
     """
-    from wiki_api.render import _extract_block, _extract_section  # noqa: PLC0415
+    from moziwiki.render import _extract_block, _extract_section  # noqa: PLC0415
 
     for codepoint in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029):
         fence = "```\nx" + chr(codepoint) + "y\n```\n"
@@ -2162,7 +2162,7 @@ def test_a_block_embed_does_not_swallow_the_block_that_abuts_its_paragraph():
     host document also inherited the source page's own `<h1>`, the same shape
     views.py was fixed for in round 47.
     """
-    from wiki_api.render import _extract_block, embed_context  # noqa: PLC0415
+    from moziwiki.render import _extract_block, embed_context  # noqa: PLC0415
 
     abutting = {
         "interrupting ATX heading": "Some intro prose.\n# A Heading\nThe referenced paragraph. ^blk\n",
@@ -2251,7 +2251,7 @@ def test_a_block_embed_refuses_a_marker_that_does_not_end_its_block():
     as the whole quotation, with no notice. Round 47 fixed exactly this
     defect from the other end.
     """
-    from wiki_api.render import _extract_block, embed_context  # noqa: PLC0415
+    from moziwiki.render import _extract_block, embed_context  # noqa: PLC0415
 
     unassigned = {
         # The marker ends line 1 of a two-line paragraph.
@@ -2287,7 +2287,7 @@ def test_a_section_embed_finds_a_heading_inside_a_callout_or_a_blockquote():
     `[[Note#Section]]` navigated to such a heading while `![[Note#Section]]`
     answered "No such section" for the same heading on the same page.
     """
-    from wiki_api.render import _extract_section, embed_context  # noqa: PLC0415
+    from moziwiki.render import _extract_section, embed_context  # noqa: PLC0415
 
     nested = {
         "blockquote": "> # Section\n> body text\n",
@@ -2323,7 +2323,7 @@ def test_a_transcluded_section_owns_its_subsections():
     the one structural fact this function exists to get right -- that a
     section owns its subsections -- was asserted nowhere.
     """
-    from wiki_api.render import _extract_section, embed_context  # noqa: PLC0415
+    from moziwiki.render import _extract_section, embed_context  # noqa: PLC0415
 
     body = "# Top\n\nintro\n\n## Section\n\nalpha\n\n### Sub\n\nbeta\n\n## Next\n\ngamma\n"
     assert _extract_section(body, "Section") == "## Section\n\nalpha\n\n### Sub\n\nbeta"
@@ -2347,7 +2347,7 @@ def test_the_embed_expansion_budget_allows_exactly_as_many_embeds_as_it_names():
     """
     import pytest  # noqa: PLC0415
 
-    from wiki_api.render import EmbedExpansionsExhausted, embed_context  # noqa: PLC0415
+    from moziwiki.render import EmbedExpansionsExhausted, embed_context  # noqa: PLC0415
 
     pages = {"Target.md": "the transcluded body\n"}
 

@@ -14,18 +14,10 @@ FROM python:3.13-slim-bookworm AS build
 # the way uv.lock exists to prevent.
 COPY --from=ghcr.io/astral-sh/uv:0.7.16 /uv /usr/local/bin/uv
 
-# Both are required, not incidental. `git`: SimpleRCS is a git dependency
-# pinned to a commit (see pyproject.toml), so resolving it needs a git
-# client. `build-essential`: it ships no wheel, so pip builds it from source
-# and its build backend shells out to a compiler -- without this the build
-# fails with a bare `No such file or directory: 'gcc'` that reads like a
-# broken image rather than a missing toolchain.
-#
-# Both stay in THIS stage. The runtime image below has neither, which is
-# most of the size difference and removes a compiler from the thing that
-# faces the network.
+# `simple-rcs` ships no wheel, so installing it compiles its extensions. Without
+# a compiler the install still succeeds, silently, with the slower Python diff.
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y git build-essential \
+    && apt-get install --no-install-recommends -y build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 ENV UV_COMPILE_BYTECODE=1 \
@@ -41,13 +33,13 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 
 # Manifests only, before the source. This is the whole point of the split:
-# dependency resolution is the slow step (a git clone among them), and it
+# dependency resolution is the slow step (a compile among them), and it
 # only needs to re-run when these two files change -- not on every edit to a
 # template. `--frozen` refuses to update uv.lock, so a drifted lockfile
 # fails the build instead of silently resolving to something else.
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev
+    uv sync --frozen --no-dev --no-install-project
 
 # ---- runtime ---------------------------------------------------------------
 FROM python:3.13-slim-bookworm AS runtime
@@ -69,12 +61,12 @@ RUN groupadd --system --gid 10001 wiki \
 WORKDIR /app
 
 COPY --from=build --chown=wiki:wiki /app/.venv /app/.venv
-# `wiki_api/` in full, not just the *.py: `main.py` mounts
-# `wiki_api/static/` with StaticFiles' default `check_dir=True`, which
+# `moziwiki/` in full, not just the *.py: `main.py` mounts
+# `moziwiki/static/` with StaticFiles' default `check_dir=True`, which
 # raises at IMPORT time if the directory is missing -- the container would
 # die on startup rather than 404 a script. It carries the vendored
 # cytoscape/mermaid bundles (~3.8MB), which is most of this layer.
-COPY --chown=wiki:wiki wiki_api/ ./wiki_api/
+COPY --chown=wiki:wiki src/moziwiki/moziwiki/ ./moziwiki/
 
 # The wiki itself: live pages plus their `.srcs` histories. Created here so a
 # NAMED volume inherits this ownership when Docker seeds it; a bind mount
@@ -82,9 +74,8 @@ COPY --chown=wiki:wiki wiki_api/ ./wiki_api/
 RUN install -d -o wiki -g wiki /data
 
 ENV PATH="/app/.venv/bin:$PATH" \
-    # `package = false` in pyproject.toml -- this is an application, not an
-    # installed distribution, so `import wiki_api` resolves via the working
-    # directory rather than site-packages.
+    # The build stage installs the dependencies only, so `import moziwiki`
+    # resolves from this directory rather than site-packages.
     PYTHONPATH=/app \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -120,11 +111,11 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 # deployment file.
 #
 # `LocalFileStorage`'s per-page lock table lives on
-# the instance, memoized per process (see wiki_api/dependencies.py), so it
+# the instance, memoized per process (see moziwiki/dependencies.py), so it
 # provides mutual exclusion only within a single process. Running
 # `--workers N` would leave concurrent writes to the same page racing with
 # no lock between them at all -- the ETag/If-Match preconditions would still
 # catch a stale write, but two writes that both pass their preconditions
 # could interleave inside SimpleRCS's own commit. Scale with more containers
 # only if they don't share a WIKI_ROOT.
-CMD ["uvicorn", "wiki_api.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+CMD ["uvicorn", "moziwiki.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

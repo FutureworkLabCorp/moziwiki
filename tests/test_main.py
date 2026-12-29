@@ -1,8 +1,8 @@
-"""Process-startup-level tests for wiki_api.main -- things that can only be
+"""Process-startup-level tests for moziwiki.main -- things that can only be
 observed by actually importing the module fresh in a new process, not by
-calling into an already-imported wiki_api.main from within this test
+calling into an already-imported moziwiki.main from within this test
 suite's own process (Python only ever runs a module's top-level code once
-per process, and that already happened importing wiki_api.main.app for
+per process, and that already happened importing moziwiki.main.app for
 every other test file here)."""
 
 import os
@@ -17,7 +17,7 @@ def test_bad_env_var_fails_fast_at_import_not_lazily_on_first_request() -> None:
     """Regression test for a confirmed round-6 audit finding: `Settings`
     (and its `history_dirname`/`root` validators) used to only ever be
     constructed lazily, on whichever request first happened to hit a route
-    that depends on it via FastAPI's `Depends` chain -- `wiki_api.main`
+    that depends on it via FastAPI's `Depends` chain -- `moziwiki.main`
     never called `get_settings()` itself. So a bad `WIKI_*` env var didn't
     fail at process start: `/health` reported 200 the whole time, and only
     the first *real* request 500'd, with no indication anywhere of the
@@ -26,7 +26,7 @@ def test_bad_env_var_fails_fast_at_import_not_lazily_on_first_request() -> None:
     immediately and loudly instead."""
     env = {**os.environ, "WIKI_HISTORY_DIRNAME": "not-hidden"}
     result = subprocess.run(
-        [sys.executable, "-c", "import wiki_api.main"],
+        [sys.executable, "-c", "import moziwiki.main"],
         env=env,
         capture_output=True,
         text=True,
@@ -41,7 +41,7 @@ def test_valid_env_var_imports_cleanly() -> None:
     (unconfigured / valid WIKI_ROOT) startup path."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("WIKI_")}
     result = subprocess.run(
-        [sys.executable, "-c", "import wiki_api.main"],
+        [sys.executable, "-c", "import moziwiki.main"],
         env=env,
         capture_output=True,
         text=True,
@@ -70,7 +70,7 @@ def test_file_shaped_wiki_root_fails_fast_at_import_not_lazily_on_first_request(
 
     env = {**os.environ, "WIKI_ROOT": str(bad_root)}
     result = subprocess.run(
-        [sys.executable, "-c", "import wiki_api.main"],
+        [sys.executable, "-c", "import moziwiki.main"],
         env=env,
         capture_output=True,
         text=True,
@@ -90,7 +90,7 @@ def test_dangling_symlink_wiki_root_fails_fast_at_import_not_lazily_on_first_req
 
     env = {**os.environ, "WIKI_ROOT": str(dangling)}
     result = subprocess.run(
-        [sys.executable, "-c", "import wiki_api.main"],
+        [sys.executable, "-c", "import moziwiki.main"],
         env=env,
         capture_output=True,
         text=True,
@@ -108,7 +108,7 @@ def test_wiki_root_that_does_not_exist_yet_still_imports_cleanly(tmp_path: Path)
     "exists but is the wrong kind of thing"."""
     env = {**os.environ, "WIKI_ROOT": str(tmp_path / "brand-new-root")}
     result = subprocess.run(
-        [sys.executable, "-c", "import wiki_api.main"],
+        [sys.executable, "-c", "import moziwiki.main"],
         env=env,
         capture_output=True,
         text=True,
@@ -119,7 +119,7 @@ def test_wiki_root_that_does_not_exist_yet_still_imports_cleanly(tmp_path: Path)
 
 def test_static_directory_has_no_untracked_files() -> None:
     """Regression test for a confirmed round-12 audit finding:
-    `wiki_api/static/` (including the vendored `cytoscape.min.js` the graph
+    `moziwiki/static/` (including the vendored `cytoscape.min.js` the graph
     view's `<script>` tag hard-codes a path to) was entirely untracked by
     git (`git status` showed it as `??`), while `main.py`'s
     `app.mount("/static", StaticFiles(...))` -- a hard, import-time
@@ -128,7 +128,7 @@ def test_static_directory_has_no_untracked_files() -> None:
     before uvicorn even starts serving, if the directory is missing) -- was
     itself only a pending working-tree change. Individually harmless
     (neither was in any commit yet), but combining and pushing them without
-    separately remembering `git add wiki_api/static/` (invisible to
+    separately remembering `git add moziwiki/static/` (invisible to
     `git add -u`/`git commit -a` precisely because it's untracked) would
     break every fresh clone/CI checkout of this branch at process startup.
 
@@ -138,11 +138,11 @@ def test_static_directory_has_no_untracked_files() -> None:
     line yet either -- cloning HEAD wouldn't reproduce a bug that's about
     what happens once the *pending* changes are committed together).
     Instead asserts the actual condition that would let this regress again:
-    no untracked files left anywhere under `wiki_api/static/`.
+    no untracked files left anywhere under `moziwiki/static/`.
 
     Since round 56 this directory has the STRONGER of the two dependencies
     described below as well, not just the mount's directory check:
-    `wiki.css` moved here out of `wiki_api/templates/`, and `templating.py`
+    `wiki.css` moved here out of `moziwiki/templates/`, and `templating.py`
     `read_text()`s that ONE FILE at module scope. A missing directory is
     caught by `check_dir=True`; a missing or untracked single file inside it
     is not, and an untracked one is indistinguishable from a committed one
@@ -150,7 +150,7 @@ def test_static_directory_has_no_untracked_files() -> None:
     `FileNotFoundError` at import on every fresh clone."""
     repo_root = Path(__file__).resolve().parent.parent
     result = subprocess.run(
-        ["git", "status", "--porcelain", "wiki_api/static"],  # noqa: S607 -- "git" via $PATH is intentional here
+        ["git", "status", "--porcelain", "src/moziwiki/moziwiki/static"],  # noqa: S607 -- "git" via $PATH is intentional here
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -158,20 +158,20 @@ def test_static_directory_has_no_untracked_files() -> None:
         check=True,
     )
     untracked = [line for line in result.stdout.splitlines() if line.startswith("??")]
-    assert not untracked, f"untracked files under wiki_api/static/ (git add them): {untracked}"
+    assert not untracked, f"untracked files under moziwiki/static/ (git add them): {untracked}"
 
 
 def test_templates_directory_has_no_untracked_files() -> None:
     """The same guard as the one above, one directory over, for the
     directory that has the STRONGER import-time dependency of the two.
 
-    `wiki_api/static/` is mounted, and `StaticFiles(check_dir=True)` fails
+    `moziwiki/static/` is mounted, and `StaticFiles(check_dir=True)` fails
     at import if the directory is missing -- that is what the guard above
-    exists for. `wiki_api/templates/` is worse: `templating.py` does not
+    exists for. `moziwiki/templates/` is worse: `templating.py` does not
     depend on the directory, it depends on INDIVIDUAL FILES, each
     `read_text()` at module scope -- eight of them here (`office.css` and
     seven under `js/`), plus `wiki.css`, which round 56 moved next door to
-    `wiki_api/static/`. A directory-level check cannot see a single missing
+    `moziwiki/static/`. A directory-level check cannot see a single missing
     one, in either directory.
 
     The failure mode is the one that makes this worth a test rather than a
@@ -188,7 +188,7 @@ def test_templates_directory_has_no_untracked_files() -> None:
     directory between them did not."""
     repo_root = Path(__file__).resolve().parent.parent
     result = subprocess.run(
-        ["git", "status", "--porcelain", "wiki_api/templates"],  # noqa: S607 -- "git" via $PATH is intentional here
+        ["git", "status", "--porcelain", "src/moziwiki/moziwiki/templates"],  # noqa: S607 -- "git" via $PATH is intentional here
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -196,7 +196,7 @@ def test_templates_directory_has_no_untracked_files() -> None:
         check=True,
     )
     untracked = [line for line in result.stdout.splitlines() if line.startswith("??")]
-    assert not untracked, f"untracked files under wiki_api/templates/ (git add them): {untracked}"
+    assert not untracked, f"untracked files under moziwiki/templates/ (git add them): {untracked}"
 
 
 def test_tests_directory_has_no_untracked_files() -> None:
@@ -207,9 +207,9 @@ def test_tests_directory_has_no_untracked_files() -> None:
     any branch), despite encoding regression-test coverage for three
     previously-confirmed audit findings: the round-6 empty-`WIKI_ROOT`
     fail-fast test above, the round-9 `ResponseValidationError` handler
-    test in `test_errors.py`, and the round-12 `wiki_api/static/`
+    test in `test_errors.py`, and the round-12 `moziwiki/static/`
     git-tracking test above. The exact same class of gap round 12 fixed
-    for a runtime asset (`wiki_api/static/`) -- except here it's
+    for a runtime asset (`moziwiki/static/`) -- except here it's
     regression-test coverage itself: a routine commit of the working
     tree's other changes (`git commit -a`/`git add -u`, both of which skip
     untracked files) would leave all three protections silently absent
@@ -302,9 +302,9 @@ def test_naming_allowed_hosts_does_not_reject_every_request_that_carries_an_orig
     import httpx2
     from fastapi import FastAPI
 
-    from wiki_api.config import get_settings
-    from wiki_api.dependencies import _local_storage
-    from wiki_api.main import mcp_session_manager, mount_mcp
+    from moziwiki.config import get_settings
+    from moziwiki.dependencies import _local_storage
+    from moziwiki.main import mcp_session_manager, mount_mcp
 
     monkeypatch.setenv("WIKI_ROOT", str(tmp_path / "wiki"))
     get_settings.cache_clear()
@@ -357,10 +357,10 @@ def test_health_does_not_do_its_file_read_on_the_event_loop(tmp_path: Path, monk
 
     import httpx2
 
-    from wiki_api import main as wiki_main
-    from wiki_api import templating
-    from wiki_api.config import Settings, get_settings
-    from wiki_api.dependencies import _local_storage
+    from moziwiki import main as wiki_main
+    from moziwiki import templating
+    from moziwiki.config import Settings, get_settings
+    from moziwiki.dependencies import _local_storage
 
     root = tmp_path / "wiki"
     root.mkdir()
@@ -449,8 +449,8 @@ def test_the_page_view_bounds_transclusion_fan_out(client, tmp_path: Path) -> No
     reverse), and a preview that disagrees with the page is the one failure
     the whole endpoint exists to rule out. `POST /preview` is exercised
     against the same fan-out below, and has to answer 422 as well."""
-    from wiki_api import render_inputs
-    from wiki_api.routers import views, wiki
+    from moziwiki import render_inputs
+    from moziwiki.routers import views, wiki
 
     assert render_inputs.MAX_EMBED_EXPANSIONS == 1000
 
@@ -627,14 +627,14 @@ def test_every_markup_call_is_a_declared_trust_boundary() -> None:
     something noticing.
 
     The OTHER way is Jinja's `|safe` filter, which this scan cannot see: it
-    walks `wiki_api/**/*.py` and a template is not Python. This docstring
+    walks `moziwiki/**/*.py` and a template is not Python. This docstring
     claimed `Markup(...)` was "the one way" until round 47, while
     `view_page.html` had been using `|safe` twice the whole time -- see
     `test_every_safe_filter_in_a_template_is_argued_for` below, which holds
     that half to the same standard."""
     import re
 
-    root = Path(__file__).resolve().parent.parent / "wiki_api"
+    root = Path(__file__).resolve().parent.parent / "src" / "moziwiki" / "moziwiki"
     call = re.compile(r"\bMarkup\(")
 
     offenders = []
@@ -666,7 +666,7 @@ def test_every_safe_filter_in_a_template_is_argued_for() -> None:
     already safe."""
     import re
 
-    templates = Path(__file__).resolve().parent.parent / "wiki_api" / "templates"
+    templates = Path(__file__).resolve().parent.parent / "src" / "moziwiki" / "moziwiki" / "templates"
     comment = re.compile(r"\{#(.*?)#\}", re.DOTALL)
     safe_filter = re.compile(r"([\w.]*)\s*\|\s*safe\b")
 
@@ -758,7 +758,7 @@ def test_every_file_under_templates_is_named_in_the_readme() -> None:
     only when `needs_office` is set can be found by reading that tree or not
     at all.
 
-    The two halves of `wiki_api/templates/` are documented differently, so
+    The two halves of `moziwiki/templates/` are documented differently, so
     they are asserted differently:
 
     * the SCREENS are covered by a PROPERTY -- "Jinja2 템플릿 -- 화면당 1개 +
@@ -779,9 +779,9 @@ def test_every_file_under_templates_is_named_in_the_readme() -> None:
     root = Path(__file__).resolve().parent.parent
     readme = (root / "README.md").read_text(encoding="utf-8")
     tree = readme.split("## 아키텍처 한눈에", 1)[1].split("```")[1]
-    assert "wiki_api/" in tree and "templates/" in tree, tree[:200]
+    assert "moziwiki/" in tree and "templates/" in tree, tree[:200]
 
-    templates = root / "wiki_api" / "templates"
+    templates = root / "src" / "moziwiki" / "moziwiki" / "templates"
     files = sorted(path for path in templates.rglob("*") if path.is_file())
     text = {path: path.read_text(encoding="utf-8") for path in files}
 
@@ -801,7 +801,7 @@ def test_every_file_under_templates_is_named_in_the_readme() -> None:
     # the route walk above does: a moved directory or a changed `extends`
     # spelling would empty every list here and read as coverage.
     # `wiki.css` was in this set until round 56 moved it to
-    # `wiki_api/static/wiki.css`. It is NOT re-added by widening this walk to
+    # `moziwiki/static/wiki.css`. It is NOT re-added by widening this walk to
     # `static/`: the name of this test would then be false, and `static/` has
     # a directory (`vendor/`) that is documented as a directory rather than
     # file by file. `test_every_non_vendor_file_under_static_is_named_in_the_
@@ -815,10 +815,10 @@ def test_every_non_vendor_file_under_static_is_named_in_the_readme() -> None:
     """The sibling of the guard above, for the directory `wiki.css` moved into
     in round 56 -- and the reason that move needed a new guard at all.
 
-    Until then `wiki_api/static/` held nothing but vendored bundles, which
+    Until then `moziwiki/static/` held nothing but vendored bundles, which
     README documents as a pair of lines under `static/vendor/` and which
     nobody edits: `vendor/` earns its exclusion here twice over, because
-    `wiki_api/static/vendor/README.md` is deliberately not in the tree (it
+    `moziwiki/static/vendor/README.md` is deliberately not in the tree (it
     argues the vendoring, and the tree points a reader at it) and because a
     per-file rule over a vendored bundle directory is a rule about somebody
     else's release process.
@@ -832,9 +832,9 @@ def test_every_non_vendor_file_under_static_is_named_in_the_readme() -> None:
     root = Path(__file__).resolve().parent.parent
     readme = (root / "README.md").read_text(encoding="utf-8")
     tree = readme.split("## 아키텍처 한눈에", 1)[1].split("```")[1]
-    assert "wiki_api/" in tree and "static/" in tree, tree[:200]
+    assert "moziwiki/" in tree and "static/" in tree, tree[:200]
 
-    static = root / "wiki_api" / "static"
+    static = root / "src" / "moziwiki" / "moziwiki" / "static"
     names = sorted(
         path.name for path in static.rglob("*") if path.is_file() and "vendor" not in path.relative_to(static).parts
     )
@@ -872,7 +872,7 @@ def test_the_stylesheet_url_is_a_pure_function_of_the_stylesheet() -> None:
     """
     import hashlib
 
-    from wiki_api import templating
+    from moziwiki import templating
 
     digest = hashlib.sha256(templating._CSS.encode("utf-8")).hexdigest()
     assert templating.CSS_URL == f"/static/wiki.css?v={digest[:12]}", templating.CSS_URL
@@ -1086,7 +1086,7 @@ def test_the_html_search_pages_cut_banner_is_tied_to_the_limit_it_reports_on(cli
     the vault below is built from the literal 100, so moving
     `_SEARCH_VIEW_LIMIT` without meaning to fails here instead of passing
     by arithmetic."""
-    from wiki_api.routers import views
+    from moziwiki.routers import views
 
     assert views._SEARCH_VIEW_LIMIT == 100
 
@@ -1148,7 +1148,7 @@ def test_the_health_probes_that_can_freeze_the_worker_number_exactly_forty() -> 
 
     assert anyio.run(limiter_tokens) == 40
 
-    from wiki_api import main
+    from moziwiki import main
 
     doc = main.health.__doc__
     assert "N=40" in doc, "the measured step has to stay in the docstring the number belongs to"
@@ -1230,7 +1230,7 @@ def test_reconcile_counts_a_page_that_vanished_mid_sweep_as_scanned_and_in_sync(
 
     Fails rather than hangs: `reconcile()` is a bounded sweep over three
     pages."""
-    from wiki_api.storage import local as local_storage
+    from moziwiki.storage import local as local_storage
 
     for name in ("a.md", "b.md", "z.md"):
         client.put(f"/pages/{name}", json={"content": "body\n"}, headers={"If-None-Match": "*"})
@@ -1258,20 +1258,19 @@ def test_reconcile_counts_a_page_that_vanished_mid_sweep_as_scanned_and_in_sync(
 
 # The residual-5 shape from SPEC 4.5, driven in a child process: create a
 # page, let an external writer replace the live file behind the app's back,
-# then make the app destroy it. `python -c` puts the cwd on `sys.path`, which
-# is how every other subprocess test in this file imports `wiki_api` too.
+# then make the app destroy it.
 _CAPTURE_IN_A_DEPLOYED_PROCESS = """
 import logging.config
 import sys
 
 import uvicorn.config
 
-# Exactly what `uvicorn wiki_api.main:app` does, in the order it does it:
+# Exactly what `uvicorn moziwiki.main:app` does, in the order it does it:
 # configure logging from LOGGING_CONFIG, and only then import the app.
 logging.config.dictConfig(uvicorn.config.LOGGING_CONFIG)
 
 from fastapi.testclient import TestClient
-from wiki_api.main import app
+from moziwiki.main import app
 
 root = sys.argv[1]
 with TestClient(app) as client:
@@ -1295,12 +1294,12 @@ def test_a_capture_log_record_reaches_a_handler_in_the_deployed_process(tmp_path
     has -- the INFO line a successful capture leaves -- did not exist in the
     deployed process.
 
-    Under `uvicorn wiki_api.main:app`, uvicorn's default `LOGGING_CONFIG`
+    Under `uvicorn moziwiki.main:app`, uvicorn's default `LOGGING_CONFIG`
     declares `uvicorn`, `uvicorn.error` and `uvicorn.access` and nothing else,
     leaving the root logger with no handlers at level WARNING. Measured on the
     tree before the fix, running exactly this scenario: the capture line
     reached stderr 0 times with MCP off, and 1 time with MCP on -- because
-    `mount_mcp()` imports `wiki_api.mcp_server`, whose module-scope
+    `mount_mcp()` imports `moziwiki.mcp_server`, whose module-scope
     `MCPServer(...)` calls the MCP SDK's `configure_logging()`, which calls
     `basicConfig` as a side effect. So the audit trail for a class of silent
     data loss was switched on by whether `WIKI_MCP_TOKEN` happened to be set,
@@ -1340,8 +1339,8 @@ def test_a_capture_log_record_reaches_a_handler_in_the_deployed_process(tmp_path
 
     assert result.returncode == 0, result.stderr
     output = result.stdout + result.stderr
-    capture_lines = [ln for ln in output.splitlines() if "wiki_api.storage.local" in ln and "INFO" in ln]
+    capture_lines = [ln for ln in output.splitlines() if "moziwiki.storage.local" in ln and "INFO" in ln]
     assert capture_lines, f"no capture record reached a handler; the process emitted:\n{output}"
     assert any("(external edit)" in ln for ln in capture_lines), (
-        f"a wiki_api.storage.local record got out, but not the capture one:\n{output}"
+        f"a moziwiki.storage.local record got out, but not the capture one:\n{output}"
     )

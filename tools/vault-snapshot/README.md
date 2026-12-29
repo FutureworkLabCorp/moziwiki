@@ -185,7 +185,7 @@ git -C wiki_data remote add backup /Volumes/외장/wiki-vault.git   # 또는 Git
 ```bash
 git clone /path/to/simplercs-wiki-vault.git /tmp/restore        # 최신
 git -C /tmp/restore checkout <커밋>                              # 특정 시점
-WIKI_ROOT=/tmp/restore uv run uvicorn wiki_api.main:app         # 띄워서 확인
+WIKI_ROOT=/tmp/restore uv run uvicorn moziwiki.main:app         # 띄워서 확인
 ```
 
 검증 포인트:

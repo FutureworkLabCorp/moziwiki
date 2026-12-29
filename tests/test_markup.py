@@ -1,4 +1,4 @@
-"""Tests for wiki_api.markup: frontmatter, wikilink/tag extraction, path resolution."""
+"""Tests for moziwiki.markup: frontmatter, wikilink/tag extraction, path resolution."""
 
 import re
 import time
@@ -7,8 +7,8 @@ from urllib.parse import unquote
 
 import pytest
 
-from wiki_api import markup
-from wiki_api.markup import (
+from moziwiki import markup
+from moziwiki.markup import (
     build_target_index,
     extract_tags,
     extract_wikilinks,
@@ -589,7 +589,7 @@ def test_extract_tags_stops_at_a_mid_tag_comment_matching_the_real_renderer():
     # page has a #ta tag, never a #tag one. GET /tags/tag would list this
     # page under a tag invisible on the rendered page; GET /tags/ta
     # (the tag that IS visibly rendered) would NOT find it.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "#ta%%c%%g"
     assert extract_tags(content) == {"ta"}
@@ -608,7 +608,7 @@ def test_extract_wikilinks_treats_a_percent_sign_inside_a_target_as_literal_text
     # BEFORE the embedded comment's own trigger ('%') and wins that whole
     # span -- the real render is an UNRESOLVED link to the literal page
     # "Ta%%c%%rget", never a resolved link to "Target".
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "[[Ta%%c%%rget]]"
     links = extract_wikilinks(content)
@@ -655,7 +655,7 @@ def test_extract_wikilinks_ignores_a_phantom_link_escaped_by_a_leading_backslash
     # "[[Target]]" text, not a link. extract_wikilinks() had no awareness
     # of this at all (only the embed "!" marker had backslash-parity
     # handling, round 23) and unconditionally reported a phantom link.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "\\[[Target]]"
     assert extract_wikilinks(content) == []
@@ -670,7 +670,7 @@ def test_extract_wikilinks_even_backslash_count_before_bracket_is_still_a_real_l
     # completely (each "\\" pair renders as one literal backslash), leaving
     # the "[[" itself fully unescaped -- a real, live link, exactly the
     # same parity rule already established for the embed "!" marker.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "\\\\[[Target]]"
     links = extract_wikilinks(content)
@@ -689,7 +689,7 @@ def test_extract_wikilinks_finds_a_live_link_hidden_by_an_escaped_comment_opener
     # sitting right after it is a REAL, live link in the real renderer.
     # extract_wikilinks() used to swallow the whole "%%...%%"-shaped span
     # unconditionally as a comment, silently missing a real, rendered link.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "\\%%[[Target]]%%"
     links = extract_wikilinks(content)
@@ -768,7 +768,7 @@ def test_extract_wikilinks_ignores_a_link_hidden_inside_inline_math():
     # "$[[Target]]$" is consumed WHOLE as opaque math by the real
     # renderer, and no <a> is ever emitted. extract_wikilinks() had zero
     # awareness of math syntax and still reported this as a real link.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "$[[Target]]$"
     assert extract_wikilinks(content) == []
@@ -779,7 +779,7 @@ def test_extract_wikilinks_ignores_a_link_hidden_inside_inline_math():
 
 def test_extract_tags_ignores_a_tag_hidden_inside_inline_math():
     # Regression test for the identical round-32 finding applied to tags.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "See $x + #foo$ result"
     assert extract_tags(content) == set()
@@ -802,7 +802,7 @@ def test_extract_wikilinks_an_escaped_dollar_leaves_a_real_link_intact():
     # literal "$") -- extract_wikilinks() must find the real link here,
     # not swallow it as (non-existent) math, mirroring the exact
     # backslash-parity handling already established for comments.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "\\$[[Target]]$"
     links = extract_wikilinks(content)
@@ -847,7 +847,7 @@ def test_extract_wikilinks_does_not_span_a_wikilink_across_a_blank_line():
     # scanner happily matched "[[" and "]]" straddling one. Before this
     # fix, extract_wikilinks("[[\n\nTarget]]\n") reported a phantom link
     # even though the real render is two separate, non-linked paragraphs.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "[[\n\nTarget]]\n"
     assert extract_wikilinks(content) == []
@@ -869,7 +869,7 @@ def test_extract_wikilinks_a_heading_interrupts_a_paragraph_with_no_blank_line()
     # interrupt an in-progress paragraph with NO blank line required --
     # this must terminate an open "[[" span just as reliably as a blank
     # line does.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "[[Target\n# Heading\nMore]]\n"
     assert extract_wikilinks(content) == []
@@ -886,7 +886,7 @@ def test_extract_tags_finds_a_tag_hidden_by_a_comment_that_never_completes_withi
     # "#tag_inside_p1" is a live, clickable tag. extract_tags() used to
     # wrongly treat the whole span as one comment (falsely believing it
     # spanned the blank line) and silently drop the tag.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "%%open #tag_inside_p1\n\nclose%%\n"
     assert extract_tags(content) == {"tag_inside_p1"}
@@ -944,7 +944,7 @@ def test_extract_tags_a_comment_spanning_two_blockquote_continuation_lines_is_st
     # leaked out as a phantom, even though the real renderer keeps it
     # genuinely hidden (the comment plugin DOES fire, since the
     # blockquote's own inline content is one continuous paragraph).
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> intro %%hidden\n> #secret%% done\n"
     assert extract_tags(content) == set()
@@ -959,7 +959,7 @@ def test_extract_wikilinks_finds_a_link_spanning_two_blockquote_continuation_lin
     # extract_wikilinks() (and therefore PageRead.links/backlinks/graph)
     # because its "[[...]]" span got torn apart by the over-eager
     # per-line re-chunking on every ">" line.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> [!note] Title\n> See also [[Related]] for more.\n"
     links = extract_wikilinks(content)
@@ -1022,7 +1022,7 @@ def test_extract_wikilinks_a_nested_blockquote_interrupts_an_open_quote_paragrap
     # kept matching into the second, nested-quote line, producing a
     # phantom link with a garbage, quote-marker-polluted target even
     # though nothing renders as a link at all.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> Some [[Pa\n> > ge]] link\n"
     assert extract_wikilinks(content) == []
@@ -1034,7 +1034,7 @@ def test_extract_wikilinks_a_list_item_interrupts_an_open_quote_paragraph():
     # Regression guard for the fix above: the identical interruption
     # happens for a list item opened right after a continuing '>' line,
     # not just a deeper nested blockquote.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> [[Pa\n> - ge]] link\n"
     assert extract_wikilinks(content) == []
@@ -1052,7 +1052,7 @@ def test_extract_tags_a_list_item_inside_a_quote_does_not_swallow_a_real_tag():
     # extract_tags() backs GET /tags/{tag}'s membership check and
     # get_link_graph()'s page_tags, this was a genuine, silent data-loss
     # bug in the tag index, not merely a cosmetic phantom-link nit.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> Some [[Real Page\n> - #tag]]\n"
     assert extract_tags(content) == {"tag"}
@@ -1107,7 +1107,7 @@ def test_extract_wikilinks_a_bare_blockquote_line_ends_the_open_paragraph():
     # matching across the bare ">" line into an unrelated one, producing
     # a phantom link with a garbage, quote-marker-and-newline-polluted
     # target even though the real renderer forms no link at all.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> [[Pa\n>\n> ge]] link\n"
     assert extract_wikilinks(content) == []
@@ -1123,7 +1123,7 @@ def test_extract_tags_a_bare_blockquote_line_does_not_hide_a_real_tag():
     # "%%...%%" comment, even though the real renderer's paragraph break
     # at the bare ">" line means the comment plugin never actually fires
     # -- "#tag" is genuinely live and clickable on the page.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> %%hidden\n>\n> #tag%%\n"
     assert extract_tags(content) == {"tag"}
@@ -1179,7 +1179,7 @@ def test_extract_wikilinks_a_nested_heading_ends_the_chunk_at_the_line_boundary(
     # following, structurally unrelated paragraph, producing a phantom
     # link with a garbage target even though the real renderer forms no
     # link at all.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> # Heading [[Pa\n> ge]] link\n"
     assert extract_wikilinks(content) == []
@@ -1195,7 +1195,7 @@ def test_extract_tags_a_nested_heading_does_not_hide_a_real_tag_in_the_next_para
     # clickable tag -- but the old merged-chunk behavior let the
     # following line's "%%" close the comment, silently swallowing the
     # real tag.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> # H %%hidden #tag more\n> stuff%% after\n"
     assert extract_tags(content) == {"tag"}
@@ -1206,7 +1206,7 @@ def test_extract_tags_a_nested_heading_does_not_hide_a_real_tag_in_the_next_para
 def test_extract_wikilinks_a_nested_heading_does_not_hide_a_real_link_in_the_next_paragraph():
     # Regression guard for the fix above: the identical dropped-content
     # failure reproduces for a real wikilink, not just a tag.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> # H %%\n> [[Real]] %%\n"
     links = extract_wikilinks(content)
@@ -1245,7 +1245,7 @@ def test_extract_tags_ignores_a_tag_hidden_inside_a_callout_title():
     # an ordinary blockquote paragraph line -- a "#tag" written in a
     # callout's TITLE used to be extracted as a genuine, live tag even
     # though it's never rendered as one anywhere on the page.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> [!note] Title #tag\n> body\n"
     assert extract_tags(content) == set()
@@ -1257,7 +1257,7 @@ def test_extract_tags_ignores_a_tag_hidden_inside_a_callout_title():
 def test_extract_wikilinks_ignores_a_link_hidden_inside_a_callout_title():
     # Regression guard for the fix above: the identical false-positive
     # reproduces for a wikilink in a callout title, not just a tag.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> [!note] Title [[Real]]\n> body\n"
     assert extract_wikilinks(content) == []
@@ -1270,7 +1270,7 @@ def test_extract_tags_still_finds_a_real_tag_in_the_callout_body():
     # Regression guard for the fix above: the callout BODY (unlike the
     # title) genuinely IS run through mistune's normal inline rendering
     # -- a tag/link there must still be found normally.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> [!note] Title\n> body #realtag [[Real]]\n"
     assert extract_tags(content) == {"realtag"}
@@ -1288,7 +1288,7 @@ def test_extract_tags_a_tag_shaped_callout_marker_text_on_a_continuation_line_is
     # first line of a fresh one) is just ordinary paragraph text in the
     # real renderer, not a callout marker -- must be scanned normally,
     # not excluded.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> intro #tag\n> [!note] Title\n"
     assert extract_tags(content) == {"tag"}
@@ -1316,7 +1316,7 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_callouts():
 
 
 def test_extract_wikilinks_a_non_one_ordered_marker_does_not_tear_an_open_link():
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "Some para text [[Pa\n5. ge]] link\n"
     links = extract_wikilinks(content)
@@ -1328,7 +1328,7 @@ def test_extract_wikilinks_a_non_one_ordered_marker_does_not_tear_an_open_link()
 
 
 def test_extract_tags_a_non_one_ordered_marker_does_not_end_a_hidden_comment():
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "Some text %%hidden\n5. secret #tag%%\n"
     assert extract_tags(content) == set()
@@ -1348,7 +1348,7 @@ def test_extract_wikilinks_an_ordered_marker_starting_at_one_still_tears_correct
     # Regression guard: start=1 DOES interrupt a paragraph per CommonMark
     # -- must keep tearing the span the way it already correctly did
     # before this fix.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "Some para text [[Pa\n1. ge]] link\n"
     assert extract_wikilinks(content) == []
@@ -1381,7 +1381,7 @@ def test_extract_wikilinks_a_non_one_ordered_marker_nested_in_a_blockquote_does_
     # paragraph-interruption rule applies one level inside a blockquote
     # too (_blockquote_line_opens_a_nested_block's own use of the same
     # helper).
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> Some para text [[Pa\n> 5. ge]] link\n"
     links = extract_wikilinks(content)
@@ -1409,7 +1409,7 @@ def test_extract_wikilinks_does_not_quadratically_blow_up_on_many_non_one_ordere
 
 
 def test_extract_tags_ignores_a_tag_hidden_inside_a_nested_callout_title():
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> plain quote\n> > [!note] Title #tag\n> > body\n"
     assert extract_tags(content) == set()
@@ -1419,7 +1419,7 @@ def test_extract_tags_ignores_a_tag_hidden_inside_a_nested_callout_title():
 
 
 def test_extract_wikilinks_ignores_a_link_hidden_inside_a_nested_callout_title():
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> plain quote\n> > [!note] Title [[Real]]\n> > body\n"
     assert extract_wikilinks(content) == []
@@ -1429,7 +1429,7 @@ def test_extract_wikilinks_ignores_a_link_hidden_inside_a_nested_callout_title()
 
 
 def test_extract_tags_still_finds_a_real_tag_in_a_nested_callouts_body():
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> plain quote\n> > [!note] Title\n> > body #realtag [[Real]]\n"
     assert extract_tags(content) == {"realtag"}
@@ -1453,7 +1453,7 @@ def test_extract_tags_a_callout_marker_shaped_text_on_a_same_depth_continuation_
     # blockquote line" flag, instead of TRUE nesting depth) couldn't tell
     # this apart from a genuinely fresh nested callout, and wrongly
     # excluded (hid) this real tag.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> > intro\n> > [!note] Title #hashtag\n"
     assert extract_tags(content) == {"hashtag"}
@@ -1469,7 +1469,7 @@ def test_extract_tags_a_callout_marker_line_that_is_the_first_line_at_a_new_deep
     # nested callout (verified directly against the real renderer), so the
     # scanner must exclude its title too, not just the "both lines already
     # equally deep" case above.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> intro #tag\n> > [!note] Title #hidden\n"
     assert extract_tags(content) == {"tag"}
@@ -1496,7 +1496,7 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_nested_callouts():
 
 
 def test_extract_wikilinks_a_heading_shaped_line_inside_block_math_is_still_inert():
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "$$\n# not a heading, just math [[HiddenMath]]\n$$\n"
     assert extract_wikilinks(content) == []
@@ -1505,7 +1505,7 @@ def test_extract_wikilinks_a_heading_shaped_line_inside_block_math_is_still_iner
 
 
 def test_extract_wikilinks_a_blank_line_and_list_marker_inside_block_math_are_still_inert():
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "$$\na\n\n[[HiddenMath2]]\n$$\n"
     assert extract_wikilinks(content) == []
@@ -1514,7 +1514,7 @@ def test_extract_wikilinks_a_blank_line_and_list_marker_inside_block_math_are_st
 
 
 def test_extract_tags_a_hashtag_shaped_line_inside_block_math_is_still_inert():
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "$$\n#nottag\n$$\n"
     assert extract_tags(content) == set()
@@ -1523,7 +1523,7 @@ def test_extract_tags_a_hashtag_shaped_line_inside_block_math_is_still_inert():
 
 
 def test_extract_wikilinks_real_content_after_a_closed_math_block_still_scans():
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "$$\nx^2\n$$\n\n[[Real]] #realtag\n"
     links = extract_wikilinks(content)
@@ -1556,7 +1556,7 @@ def test_split_into_scan_chunks_a_closing_dollar_dollar_with_leading_space_does_
     # chunk boundaries directly tests exactly what THIS fix is
     # responsible for, without depending on that separate, pre-existing
     # `_MATH_RE` characteristic.
-    from wiki_api.markup import _split_into_scan_chunks
+    from moziwiki.markup import _split_into_scan_chunks
 
     content = "$$\na\n  $$\n[[StillHidden]]\n$$\nb\n"
     chunks = _split_into_scan_chunks(content)
@@ -1599,7 +1599,7 @@ def test_an_unclosed_math_or_comment_delimiter_leaves_the_extractor_agreeing_wit
     assertion in round 56, and the name lost "delimiter" with it -- see the
     named case below for why a fence is the one delimiter where agreement is
     no longer the property, and why that is not a regression."""
-    from wiki_api.render import render_page_html  # noqa: PLC0415
+    from moziwiki.render import render_page_html  # noqa: PLC0415
 
     for name, content in (
         ("unclosed $$", "$$\nnever closes\n[[Real]]\n"),
@@ -1640,8 +1640,8 @@ def test_extract_wikilinks_an_unclosed_math_block_does_not_permanently_disable_b
     # two entirely separate, correctly-bounded blocks with NO link
     # anywhere -- the fix must match that, not just "must not raise" (the
     # older, narrower guard just above this one).
-    from wiki_api.markup import _split_into_scan_chunks
-    from wiki_api.render import render_page_html
+    from moziwiki.markup import _split_into_scan_chunks
+    from moziwiki.render import render_page_html
 
     content = "$$\nopen bracket [[before\n\n# Heading]] should not merge with #tag\n"
     html = render_page_html(content, [])
@@ -1686,7 +1686,7 @@ def test_extract_wikilinks_a_leading_space_fake_closer_does_not_end_a_block_math
     # directly that mistune renders the ENTIRE span, fake closer and all,
     # as one opaque `<div class="math">` with the "[[Real]]" text inside
     # left completely unrendered as a link.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "$$\nfirst line\n $$\n[[Real]] should be masked\n$$\n"
     html = render_page_html(content, [])
@@ -1714,7 +1714,7 @@ def test_extract_wikilinks_an_unclosed_block_with_only_fake_closers_falls_back_t
     # `_math_match_effective_end()` must gracefully fall back to
     # `_MATH_RE`'s own original match end in this case (no real closer
     # found to extend to), not consume the rest of the document.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "$$\n $$\nnever really closes\n[[Real]]\n"
     html = render_page_html(content, ["Real.md"])
@@ -1751,7 +1751,7 @@ def test_extract_tags_does_not_quadratically_blow_up_on_one_huge_unclosed_math_b
 
 
 def test_extract_tags_ignores_a_callout_title_opened_two_levels_at_once():
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> > [!note] Title [[SecretPage]] #hiddentag\n> > body text\n"
     assert extract_tags(content) == set()
@@ -1767,7 +1767,7 @@ def test_extract_tags_ignores_a_callout_title_opened_three_levels_at_once():
 
 
 def test_extract_tags_ignores_a_callout_title_jumping_from_an_open_shallower_depth():
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> quote\n> > > [!note] Title #hiddentag3\n"
     assert extract_tags(content) == set()
@@ -1783,7 +1783,7 @@ def test_extract_tags_a_shallower_depth_callout_marker_is_a_lazy_continuation_no
     # not a fresh block -- mistune renders it as ordinary literal
     # continuation text, so a real tag/link on that line must still be
     # found, not wrongly excluded as if it were a genuine callout title.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> > text at depth 2\n> [!note] Title #hiddentag\n"
     assert extract_tags(content) == {"hiddentag"}
@@ -1793,7 +1793,7 @@ def test_extract_tags_a_shallower_depth_callout_marker_is_a_lazy_continuation_no
 
 
 def test_extract_tags_still_finds_a_real_tag_in_a_multi_level_callouts_body():
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "> > [!note] Title\n> > body #realtag [[Real]]\n"
     assert extract_tags(content) == {"realtag"}
@@ -1827,7 +1827,7 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_multi_level_callout
 
 def test_extract_wikilinks_a_setext_heading_underline_does_not_let_a_link_span_across_it():
     # The exact round-42 repro for "===" (setext H1).
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "open bracket [[before\n===\nHeading]] should not merge #tag\n"
     html = render_page_html(content, [])
@@ -1840,7 +1840,7 @@ def test_extract_wikilinks_a_setext_h2_underline_does_not_let_a_link_span_across
     # Companion for "---" (setext H2) -- ambiguous with a thematic break,
     # but mistune's own precedence resolves it as a heading whenever a
     # paragraph is genuinely open for it to convert (confirmed directly).
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "open bracket [[before\n---\nHeading]] should not merge #tag\n"
     html = render_page_html(content, [])
@@ -1852,7 +1852,7 @@ def test_extract_wikilinks_a_setext_h2_underline_does_not_let_a_link_span_across
 def test_extract_wikilinks_a_thematic_break_does_not_let_a_link_span_across_it():
     # The exact round-42 repro for "***" (unambiguously a thematic break
     # -- "*"/"_" characters are never a valid setext underline at all).
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "open bracket [[before\n***\nHeading]] should not merge #tag\n"
     html = render_page_html(content, [])
@@ -1965,7 +1965,7 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_setext_headings():
 
 def test_extract_wikilinks_a_gfm_table_interrupting_a_paragraph_does_not_let_a_link_span_across_it():
     # The exact round-42 repro.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "open bracket [[before\nCol1 | Col2\n---|---\nHeading]] more #tag\n"
     html = render_page_html(content, [])
@@ -2066,7 +2066,7 @@ def test_extract_wikilinks_a_non_interrupting_ordered_list_shaped_table_header_d
     # forms a list OR a table here -- the whole thing (including the
     # would-be "table" syntax) is one continuous paragraph with a single,
     # real, live (if unresolved) wikilink spanning it.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "open [[before\n5. Col1 | Col2\n---|---\nafter]] #tag\n"
     html = render_page_html(content, [])
@@ -2087,7 +2087,7 @@ def test_extract_tags_a_list_shaped_table_header_is_never_treated_as_a_top_level
     # `table_open` mode for any of them either. A hidden tag inside what
     # would (wrongly) be treated as inert table syntax must still be
     # found as a real, live tag.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     for content in (
         "5. Col1 | Col2\n---|---\n#hiddentag | row2\n",
@@ -2105,7 +2105,7 @@ def test_extract_wikilinks_a_bullet_shaped_table_header_is_also_excluded():
     # confirmed directly that "- Col1 | Col2" right after an open
     # paragraph is ALSO parsed as a list-with-nested-table, never a
     # top-level table, same as the ordered-marker case.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "open [[before\n- Col1 | Col2\n---|---\nafter]] #tag\n"
     html = render_page_html(content, [])
@@ -2157,7 +2157,7 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_list_shaped_table_c
 
 def test_extract_wikilinks_a_link_spanning_a_footnote_definition_is_still_found():
     # The exact round-44 repro.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "See [[Target Page\n[^1]: a footnote\nName]] for more.\n"
     html = render_page_html(content, [])
@@ -2218,7 +2218,7 @@ def test_extract_tags_a_hashtag_inside_a_footnote_definition_is_still_found():
     # live, just relocated into a separate <section class="footnotes"> at
     # the bottom of the page) is still correctly found either way.
     content = "Body text.[^1]\n\n[^1]: #hiddentag in the footnote body.\n"
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     html = render_page_html(content, [])
     assert 'class="wikitag"' in html
@@ -2242,7 +2242,7 @@ def test_extract_tags_a_hashtag_inside_a_footnote_definition_is_still_found():
 def test_extract_wikilinks_a_link_inside_a_footnote_definition_is_found():
     # The exact round-47 repro: the renderer draws a live link, the graph
     # saw nothing.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "ref[^1]\n\n[^1]: note [[Kappa]] end\n"
     assert '<a class="wikilink' in render_page_html(content, ["Kappa.md"])
@@ -2272,7 +2272,7 @@ def test_extract_wikilinks_a_footnote_definitions_code_and_comments_stay_dead():
     # same way the main pass does, so a definition's interior obeys the
     # same rules as the rest of the page -- confirmed against the renderer,
     # which emits no link for either of these.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "ref[^1]\n\n[^1]: code `[[Kappa]]` and %%[[Zeta]]%% end\n"
     assert '<a class="wikilink' not in render_page_html(content, ["Kappa.md", "Zeta.md"])
@@ -2285,7 +2285,7 @@ def test_extract_wikilinks_a_footnote_definition_link_cannot_cross_a_blank_line(
     # text, so a `[[` crosses a blank line inside a definition no more than
     # anywhere else. This is why the second pass intersects each span with
     # _split_into_scan_chunks(); scanning the span whole invents this link.
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     content = "ref[^1]\n\n[^1]: a [[Kap\n\n more Kappa]] x\n"
     assert '<a class="wikilink' not in render_page_html(content, [])
@@ -2573,7 +2573,7 @@ def test_a_heading_containing_a_wikilink_slugifies_to_its_visible_text():
     slug (`d1-titled1-title`), while a `[[Page#D1. Title]]` link pointing at
     it slugified to `d1-title`. Every such anchor was dead, across ~110
     pages, silently."""
-    from wiki_api.render import slugify_heading
+    from moziwiki.render import slugify_heading
 
     heading = "[[#D1. Only Once|D1]]. Only Once"
 
@@ -2592,7 +2592,7 @@ def test_a_heading_containing_a_wikilink_slugifies_to_its_visible_text():
     ],
 )
 def test_slugify_reduces_a_wikilink_to_what_a_reader_sees(heading: str, expected: str):
-    from wiki_api.render import slugify_heading
+    from moziwiki.render import slugify_heading
 
     assert slugify_heading(heading) == expected
 
@@ -2618,7 +2618,7 @@ def _rendered_link_targets(content: str, known: list[str]) -> list[str]:
     """
     import re as _re
 
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     hrefs = _re.findall(r'<a class="wikilink[^"]*" href="([^"]*)"', render_page_html(content, known))
     return [h for h in hrefs if not h.startswith("#")]
@@ -3122,7 +3122,7 @@ def _renders_as_code(content: str) -> bool:
     Imported inside the function, matching this file's existing use of
     `render.py` -- markup.py is the lower layer and does not import it.
     """
-    from wiki_api.render import render_page_html  # noqa: PLC0415
+    from moziwiki.render import render_page_html  # noqa: PLC0415
 
     return "<pre><code>" in render_page_html(content, ["Target.md"])
 
@@ -3524,7 +3524,7 @@ def test_a_format_this_app_cannot_show_is_still_not_an_attachment():
 
     `.xlsx` used to be in this list and moved out on 2026-08-26, which is the
     decision D5's amendment records rather than a loosening of the rule the
-    rest of this test states: `wiki_api/office.py` reads an `.xlsx` and a
+    rest of this test states: `moziwiki/office.py` reads an `.xlsx` and a
     template renders it, so the app CAN show one. `.xls`/`.doc` stay here for
     exactly the reason `.zip` does -- nothing in this app can read the
     pre-OOXML container, so serving one would be a download endpoint, which is
@@ -3552,10 +3552,10 @@ def test_the_extension_lists_are_the_same_objects_all_three_modules_use():
     A second copy is how they drift -- which now matters more than it did,
     because the sets are split by KIND and a `.mp4` in the renderer's video
     list but not the route's allowlist renders a player pointed at a 404."""
-    from wiki_api.render import EMBEDDABLE_EXTENSIONS as RENDER_EMBEDDABLE  # noqa: PLC0415
-    from wiki_api.render import IMAGE_EXTENSIONS as RENDER_IMAGES  # noqa: PLC0415
-    from wiki_api.render import OFFICE_EXTENSIONS as RENDER_OFFICE  # noqa: PLC0415
-    from wiki_api.routers.assets import _ALLOWED_EXTENSIONS  # noqa: PLC0415
+    from moziwiki.render import EMBEDDABLE_EXTENSIONS as RENDER_EMBEDDABLE  # noqa: PLC0415
+    from moziwiki.render import IMAGE_EXTENSIONS as RENDER_IMAGES  # noqa: PLC0415
+    from moziwiki.render import OFFICE_EXTENSIONS as RENDER_OFFICE  # noqa: PLC0415
+    from moziwiki.routers.assets import _ALLOWED_EXTENSIONS  # noqa: PLC0415
 
     assert RENDER_IMAGES is markup.IMAGE_EXTENSIONS
     assert RENDER_EMBEDDABLE is markup.EMBEDDABLE_EXTENSIONS
@@ -3801,7 +3801,7 @@ def test_a_tag_hidden_in_a_comment_inside_a_footnote_definition_stays_hidden():
     read a `#tag` straight out of a comment the renderer deletes, listing
     the page under a tag no reader can find on it.
     """
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     for content in ("ref[^1]\n\n[^1]: note %% #hiddentag %% end\n", "ref[^1]\n\n[^1]: note $x #hiddentag$ here\n"):
         assert 'class="wikitag"' not in render_page_html(content, []), content
@@ -3819,7 +3819,7 @@ def _renderer_link_and_tag_targets(content: str, known: list[str]) -> tuple[list
     """Every page-to-page wikilink and every tag `render.py` really draws."""
     import re as _re
 
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     html = render_page_html(content, known)
     links = [h for h in _re.findall(r'<a class="wikilink[^"]*" href="([^"]*)"', html) if not h.startswith("#")]
@@ -4090,7 +4090,7 @@ def test_a_two_character_backtick_run_is_neither_a_fence_opener_nor_a_fence_clos
     """
     # Opener: `` on its own line is a paragraph, not a fence.
     opener = "``\n\n[[Real Target]] and #realtag\n"
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     assert 'class="wikilink"' in render_page_html(opener, ["Real Target.md"])
     assert [link.target for link in extract_wikilinks(opener)] == ["Real Target"]
@@ -4291,7 +4291,7 @@ def test_a_tag_in_a_footnote_definitions_second_paragraph_survives_an_unclosed_s
     admit `\\n`) paired across a blank line inside the definition -- a span
     mistune never forms -- and everything in the fabricated span was blanked.
     """
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     for content in (
         "ref[^1]\n\n[^1]: note %%draft\n\n revisit #realtag later%% done\n",
@@ -4362,7 +4362,7 @@ def test_a_link_inside_an_opaque_inline_html_token_is_not_a_link():
     can find anywhere on the page. Commenting a link out with `<!-- -->` is
     the standard mechanism in the GitHub-Wiki-sourced half of this vault.
     """
-    from wiki_api.render import render_page_html
+    from moziwiki.render import render_page_html
 
     for content in (
         "<!-- #alpha [[Kappa]] -->\n",
@@ -4520,7 +4520,7 @@ def test_an_unreferenced_footnote_definition_renders_nothing_and_yields_nothing(
     `/graph`, a backlink, and a `/tags/<tag>` entry for a page that renders
     literally nothing.
     """
-    from wiki_api.render import render_page_html  # noqa: PLC0415
+    from moziwiki.render import render_page_html  # noqa: PLC0415
 
     orphan = "[^1]: note [[Kappa]] #kt\n"
     assert render_page_html(orphan, ["Kappa.md"]) == ""
@@ -4714,7 +4714,7 @@ def test_a_whole_line_embed_is_a_block_boundary_for_the_scan_too():
     renderer, which cannot pair them across the block, shows the embed and
     two literal `%%` lines.
     """
-    from wiki_api.render import render_page_html  # noqa: PLC0415
+    from moziwiki.render import render_page_html  # noqa: PLC0415
 
     content = "%%\n![[Note]]\n%%\n"
     assert '<a href="/wiki/Note">Note</a>' in render_page_html(content, ["Note.md"])
@@ -4804,7 +4804,7 @@ def test_a_footnote_reference_the_masker_over_matched_still_counts_as_a_referenc
     other one had itself been judged NOT standalone, so standalone-ness
     propagated into a list item.
     """
-    from wiki_api.render import render_page_html  # noqa: PLC0415
+    from moziwiki.render import render_page_html  # noqa: PLC0415
 
     reference_in_a_list = "[^1]: [[Gamma]]\n- i\n[^1]: x"
     assert 'href="/wiki/Gamma"' in render_page_html(reference_in_a_list, ["Gamma.md"])
@@ -4917,7 +4917,7 @@ def test_the_table_pipe_escape_is_honoured_wherever_commonmark_honours_it(
 
     # ...and the renderer, which is the half that decides what a reader
     # clicks, names the same page and the same anchor.
-    from wiki_api.render import _heading_fragment, render_page_html  # noqa: PLC0415
+    from moziwiki.render import _heading_fragment, render_page_html  # noqa: PLC0415
 
     html = render_page_html(content, known)
     href = unquote(re.findall(r'<a class="wikilink[^"]*" href="([^"]*)"', html)[0])
@@ -4938,7 +4938,7 @@ def test_the_escape_survives_a_move_so_the_table_does_too():
     only meant to retarget is the failure this pins.
     """
     index = build_target_index(["Old.md", "New.md"])
-    from wiki_api.render import render_page_html  # noqa: PLC0415
+    from moziwiki.render import render_page_html  # noqa: PLC0415
 
     for before, after in (
         ("| c |\n|---|\n| [[Old.md\\|shown]] |\n", "| c |\n|---|\n| [[New.md\\|shown]] |\n"),
@@ -5012,7 +5012,7 @@ def test_a_move_applies_the_escape_rule_to_the_new_name_and_not_only_to_the_old(
     # ...and the renderer, which decides what the reader clicks, resolves
     # every one of them rather than painting a red link -- including in a
     # cell.
-    from wiki_api.render import render_page_html  # noqa: PLC0415
+    from moziwiki.render import render_page_html  # noqa: PLC0415
 
     for before in (
         "| c |\n|---|\n| [[Old|shown]] |\n",
@@ -5040,7 +5040,7 @@ def test_an_escaped_display_pipe_does_not_orphan_the_attachment_it_names():
     unreferenced. The renderer is the oracle: it dispatches on the
     extension, and it draws the image.
     """
-    from wiki_api.render import render_page_html  # noqa: PLC0415
+    from moziwiki.render import render_page_html  # noqa: PLC0415
 
     content = "| c |\n|---|\n| ![[logo.png\\|label]] |\n"
     html = render_page_html(content, [], asset_paths=["attachments/logo.png"])

@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from wiki_api.storage.base import GraphEdge
-from wiki_api.storage.local import LocalFileStorage
+from moziwiki.storage.base import GraphEdge
+from moziwiki.storage.local import LocalFileStorage
 
 
 @pytest.fixture
