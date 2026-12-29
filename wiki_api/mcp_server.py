@@ -94,14 +94,14 @@ Prefer extending an existing page over creating a neighbour.
 Markup conventions (this wiki, not generic Markdown):
 
 - `[[Page Name.md]]` links. A target resolves by FILENAME first, then by any
-  trailing part of the path (`[[b/Deep]]` finds `a/b/Deep.md`), and last by a
-  page's own `aliases:` frontmatter. What it does NOT do is treat `-` and a
-  space as interchangeable the way GitHub Wiki does: `[[System Overview]]`
-  finds `System-Overview.md` only if that page declares that alias -- and note
-  the missing `.md`, because an alias is a NAME rather than a filename and
-  `[[System Overview.md]]` matches nothing. A link
-  resolving to nothing renders as a red link and is silently wrong, so run
-  `check_links` before you write.
+  trailing part of the path (`[[b/Deep]]` finds `a/b/Deep.md`), then by a
+  page's own `aliases:` frontmatter, and last the way GitHub Wiki does, with
+  `-` and a space interchangeable: `[[System Overview]]` finds
+  `System-Overview.md`. A link resolving to nothing renders as a red link and
+  is silently wrong, so run `check_links` before you write.
+- GitHub Wiki links work too and count as links everywhere: `[text](Page-Name)`,
+  `[text](Page-Name#heading)`, and `[[text|Page-Name]]` when `text` names no
+  page. Prefer `[[Page-Name|text]]` in new content.
 - Write the SHORTEST form that names one page. Use the bare filename unless two
   pages share it, and only then add enough leading path to disambiguate -- a
   fully-qualified link is not safer, it is just longer, and it breaks when the
@@ -150,11 +150,10 @@ Markup conventions (this wiki, not generic Markdown):
   In a TIGHT list (no blank line) the item has no paragraph to hang the id
   on, so there the marker renders as literal visible text.
 - In a GFM table cell, escape any pipe you mean as content -- everywhere but
-  the one place named at the end of this bullet. Unescaped, the table is not
-  recognised at all: the whole block renders as a paragraph of
-  literal `|` characters. So the symptom is a missing table, not a split cell
-  -- do not go looking at the header row. A wikilink's DISPLAY pipe is the
-  usual way to hit this, and it is escaped like every other content pipe:
+  the one place named at the end of this bullet. Unescaped, it starts a new
+  cell, so what follows lands in the wrong column (surplus cells are folded
+  into the last one). A wikilink's DISPLAY pipe is the usual way to hit this,
+  and it is escaped like every other content pipe:
   `[[Page.md\\|shown]]`, `[[Page.md#Heading\\|shown]]`,
   `[[Page.md#^blk\\|shown]]` and `![[logo.png\\|label]]` all keep the table AND
   address exactly what they would outside it. The renderer removes that one
@@ -167,15 +166,14 @@ Markup conventions (this wiki, not generic Markdown):
   part AFTER the display pipe, and the label of an `![[...]]` embed.
   `[[Page.md\\|a\\|b]]` keeps the table and links to the right page, but the
   reader is shown `a\\|b`, backslash and all, and `![[logo.png\\|a\\|b]]` puts
-  the same backslash in the image's alt text. Write the pipe live instead and
-  the alias reads `a|b` but the table is gone. No spelling puts a bare `|`
+  the same backslash in the image's alt text. No spelling puts a bare `|`
   inside an alias in a table: put the pipe OUTSIDE the link -- `[[Page.md\\|a]]
   \\| b`. (This is not a table wart. The backslash is visible in a paragraph
   too, so it is worth avoiding in an alias anywhere.)
   Two spellings are still a literal backslash, both deliberately: `\\\\|` is an
-  escaped BACKSLASH followed by a LIVE pipe, so it splits the cell and kills
-  the table -- write `\\|` if you meant the pipe -- and `\\ |` has a space
-  between the two, which escapes nothing.
+  escaped BACKSLASH followed by a LIVE pipe, so it splits the cell -- write
+  `\\|` if you meant the pipe -- and `\\ |` has a space between the two, which
+  escapes nothing.
 
 Attachments:
 

@@ -970,7 +970,7 @@ class WikiStorage(ABC):
                 # and teach authors to "fix" markup that was already
                 # correct. See `markup.is_asset_embed`.
                 continue
-            if markup.resolve_target_path(link.target, index, alias_index) is None:
+            if markup.resolve_link(link, index, alias_index) is None:
                 # `unicodedata.normalize("NFC", ...)` FIRST, then
                 # `normalize_wikilink_target()` (which only ever appends or
                 # case-fixes a trailing ".md" -- it never touches Unicode

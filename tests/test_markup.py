@@ -2442,8 +2442,10 @@ def test_resolve_target_path_falls_back_to_aliases():
     alias_index = markup.build_alias_index([("System-Overview.md", '---\naliases: ["System Overview"]\n---\n')])
 
     assert markup.resolve_target_path("System Overview", path_index, lambda: alias_index) == "System-Overview.md"
-    # ...and without the fallback wired in, the pre-alias behaviour is intact.
-    assert markup.resolve_target_path("System Overview", path_index) is None
+    # A declared alias wins over GitHub's dash/space equivalence.
+    other = markup.build_alias_index([("Other.md", '---\naliases: ["System Overview"]\n---\n')])
+    assert markup.resolve_target_path("System Overview", path_index, lambda: other) == "Other.md"
+    assert markup.resolve_target_path("System Overview", path_index) == "System-Overview.md"
 
 
 def test_resolve_target_path_prefers_a_real_filename_over_an_alias():
@@ -3021,17 +3023,50 @@ def test_retarget_leaves_alias_links_alone():
     """An alias travels with the page in its own frontmatter, so an alias
     link keeps working across a move untouched. Rewriting it into a
     filename would destroy the author's chosen wording to fix a link that
-    was never broken -- note this passes NO alias index, which is what
-    makes only filename-resolved links match."""
+    was never broken. The alias index describes the wiki after the move."""
     out, n = markup.retarget_wikilinks(
         "[[System Overview]] and [[System-Overview]]",
         old_path="System-Overview.md",
         new_path="Architecture.md",
         path_index=_index("System-Overview.md"),
+        alias_index=lambda: {"System Overview": ["Architecture.md"]},
     )
 
     assert out == "[[System Overview]] and [[Architecture]]"
     assert n == 1
+
+
+def test_retarget_follows_github_wiki_links():
+    """Every spelling the renderer accepts as a link has to survive a move."""
+    out, n = markup.retarget_wikilinks(
+        "[a](Old-Page) [b](Old%20Page.md#sec) [c](<Old Page>) [[text|Old-Page#sec]] [[Old Page]] "
+        "`[d](Old-Page)` [e](Other) [f](https://x.io/Old-Page) ![g](Old-Page) [h [[Old-Page]] i](Old-Page)",
+        old_path="Old-Page.md",
+        new_path="새 (문서).md",
+        path_index=_index("Old-Page.md", "Other.md"),
+        link_index=_index("새 (문서).md", "Other.md"),
+    )
+
+    assert out == (
+        "[a](새%20%28문서%29) [b](새%20%28문서%29.md#sec) [c](<새%20%28문서%29>) [[text|새 (문서)#sec]] [[새 (문서)]] "
+        "`[d](Old-Page)` [e](Other) [f](https://x.io/Old-Page) ![g](Old-Page) [h [[새 (문서)]] i](새%20%28문서%29)"
+    )
+    assert n == 7
+
+
+def test_retarget_leaves_a_relative_md_link_whose_name_is_shared():
+    """`[x](b.md)` is resolved by the browser when two pages are called that,
+    so which page it means is not known here."""
+    index = _index("b.md", "a/b.md")
+    assert markup.retarget_wikilinks("[x](b.md)", old_path="a/b.md", new_path="c.md", path_index=index)[1] == 0
+
+
+def test_the_markdown_link_scan_is_linear():
+    """A page is scanned by unauthenticated GETs, so no input may be quadratic."""
+    for text in ("[" * 100_000, "[a](" * 40_000, "[x [a][a] " * 20_000, "[a](b(" * 40_000, "[a](<" * 40_000):
+        start = time.perf_counter()
+        extract_wikilinks(text)
+        assert time.perf_counter() - start < 3, text[:12]
 
 
 def test_retarget_refuses_a_name_that_would_not_parse_as_a_link():
@@ -4662,9 +4697,12 @@ def test_a_tag_at_the_head_of_a_cell_or_a_quote_line_is_still_a_tag():
     for name, body in {
         "a greater-than in prose": "a>#realtag\n",
         "a pipe in prose": "a|#realtag\n",
-        "a ragged table is not a table": "| a |\n|---|\n|#realtag|#other|\n",
     }.items():
         assert extract_tags(body) == set(), name
+
+    # A row wider than the header is still a row; its surplus cells are folded
+    # into the last one, where both tags render.
+    assert extract_tags("| a |\n|---|\n|#realtag|#other|\n") == {"realtag", "other"}
 
 
 def test_a_whole_line_embed_is_a_block_boundary_for_the_scan_too():
@@ -4800,47 +4838,38 @@ def test_a_footnote_reference_the_masker_over_matched_still_counts_as_a_referenc
 #: Strip the target when a heading is present and `[[Page#H\|x]]` renames
 #: the page instead of the anchor.
 _PIPE_ESCAPE_SPELLINGS = [
-    # The escape, in each group that can abut the pipe. `keeps_table` is
-    # the renderer's own verdict, and it is a column rather than something
-    # derived from the spelling because deriving it re-implements
-    # mistune's `_is_escaped_pipe()` in the test that checks it.
-    (r"[[Page.md\|shown]]", "Page.md", None, True),
-    (r"[[Page.md#H\|shown]]", "Page.md", "H", True),
-    (r"[[Page.md#^blk\|shown]]", "Page.md", "^blk", True),
+    # The escape, in each group that can abut the pipe.
+    (r"[[Page.md\|shown]]", "Page.md", None),
+    (r"[[Page.md#H\|shown]]", "Page.md", "H"),
+    (r"[[Page.md#^blk\|shown]]", "Page.md", "^blk"),
     # Whitespace inside the brackets is still the author's, and is still
     # stripped -- the escape comes off first, the strip runs after.
-    (r"[[ Page.md \|shown]]", "Page.md", None, True),
-    (r"[[Page.md# H \|shown]]", "Page.md", "H", True),
+    (r"[[ Page.md \|shown]]", "Page.md", None),
+    (r"[[Page.md# H \|shown]]", "Page.md", "H"),
     # NOT an escape: the backslash does not abut the pipe. CommonMark
     # escapes punctuation and a space is not punctuation, and mistune's
-    # table plugin agrees -- `_is_escaped_pipe()` counts the whole RUN of
-    # backslashes abutting the `|` and returns `count % 2 == 1`, and a space
-    # ends that run at zero, so this pipe is LIVE and takes the table with
-    # it. This said "reads the character immediately before the `|` and
-    # nothing else" for one round, a rule that predicts `keeps_table=True`
-    # for the `\\|` rows just below -- which is exactly why that column is
-    # stated per row instead of derived from the spelling.
-    ("[[Page.md\\ |shown]]", "Page.md\\", None, False),
+    # table plugin agrees: a space ends the run of backslashes it counts.
+    ("[[Page.md\\ |shown]]", "Page.md\\", None),
     # NOT an escape: `\\` is an escaped BACKSLASH, and the `|` after it is
     # live (an even backslash count). Exactly one backslash comes off,
     # leaving the one the author escaped into existence.
-    (r"[[Page.md\\|shown]]", "Page.md\\", None, False),
-    (r"[[Page.md#H\\|shown]]", "Page.md", "H\\", False),
+    (r"[[Page.md\\|shown]]", "Page.md\\", None),
+    (r"[[Page.md#H\\|shown]]", "Page.md", "H\\"),
     # NOT an escape: no `|` in the match at all, so nothing is escaping
     # anything and a target may legitimately end in a backslash.
-    (r"[[Page.md\]]", "Page.md\\", None, True),
-    (r"[[Page.md#H\]]", "Page.md", "H\\", True),
+    (r"[[Page.md\]]", "Page.md\\", None),
+    (r"[[Page.md#H\]]", "Page.md", "H\\"),
     # A display pipe with no backslash at all: unchanged in both
-    # directions, and still the shape that kills a table.
-    (r"[[Page.md|shown]]", "Page.md", None, False),
-    (r"[[Page.md#H|shown]]", "Page.md", "H", False),
+    # directions.
+    (r"[[Page.md|shown]]", "Page.md", None),
+    (r"[[Page.md#H|shown]]", "Page.md", "H"),
 ]
 
 
-@pytest.mark.parametrize(("link", "target", "heading", "keeps_table"), _PIPE_ESCAPE_SPELLINGS)
+@pytest.mark.parametrize(("link", "target", "heading"), _PIPE_ESCAPE_SPELLINGS)
 @pytest.mark.parametrize("context", ["paragraph", "table cell"])
 def test_the_table_pipe_escape_is_honoured_wherever_commonmark_honours_it(
-    link: str, target: str, heading: str | None, keeps_table: bool, context: str
+    link: str, target: str, heading: str | None, context: str
 ):
     """Regression test for a confirmed round-52 audit finding, deferred out
     of that round because it could not land in one file.
@@ -4893,10 +4922,7 @@ def test_the_table_pipe_escape_is_honoured_wherever_commonmark_honours_it(
     href = unquote(re.findall(r'<a class="wikilink[^"]*" href="([^"]*)"', html)[0])
     assert href == "/wiki/" + normalize_wikilink_target(target) + _heading_fragment(heading or ""), html
     if context == "table cell":
-        # ...and the whole point of the escape: whether the cell survived.
-        # An unescaped or escaped-backslash pipe is LIVE and kills the
-        # entire table, not just the cell (AGENTS.md's gotcha).
-        assert ("<table" in html) is keeps_table, html
+        assert "<table" in html, html
 
 
 def test_the_escape_survives_a_move_so_the_table_does_too():
@@ -4954,11 +4980,7 @@ def test_a_move_applies_the_escape_rule_to_the_new_name_and_not_only_to_the_old(
     are an odd number of backslashes can never sit in front of an ESCAPED
     pipe: the run that spells the name is one short of odd by construction.
     `[[Old\\|shown]]` in a table cell therefore becomes `[[New\\\\|shown]]`,
-    which addresses `New\\` correctly and kills the table (an even run is a
-    live pipe). That is the one cell in the sweep below whose table
-    survival changes, and the alternative is the defect this test exists
-    for: a surviving table around a red link to a page that is not there.
-    Every other aliased spelling already had a live pipe before the move.
+    which addresses `New\\` correctly but leaves a live pipe in the row.
     """
     new_path = "New\\.md"
     index = build_target_index(["Old.md", new_path])
@@ -4988,25 +5010,22 @@ def test_a_move_applies_the_escape_rule_to_the_new_name_and_not_only_to_the_old(
 
     # ...and the renderer, which decides what the reader clicks, resolves
     # every one of them rather than painting a red link -- including in a
-    # cell, where the table's own fate is the residual above and not the
-    # link's.
+    # cell.
     from wiki_api.render import render_page_html  # noqa: PLC0415
 
-    for before, table_before, table_after in (
-        ("| c |\n|---|\n| [[Old|shown]] |\n", False, False),
-        ("| c |\n|---|\n| [[Old]] |\n", True, True),
+    for before in (
+        "| c |\n|---|\n| [[Old|shown]] |\n",
+        "| c |\n|---|\n| [[Old]] |\n",
         # A heading abuts the pipe, so the target's backslash is not the one
-        # doing the escaping and the table is untouched.
-        ("| c |\n|---|\n| [[Old#H\\|shown]] |\n", True, True),
-        # The one cell whose live table this fix costs, and why.
-        ("| c |\n|---|\n| [[Old\\|shown]] |\n", True, False),
+        # doing the escaping.
+        "| c |\n|---|\n| [[Old#H\\|shown]] |\n",
+        "| c |\n|---|\n| [[Old\\|shown]] |\n",
     ):
         rewritten, _ = markup.retarget_wikilinks(
             before, old_path="Old.md", new_path=new_path, path_index=index, link_index=index
         )
-        assert ("<table" in render_page_html(before, ["Old.md"])) is table_before, before
         html = render_page_html(rewritten, [new_path])
-        assert ("<table" in html) is table_after, rewritten
+        assert "<table" in html, rewritten
         assert "wikilink-new" not in html, (rewritten, html)
 
 

@@ -24,8 +24,9 @@ import sys
 import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import cached_property
 from html import unescape
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import yaml
 from mistune.block_parser import BLOCK_TAGS, PRE_TAGS, BlockParser
@@ -3122,16 +3123,8 @@ def _table_row_line_indices(lines: list[str]) -> set[int]:
     text"` and `"5. Col1 | Col2"` are both NOT tables in the real
     renderer).
 
-    The WIDTH check is this function's own, and the splitter does not need
-    it: `_process_thead`/`_process_row` require every row to split into
-    exactly as many cells as the delimiter row does, and a single row that
-    does not makes the WHOLE construct an ordinary paragraph of literal
-    pipes (`_parse_invalid_pipe_table`) -- the same "an unescaped `|` kills
-    the whole table" shape AGENTS.md already records from the other side.
-    Getting that wrong costs the splitter nothing and would cost this
-    function a phantom tag (`"| a |\\n|---|\\n|#t1|#t2|\\n"` renders no
-    table and no tag at all), so a run whose widths disagree is left
-    entirely alone -- the status quo, never a blanked pipe.
+    Only the HEADER has to be as wide as the delimiter row. A body row of any
+    width is still a row: `render._patch_table_rows()` pads or folds it.
     """
     rows: set[int] = set()
     count = len(lines)
@@ -3154,13 +3147,10 @@ def _table_row_line_indices(lines: list[str]) -> set[int]:
             continue
         run = [index, index + 1]
         cursor = index + 2
-        while cursor < count and _table_cell_count(lines[cursor], pipe_style=pipe_style) == width:
+        while cursor < count and _table_cell_count(lines[cursor], pipe_style=pipe_style) is not None:
             run.append(cursor)
             cursor += 1
-        # A line that is no longer a row of this style ENDS the table; one
-        # that is a row but a different width INVALIDATES it.
-        if cursor >= count or _table_cell_count(lines[cursor], pipe_style=pipe_style) is None:
-            rows.update(run)
+        rows.update(run)
         index = cursor
     return rows
 
@@ -4149,7 +4139,7 @@ def _scan_real_content(text: str) -> list[tuple]:
     # pass for the same reason that one does need one.
     masked_text = _mask_code(_mask_link_reference_definitions(_mask_footnote_definitions(text)), chunks, source=text)
     for start, end in chunks:
-        items.extend(_scan_range(masked_text, start, end))
+        items.extend(_scan_chunk(masked_text, start, end))
     # `_footnote_definitions_that_render`, not every definition -- round 49,
     # see there: an UNREFERENCED definition renders nowhere on the page, so
     # scanning it fabricates the phantom link this second pass exists to
@@ -4168,6 +4158,39 @@ def _scan_real_content(text: str) -> list[tuple]:
     # `'... ref[^1] aNew Page[[Old]] here\n'`). It also restores the
     # document order `extract_wikilinks()` documents as "a single
     # left-to-right scan", which is what this function claims to be.
+    items.sort(key=_item_start)
+    return items
+
+
+#: An ordinary markdown link, `[label](dest "title")`. The label allows two
+#: levels of nested brackets (`[a [[b]] c](d)`) and the bare destination one level of parentheses;
+#: possessive/bounded repeats keep a run of unclosed `[` or `(` linear.
+_MARKDOWN_LINK_RE = re.compile(
+    r"(?P<image>!)?\[(?:[^\[\]]|\[(?:[^\[\]]|\[[^\[\]]*+\])*+\])*+\]"
+    r"\([ \t]*(?:<(?P<angle>[^<>\n]{0,1000})>|(?P<bare>(?:[^\s()<>]|\([^\s()<>]{0,200}\)){1,1000}+))"
+    r"(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)",
+)
+
+
+def _scan_chunk(text: str, start: int, end: int) -> list[tuple]:
+    """`_scan_range()` plus a `("mdlink", m)` item per markdown link.
+
+    A link counts only if its opening bracket lies in a text run: one opened
+    inside a wikilink, comment or math span was consumed by that construct.
+    The text runs themselves are left whole, so `extract_tags()` sees the same
+    stream as before.
+
+    Reference-style links (`[label][ref]`) render as wiki links but are not
+    collected here, so they are missing from backlinks and the graph.
+    """
+    items = _scan_range(text, start, end)
+    runs = [item for item in items if item[0] == "text"]
+    run = 0
+    for m in _MARKDOWN_LINK_RE.finditer(text, start, end):
+        while run < len(runs) and runs[run][2] <= m.start():
+            run += 1
+        if run < len(runs) and runs[run][1] <= m.start() and m.group("image") is None:
+            items.append(("mdlink", m))
     items.sort(key=_item_start)
     return items
 
@@ -4254,7 +4277,7 @@ def _scan_footnote_definitions(text: str, chunks: list[tuple[int, int]], spans: 
         while index < len(spans) and spans[index][0] < end:
             lo, hi = max(start, spans[index][0]), min(end, spans[index][1])
             if lo < hi:
-                items.extend(item for item in _scan_range(definition_text, lo, hi) if item[0] == "link")
+                items.extend(item for item in _scan_chunk(definition_text, lo, hi) if item[0] != "text")
             index += 1
     return items
 
@@ -4817,8 +4840,46 @@ def _embed_marker_is_live(body: str, m: re.Match[str]) -> bool:
     return embed_start != -1 and preceding_backslashes % 2 == 0
 
 
+#: `scheme:`, a site-absolute path, a same-page fragment, a query, or a climb
+#: out of the wiki (`../issues`): never a page name.
+_NOT_A_PAGE_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*:|[/#?]|\.\./")
+#: A trailing `.py`/`.png`-like extension. It must start with a letter so that
+#: `Meeting-2026.11.24` stays a page name.
+_FILE_EXTENSION_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")
+
+
+def markdown_link_target(dest: str) -> tuple[str, str] | None:
+    """The `(page, heading)` a markdown link destination names, GitHub Wiki
+    style (`[text](Page-Name#heading)`), or None if it is not a page link.
+
+    Shared by the renderer and `extract_wikilinks()` so that what is clickable
+    and what is in the graph stay the same set.
+    """
+    if _NOT_A_PAGE_RE.match(dest):
+        return None
+    path, _, heading = dest.partition("#")
+    path = unquote(path).removeprefix("./").strip(_STRIP_CHARS)
+    if not path or path.endswith("/") or "?" in path:
+        return None
+    if _FILE_EXTENSION_RE.search(path) and not path.lower().endswith(".md"):
+        return None
+    return path, unquote(heading)
+
+
+def markdown_link_stays_relative(target: str, path_index: dict[str, list[str]]) -> bool:
+    """Whether `[x](Page.md)` must be left for the browser to resolve.
+
+    With the extension spelled out, the link already works relative to the
+    current folder. When several pages share the name, picking one here could
+    send it to a different page than the one it opens today.
+    """
+    key = unicodedata.normalize("NFC", target)
+    return target.lower().endswith(".md") and len(path_index.get(key, ())) > 1
+
+
 def extract_wikilinks(content: str) -> list[WikiLink]:
-    """Best-effort `[[...]]` / `![[...]]` extraction from raw markdown text.
+    """Best-effort `[[...]]` / `![[...]]` / `[text](Page)` extraction from raw
+    markdown text.
 
     Frontmatter is split off and NOT scanned -- found auditing this in
     round 26: unlike this module's own sibling `extract_tags()` (which
@@ -4865,6 +4926,11 @@ def extract_wikilinks(content: str) -> list[WikiLink]:
     _frontmatter, body = split_frontmatter(content)
     links = []
     for item in _scan_real_content(body):
+        if item[0] == "mdlink":
+            page = markdown_link_target(item[1].group("angle") or item[1].group("bare") or "")
+            if page is not None:
+                links.append(WikiLink(target=page[0], heading=page[1] or None, display=None, is_embed=False))
+            continue
         if item[0] != "link":
             continue
         m = item[1]
@@ -5206,7 +5272,27 @@ def normalize_wikilink_target(target: str) -> str:
     return target if target.lower().endswith(".md") else f"{target}.md"
 
 
-def build_target_index(known_paths: list[str]) -> dict[str, list[str]]:
+def _github_key(name: str) -> str:
+    """GitHub Wiki opens `System-Overview` for `System Overview` and vice versa."""
+    return name.replace("-", " ")
+
+
+class TargetIndex(dict[str, list[str]]):
+    """`build_target_index()`'s result. `github` is the same index under
+    `_github_key()`, kept apart so that code iterating the real names
+    (`ambiguous_targets()`) does not see these spellings, and built only when a
+    link fails every exact lookup.
+    """
+
+    @cached_property
+    def github(self) -> dict[str, list[str]]:
+        index: dict[str, list[str]] = {}
+        for name, paths in self.items():
+            index.setdefault(_github_key(name), []).extend(paths)
+        return index
+
+
+def build_target_index(known_paths: list[str]) -> TargetIndex:
     """Precomputes the NFC-normalized lookup structure `resolve_target_path()`
     (below) needs, from a page-path list -- once, not once per wikilink.
 
@@ -5249,7 +5335,7 @@ def build_target_index(known_paths: list[str]) -> dict[str, list[str]]:
     produce more than one -- `resolve_target_path` still picks
     deterministically via `min()` at lookup time, same as before).
     """
-    index: dict[str, list[str]] = {}
+    index = TargetIndex()
     for p in known_paths:
         # EVERY path suffix, not just the basename and the full path.
         # Obsidian resolves `[[b/Deep]]` against `a/b/Deep.md`, and
@@ -5333,6 +5419,10 @@ def resolve_target_path(
     Looked up by the alias string as declared, NOT via
     `normalize_wikilink_target()`: an alias is a name, not a filename. See
     `build_alias_index`.
+
+    Last comes GitHub Wiki's `-`/space equivalence, after aliases because an
+    alias is something an author declared. Being last, it can only turn a red
+    link live, never re-point one that already resolves.
     """
     target = target.strip(_STRIP_CHARS)
     if not target:
@@ -5356,10 +5446,45 @@ def resolve_target_path(
             if unicodedata.normalize("NFC", candidate) == filename:
                 return candidate
         return min(candidates)
-    if alias_index is None:
-        return None
-    alias_candidates = alias_index().get(unicodedata.normalize("NFC", target))
-    return min(alias_candidates) if alias_candidates else None
+    if alias_index is not None:
+        alias_candidates = alias_index().get(unicodedata.normalize("NFC", target))
+        if alias_candidates:
+            return min(alias_candidates)
+    if isinstance(path_index, TargetIndex):
+        github_candidates = path_index.github.get(_github_key(filename))
+        if github_candidates:
+            return min(github_candidates)
+    return None
+
+
+def resolve_link_parts(
+    target: str,
+    heading: str,
+    display: str,
+    path_index: dict[str, list[str]],
+    alias_index: AliasIndex = None,
+) -> tuple[str | None, str, str]:
+    """`(path, heading, label)` of `[[target#heading|display]]`.
+
+    Obsidian writes `[[Page|text]]`, GitHub Wiki `[[text|Page]]`. The Obsidian
+    reading wins whenever it names a page; only when it does not, and the other
+    half does, is the link read the GitHub way.
+    """
+    written = f"{target}#{heading}" if heading else target
+    resolved = resolve_target_path(target, path_index, alias_index)
+    if resolved is None and display:
+        page, _, page_heading = display.partition("#")
+        swapped = resolve_target_path(page, path_index, alias_index)
+        if swapped is not None:
+            return swapped, page_heading.strip(_STRIP_CHARS), written
+    return resolved, heading, display or written
+
+
+def resolve_link(link: WikiLink, path_index: dict[str, list[str]], alias_index: AliasIndex = None) -> str | None:
+    """The page an extracted link opens, by the rule the renderer uses."""
+    if link.is_embed:
+        return resolve_target_path(link.target, path_index, alias_index)
+    return resolve_link_parts(link.target, link.heading or "", link.display or "", path_index, alias_index)[0]
 
 
 def resolve_asset_path(target: str, asset_index: dict[str, list[str]]) -> str | None:
@@ -5751,17 +5876,52 @@ def shortest_link_target(path: str, path_index: dict[str, list[str]]) -> str:
     return path[:-3] if path.lower().endswith(".md") else path
 
 
-def retarget_wikilinks(
+def _retarget_markdown_link(
+    m: re.Match[str], old_path: str, new_name: str, path_index: dict[str, list[str]], alias_index: AliasIndex
+) -> tuple[int, int, str] | None:
+    """`(start, end, text)` pointing one `[text](Page)` at `new_name`, or None."""
+    group = "angle" if m.group("angle") is not None else "bare"
+    page = markdown_link_target(m.group(group))
+    if (
+        page is None
+        or markdown_link_stays_relative(page[0], path_index)
+        or resolve_target_path(page[0], path_index, alias_index) != old_path
+    ):
+        return None
+    if page[0].lower().endswith(".md"):
+        new_name += ".md"
+    # Only what would end or re-split the destination is encoded, so Korean names stay readable.
+    new_name = re.sub(r"[\s()<>%#?\\]", lambda c: quote(c[0], safe=""), new_name)
+    start = m.start(group)
+    return start, start + len(m.group(group).partition("#")[0]), new_name
+
+
+def _retarget_github_pipe_link(
+    m: re.Match[str], old_path: str, new_name: str, path_index: dict[str, list[str]], alias_index: AliasIndex
+) -> tuple[int, int, str] | None:
+    """The same for `[[text|Page]]`, GitHub's operand order (`resolve_link_parts()`)."""
+    shown = (m.group("display") or "").partition("#")[0]
+    page = shown.strip(_STRIP_CHARS)
+    if not page or resolve_target_path(page, path_index, alias_index) != old_path:
+        return None
+    if page.lower().endswith(".md"):
+        new_name += ".md"
+    start = m.start("display") + len(shown) - len(shown.lstrip(_STRIP_CHARS))
+    return start, start + len(page), new_name
+
+
+def retarget_wikilinks(  # noqa: C901 -- one branch per link form
     content: str,
     *,
     old_path: str,
     new_path: str,
     path_index: dict[str, list[str]],
     link_index: dict[str, list[str]] | None = None,
+    alias_index: AliasIndex = None,
 ) -> tuple[str, int]:
-    """Rewrites every `[[wikilink]]` in `content` that resolves to
-    `old_path` so it points at `new_path` instead. Returns the new content
-    and how many links changed.
+    """Rewrites every `[[wikilink]]` and `[text](Page)` in `content` that
+    resolves to `old_path` so it points at `new_path` instead. Returns the new
+    content and how many links changed.
 
     For `move_page()`. Only the TARGET is touched -- the `!` embed marker,
     the `#heading` part, the `|display` text and every byte outside the
@@ -5782,9 +5942,10 @@ def retarget_wikilinks(
     is entitled to rewrite -- and `get_backlinks()`, which is what decides
     WHICH pages get handed to this function, does not count it either.
 
-    Alias links are deliberately NOT rewritten. `resolve_target_path` is
-    called with no `alias_index`, so only links that resolve by FILENAME
-    match. A link written as an alias (`[[System Overview]]` reaching
+    Alias links are deliberately NOT rewritten. `alias_index` must describe the
+    wiki AFTER the move, where an alias leads to `new_path` and so does not
+    match `old_path`; without it, `[[System Overview]]` would look like GitHub's
+    spelling of `System-Overview.md` and be rewritten. A link written as an alias (`[[System Overview]]` reaching
     `System-Overview.md` through its frontmatter `aliases:`) keeps working
     across a move untouched -- the alias travels with the page -- and
     rewriting it into a filename would destroy the author's chosen wording
@@ -5846,12 +6007,24 @@ def retarget_wikilinks(
 
     edits: list[tuple[int, int, str]] = []
     for item in _scan_real_content(body):
-        if item[0] != "link":
+        if item[0] == "text":
             continue
         m = item[1]
+        if item[0] == "mdlink":
+            edit = _retarget_markdown_link(m, old_path, new_name_bare, path_index, alias_index)
+            if edit is not None:
+                edits.append((edit[0] + offset, edit[1] + offset, edit[2]))
+            continue
         raw = m.group("target")
         target = link_parts(m)[0]
-        if not target or resolve_target_path(target, path_index) != old_path:
+        if not target:
+            continue
+        resolved = resolve_target_path(target, path_index, alias_index)
+        if resolved is None and not _embed_marker_is_live(body, m):
+            edit = _retarget_github_pipe_link(m, old_path, new_name_bare, path_index, alias_index)
+            if edit is not None:
+                edits.append((edit[0] + offset, edit[1] + offset, edit[2]))
+        if resolved != old_path:
             continue
         if is_asset_embed(WikiLink(target=target, heading=None, display=None, is_embed=_embed_marker_is_live(body, m))):
             # An `![[file.ext]]` attachment embed is not a link to a page,
@@ -5885,7 +6058,7 @@ def retarget_wikilinks(
         # target span still ENDS in that backslash, so measuring the tail as
         # trailing whitespace alone dropped it -- rewriting the cell to
         # `[[New\|shown]]`, an unescaped pipe, which does not split the cell
-        # but kills the whole table (see AGENTS.md's gotcha). Subtracting the
+        # but starts a new one (see AGENTS.md's gotcha). Subtracting the
         # lead and the target from `raw` keeps whatever is left, escape
         # included, and is identical to the old expression whenever there is
         # no escape to keep.
@@ -5918,9 +6091,10 @@ def retarget_wikilinks(
         edits.append((target_start, target_end, lead + replacement + trail))
 
     # Applied right to left so each span's offsets stay valid as earlier
-    # ones are still unedited.
+    # ones are still unedited. Sorted, because a wikilink inside a markdown
+    # link's label is found after the link whose destination follows it.
     out = stripped
-    for start, end, replacement in reversed(edits):
+    for start, end, replacement in sorted(edits, reverse=True):
         out = out[:start] + replacement + out[end:]
     return bom + out, len(edits)
 

@@ -95,12 +95,11 @@ uv run python tools/simplercs_drift.py         # rarely — how stale is the Sim
   already defines a method for** (e.g. `paragraph`) — `BaseRenderer._get_method`
   always prefers the native class method. That's why `blockref.py` subclasses
   `HTMLRenderer` instead of using the usual plugin-registration pattern.
-- **An unescaped `|` inside a GFM table cell kills the whole table**, not
-  just that cell — the block renders as a paragraph of literal pipes, so the
-  symptom you see is "my table disappeared", not "my cell got split"
-  (measured; an earlier version of this note said the latter). A wikilink's
-  display pipe is the usual way to hit it, and since 2026-08-28 it takes the
-  ordinary escape like any other content pipe: `[[page\|display]]`,
+- **An unescaped `|` inside a GFM table cell starts a new cell.** The table
+  survives (`render._patch_table_rows()` pads a short row and folds surplus
+  cells into the last one; mistune alone drops the whole table), but the text
+  after the pipe lands in the wrong column. A wikilink's display pipe takes
+  the ordinary escape like any other content pipe: `[[page\|display]]`,
   `[[page#Heading\|display]]`, `[[page#^blk\|display]]` and
   `![[file.png\|label]]` all keep the table and address exactly what they
   say. `markup.link_parts()` is the one body that removes that backslash, for
@@ -122,8 +121,8 @@ uv run python tools/simplercs_drift.py         # rarely — how stale is the Sim
   off" is worth knowing before touching `link_parts()`: a target that
   really ends in an odd number of backslashes can never sit in front of an
   ESCAPED pipe, so `move_page(..., rewrite_links=True)` onto such a name
-  writes `[[New\\|shown]]` — the right page, and a dead table — rather than
-  the `[[New\|shown]]` that kept the table by naming a different page.
+  writes `[[New\\|shown]]` — the right page behind a live pipe — rather than
+  the `[[New\|shown]]` that names a different page.
   It is not wikilink-specific — any content pipe does it.
 - XSS: any value embedded in an inline `<script>` block must go through
   `templating.json_for_script()`, not `json.dumps()` alone — a raw `</script>`
