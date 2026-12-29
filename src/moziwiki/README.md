@@ -41,6 +41,7 @@ Settings are environment variables, also read from `.env` in the working directo
 |---|---|---|
 | `WIKI_ROOT` | `./wiki_data` | Folder that holds the pages |
 | `WIKI_ENGINE` | `auto` | What keeps history: `srcs` (SimpleRCS), `git`, `rcs` (the GNU RCS commands), `rcslite` (the same files, in Python), or `auto` (whichever the folder already has, else `srcs`) |
+| `WIKI_RCS_DIR` | `RCS` | Name of the folder that holds RCS files, beside the pages |
 | `WIKI_DEFAULT_AUTHOR` | `anonymous` | Author of an edit saved without a name; `Name <mail>` is accepted |
 | `WIKI_ALLOW_UPLOAD` | `true` | Whether attachments can be uploaded |
 | `WIKI_MCP_TOKEN` | unset | Mounts the MCP server at `/mcp` when set |

@@ -291,6 +291,11 @@ class Settings(BaseSettings):
     in Python alone. `auto` goes by what is there: a SimpleRCS history (`srcs`),
     RCS files (`rcslite`), a git repository (`git`), and otherwise `srcs`."""
 
+    rcs_dir: str = "RCS"
+    """Name of the folder beside the pages that holds their RCS files, for
+    `engine` `rcs` and `rcslite`. No page or attachment can be under a folder of
+    this name. SimpleRCS has `history_dirname` instead."""
+
     default_author: str = "anonymous"
     """Who an edit is recorded as when nobody gave a name. `Name <mail>` also
     fills in the mail of a git commit, which is what GitHub matches an account
@@ -764,6 +769,14 @@ class Settings(BaseSettings):
                 "whether HOME is set) -- set WIKI_ROOT to an absolute path instead of a "
                 "'~'-relative one",
             ) from exc
+
+    @field_validator("rcs_dir")
+    @classmethod
+    def _rcs_dir_must_be_one_folder_name(cls, value: str) -> str:
+        value = value.strip()
+        if value in ("", ".", "..") or "/" in value or _has_control_character(value):
+            raise ValueError(f"rcs_dir ({value!r}) must be the name of one folder, e.g. 'RCS' or '.rcs'")
+        return value
 
     @field_validator("history_dirname")
     @classmethod

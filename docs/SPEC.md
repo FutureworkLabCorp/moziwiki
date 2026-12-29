@@ -751,7 +751,7 @@ GitHub Wiki는 그 자체가 git 저장소다. 거기에 SimpleRCS 이력을 따
 
 `RcsFileStorage`(`storage/rcs.py`)도 `LocalFileStorage`를 물려받아, 이력 파일을 여는 한 곳(`_open_history()`)에서 SimpleRCS 대신 RCS 파일을 연다. 그래서 잠금, `If-Match`, 밖에서 고친 내용의 보관(§4.5)이 SimpleRCS와 같은 코드다. 파일 배치와 로그 규칙은 MoniWiki의 `version.RCS.php`, `version.RcsLite.php`를 따랐다.
 
-- **이력은 문서 옆 `RCS/문서.md,v`.** RCS 명령이 찾는 자리다. 대신 `RCS`라는 폴더 이름은 문서와 첨부에 쓸 수 없고, 문서를 다 지운 폴더에도 `RCS/`가 남는다.
+- **이력은 문서 옆 `RCS/문서.md,v`.** RCS 명령이 찾는 자리다. 대신 `RCS`라는 폴더 이름은 문서와 첨부에 쓸 수 없고, 문서를 다 지운 폴더에도 `RCS/`가 남는다. 이름은 `WIKI_RCS_DIR`로 바꾼다(MoniWiki의 `rcs_dir`). 두 엔진 모두 `,v` 파일의 경로를 직접 쓰므로 이름에 매이지 않지만, 사람이 치는 `rlog 문서.md`는 `RCS/`만 찾는다.
 - **엔진은 둘, 파일은 하나.** `rcslite`는 Python으로 읽고 쓴다. `rcs`는 `ci`로 저장하고 `co`로 꺼낸다. 이력 목록은 `rcs`에서도 Python이 읽는다. `rlog`는 메시지를 그대로 찍기 때문에, 메시지에 구분선이 들어 있으면 다른 버전처럼 보인다.
 - **`rcslite`는 파일에서 새 버전에 필요한 자리만 고친다.** 가지(branch), 심볼, `commitid`는 바이트 그대로 남는다. 잠금은 `ci -u`처럼 푼다.
 - **GNU RCS와 같은 이름의 잠금 파일(`RCS/,문서.md,`)을 쓴다.** 위키가 저장하는 동안 다른 사람의 `ci`가 끼어들지 못하고, 반대도 같다. 강제로 종료된 프로세스가 이 파일을 남기면 그 문서만 저장이 거부되고 로그에 파일 이름이 나온다. 지우면 된다.

@@ -58,10 +58,12 @@ WIKI_ENGINE=rcslite WIKI_ROOT=./wiki_data uv run python -m uvicorn moziwiki.main
 - `rcslite` — 순수 Python. 따로 설치할 것이 없다.
 - `rcs` — 저장은 `ci`, 옛 버전 읽기는 `co`가 맡는다. GNU RCS가 설치돼 있어야 한다(`apt install rcs`, 도커 이미지에는 들어 있다).
 
+폴더 이름은 `WIKI_RCS_DIR=.rcs`처럼 바꿀 수 있다. `.`으로 시작하는 이름이면 옵시디언과 파일 탐색기에 보이지 않는다. 문서가 든 폴더의 이름은 쓰지 않는다 — 그 문서들이 목록에서 사라진다. 쓰던 위키라면 이미 있는 `RCS/` 폴더들의 이름도 함께 바꿔야 이력이 이어진다. RCS 명령을 손으로 쓸 때는 `rlog .rcs/문서.md,v`처럼 이력 파일을 적는다.
+
 git으로 관리하던 위키는 이력째 옮길 수 있다. 커밋 하나가 버전 하나가 되고, 원본 저장소는 읽기만 한다.
 
 ```bash
-uv run python -m moziwiki.export_rcs ./REPO.wiki ./wiki-rcs    # 두 번째는 새 폴더
+uv run python -m moziwiki.export_rcs ./REPO.wiki ./wiki-rcs    # 두 번째는 새 폴더. 이력 폴더 이름은 --rcs-dir .rcs
 ```
 
 ### 설정 (`.env`)

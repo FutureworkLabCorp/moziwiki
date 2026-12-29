@@ -392,6 +392,7 @@ def test_explicit_kwargs_skip_actually_fires_even_for_a_near_typo_env_var(
             root=tmp_path / "wiki",
             history_dirname=".srcs",
             engine="auto",
+            rcs_dir="RCS",
             default_author="anonymous",
             mcp_token="",
             mcp_allowed_hosts="",

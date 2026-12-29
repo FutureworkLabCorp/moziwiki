@@ -2,6 +2,7 @@
 
 `foo/bar.md` keeps its history in `foo/RCS/bar.md,v`, where the RCS commands
 look for it, so `rlog foo/bar.md` or `rcsdiff foo/bar.md` works in the vault.
+`WIKI_RCS_DIR` gives the folder another name.
 
 Two engines write the same files. `RcsLite` is pure Python and needs nothing
 installed; `GnuRcs` leaves saving and checking out to the `ci` and `co` commands.
@@ -11,6 +12,7 @@ locking, preconditions and the capture of outside edits are all inherited.
 
 import contextlib
 import difflib
+import glob
 import logging
 import os
 import re
@@ -34,7 +36,6 @@ from moziwiki.storage.local import (
 
 logger = logging.getLogger(__name__)
 
-RCS_DIRNAME = "RCS"
 _SUFFIX = ",v"
 _COMMAND_TIMEOUT_SECONDS = 60
 
@@ -417,14 +418,15 @@ class GnuRcs(RcsLite):
 # -- the storage -----------------------------------------------------------
 
 
-def has_rcs_history(root: Path) -> bool:
-    return next(root.glob(f"**/{RCS_DIRNAME}/*.md{_SUFFIX}"), None) is not None
+def has_rcs_history(root: Path, rcs_dir: str) -> bool:
+    return next(root.glob(f"**/{glob.escape(rcs_dir)}/*.md{_SUFFIX}"), None) is not None
 
 
 class RcsFileStorage(LocalFileStorage):
-    def __init__(self, root: Path | str, engine: type[RcsLite] = RcsLite) -> None:
-        # As `history_dirname` this also keeps every `RCS` folder out of the page and attachment lists.
-        super().__init__(root, RCS_DIRNAME)
+    def __init__(self, root: Path | str, engine: type[RcsLite] = RcsLite, rcs_dir: str = "RCS") -> None:
+        # As `history_dirname` this also keeps every such folder out of the page and attachment lists.
+        super().__init__(root, rcs_dir)
+        self.rcs_dir = rcs_dir
         self.engine = engine
 
     def _open_history(self, history_path: Path) -> SimpleRCS:
@@ -432,7 +434,7 @@ class RcsFileStorage(LocalFileStorage):
 
     def _history_fs_path(self, rel_path: str) -> Path:
         page_path = self._page_fs_path(rel_path)
-        return page_path.parent / RCS_DIRNAME / f"{page_path.name}{_SUFFIX}"
+        return page_path.parent / self.rcs_dir / f"{page_path.name}{_SUFFIX}"
 
     def check_usable(self) -> None:
         super().check_usable()
@@ -442,8 +444,8 @@ class RcsFileStorage(LocalFileStorage):
 
     def _normalize_rel_path(self, path: str, **options: bool) -> str:
         rel_path = super()._normalize_rel_path(path, **options)
-        if RCS_DIRNAME in rel_path.split("/"):
-            raise InvalidPagePathError(path, f"a folder named {RCS_DIRNAME} holds page history")
+        if self.rcs_dir in rel_path.split("/"):
+            raise InvalidPagePathError(path, f"a folder named {self.rcs_dir} holds page history")
         return rel_path
 
     def list_history_paths(self) -> list[str]:
@@ -451,8 +453,8 @@ class RcsFileStorage(LocalFileStorage):
         paths = []
         try:
             for folder, dirnames, filenames in self.root.walk(on_error=_reraise_scandir_error):
-                dirnames[:] = [name for name in dirnames if not name.startswith(".")]
-                if folder.name != RCS_DIRNAME or folder == self.root:
+                dirnames[:] = [name for name in dirnames if name == self.rcs_dir or not name.startswith(".")]
+                if folder.name != self.rcs_dir or folder == self.root:
                     continue
                 dirnames.clear()
                 pages = (name.removesuffix(_SUFFIX) for name in filenames if name.endswith(_SUFFIX))

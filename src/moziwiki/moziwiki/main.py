@@ -266,7 +266,7 @@ _configure_logging(_settings.log_level)
 # local `WikiStorage` implementation (this app's own interface already
 # anticipates one -- see storage/base.py) has no equivalent filesystem-
 # usability concept to check eagerly here at all.
-_storage = _local_storage(str(_settings.root), _settings.history_dirname, _settings.engine)
+_storage = _local_storage(str(_settings.root), _settings.history_dirname, _settings.engine, _settings.rcs_dir)
 if isinstance(_storage, LocalFileStorage):
     _storage.check_usable()
 

@@ -10,11 +10,13 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from simple_rcs.simple_rcs import SimpleRCSCorruptionError
 from tests.test_git_storage import git
 
+from moziwiki.config import Settings
 from moziwiki.dependencies import _local_storage, get_storage
-from moziwiki.export_rcs import export
+from moziwiki.export_rcs import export, main
 from moziwiki.main import app
 from moziwiki.storage.exceptions import (
     InvalidPagePathError,
@@ -175,16 +177,38 @@ def test_the_screens_work(storage: RcsFileStorage) -> None:
 
 
 def test_choosing_the_engine(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert _local_storage(str(root), ".srcs", "rcs").engine is GnuRcs
-    assert _local_storage(str(root), ".srcs", "rcslite").engine is RcsLite
+    assert _local_storage(str(root), ".srcs", "rcs", "RCS").engine is GnuRcs
+    assert _local_storage(str(root), ".srcs", "rcslite", "RCS").engine is RcsLite
     git(root, "init", "--quiet")
     RcsFileStorage(root).write_page("sub/a.md", "x\n", author="a")
-    assert _local_storage(str(root), ".srcs", "auto").engine is RcsLite
+    assert _local_storage(str(root), ".srcs", "auto", "RCS").engine is RcsLite
 
     monkeypatch.setenv("PATH", "")
     RcsFileStorage(root, RcsLite).check_usable()
     with pytest.raises(StorageMisconfiguredError):
         RcsFileStorage(root, GnuRcs).check_usable()
+
+
+def test_the_history_folder_can_have_another_name(root: Path, engine: type[RcsLite]) -> None:
+    storage = RcsFileStorage(root, engine, ".rcs")
+    storage.write_page("sub/a.md", "x\n", author="a")
+    storage.write_page("sub/a.md", "y\n", author="a")
+    storage.write_page("RCS/b.md", "an ordinary folder now\n", author="a")
+    assert (root / "sub/.rcs/a.md,v").is_file()
+    assert storage.get_version("sub/a.md", "1.1").content == "x\n"
+    assert storage.list_history_paths() == storage.list_page_paths() == ["RCS/b.md", "sub/a.md"]
+    assert storage.external_changes().changes == []
+    with pytest.raises(InvalidPagePathError):
+        storage.resolve_readable_path("sub/.rcs/a.md,v")
+
+    assert _local_storage(str(root), ".srcs", "auto", ".rcs").rcs_dir == ".rcs"
+    assert type(_local_storage(str(root), ".srcs", "auto", "RCS")) is LocalFileStorage
+
+
+@pytest.mark.parametrize("name", ["", " ", ".", "..", "a/b", "/abs", "a\nb"])
+def test_the_history_folder_is_one_folder(name: str) -> None:
+    with pytest.raises(ValidationError, match="rcs_dir"):
+        Settings(rcs_dir=name)
 
 
 # -- the file format -------------------------------------------------------
@@ -281,7 +305,7 @@ def test_export_carries_a_git_wiki_over(root: Path, tmp_path: Path) -> None:
     assert git(root, "rev-parse", "HEAD") + git(root, "status", "--porcelain") == before
     assert (target / "logo.png").read_bytes() == b"\x89PNG\r\n\x00\xff"
 
-    exported = _local_storage(str(target), ".srcs", "auto")
+    exported = _local_storage(str(target), ".srcs", "auto", "RCS")
     assert isinstance(exported, RcsFileStorage)
     assert exported.list_page_paths() == wiki.list_page_paths()
     old, new = wiki.get_history("sub/a.md"), exported.get_history("sub/a.md")
@@ -329,5 +353,16 @@ def test_export_refuses_a_folder_in_use_and_a_clashing_name(root: Path, tmp_path
         export(root, root)
 
 
+def test_export_command_names_the_history_folder(root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    git(root, "init", "--quiet")
+    GitFileStorage(root).write_page("RCS/a.md", "x\n", author="a")
+    for name, status in ((".rcs", 0), ("..", 1), ("RCS", 1)):
+        target = tmp_path / f"out{status}"
+        monkeypatch.setattr("sys.argv", ["export_rcs", str(root), str(target), "--rcs-dir", name])
+        assert main() == status
+        assert target.exists() is (status == 0)
+    assert (tmp_path / "out0/RCS/.rcs/a.md,v").is_file()
+
+
 def test_simplercs_stays_the_default(root: Path) -> None:
-    assert type(_local_storage(str(root), ".srcs", "auto")) is LocalFileStorage
+    assert type(_local_storage(str(root), ".srcs", "auto", "RCS")) is LocalFileStorage

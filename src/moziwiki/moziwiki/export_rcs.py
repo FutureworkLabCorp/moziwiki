@@ -13,10 +13,11 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
+from moziwiki.config import Settings
 from moziwiki.storage.exceptions import WikiStorageError
 from moziwiki.storage.git import GitFileStorage, _Commit
 from moziwiki.storage.local import _is_page_filename, _is_tombstone_log
-from moziwiki.storage.rcs import RCS_DIRNAME, append_revision
+from moziwiki.storage.rcs import append_revision
 
 
 def _pages(git: GitFileStorage) -> list[str]:
@@ -43,7 +44,7 @@ def _revisions(git: GitFileStorage, path: str, *, is_live: bool) -> list[tuple[_
     return revisions
 
 
-def export(source: Path, target: Path) -> tuple[int, int]:
+def export(source: Path, target: Path, rcs_dir: str = "RCS") -> tuple[int, int]:
     """Returns how many pages and revisions were written."""
     git = GitFileStorage(source.resolve())
     git.check_usable()
@@ -51,8 +52,8 @@ def export(source: Path, target: Path) -> tuple[int, int]:
         raise ValueError(f"{target} is not empty")
     tracked = git._git("ls-tree", "-r", "-z", "--name-only", "HEAD").split("\0")
     pages = _pages(git)
-    if reserved := [path for path in (*tracked, *pages) if RCS_DIRNAME in path.split("/")]:
-        raise ValueError(f"{reserved[0]}: a folder named {RCS_DIRNAME} would mix with the page history")
+    if reserved := [path for path in (*tracked, *pages) if rcs_dir in path.split("/")]:
+        raise ValueError(f"{reserved[0]}: a folder named {rcs_dir} would mix with the page history")
 
     target.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
@@ -76,7 +77,7 @@ def export(source: Path, target: Path) -> tuple[int, int]:
                 message = "[deleted]"  # how the wiki knows a page was removed on purpose
             date = datetime.fromisoformat(commit.date).astimezone()
             data = append_revision(data, text, author=commit.author, log=message, date=date, commitid=commit.sha)
-        history = target / Path(path).parent / RCS_DIRNAME / f"{Path(path).name},v"
+        history = target / Path(path).parent / rcs_dir / f"{Path(path).name},v"
         history.parent.mkdir(parents=True, exist_ok=True)
         history.write_bytes(data)
         history.chmod(0o444)
@@ -88,9 +89,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m moziwiki.export_rcs", description=__doc__.split("\n", 1)[0])
     parser.add_argument("source", type=Path, help="git repository of the wiki; it is only read")
     parser.add_argument("target", type=Path, help="folder to create")
+    parser.add_argument("--rcs-dir", default="RCS", help="name of the history folders, as in WIKI_RCS_DIR")
     args = parser.parse_args()
     try:
-        pages, revisions = export(args.source, args.target)
+        rcs_dir = Settings._rcs_dir_must_be_one_folder_name(args.rcs_dir)
+        pages, revisions = export(args.source, args.target, rcs_dir)
     except (ValueError, OSError, WikiStorageError) as exc:
         sys.stderr.write(f"export_rcs: {exc}\n")
         return 1
