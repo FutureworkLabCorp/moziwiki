@@ -49,8 +49,10 @@ uv run python tools/simplercs_drift.py         # rarely — how stale is the Sim
   every page per request (see `docs/SPEC.md` §4). This is a deliberate
   YAGNI-until-it-hurts choice for this scale — don't "fix" it by adding a
   cache/index without discussing the tradeoff first.
-- **SimpleRCS is the only version-control mechanism.** Don't add a second log
-  format (DB table, jsonl, etc.) for anything history-shaped.
+- **History lives in SimpleRCS files or in git, never anywhere else.**
+  `WIKI_VERSIONING` picks one per vault (`storage/local.py`, `storage/git.py`).
+  Don't add another log format (DB table, jsonl, etc.) for anything
+  history-shaped. A change to what `WikiStorage` promises has to hold in both.
 - **The `simple_rcs` pin is load-bearing — don't bump it as housekeeping.**
   `pyproject.toml` names one commit of a FORK, and 21 tests (measured
   2026-09-01) assert that build's HEAD-detection false positive, which is what

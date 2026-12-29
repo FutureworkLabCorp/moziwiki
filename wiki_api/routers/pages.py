@@ -246,7 +246,7 @@ def _clarify_error_for_malformed_version(path: str, exc: InvalidPagePathError) -
     raise InvalidPagePathError(
         path,
         f"page paths must end with .md; if you intended to request a specific version, "
-        f"{m.group('tail')!r} is not a valid version string (expected the form 'N.N', e.g. '1.0')",
+        f"{m.group('tail')!r} is not a valid version string (expected the form 'N.N', e.g. '1.0', or a commit hash)",
     ) from exc
 
 

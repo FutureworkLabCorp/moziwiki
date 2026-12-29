@@ -52,6 +52,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # ---- runtime ---------------------------------------------------------------
 FROM python:3.13-slim-bookworm AS runtime
 
+# WIKI_VERSIONING=git runs it; a GitHub Wiki checkout fails at startup without it.
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y git \
+    && rm -rf /var/lib/apt/lists/*
+
 # Non-root. The UID is fixed and stated because it has to match on the other
 # side of a bind mount: a host directory mounted at /data is owned by
 # whatever the host says, and the container cannot chown it. For a bind
