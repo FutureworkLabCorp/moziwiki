@@ -11,7 +11,18 @@
     this app (no auth, near-unrestricted page-path characters). This is the ONE
     element that can ever contain a real class="math" span this server itself
     rendered, so it's the only element KaTeX should ever be pointed at. -#}
-{% block extra_head %}{% if needs_katex %}{% include "katex_head.html" %}{% endif %}{% endblock %}
+{% block extra_head %}{% if needs_katex %}{% include "katex_head.html" %}{% endif %}{% if needs_office %}
+{#- In the head, so that a theme's stylesheet comes after it. It rides the
+    SAME gate as the script in the body, and for the same reason: it is 68 KB (70,477 bytes on 2026-08-28, up from the 23 KB
+    this line named when the file was split out) that only a page with an
+    attachment embed on it has anything to apply. It was in wiki.css -- which
+    base.html inlined into every page BACK THEN; round 56 moved that sheet out
+    to `/static/wiki.css` and a `<link>`, so the comparison is gone but the
+    gate is not -- until the pageless-document rendering made it dead weight
+    on ~110 pages. This is the one stylesheet still inlined into a response.
+    See templates/office.css's own header. -#}
+<style>{{ OFFICE_CSS }}</style>
+{% endif %}{% endblock %}
 {% block body %}
 {{ m.doc_header(path, badge=m.history_badge(path, version, head=not old)) }}
 {% if before %}{{ m.diff_notice(path, before, version, changed, "data-diff=" in content_html) }}{% elif old %}{{ m.old_version_notice(path, version, author, date, message, "raw", "source") }}{% endif %}
@@ -129,16 +140,6 @@
    framework is involved and none is wanted (AGENTS.md, "Lightweight by
    construction"). -#}
 {% if needs_office %}
-{#- The office stylesheet rides the SAME gate as the script, and for the
-    same reason: it is 68 KB (70,477 bytes on 2026-08-28, up from the 23 KB
-    this line named when the file was split out) that only a page with an
-    attachment embed on it has anything to apply. It was in wiki.css -- which
-    base.html inlined into every page BACK THEN; round 56 moved that sheet out
-    to `/static/wiki.css` and a `<link>`, so the comparison is gone but the
-    gate is not -- until the pageless-document rendering made it dead weight
-    on ~110 pages. This is the one stylesheet still inlined into a response.
-    See templates/office.css's own header. -#}
-<style>{{ OFFICE_CSS }}</style>
 <dialog id="office-preview" class="office-preview-dialog" aria-labelledby="office-preview-title">
 <form method="dialog" class="office-preview-head">
 <h2 class="office-preview-title" id="office-preview-title"></h2>

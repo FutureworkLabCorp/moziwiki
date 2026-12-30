@@ -155,8 +155,8 @@ _OFFICE_PREVIEW_JS = (TEMPLATE_DIR / "js" / "office_preview.js").read_text(encod
 #: into every page, which is no longer true -- but the gate does not rest on
 #: that comparison. It rests on its own footing: a page emits what it uses,
 #: and these rules have nothing to apply to unless the page carries an
-#: `![[report.xlsx]]` embed. `view_page.html` emits it inside the same
-#: `{% if needs_office %}` block that already gates `OFFICE_PREVIEW_JS`. See
+#: `![[report.xlsx]]` embed. `view_page.html` emits it in the head, on the
+#: `{% if needs_office %}` condition that also gates `OFFICE_PREVIEW_JS`. See
 #: `office.css`'s own header for the measurement. Whether this one should
 #: follow `wiki.css` out to a linked file is a real, open question and
 #: deliberately not answered here (docs/SPEC.md §5.3.1): it would trade one
@@ -356,8 +356,8 @@ def use_theme(folder: Path) -> None:
     """Puts `folder`'s templates in front of the built-in ones of the same name,
     which stay reachable as `default/<name>`, and links its `static/theme.css`.
 
-    Raises for a template that does not compile, and for a shell that does not
-    render: every page extends it, the error page included.
+    Raises for a template at the top of `folder` that does not compile, and for
+    a shell that does not render: every page extends it, the error page included.
     """
 
     def theme_css_url() -> str | None:
@@ -372,9 +372,12 @@ def use_theme(folder: Path) -> None:
     )
     env.globals["theme_css_url"] = theme_css_url
     for name in sorted(os.listdir(folder)):  # raises for a folder that cannot be read, where `glob` finds nothing
-        if name.endswith(".html"):
+        if name.endswith(".html") and not name.startswith("."):  # `._x.html` and `.#x.html` are not templates
             env.get_template(name)
-    error_response(500, "")
+    # What `_sidebar_model` in routers/views.py gives a wiki with no pages, and one that has some.
+    pages = {"state": "tree", "count": 2, "tree": {"": ["A.md"], "b": {"": ["b/C.md"]}}, "current": None}
+    for sidebar in (None, {"state": "empty"}, pages):
+        error_response(500, "", sidebar=sidebar)
 
 
 def render(template_name: str, /, **context: object) -> str:

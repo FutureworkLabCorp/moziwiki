@@ -47,7 +47,8 @@
     `renderMathInElement` call is scoped to `#page-content` -- which on THIS
     screen is the preview pane below. -#}
 {% include "katex_head.html" %}
-{% endblock %}
+{% if needs_office %}<style>{{ OFFICE_CSS }}</style>
+{% endif %}{% endblock %}
 {% block body %}
 {{ m.doc_header(path) }}
 <h1>Edit</h1>
@@ -199,7 +200,6 @@
     the gate exists to make. office_preview.js binds by delegation from
     `document`, so it picks up chips the preview pane renders later without
     knowing they arrived. -#}
-<style>{{ OFFICE_CSS }}</style>
 <dialog id="office-preview" class="office-preview-dialog" aria-labelledby="office-preview-title">
 <form method="dialog" class="office-preview-head">
 <h2 class="office-preview-title" id="office-preview-title"></h2>

@@ -76,7 +76,7 @@ A theme is the folder `WIKI_THEME_DIR` names. `static/theme.css` is linked after
 {% block nav %}{{ super() }} <a href="/wiki/Help">Help</a>{% endblock %}
 ```
 
-Changes show on reload. The server does not start with a template that has a syntax error. Templates can run code, so keep the folder to people you trust with the server.
+Edits to a file show on reload; restart the server after adding a template or creating `static/`. It does not start when a template at the top of the folder has a syntax error. Templates can run code, so keep the folder to people you trust with the server.
 
 ## License
 
