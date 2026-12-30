@@ -10,9 +10,9 @@ elements it writes, and are no general HTML parser.
 """
 
 import re
-from collections import Counter
 from collections.abc import Iterator
-from difflib import SequenceMatcher
+from difflib import Match, SequenceMatcher
+from itertools import accumulate
 from typing import NamedTuple
 
 #: A block compared as one unit. These never nest in themselves.
@@ -40,28 +40,46 @@ _LOOKAHEAD = 40
 #: How far to move a removed run in search of whole elements.
 _MAX_SHIFT = 8
 #: Limits that keep a hostile or enormous page from holding a worker. Past the
-#: work limit blocks are marked whole; past the size limit there is no diff.
-_MAX_WORK = 3_000_000
+#: work limit the rest counts as changed; past the size limit there is no diff.
+_MAX_WORK = 10_000_000
 MAX_HTML_LENGTH = 2_000_000
 
 
 class RenderedDiff(NamedTuple):
     html: str
-    #: Share of the page's blocks that were added, removed or edited.
+    #: Share of the page's blocks that changed. An edited block counts for the
+    #: share of its words that did.
     changed: float
+
+
+class _Matcher(SequenceMatcher):
+    """Takes what it walks out of the differ's work, and finds no more without any.
+
+    `SequenceMatcher` walks what is left again after each match, so its cost
+    cannot be told from the input: scattered matches make it quadratic.
+    """
+
+    def __init__(self, differ: "_Differ", a: list[str], b: list[str]) -> None:
+        super().__init__(None, a, b)
+        self._differ = differ
+        self._walked = [0, *accumulate(1 + len(self.b2j.get(item, ())) for item in a)]
+
+    def find_longest_match(self, alo: int = 0, ahi: int | None = None, blo: int = 0, bhi: int | None = None) -> Match:
+        end = len(self.a) if ahi is None else ahi
+        if not self._differ.spend(self._walked[end] - self._walked[alo]):
+            return Match(alo, blo, 0)
+        return super().find_longest_match(alo, ahi, blo, bhi)
 
 
 class _Differ:
     def __init__(self) -> None:
         self.work = _MAX_WORK
 
-    def _affordable(self, a: list[str], b: list[str]) -> bool:
-        # What SequenceMatcher will walk: each pair of equal items, but for those
-        # its `autojunk` leaves out as too common.
-        popular = len(b) // 100 + 1 if len(b) >= 200 else len(b)
-        count_a, count_b = Counter(a), Counter(b)
-        self.work -= sum(n * count_a[item] for item, n in count_b.items() if n <= popular)
-        return self.work >= 0
+    def spend(self, cost: int) -> bool:
+        if cost > self.work:
+            return False
+        self.work -= cost
+        return True
 
     def opcodes(self, a: list[str], b: list[str]) -> Iterator[tuple[bool, list[int]]]:
         """`(equal, [a_start, a_end, b_start, b_end])` over both lists."""
@@ -73,18 +91,17 @@ class _Differ:
             tail += 1
         yield True, [0, head, 0, head]
         mid_a, mid_b = a[head : len(a) - tail], b[head : len(b) - tail]
-        if self._affordable(mid_a, mid_b):
-            for op, *span in SequenceMatcher(None, mid_a, mid_b).get_opcodes():
-                yield op == "equal", [head + n for n in span]
-        else:
-            yield False, [head, len(a) - tail, head, len(b) - tail]
+        for op, *span in _Matcher(self, mid_a, mid_b).get_opcodes():
+            yield op == "equal", [head + n for n in span]
         yield True, [len(a) - tail, len(a), len(b) - tail, len(b)]
 
     def similarity(self, a: list[str], b: list[str]) -> float:
         """The share of words in common, or 0 when that is too little to matter."""
-        matcher = SequenceMatcher(None, a, b)
+        if not self.spend(len(a) + len(b)):
+            return 0
+        matcher = _Matcher(self, a, b)
         # The two quick ones are upper bounds, and cheap.
-        if min(matcher.real_quick_ratio(), matcher.quick_ratio()) < _SIMILAR or not self._affordable(a, b):
+        if min(matcher.real_quick_ratio(), matcher.quick_ratio()) < _SIMILAR:
             return 0
         ratio = matcher.ratio()
         return ratio if ratio >= _SIMILAR else 0
@@ -185,7 +202,8 @@ def _split(block: str) -> tuple[str, str, str]:
 
 
 def _comparable(chunk: str) -> list[str]:
-    return [m[0] for m in _TEXT_WORD_RE.finditer(chunk) if m[0].strip() and not _TAG_RE.fullmatch(m[0])]
+    word_re = _CODE_WORD_RE if chunk.startswith("<pre") else _TEXT_WORD_RE
+    return [m[0] for m in word_re.finditer(chunk) if m[0].strip() and not _TAG_RE.fullmatch(m[0])]
 
 
 def _mark(block: str, how: str, *, inline: bool = True) -> str:
@@ -310,7 +328,7 @@ def diff_rendered(old_html: str, new_html: str) -> RenderedDiff | None:
         return None
     old, new = _chunks(old_html), _chunks(new_html)
     differ, out = _Differ(), _Output()
-    same = changed = 0
+    same = changed = 0.0
     old_plain = [_without_ids(c) for c in old]
     spans = list(differ.opcodes(old_plain, [_without_ids(c) for c in new]))
     _align_removals(old_plain, spans)
@@ -337,6 +355,9 @@ def diff_rendered(old_html: str, new_html: str) -> RenderedDiff | None:
             else:
                 out.remove(gone[at:source])
                 out.keep(differ.merge(gone[source], chunk))
+                # It was counted whole, as one of `gone`.
+                same += likeness[source]
+                changed -= likeness[source]
                 at = source + 1
         out.remove(gone[at:])
     return RenderedDiff("".join(out.html), changed / max(1, same + changed))

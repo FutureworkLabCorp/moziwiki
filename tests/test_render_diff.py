@@ -1,6 +1,7 @@
 """Changes marked inside the rendered page (render_diff.py, `?action=diff`)."""
 
 import re
+from difflib import SequenceMatcher
 from html.parser import HTMLParser
 
 import pytest
@@ -89,7 +90,7 @@ def test_an_edited_sentence_marks_only_its_words():
     assert _marks(diff.html, "del") == ["hre"]
     assert _marks(diff.html, "ins") == ["here"]
     assert "<strong>typo</strong>" in diff.html
-    assert diff.changed == 0.5
+    assert diff.changed == pytest.approx(0.1)  # one of the five words in one of the two blocks
 
 
 def test_a_rewritten_sentence_is_a_removal_and_an_addition():
@@ -173,6 +174,35 @@ def test_past_the_work_limit_blocks_are_marked_whole(monkeypatch):
     monkeypatch.setattr(render_diff, "_MAX_WORK", 0)
     html = _diff("one two three\n\nsame\n", "one two four\n\nsame\n").html
     assert '<p data-diff="ins">one two four</p>' in html
+
+
+def test_scattered_matches_stay_within_the_work_limit(monkeypatch):
+    # The matcher walks the rest again for each match, so what counts is what it walked.
+    walked = 0
+    find = SequenceMatcher.find_longest_match
+
+    def counting(self, alo=0, ahi=None, blo=0, bhi=None):
+        nonlocal walked
+        walked += (len(self.a) if ahi is None else ahi) - alo
+        return find(self, alo, ahi, blo, bhi)
+
+    monkeypatch.setattr(SequenceMatcher, "find_longest_match", counting)
+    monkeypatch.setattr(render_diff, "_MAX_WORK", 100_000)
+    old, new = (" ".join(f"{v}{n} same{n}" for n in range(1500)) for v in "ab")
+    _diff(f"{old}\n", f"{new}\n")
+    assert 0 < walked <= 100_000
+
+
+@pytest.mark.parametrize("fence", ["```", "```py"])
+def test_a_changed_line_of_code_marks_only_its_words(fence):
+    html = _diff(f"{fence}\na = 1\nb = 2\nc = 3\n```\n", f"{fence}\na = 1\nb = 2\nc = 4\n```\n").html
+    assert 'c = <del data-diff="del">3</del><ins data-diff="ins">4</ins>' in html
+
+
+def test_an_edited_block_counts_for_the_share_that_changed():
+    text = " ".join(f"word{n}" for n in range(60))
+    assert _diff(f"{text} smal\n", f"{text} small\n").changed < 0.05
+    assert _diff("one two\n", "three four\n").changed == 1
 
 
 # -- the screen ------------------------------------------------------------------
