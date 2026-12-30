@@ -21,8 +21,8 @@ carrying an `![[report.xlsx]]`. wiki.css's own comment said the next
 addition of a few kilobytes should buy the gate instead of extending that
 one; the pageless-document rendering below is that addition (+8,175 bytes
 on top of the grid's +8,926), so this is the gate. It is one `<style>`
-inside view_page.html's existing `{% if needs_office %}` block plus
-`OFFICE_CSS` beside `OFFICE_PREVIEW_JS` in templating.py -- a new INSTANCE
+in view_page.html's head, where a theme's stylesheet comes after it, on the
+`needs_office` condition the dialog's script has, plus `OFFICE_CSS` beside `OFFICE_PREVIEW_JS` in templating.py -- a new INSTANCE
 of the already-enumerated, already-tested `Markup(` boundary rather than a
 new KIND of one, which is why the objection the wiki.css comment originally
 raised does not apply: the guard that walks for `Markup(` sees this exactly

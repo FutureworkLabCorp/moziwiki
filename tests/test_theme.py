@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from jinja2 import TemplateNotFound, TemplateSyntaxError
+from jinja2 import TemplateNotFound, TemplateSyntaxError, UndefinedError
 from pydantic import ValidationError
 
 from moziwiki import templating
@@ -85,11 +85,35 @@ def test_the_theme_stylesheet_comes_after_the_wikis_and_follows_an_edit(client: 
     [
         ("search.html", "{% if %}", TemplateSyntaxError),
         ("base.html", '{% extends "default/bse.html" %}', TemplateNotFound),
+        ("base.html", '{% extends "default/base.html" %}{% block sidebar %}{{ typo }}{% endblock %}', UndefinedError),
+        (
+            "base.html",
+            '{% extends "default/base.html" %}'
+            '{% block sidebar %}{% if sidebar.state == "tree" %}{{ typo }}{% endif %}{% endblock %}',
+            UndefinedError,
+        ),
     ],
 )
 def test_a_broken_theme_is_refused(theme, name, text, error):
     with pytest.raises(error):
         theme({name: text})
+
+
+def test_files_an_editor_leaves_behind_do_not_stop_a_theme(client: TestClient, theme, tmp_path: Path):
+    (tmp_path / "theme").mkdir()
+    (tmp_path / "theme" / "._base.html").write_bytes(b"\x00\xff")
+    (tmp_path / "theme" / ".#base.html").symlink_to("me@host.1")
+    theme({"base.html": '{% extends "default/base.html" %}{% block footer %}ours{% endblock %}'})
+    assert "ours" in client.get("/wiki").text
+
+
+def test_the_theme_stylesheet_comes_after_the_office_one(client: TestClient, theme, tmp_path: Path):
+    client.put("/pages/Home.md", json={"content": "![[report.xlsx]]\n"})
+    (tmp_path / "wiki" / "report.xlsx").write_bytes(b"x")
+    theme({"static/theme.css": ".office-preview-head { color: red; }"})
+    for screen in ("/wiki/Home", "/wiki/Home/edit"):
+        page = client.get(screen).text
+        assert page.index(str(templating.env.globals["OFFICE_CSS"])) < page.index("/theme/theme.css?v="), screen
 
 
 def test_theme_dir_must_be_a_folder_outside_the_wiki(tmp_path: Path):
