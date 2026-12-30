@@ -6,5 +6,5 @@
 {% block body %}
 <h1>All pages ({{ pages|length }})</h1>
 <p><a class="button" href="{{ new_page_path|page_url }}/edit">New page</a></p>
-<ul class="page-list">{% for p in pages %}<li>{{ m.version_badge(p.version) }} {{ m.page_link(p.path) }} {{ m.meta_text(p.author, p.date) }}</li>{% else %}<li class="empty-state">No pages yet — create the first one below.</li>{% endfor %}</ul>
+<ul class="page-list">{% for p in pages %}<li>{{ m.history_badge(p.path, p.version) }} {{ m.page_link(p.path) }} {{ m.meta_text(p.author, p.date) }}</li>{% else %}<li class="empty-state">No pages yet — create the first one below.</li>{% endfor %}</ul>
 {% endblock %}

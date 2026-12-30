@@ -72,7 +72,7 @@
    `trim_blocks=False` note: with the block tags on their own lines this
    `{% if %}` leaves a stray blank line on EVERY ordinary edit screen, where
    nothing is rendered at all. -#}
-{% if from_version and from_version != version %}<p class="meta">Editing from <a href="{{ path|page_url }}/versions/{{ from_version|urlpath }}">{{ from_version|version_label }}</a>. Saving writes this as a <strong>new</strong> version &mdash; nothing in the history is removed.</p>
+{% if from_version and from_version != version %}<p class="meta">Editing from <a href="{{ path|page_url }}?action=recall&amp;rev={{ from_version|urlpath }}">{{ from_version|version_label }}</a>. Saving writes this as a <strong>new</strong> version &mdash; nothing in the history is removed.</p>
 {% endif %}<div class="editor-split">
 <div class="editor-source">
 {#- `type="button"` on every one of these, explicitly: they sit inside no

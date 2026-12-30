@@ -346,11 +346,11 @@ def test_screens_show_a_short_hash_and_link_to_the_full_version(storage: GitFile
         client = TestClient(app)
         history = client.get("/wiki/a/history").text
         assert f'class="version-badge">{version[:7]}<' in history
-        assert f"/wiki/a/versions/{version}" in history
-        assert f"@ {version[:7]}</h1>" in client.get(f"/wiki/a/versions/{version}").text
+        assert f"/wiki/a?action=recall&amp;rev={version}" in history
+        assert f"@ {version[:7]}</h1>" in client.get(f"/wiki/a?action=raw&rev={version}").text
         editor = client.get(f"/wiki/a/edit?version={version}").text
         assert f">{version[:7]}</a>" in editor and f'value="Revert to {version[:7]}"' in editor
-        # The short form is what a reader copies into the diff form.
+        # The short form is what a reader copies into an address.
         assert "+y" in client.get(f"/wiki/a/history?a={version[:7]}&b={storage.read_page('a.md').version[:7]}").text
     finally:
         app.dependency_overrides.clear()

@@ -13,7 +13,8 @@
     rendered, so it's the only element KaTeX should ever be pointed at. -#}
 {% block extra_head %}{% if needs_katex %}{% include "katex_head.html" %}{% endif %}{% endblock %}
 {% block body %}
-{{ m.doc_header(path, badge=m.version_badge(version, head=True)) }}
+{{ m.doc_header(path, badge=m.history_badge(path, version, head=not old)) }}
+{% if old %}{{ m.old_version_notice(path, version, author, date, message, "raw", "source") }}{% endif %}
 {# This comment's OPENING delimiter deliberately omits the
    whitespace-stripping hyphen, while its closing one keeps it: the
    comment sits between two emitted lines, so stripping before it would
@@ -165,7 +166,7 @@
 {% block toc %}
 {% if toc_items %}<div class="page-toc"><h2>On this page</h2><ul class="toc-list">{% for item in toc_items %}<li{% if item.level == '3' %} class="toc-h3"{% endif %}><a href="#{{ item.id|urlpath }}">{{ item.text|safe }}</a></li>{% endfor %}</ul></div>{% endif %}
 <p>{{ m.meta_text(author, date) }}<br>
-  <a href="{{ path|page_url }}/edit">Edit</a>
+  <a href="{{ path|page_url }}/edit{% if old %}?version={{ version|urlpath }}{% endif %}">{{ "Edit from this version" if old else "Edit" }}</a>
   · <a href="{{ path|page_url }}/history">History</a>
   · <a href="/graph-page?focus={{ path|urlpath }}">Local graph</a>
 </p>

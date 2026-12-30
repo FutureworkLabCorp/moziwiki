@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {%- import "_macros.html" as m -%}
-{#- The explicit `<h1>`, rather than leaning on doc_header's `<div>`/`<span>`
+{#- The source of a page, `?action=raw`. The explicit `<h1>`, rather than leaning on doc_header's `<div>`/`<span>`
     alone -- found auditing this in round 24. Unlike view_page.html (whose
     body is the page's own MARKDOWN-rendered content, which normally supplies
     its own `<h1>` from a "# Title" line), `content` here is shown verbatim in
@@ -27,8 +27,9 @@
     rule instead, so `content` -- including any leading blank line(s) of its
     own -- renders untouched. Don't reflow this. -#}
 {% block body %}
-<h1>{{ path|page_name }} @ {{ version|version_label }}</h1>
-{{ m.doc_header(path, badge=m.version_badge(version)) }}
+<h1>{{ path|page_name }}{% if old %} @ {{ version|version_label }}{% endif %}</h1>
+{{ m.doc_header(path, badge=m.history_badge(path, version, head=not old)) }}
+{% if old %}{{ m.old_version_notice(path, version, author, date, message, "recall", "view") }}{% endif %}
 {# This comment's OPENING delimiter deliberately omits the whitespace-
    stripping hyphen while its closing one keeps it, the same way
    edit_page.html's script comment does: the comment sits between two
@@ -36,7 +37,7 @@
    doc_header's output, and the `</p>\n<pre>` shape right below is what
    two round-44 tests anchor on.
 
-   The third link is the ONLY way back, anywhere in this app: SimpleRCS is
+   The last link is the way back, as on the rendered old version: SimpleRCS is
     the project's sole version control and every screen is built on per-page
     history, yet until round 56 this screen showed an old version in a `<pre>`
     and offered no way to act on it -- putting one back meant selecting the
@@ -52,7 +53,7 @@
     `?version=` prefills CONTENT ONLY -- see `edit_page_view`'s comment for
     why the save still carries the LIVE page's ETag as `If-Match` (sending
     this historical one back 412s for every version that isn't HEAD). -#}
-<p class="meta">{{ m.page_link(path) }} · <a href="{{ path|page_url }}/history">history</a> · <a href="{{ path|page_url }}/edit?version={{ version|urlpath }}">edit from this version</a></p>
+<p class="meta">{{ m.page_link(path) }} · <a href="{{ path|page_url }}/history">history</a>{% if old %} · <a href="{{ path|page_url }}/edit?version={{ version|urlpath }}">edit from this version</a>{% endif %}</p>
 <pre>
 {{ content }}</pre>
 {% endblock %}

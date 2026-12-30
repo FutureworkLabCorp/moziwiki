@@ -358,6 +358,14 @@ a:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visib
 /* --accent-solid, not --accent, for both fill and border -- see :root's
 comment; a mismatched fill/border blue would look like a rendering glitch. */
 .version-badge.head { color: var(--accent-ink); background: var(--accent-solid); border-color: var(--accent-solid); }
+.history-link { text-decoration: none; }
+.history-link:hover .version-badge { border-color: var(--accent); }
+/* Text stays --ink, for the reason .vault-warning gives. */
+.old-version {
+  margin: 0.6rem 0 1.2rem; padding: 0.6em 0.9em; font-size: 0.88rem;
+  border: 1px solid var(--warn); border-left-width: 4px; border-radius: 4px; background: var(--bg-raised);
+}
+.old-version strong::before { content: "△ "; color: var(--warn); }
 .head-tag {
   font-family: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 0.66rem; letter-spacing: 0.07em; color: var(--accent);
   border: 1px solid var(--accent); border-radius: 3px; padding: 0.05em 0.4em; margin-right: 0.5em;
@@ -653,7 +661,17 @@ against. */
 }
 .delta-node {
   position: relative; padding: 0.55rem 0 0.55rem 1.6rem;
-  display: flex; align-items: baseline; gap: 0.6rem; flex-wrap: wrap;
+  display: flex; align-items: baseline; gap: 0.6rem;
+}
+/* The text takes the slack and wraps inside itself, so the radio buttons stay
+in one column at the row's right end however long a message is. */
+.delta-node .meta { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.delta-actions { white-space: nowrap; font-size: 0.88rem; }
+.delta-actions input { margin: 0 0.35rem; vertical-align: middle; accent-color: var(--accent-solid); }
+@media (max-width: 40rem) {
+  .delta-node { flex-wrap: wrap; }
+  .delta-node .meta { order: 1; flex-basis: 100%; }
+  .delta-actions { margin-left: auto; }
 }
 /* opacity: calc(1 - var(--fade, 0)) lives on the dot marker only, not on
 .delta-node itself -- it used to be on the whole row, which faded the row's
@@ -679,14 +697,8 @@ regardless of distance from HEAD. */
   opacity: calc(1 - var(--fade, 0));
 }
 
-.diff-form {
-  display: flex; gap: 0.8rem; align-items: center; margin: 1.2rem 0; font-size: 0.88rem;
-  color: var(--ink-dim); flex-wrap: wrap;
-}
-.diff-form input {
-  width: 5rem; font-family: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace; padding: 0.35em 0.5em; border: 1px solid var(--control-border);
-  border-radius: 4px; background: var(--bg); color: var(--ink);
-}
+.diff-bar { display: flex; gap: 0.8rem; align-items: center; margin: 0.6rem 0; font-size: 0.88rem; }
+.diff-bar button { margin-left: auto; }
 .diff-form button {
   padding: 0.4em 0.9em; border: 1px solid var(--control-border); border-radius: 4px; background: var(--bg-raised);
   color: var(--ink); cursor: pointer; font-family: inherit;

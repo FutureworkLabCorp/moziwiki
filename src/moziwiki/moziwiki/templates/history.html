@@ -11,11 +11,13 @@
 {{ m.doc_header(path) }}
 <h1>History</h1>
 <p>{{ m.page_link(path) }}</p>
-<ol class="delta-spine">{% for e in entries %}<li class="delta-node" style="--fade:{{ e.fade }}">{% if e.head %}<span class="head-tag">HEAD</span>{% endif %}{{ m.version_badge(e.version) }} {{ m.meta_text(e.author, e.date, e.message) }} <a href="{{ path|page_url }}/versions/{{ e.version|urlpath }}">view</a></li>{% else %}<li class="empty-state">No history yet.</li>{% endfor %}</ol>
-<form method="get" action="{{ path|page_url }}/history" class="diff-form">
-  <label>Diff <input name="a" value="{{ a }}" placeholder="from"></label>
-  <label>&rarr; To <input name="b" value="{{ b }}" placeholder="to"></label>
-  <button type="submit">Compare</button>
+{#- Below the list, so the form's address ends in `#diff`: a browser keeps that
+    fragment when it submits, and the reader lands on the result. -#}
+<form method="get" action="{{ path|page_url }}/history#diff" class="diff-form">
+{% if entries|length > 1 %}<p class="diff-bar"><button type="submit">Compare</button></p>{% endif %}
+<ol class="delta-spine">{% for e in entries %}<li class="delta-node" id="r{{ loop.index0 }}" style="--fade:{{ e.fade }}">{% if e.head %}<span class="head-tag">HEAD</span>{% endif %}{{ m.version_badge(e.version) }} {{ m.meta_text(e.author, e.date, e.message) }} <span class="delta-actions"><a href="{{ path|page_url }}?action=recall&amp;rev={{ e.version|urlpath }}">view</a> <a href="{{ path|page_url }}?action=raw&amp;rev={{ e.version|urlpath }}">source</a>{% if entries|length > 1 %} <input type="radio" name="a" value="{{ e.version }}" title="Compare from" aria-label="Compare from {{ e.version|version_label }}"{% if e.version == a %} checked{% endif %}><input type="radio" name="b" value="{{ e.version }}" title="Compare to" aria-label="Compare to {{ e.version|version_label }}"{% if e.version == b %} checked{% endif %}>{% endif %}</span></li>{% else %}<li class="empty-state">No history yet.</li>{% endfor %}</ol>
+{% if entries|length > 1 %}<p class="diff-bar">{% if older %}<a href="{{ path|page_url }}/history?count={{ count + page_size }}#r{{ count }}">Show more ({{ older }} older)</a>{% endif %}<button type="submit">Compare</button></p>{% endif %}
+{% if count > page_size %}<input type="hidden" name="count" value="{{ count }}">{% endif %}
 </form>
 {# This comment's OPENING delimiter deliberately omits the
    whitespace-stripping hyphen, while its closing one keeps it: the
@@ -42,6 +44,6 @@
     list that reads as broken. routers/views.py's `_diff_pieces()` is what
     decides which pieces need the separator -- only two adjacent PLAIN
     (non-block) lines do. -#}
-{% if diff is not none %}{% if diff.error %}<p class="meta">{{ diff.error }}</p>{% else %}<h2>Diff {{ diff.a }} → {{ diff.b }}</h2><pre class="diff-view">{% if diff.pieces %}{% for p in diff.pieces %}{% if p.sep %}
+{% if diff is not none %}{% if diff.error %}<p class="meta" id="diff">{{ diff.error }}</p>{% else %}<h2 id="diff">Diff {{ diff.a|version_label }} → {{ diff.b|version_label }}</h2><pre class="diff-view">{% if diff.pieces %}{% for p in diff.pieces %}{% if p.sep %}
 {% endif %}{% if p.cls %}<span class="{{ p.cls }}">{{ p.text }}</span>{% else %}{{ p.text }}{% endif %}{% endfor %}{% else %}(no textual difference){% endif %}</pre>{% endif %}{% endif %}
 {% endblock %}
