@@ -10,10 +10,12 @@ keywords = ["wiki", "markdown", "github-wiki", "obsidian", "git", "rcs", "mcp"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Framework :: FastAPI",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Internet :: WWW/HTTP :: Dynamic Content :: Wiki",
 ]
-requires-python = ">=3.13"
+requires-python = ">=3.11"
 dependencies = [
     # 0.2.6 is the floor: earlier releases return the wrong text for older
     # versions without raising (tests/test_simple_rcs.py, docs/SPEC.md section
@@ -87,7 +89,7 @@ packages = ["src/moziwiki/moziwiki"]
 [tool.ruff]
 src = ["src/moziwiki", "scripts"]
 line-length = 120
-target-version = "py313"
+target-version = "py311"
 
 exclude = [
     ".git",
@@ -149,7 +151,7 @@ ignore = [
 files = ["src/moziwiki/moziwiki", "scripts/export_rcs.py", "scripts/export_srcs.py"]
 mypy_path = ["src/moziwiki", "scripts"]
 explicit_package_bases = true
-python_version = "3.13"
+python_version = "3.11"
 
 [[tool.mypy.overrides]]
 # Ships no `py.typed`, so what crosses this boundary is not checked.

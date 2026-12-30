@@ -32,7 +32,7 @@ from moziwiki.storage.local import (
     LocalFileStorage,
     _for_simple_rcs,
     _is_page_filename,
-    _reraise_scandir_error,
+    _walk_tree,
 )
 
 logger = logging.getLogger(__name__)
@@ -464,7 +464,7 @@ class RcsFileStorage(LocalFileStorage):
         self._check_root_is_usable()
         paths = []
         try:
-            for folder, dirnames, filenames in self.root.walk(on_error=_reraise_scandir_error):
+            for folder, dirnames, filenames in _walk_tree(self.root):
                 dirnames[:] = [name for name in dirnames if name == self.rcs_dir or not name.startswith(".")]
                 if folder.name != self.rcs_dir or folder == self.root:
                     continue

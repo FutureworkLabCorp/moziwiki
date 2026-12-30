@@ -1925,6 +1925,13 @@ def test_list_page_paths_per_entry_is_file_permission_error_raises_storage_acces
         storage.list_page_paths()
 
 
+def test_a_link_to_a_folder_is_neither_a_page_nor_entered(storage: LocalFileStorage) -> None:
+    storage.write_page("sub/a.md", "x\n", author="alice")
+    (storage.root / "linked.md").symlink_to(storage.root / "sub", target_is_directory=True)
+    (storage.root / "linked").symlink_to(storage.root / "sub", target_is_directory=True)
+    assert storage.list_page_paths() == storage.list_history_paths() == ["sub/a.md"]
+
+
 # -- regression tests for round-19 audit findings ------------------------
 
 
@@ -4118,10 +4125,10 @@ def test_list_page_paths_skips_a_non_utf8_filename_and_logs_a_warning(
     storage.write_page("real.md", "hello\n", author="alice")
 
     bad_path = storage.root / "bad-\udcff\udcfe.md"
-    real_walk = Path.walk
+    real_walk = local_storage._walk_tree
 
-    def fake_walk(self: Path, *args: object, **kwargs: object):
-        # `Path.walk()`, not `Path.rglob()` -- found auditing this in
+    def fake_walk(top: Path):
+        # `_walk_tree()`, not `Path.rglob()` -- found auditing this in
         # round 40: list_page_paths() switched from rglob() to walk() (see
         # that method's own round-40 comment on why), so a test injecting
         # a fake non-UTF-8 filename has to inject it into the SAME
@@ -4129,12 +4136,12 @@ def test_list_page_paths_skips_a_non_utf8_filename_and_logs_a_warning(
         # every other test in this file that simulates "something odd
         # showed up in the directory listing" already has to match
         # whatever real scanning primitive is currently in use.
-        for dirpath, dirnames, filenames in real_walk(self, *args, **kwargs):
+        for dirpath, dirnames, filenames in real_walk(top):
             if dirpath == storage.root:
                 filenames = [*filenames, bad_path.name]
             yield dirpath, dirnames, filenames
 
-    monkeypatch.setattr(Path, "walk", fake_walk)
+    monkeypatch.setattr(local_storage, "_walk_tree", fake_walk)
 
     with caplog.at_level("WARNING"):
         paths = storage.list_page_paths()
@@ -4155,17 +4162,17 @@ def test_list_pages_with_a_non_utf8_filename_present_does_not_crash_serializatio
     storage.write_page("real.md", "hello\n", author="alice")
 
     bad_path = storage.root / "bad-\udcff\udcfe.md"
-    real_walk = Path.walk
+    real_walk = local_storage._walk_tree
 
-    def fake_walk(self: Path, *args: object, **kwargs: object):
-        # `Path.walk()`, not `Path.rglob()` -- see the identical round-40
+    def fake_walk(top: Path):
+        # `_walk_tree()`, not `Path.rglob()` -- see the identical round-40
         # comment on the sibling test right above for why.
-        for dirpath, dirnames, filenames in real_walk(self, *args, **kwargs):
+        for dirpath, dirnames, filenames in real_walk(top):
             if dirpath == storage.root:
                 filenames = [*filenames, bad_path.name]
             yield dirpath, dirnames, filenames
 
-    monkeypatch.setattr(Path, "walk", fake_walk)
+    monkeypatch.setattr(local_storage, "_walk_tree", fake_walk)
 
     pages = storage.list_pages()
     assert [p.path for p in pages] == ["real.md"]
@@ -6173,7 +6180,7 @@ def test_list_history_paths_skips_a_symlink_leaving_the_history_tree(
 def test_list_history_paths_does_not_descend_into_a_symlinked_directory(
     storage: LocalFileStorage, tmp_path: Path
 ) -> None:
-    """Pins the `Path.walk()` behaviour the guard above is calibrated against.
+    """Pins the `os.walk()` behaviour the guard above is calibrated against.
     Measured while auditing: an entry cannot be reached THROUGH a symlinked
     directory because the walk does not follow one, so the leaf is the only
     symlink that can appear. If this test ever fails, the resolve check above
@@ -6210,15 +6217,15 @@ def test_list_history_paths_skips_a_non_utf8_filename(
     reaches `ExternalChangeRead.path` and crashes JSON serialization."""
     storage.write_page("real.md", "x\n", author="alice")
     history_root = storage.root / ".srcs"
-    real_walk = Path.walk
+    real_walk = local_storage._walk_tree
 
-    def fake_walk(self: Path, *args: object, **kwargs: object):
-        for dir_path, dirnames, filenames in real_walk(self, *args, **kwargs):
+    def fake_walk(top: Path):
+        for dir_path, dirnames, filenames in real_walk(top):
             if dir_path == history_root:
                 filenames = [*filenames, "bad-\udcff.md.srcs"]
             yield dir_path, dirnames, filenames
 
-    monkeypatch.setattr(Path, "walk", fake_walk)
+    monkeypatch.setattr(local_storage, "_walk_tree", fake_walk)
 
     with caplog.at_level(logging.WARNING):
         assert storage.list_history_paths() == ["real.md"]
@@ -6324,9 +6331,9 @@ def test_external_changes_treats_a_page_that_vanished_mid_scan_as_unscanned(
 def test_list_history_paths_raises_when_a_history_subdirectory_cannot_be_listed(
     storage: LocalFileStorage,
 ) -> None:
-    """`Path.walk()` swallows a directory it cannot scan and yields nothing for
+    """`os.walk()` swallows a directory it cannot scan and yields nothing for
     it, which would shrink this answer with no signal at all -- the same
-    finding `_list_vault_paths()` carries its `on_error` for. Here a shrunk
+    finding `_list_vault_paths()` carries its `onerror` for. Here a shrunk
     answer means a page whose history is under that directory looks like it
     was never orphaned."""
     storage.write_page("locked/inside.md", "x\n", author="alice")
@@ -9289,7 +9296,7 @@ def _scandir_that_deletes(victim: Path, monkeypatch: pytest.MonkeyPatch) -> None
     The ENOENT the walk then sees comes from the real filesystem, not from a
     fabricated exception: this is exactly what `_remove_empty_ancestor_directories()`
     does to a page directory on every `delete_page()`/`move_page()` of a
-    nested page, landing inside the window `Path.walk()` leaves between
+    nested page, landing inside the window `os.walk()` leaves between
     listing a parent and `scandir()`-ing its child.
     """
     real_scandir = os.scandir
@@ -9308,9 +9315,9 @@ def _scandir_that_deletes(victim: Path, monkeypatch: pytest.MonkeyPatch) -> None
 def test_the_vault_walk_treats_a_directory_that_vanished_mid_walk_as_gone_not_as_denied(
     storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Round 40 gave the vault walk an `on_error` that re-raises EVERY OSError
+    """Round 40 gave the vault walk an `onerror` that re-raises EVERY OSError
     `os.scandir()` raises, reasoning entirely about permissions. ENOENT is not
-    a permission problem and it is not exotic: `Path.walk()` `scandir()`s a
+    a permission problem and it is not exotic: `os.walk()` `scandir()`s a
     directory after its parent already listed it, and this very class
     `rmdir()`s page directories inside that window on every `delete_page()`/
     `move_page()` of a nested page. Two ordinary requests -- one deleting
@@ -9355,7 +9362,7 @@ def test_the_history_walk_treats_a_directory_that_vanished_mid_walk_as_gone_not_
 def test_both_walks_still_raise_for_a_directory_that_is_there_but_unreadable(
     storage: LocalFileStorage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The half of `on_error` that must NOT have been widened. EACCES is the
+    """The half of `onerror` that must NOT have been widened. EACCES is the
     failure round 40 added it for -- a `chmod 000` subtree silently shrinking
     the answer, so a page went invisible from every listing while staying
     readable by direct path -- and skipping ENOENT must not reach it."""

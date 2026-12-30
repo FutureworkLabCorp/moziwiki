@@ -203,6 +203,13 @@ def test_choosing_the_engine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         RcsFileStorage(root, GnuRcs).check_usable()
 
 
+def test_a_link_to_a_folder_is_no_history(root: Path, storage: RcsFileStorage) -> None:
+    storage.write_page("a.md", "x\n", author="a")
+    storage.write_page("a.md", "y\n", author="a")
+    (root / "RCS" / "b.md,v").symlink_to(root, target_is_directory=True)
+    assert storage.list_history_paths() == ["a.md"]
+
+
 def test_the_history_folder_can_have_another_name(root: Path, engine: type[RcsLite]) -> None:
     storage = RcsFileStorage(root, engine, ".rcs")
     storage.write_page("sub/a.md", "x\n", author="a")

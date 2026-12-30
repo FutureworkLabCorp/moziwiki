@@ -6,7 +6,7 @@ Guidance for AI coding agents working on this repository.
 
 A file-system-backed, Obsidian-style wiki. FastAPI + mistune (markdown) on top
 of [SimpleRCS](https://github.com/FutureworkLabCorp/SimpleRCS) for version
-control — no other database. Python >= 3.13, environment managed by `uv`.
+control — no other database. Python >= 3.11 (the image runs 3.13), environment managed by `uv`.
 Grew out of a POC (`GPC-188`) in the SimpleRCS repo; split into this standalone
 project once the wiki itself was feature-complete.
 

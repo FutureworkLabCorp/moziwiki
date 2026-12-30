@@ -4615,7 +4615,9 @@ def test_the_first_section_wins_and_a_block_cap_cannot_change_the_paper(tmp_path
     """
     two = (
         _paragraph("section one")
-        + f"<w:p><w:pPr>{_sect('w:w="16838" w:h="11906"')}</w:pPr></w:p>"
+        + "<w:p><w:pPr>"
+        + _sect('w:w="16838" w:h="11906"')
+        + "</w:pPr></w:p>"
         + _paragraph("section two")
         + _sect(_LETTER)
     )

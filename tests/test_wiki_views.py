@@ -2410,7 +2410,7 @@ def test_list_page_paths_raises_storage_access_error_for_an_entirely_unlistable_
     sidebar on every HTML page, GET /recent-changes, backlinks, the graph
     view) with ZERO indication anything was wrong, even though the page
     stayed fully readable/writable by direct path the whole time. Fixed
-    by switching to Path.walk(on_error=...), which surfaces the SAME
+    by switching to a walk with an `onerror`, which surfaces the SAME
     OSError scandir() itself raises instead of swallowing it, mapped to
     the same StorageAccessError (500) every other permission failure on
     this class already produces."""

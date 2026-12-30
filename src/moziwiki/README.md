@@ -10,7 +10,7 @@ A small wiki server over a folder of Markdown files. There is no database and no
 
 ## Run
 
-Requires Python 3.13 or later.
+Requires Python 3.11 or later.
 
 ```bash
 pip install moziwiki

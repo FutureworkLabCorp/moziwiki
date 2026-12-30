@@ -56,7 +56,7 @@ accident.
 """
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypeVar
 
 import anyio.to_thread
 from mcp.server.mcpserver import MCPServer
@@ -255,7 +255,10 @@ def _storage() -> WikiStorage:
     return _local_storage(str(settings.root), settings.history_dirname, settings.engine, settings.rcs_dir)
 
 
-async def _run[T](fn: Callable[[], T]) -> T:
+_T = TypeVar("_T")
+
+
+async def _run(fn: Callable[[], _T]) -> _T:
     """Runs a blocking storage call off the event loop.
 
     Every `WikiStorage` method is synchronous filesystem I/O (SimpleRCS
