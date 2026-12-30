@@ -136,6 +136,7 @@ from moziwiki.storage.exceptions import (
     StorageMisconfiguredError,
     VersionNotFoundError,
 )
+from moziwiki.storage.local import _for_simple_rcs
 from moziwiki.templating import error_response, html_response, version_label
 
 router = APIRouter(include_in_schema=False)
@@ -657,7 +658,8 @@ def _is_current_version(storage: WikiStorage, page: PageContent) -> bool:
     """
     try:
         live = storage.read_page(page.path)
-        return (live.version, live.content) == (page.version, page.content)
+        # As history stores it: a file saved outside need not end in a newline.
+        return live.version == page.version and _for_simple_rcs(live.content) == _for_simple_rcs(page.content)
     except (*PAGE_LEVEL_READ_ERRORS, StorageMisconfiguredError):
         return False
 

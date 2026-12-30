@@ -3299,6 +3299,14 @@ def test_the_last_recorded_version_is_old_once_the_file_was_changed_outside(clie
     assert 'href="/wiki/hello/edit?version=1.0"' in recorded
 
 
+@pytest.mark.parametrize("text", ["no final newline", "two\r\nlines\r\n"])
+def test_the_last_recorded_version_is_current_however_the_file_ends_its_lines(client, tmp_path, text):
+    (tmp_path / "wiki").mkdir(exist_ok=True)
+    (tmp_path / "wiki" / "hello.md").write_bytes(text.encode())
+    client.post("/reconcile")
+    assert "old version" not in client.get("/wiki/hello?action=recall&rev=1.0").text
+
+
 def test_the_backlinks_link_without_scripts_stays_on_the_version_shown(client):
     client.put("/pages/hello.md", json={"content": "one\n"})
     _save(client, "hello.md", "two\n")
