@@ -650,10 +650,15 @@ def _version_or_error_page(storage: WikiStorage, path: str, version: str) -> Pag
         return error_response(500, str(exc), sidebar=_sidebar_model(storage, path))
 
 
-def _is_current_version(storage: WikiStorage, path: str, version: str) -> bool:
-    """False for every version of a page that is deleted or cannot be read now."""
+def _is_current_version(storage: WikiStorage, page: PageContent) -> bool:
+    """False for every version of a page that is deleted or cannot be read now.
+
+    The text counts too: a file changed outside the wiki still has the number
+    of its last recorded version until the next capture.
+    """
     try:
-        return storage.read_page(path).version == version
+        live = storage.read_page(page.path)
+        return (live.version, live.content) == (page.version, page.content)
     except (*PAGE_LEVEL_READ_ERRORS, StorageMisconfiguredError):
         return False
 
@@ -1160,7 +1165,7 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
     # feature and nav highlight silently do nothing, with zero indication
     # anything went wrong.
     path = page.path
-    old = bool(shown) and not _is_current_version(storage, path, page.version)
+    old = bool(shown) and not _is_current_version(storage, page)
     title = f"{markup.page_name(path)} @ {version_label(page.version)}" if old else markup.page_name(path)
     if before:
         title = f"{markup.page_name(path)}: {version_label(before.version)} → {version_label(page.version)}"
@@ -1297,6 +1302,7 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         changed=diff.changed if diff else None,
         toc_items=_toc_items(page_html),
         backlinks=backlinks_result,
+        query=request.url.query,
         # Only pages that actually contain math pay for loading KaTeX (a
         # CDN round-trip from the viewer's browser, not this server -- see
         # templates/katex_head.html for why that's an accepted, scoped
