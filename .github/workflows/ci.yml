@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # The Docker image's version. Left out, uv takes whatever the runner has.
+  UV_PYTHON: "3.13"
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
