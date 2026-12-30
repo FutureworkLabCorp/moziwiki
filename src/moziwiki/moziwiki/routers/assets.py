@@ -185,8 +185,8 @@ def _if_modified_since_matches(if_modified_since: str, mtime: float) -> bool:
     file normally) costs nothing.
 
     `OverflowError` is in that tuple because on CPython 3.13.0-3.13.14
-    (the repo's own venv is 3.13.5; `pyproject.toml` allows anything
-    `>=3.13`) `parsedate_to_datetime()` builds its `datetime` with no
+    (the repo's own venv is 3.13.5; `pyproject.toml` allows older ones
+    too) `parsedate_to_datetime()` builds its `datetime` with no
     guard of its own, so a year or a timezone offset that overflows the
     C int escapes as a bare `OverflowError` -- NOT the `ValueError`
     3.13.15+ re-raises it as. `If-Modified-Since: Thu, 01 Jan

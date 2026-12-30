@@ -940,7 +940,7 @@ def test_no_malformed_conditional_request_header_can_500_a_route_that_reads_one(
     answered 200, so the function's docstring promise -- a header that
     fails to parse "falls through to an ordinary 200" and "costs nothing"
     -- was a property of whichever stdlib happened to be installed rather
-    than of the code. `pyproject.toml` allows any `>=3.13`.
+    than of the code. `pyproject.toml` allows more than one.
 
     Written as the general invariant rather than as the single header
     value, because the class is "a client-supplied conditional-request

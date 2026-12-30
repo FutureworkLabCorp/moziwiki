@@ -259,7 +259,7 @@ import threading
 import unicodedata
 import uuid
 import weakref
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -784,8 +784,15 @@ _MAX_ORPHAN_EMBED_EXPANSIONS = 200
 _MAX_ORPHAN_RENDER_BYTES = 1_000_000
 
 
+def _walk_tree(top: Path) -> Iterator[tuple[Path, list[str], list[str]]]:
+    """`Path.walk()`, which Python 3.11 does not have. Folder names removed from
+    the first list are not entered, and a folder that cannot be listed raises."""
+    for folder, dirnames, filenames in os.walk(top, onerror=_reraise_scandir_error):
+        yield Path(folder), dirnames, filenames
+
+
 def _reraise_scandir_error(exc: OSError) -> None:
-    """`on_error` for both of this module's `Path.walk()` calls: re-raise, so
+    """`onerror` for `_walk_tree()`: re-raise, so
     an unlistable directory fails the listing loudly instead of silently
     shrinking it -- EXCEPT for a directory that simply is not there any more.
 
@@ -793,7 +800,7 @@ def _reraise_scandir_error(exc: OSError) -> None:
     copied into each: the two carried byte-identical nested copies, and a
     second copy is how the two answers drift apart.
 
-    The re-raise is the whole point of `on_error` and is covered at length by
+    The re-raise is the whole point of `onerror` and is covered at length by
     `_list_vault_paths()`'s own comment: `rglob()` swallowed a `scandir()`
     failure and reported fewer paths than exist, so a page under an
     admin-`chmod 000`'d or half-restored subtree went invisible from
@@ -801,7 +808,7 @@ def _reraise_scandir_error(exc: OSError) -> None:
     while staying perfectly readable by direct path.
 
     ENOENT/ENOTDIR is the one shape that must NOT become a failure, found
-    auditing this in round 50. `Path.walk()` `scandir()`s each directory
+    auditing this in round 50. `os.walk()` `scandir()`s each directory
     AFTER its parent already listed it, so a directory removed inside that
     window raises `FileNotFoundError` -- and this class removes directories
     itself: `_remove_empty_ancestor_directories()` runs on every
@@ -4882,7 +4889,7 @@ class LocalFileStorage(WikiStorage):
 
         The guards that DO carry over are carried, because the reasons they
         exist do not change with the tree: an unlistable subdirectory must
-        raise rather than silently shrink the answer (`on_error`), a filename
+        raise rather than silently shrink the answer (`_reraise_scandir_error`), a filename
         that is not valid UTF-8 must be dropped with a log line rather than
         crash JSON serialization later, a directory named `foo.md.srcs` is not
         a history file, and a symlink pointing out of the mirror is not part of
@@ -4908,7 +4915,7 @@ class LocalFileStorage(WikiStorage):
 
         found: list[Path] = []
         try:
-            for dir_path, _dirnames, filenames in history_root.walk(on_error=_reraise_scandir_error):
+            for dir_path, _dirnames, filenames in _walk_tree(history_root):
                 found.extend(dir_path / name for name in filenames if name.endswith(_HISTORY_SUFFIX))
         except OSError as exc:
             failing = getattr(exc, "filename", None) or str(history_root)
@@ -4949,11 +4956,11 @@ class LocalFileStorage(WikiStorage):
                 # itself a symlink, matching `_list_vault_paths()`. Measured,
                 # because the obvious justification for this is wrong: an entry
                 # cannot be reached THROUGH a symlinked directory, since
-                # `Path.walk()` does not descend into one, so today the leaf is
+                # `os.walk()` does not descend into one, so today the leaf is
                 # the only symlink that can appear here and the gated form would
                 # have caught the same cases. What the unconditional form buys
                 # is that the guard does not depend on that default staying
-                # false -- adding `follow_symlinks=True` to the walk above would
+                # false -- adding `followlinks=True` to `_walk_tree()` would
                 # otherwise silently reopen the escape it exists to close. One
                 # `stat` per history entry is the price.
                 if not fs_path.resolve().is_relative_to(history_resolved):
@@ -5456,7 +5463,7 @@ class LocalFileStorage(WikiStorage):
         # "foo/bar.md", since "." sorts before "/" in ASCII) -- found
         # auditing this: build the rel_path strings first, sort those.
         #
-        # `self.root.walk(on_error=...)`, not the old `self.root.rglob(
+        # `_walk_tree(self.root)`, not the old `self.root.rglob(
         # "*.md")` -- found auditing this in round 40. `rglob()`'s own
         # underlying directory walk SILENTLY swallows any OSError/
         # PermissionError encountered while `os.scandir()`-ing a
@@ -5511,7 +5518,7 @@ class LocalFileStorage(WikiStorage):
         # to a page directory this very class just `rmdir()`'d.
         found_paths: list[Path] = []
         try:
-            for dir_path, dirnames, filenames in self.root.walk(on_error=_reraise_scandir_error):
+            for dir_path, dirnames, filenames in _walk_tree(self.root):
                 # Pruned in place, so the walk never descends into a
                 # directory whose entries this method discards anyway --
                 # found auditing this in round 47, widened to the whole
@@ -5519,7 +5526,7 @@ class LocalFileStorage(WikiStorage):
                 # down (`if self.history_dirname in segments` / `if any(
                 # segment.startswith("."))`) already threw away every path
                 # under either kind at any depth, so the descent only ever
-                # cost work -- but it also meant `on_error` re-raised any
+                # cost work -- but it also meant `onerror` re-raised any
                 # scandir failure INSIDE one and failed the whole listing.
                 # A directory that is writable and traversable but not
                 # readable (0300 -- a mode `_check_dir_is_usable()`
@@ -5669,10 +5676,9 @@ class LocalFileStorage(WikiStorage):
                 raise StorageAccessError(rel_path) from exc
             if not is_real_file:
                 # What `is_file()` rejects here today: a DANGLING `*.md`
-                # symlink, a symlink whose target is a directory, and a
-                # non-regular file (FIFO, device) with a page/asset name --
-                # `Path.walk()` puts all three in `filenames`, and every one
-                # of them would be listed as a real page while every
+                # symlink and a non-regular file (FIFO, device) with a
+                # page/asset name -- `os.walk()` puts both in `filenames`,
+                # and each would be listed as a real page while every
                 # single-page operation on it failed.
                 #
                 # A real DIRECTORY named "foo.md" -- the trigger this comment
@@ -5681,7 +5687,7 @@ class LocalFileStorage(WikiStorage):
                 # (page_path.parent.mkdir(parents=True) creates it) -- is why
                 # the filter was added in round 13, back when this method
                 # used `rglob("*.md")`, which matches directories too. Round
-                # 40's switch to `self.root.walk()` collects candidates from
+                # 40's switch to a walk collects candidates from
                 # `filenames` only -- `dirnames` is touched solely to prune
                 # the history tree -- so that case can no longer reach here
                 # at all; it is history, not the live trigger. Before this
