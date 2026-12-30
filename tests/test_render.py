@@ -1126,18 +1126,18 @@ def test_wikilink_pattern_does_not_catastrophically_backtrack_on_unterminated_br
     # A generous 3s ceiling (not a tight bound) is enough
     # to catch a reintroduced O(n^2)/O(n^3) blowup without being a flaky
     # timing assertion on ordinary CI hardware.
-    start = time.monotonic()
+    start = time.process_time()
     render_page_html("[[" * 12000 + "x", known_paths=[])
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like the ReDoS regressed"
 
 
 def test_embed_pattern_does_not_catastrophically_backtrack_on_unterminated_brackets():
     # Same fix, the embed pattern's identical shape (`![[`... instead of
     # `[[`...).
-    start = time.monotonic()
+    start = time.process_time()
     render_page_html("![[" * 8000, known_paths=[])
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like the ReDoS regressed"
 
 
@@ -1178,10 +1178,10 @@ def test_ordinary_page_with_wikilinks_and_tags_renders_at_full_speed():
     # catch a full regression back to "disabled", not enforce a specific
     # constant factor.
     content = "# Heading\n\n" + "Some **bold** and *italic* text with a [[wikilink]] and a #tag.\n\n" * 100
-    start = time.monotonic()
+    start = time.process_time()
     for _ in range(5):
         render_page_html(content, known_paths=["wikilink.md"])
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"5 renders of a ~{len(content)}-char ordinary page took {elapsed:.2f}s"
 
 
@@ -2007,9 +2007,9 @@ def test_slug_wikilink_pattern_does_not_backtrack_on_a_heading():
     """
     payload = "[[" * 12000 + "x"
 
-    start = time.monotonic()
+    start = time.process_time()
     render_page_html("# " + payload, [])
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like the heading-path ReDoS regressed"
 
     # The round-45 shape this must NOT go back to breaking: a heading

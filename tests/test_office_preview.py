@@ -26,6 +26,10 @@ import pytest
 
 from moziwiki import office, render, templating
 
+#: Office files of the wiki this was written for. They are not in the repository.
+_VAULT = Path(__file__).resolve().parent.parent / "wiki_data" / "attachments"
+needs_vault = pytest.mark.skipif(not _VAULT.is_dir(), reason=f"no vault attachments at {_VAULT}")
+
 #: The template directory, for the tests that assert on a stylesheet or a
 #: script as a FILE -- a comment pointing at the wrong file, or a rule the
 #: fragment silently inherits from the other stylesheet, is a bug here.
@@ -1484,13 +1488,13 @@ def test_every_row_of_the_grid_occupies_exactly_the_sheets_width(tmp_path):
     assert preview.sheets[0].columns == 4
 
 
+@needs_vault
 def test_every_row_of_every_real_vault_sheet_occupies_the_sheets_width():
     """The same property against the files a reader actually has, because the
     merge shapes an export produces are not the ones a fixture thinks of --
     `2026-집행원장.xlsx` opens with a whole-width title merge over a 38-column
     sheet and carries twelve three-wide month merges under it."""
-    vault = Path(__file__).resolve().parent.parent / "wiki_data" / "attachments"
-    workbooks = sorted(vault.glob("*.xlsx"))
+    workbooks = sorted(_VAULT.glob("*.xlsx"))
     assert workbooks, "the vault's own samples are what this asserts against"
 
     for workbook in workbooks:
@@ -3002,7 +3006,7 @@ def test_a_workbook_that_hides_nothing_says_nothing_about_hiding(tmp_path):
     notes = office.preview(source).notes
 
     assert not [note for note in notes if "hides" in note], notes
-    for vault in sorted((Path(__file__).resolve().parent.parent / "wiki_data" / "attachments").glob("*.xlsx")):
+    for vault in sorted(_VAULT.glob("*.xlsx")):
         assert not [note for note in office.preview(vault).notes if "hides" in note], vault.name
 
 
@@ -3149,15 +3153,14 @@ def test_the_encoding_refusal_names_every_row_it_can_still_decide(tmp_path):
     assert office._NON_UTF8_SIGNATURES == tuple(signature for signature, _label in _ENCODING_SIGNATURES)
 
 
+@needs_vault
 def test_a_workbook_that_fits_the_budget_is_shown_whole(tmp_path):
     """The other half, and the reason the caps moved at all: the vault's own
     `2026-집행원장.xlsx` is 38 columns wide and 323 rows long, and was losing
     8 columns and 123 rows to caps that were never about safety. Under the
     shared budget it renders complete, and this is the test that fails if
     someone lowers `_MAX_COLUMNS` back to 30."""
-    vault = Path(__file__).resolve().parent.parent / "wiki_data" / "attachments" / "2026-집행원장.xlsx"
-
-    preview = office.preview(vault)
+    preview = office.preview(_VAULT / "2026-집행원장.xlsx")
 
     assert [sheet.columns for sheet in preview.sheets][0] == 38
     ledger = [sheet for sheet in preview.sheets if len(sheet.rows) > 100][0]
@@ -3677,6 +3680,7 @@ def test_the_document_the_fragment_emits_is_the_document_the_budget_counted(tmp_
     assert peak <= _DOCUMENT_COST_CEILING, f"{peak} bytes of heap out of a {source.stat().st_size}-byte attachment"
 
 
+@needs_vault
 def test_every_real_vault_document_satisfies_the_document_invariant():
     """The synthetic shapes above are the hostile half; these are the files the
     reader actually has.
@@ -3688,9 +3692,10 @@ def test_every_real_vault_document_satisfies_the_document_invariant():
     the process's working directory -- and `pytest.skip("no vault attachments
     in this checkout")` when the glob came back empty, so running the suite
     from anywhere but the repository root turned the guard off while reporting
-    a reason that is false: the vault IS checked out.
+    a reason that is false. `needs_vault` skips only where the folder itself is
+    missing, as in a fresh clone; the vault is not part of the repository.
     """
-    documents = sorted((Path(__file__).resolve().parent.parent / "wiki_data" / "attachments").glob("*.docx"))
+    documents = sorted(_VAULT.glob("*.docx"))
     assert documents, "the vault's own documents are the corpus; an empty one is a broken test, not a skip"
     for source in documents:
         _assert_document_invariant(office.preview(source))

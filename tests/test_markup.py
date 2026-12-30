@@ -143,9 +143,9 @@ def test_extract_wikilinks_does_not_catastrophically_backtrack_on_unterminated_b
     # request (this project's "compute-on-the-fly" design), so this
     # wasn't just a slow function -- it hung every page view and the
     # site-wide graph views for as long as one such page existed anywhere.
-    start = time.monotonic()
+    start = time.process_time()
     extract_wikilinks("[[" * 8000 + "x")
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like the ReDoS regressed"
 
 
@@ -168,9 +168,9 @@ def test_extract_tags_does_not_quadratically_blow_up_on_unterminated_comment_mar
     # content cap is ~20MB (schemas.py), so the true blowup would have
     # been effectively unbounded. Fixed by combining both patterns into
     # ONE alternation scanned via a single finditer() pass (_SCAN_RE).
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags("%%" * 8000 + "x")
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like the O(n^2) blowup regressed"
 
 
@@ -729,9 +729,9 @@ def test_extract_tags_does_not_recurse_pathologically_on_many_nested_escaped_com
     # end of this file) is what exercises the recursion itself.
     n = 2000
     content = ("\\%%" * n) + "x" + ("%%" * n)
-    start = time.monotonic()
+    start = time.process_time()
     assert extract_tags(content) == set()  # must not raise RecursionError or hang
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -830,9 +830,9 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_dollar_signs():
     # not re-trigger the two-independent-searches O(n^2) class of bug
     # this module's own _SCAN_RE comment already documents at length.
     content = "$" * 8000 + "x"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -920,9 +920,9 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_short_paragraphs():
     # still scan in roughly linear time -- the chunk-splitting itself is
     # a single O(n) pass over the text.
     content = ("para\n\n" * 50_000) + "x"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -1000,9 +1000,9 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_blockquote_lines():
     # blockquote-marker lines (a large, real callout/quote block, not
     # adversarial) must still scan in roughly linear time.
     content = ("> quote\n" * 50_000) + "x"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -1085,9 +1085,9 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_nested_blockquote_l
     # time -- _blockquote_line_opens_a_nested_block() runs once per line,
     # not once per character.
     content = ("> > quote\n" * 50_000) + "x"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -1159,9 +1159,9 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_bare_blockquote_lin
     # Performance regression guard for the fix above: many consecutive
     # bare ">" lines must still scan in roughly linear time.
     content = ("> quote\n>\n" * 50_000) + "x"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -1228,9 +1228,9 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_nested_headings():
     # Performance regression guard for the fix above: many consecutive
     # nested-heading lines must still scan in roughly linear time.
     content = ("> # h\n> body\n" * 50_000) + "x"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -1300,9 +1300,9 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_callouts():
     # Performance regression guard for the fix above: many consecutive
     # callout blocks must still scan in roughly linear time.
     content = ("> [!note] Title\n> body\n\n" * 30_000) + "x"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -1393,9 +1393,9 @@ def test_extract_wikilinks_a_non_one_ordered_marker_nested_in_a_blockquote_does_
 
 def test_extract_wikilinks_does_not_quadratically_blow_up_on_many_non_one_ordered_markers():
     content = ("5. text\n" * 50_000) + "x"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -1480,9 +1480,9 @@ def test_extract_tags_a_callout_marker_line_that_is_the_first_line_at_a_new_deep
 
 def test_extract_tags_does_not_quadratically_blow_up_on_many_nested_callouts():
     content = ("> outer\n> > [!note] Title\n> > body\n\n" * 20_000) + "x"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -1725,17 +1725,17 @@ def test_extract_wikilinks_an_unclosed_block_with_only_fake_closers_falls_back_t
 
 def test_extract_tags_does_not_quadratically_blow_up_on_many_closed_math_blocks():
     content = ("$$\nline\n$$\n\n" * 20_000) + "x"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
 def test_extract_tags_does_not_quadratically_blow_up_on_one_huge_unclosed_math_block():
     content = "$$\n" + ("not closing\n" * 50_000) + "$$\n"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -1807,9 +1807,9 @@ def test_extract_tags_still_finds_a_real_tag_in_a_multi_level_callouts_body():
 
 def test_extract_tags_does_not_quadratically_blow_up_on_many_multi_level_callouts():
     content = ("> > [!note] Title\n> > body\n\n" * 20_000) + "x"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -1937,17 +1937,17 @@ def test_extract_wikilinks_a_bare_dash_underline_still_closes_a_blockquote_lazy_
 
 def test_extract_tags_does_not_quadratically_blow_up_on_many_thematic_breaks():
     content = ("para\n***\n" * 20_000) + "x"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
 def test_extract_tags_does_not_quadratically_blow_up_on_many_setext_headings():
     content = ("para\n===\n\n" * 20_000) + "x"
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -2018,17 +2018,17 @@ def test_extract_wikilinks_blockquote_text_with_a_pipe_is_not_mistaken_for_a_tab
 
 def test_extract_tags_does_not_quadratically_blow_up_on_many_separate_tables():
     content = "Col | Col2\n---|---\na | b\n\n" * 20_000
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
 def test_extract_tags_does_not_quadratically_blow_up_on_one_huge_table():
     content = "Col | Col2\n---|---\n" + ("a | b\n" * 50_000)
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -2038,9 +2038,9 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_near_miss_table_hea
     # each one costs a constant-time lookahead + regex check, not a
     # rescan of the remaining document.
     content = "almost | a | table\nnot a delimiter\n" * 20_000
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -2132,9 +2132,9 @@ def test_extract_wikilinks_a_genuine_top_level_table_interrupt_still_works():
 
 def test_extract_tags_does_not_quadratically_blow_up_on_many_list_shaped_table_candidates():
     content = "5. Col1 | Col2\n---|---\nrow | row2\n\n" * 20_000
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -2345,25 +2345,25 @@ def test_extract_wikilinks_does_not_quadratically_blow_up_on_many_footnotes():
     # quadratic on exactly this shape -- the same document the tag guard
     # below uses, measured at 42s before the merge-join.
     content = "".join(f"para{i}.[^{i}]\n\n[^{i}]: footnote {i} body.\n\n" for i in range(20_000))
-    start = time.monotonic()
+    start = time.process_time()
     extract_wikilinks(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
 def test_extract_tags_does_not_quadratically_blow_up_on_many_footnotes():
     content = "".join(f"para{i}.[^{i}]\n\n[^{i}]: footnote {i} body.\n\n" for i in range(20_000))
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
 def test_extract_tags_does_not_quadratically_blow_up_on_many_near_miss_footnote_markers():
     content = "text [^not-a-def text [^another text\n" * 20_000
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
@@ -3648,9 +3648,9 @@ def test_masking_code_spans_is_not_quadratic_in_the_number_of_spans():
     only masking rule this file never gave a quadratic guard.
     """
     content = "`a` " * 20000
-    start = time.monotonic()
+    start = time.process_time()
     assert extract_tags(content) == set()
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like the O(n^2) blowup regressed"
 
     # Caching the two matches must not change WHICH rule wins: mistune's
@@ -4043,17 +4043,17 @@ def test_extract_tags_does_not_quadratically_blow_up_on_many_link_reference_defi
     seconds rather than hanging.
     """
     content = "".join(f"[l{i}]: /x{i}.md\n" for i in range(4_000))
-    start = time.monotonic()
+    start = time.process_time()
     extract_tags(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
 def test_extract_wikilinks_does_not_quadratically_blow_up_on_many_link_reference_definitions():
     content = "".join(f"[l{i}]: /x{i}.md\n" for i in range(4_000))
-    start = time.monotonic()
+    start = time.process_time()
     extract_wikilinks(content)
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 3.0, f"took {elapsed:.2f}s -- looks like a performance regression"
 
 
