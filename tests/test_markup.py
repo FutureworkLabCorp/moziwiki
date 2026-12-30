@@ -3065,9 +3065,9 @@ def test_retarget_leaves_a_relative_md_link_whose_name_is_shared():
 def test_the_markdown_link_scan_is_linear():
     """A page is scanned by unauthenticated GETs, so no input may be quadratic."""
     for text in ("[" * 100_000, "[a](" * 40_000, "[x [a][a] " * 20_000, "[a](b(" * 40_000, "[a](<" * 40_000):
-        start = time.perf_counter()
+        start = time.process_time()
         extract_wikilinks(text)
-        assert time.perf_counter() - start < 3, text[:12]
+        assert time.process_time() - start < 3, text[:12]
 
 
 def test_retarget_refuses_a_name_that_would_not_parse_as_a_link():

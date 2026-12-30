@@ -28,7 +28,8 @@ from moziwiki import office, render, templating
 
 #: Office files of the wiki this was written for. They are not in the repository.
 _VAULT = Path(__file__).resolve().parent.parent / "wiki_data" / "attachments"
-needs_vault = pytest.mark.skipif(not _VAULT.is_dir(), reason=f"no vault attachments at {_VAULT}")
+_LEDGER = _VAULT / "2026-집행원장.xlsx"
+needs_vault = pytest.mark.skipif(not _LEDGER.is_file(), reason=f"no {_LEDGER.name}: this is not that wiki")
 
 #: The template directory, for the tests that assert on a stylesheet or a
 #: script as a FILE -- a comment pointing at the wrong file, or a rule the
@@ -3160,7 +3161,7 @@ def test_a_workbook_that_fits_the_budget_is_shown_whole(tmp_path):
     8 columns and 123 rows to caps that were never about safety. Under the
     shared budget it renders complete, and this is the test that fails if
     someone lowers `_MAX_COLUMNS` back to 30."""
-    preview = office.preview(_VAULT / "2026-집행원장.xlsx")
+    preview = office.preview(_LEDGER)
 
     assert [sheet.columns for sheet in preview.sheets][0] == 38
     ledger = [sheet for sheet in preview.sheets if len(sheet.rows) > 100][0]
@@ -3692,8 +3693,8 @@ def test_every_real_vault_document_satisfies_the_document_invariant():
     the process's working directory -- and `pytest.skip("no vault attachments
     in this checkout")` when the glob came back empty, so running the suite
     from anywhere but the repository root turned the guard off while reporting
-    a reason that is false. `needs_vault` skips only where the folder itself is
-    missing, as in a fresh clone; the vault is not part of the repository.
+    a reason that is false. `needs_vault` skips only where the vault's best-known
+    file is missing: in a fresh clone, or beside some other wiki.
     """
     documents = sorted(_VAULT.glob("*.docx"))
     assert documents, "the vault's own documents are the corpus; an empty one is a broken test, not a skip"

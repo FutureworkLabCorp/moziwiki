@@ -41,4 +41,8 @@ jobs:
       # Without it the tests of the GNU RCS engine are skipped.
       - run: sudo apt-get update && sudo apt-get install --no-install-recommends -y rcs
       - run: uv sync --locked
-      - run: uv run pytest
+      # The runner's system git config trusts every folder, which skips the test
+      # of git's ownership check. `-rs` names whatever is skipped.
+      - run: uv run pytest -rs
+        env:
+          GIT_CONFIG_NOSYSTEM: "1"
