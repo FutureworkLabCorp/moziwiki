@@ -3217,6 +3217,12 @@ def test_history_compares_two_versions_picked_with_radio_buttons(client):
     assert _checked(compared) == {"a": "1.0", "b": "1.2"}
 
 
+def test_a_version_cannot_be_picked_against_itself():
+    # The rule lives in the stylesheet and names the two fields of the form.
+    for picked, other in (("a", "b"), ("b", "a")):
+        assert f'.delta-actions:has(input[name="{picked}"]:checked) input[name="{other}"]' in templating._CSS
+
+
 def test_history_of_one_version_has_nothing_to_compare(client):
     client.put("/pages/hello.md", json={"content": "hi\n"})
     history = client.get("/wiki/hello/history").text
