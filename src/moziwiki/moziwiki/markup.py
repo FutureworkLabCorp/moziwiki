@@ -116,7 +116,7 @@ EMBED_BLOCK_PATTERN = (
 #: Gollum do. The parentheses are required: GitHub reads a bare `<<TOC>>` as an
 #: HTML tag and drops it. What they hold is the plugin's, so no link or tag is
 #: in there. It has no `<` or `>`, which keeps a run of unclosed calls linear.
-MACRO_PATTERN = r"<<(?P<macro_name>[A-Za-z]\w*)\((?P<macro_args>[^<>\n]*)\)>>"
+MACRO_PATTERN = r"<<(?P<macro_name>[^\W\d_]\w*)\((?P<macro_args>[^<>\n]*)\)>>"
 MACRO_BLOCK_PATTERN = r"^ {0,3}" + MACRO_PATTERN + r"[ \t]*$"
 
 #: The two whole-line block rules, compiled for a SINGLE line (no `re.M`) --

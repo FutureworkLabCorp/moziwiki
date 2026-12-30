@@ -63,7 +63,7 @@ def macro(wiki, args):
     return f"Hello **{args}**, this is [[{wiki.path}]]."
 ```
 
-What it returns is Markdown. For HTML, return `markupsafe.Markup`, and put values in with `Markup("<b>{}</b>").format(value)`, which escapes them. `wiki` has `pages`, `changes`, `path`, `storage` and `link(path)`. A macro that shows a list goes on a line of its own. Restart the server after changing a plugin.
+What it returns is Markdown. For HTML, return `markupsafe.Markup`, and put values in with `Markup("<b>{}</b>").format(value)`, which escapes them. `wiki` has `pages`, `changes`, `path`, `storage` and `link(path)`. A macro that shows a list goes on a line of its own, or alone in a paragraph of a quote or list item. Restart the server after changing a plugin.
 
 ## License
 

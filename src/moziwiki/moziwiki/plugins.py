@@ -12,6 +12,7 @@ import importlib.util
 import logging
 import re
 import sys
+import unicodedata
 from collections.abc import Callable
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -29,6 +30,11 @@ _BUILTIN = Path(__file__).parent / "plugin"
 #: can save a page can write any number of them.
 _MAX_CALLS = 100
 _NOT_INLINE_RE = re.compile(r"<(?:p|ul|ol|dl|div|table|h[1-6]|hr|pre|blockquote|section|nav|details)\b")
+
+
+def fold(name: str) -> str:
+    """For comparing names. macOS writes Hangul file names decomposed, and people type them composed."""
+    return unicodedata.normalize("NFC", name).casefold()
 
 
 class Wiki:
@@ -56,12 +62,12 @@ class Wiki:
         return Markup('<a class="wikilink" href="{}">{}</a>').format(page_url(path), page_name(path))
 
     def find(self, name: str, kind: str) -> Callable | None:
-        return getattr(self._plugins.get(name.lower()), kind, None)
+        return getattr(self._plugins.get(fold(name)), kind, None)
 
     def run(self, name: str, kind: str, text: str, render: Callable[[str], str], *, inline: bool = False) -> str:
         """The HTML of a plugin's answer. One that fails says so in its place,
         above the text of its fence, and leaves the rest of the page alone."""
-        source = Markup("<pre><code>{}</code></pre>\n").format(text) if kind == "processor" else ""
+        source = str(Markup("<pre><code>{}</code></pre>\n").format(text)) if kind == "processor" else ""
         if self._calls_left <= 0:
             return _notice(f"{name}: this page calls more than {_MAX_CALLS} plugins", inline) + source
         self._calls_left -= 1
@@ -76,7 +82,7 @@ class Wiki:
         if paragraph := re.fullmatch(r"<p>(.*)</p>\s*", html, re.DOTALL):
             html = paragraph[1]
         if _NOT_INLINE_RE.search(html):
-            return _notice(f"{name}: put this macro on a line of its own", inline)
+            return _notice(f"{name}: put this macro in a paragraph of its own", inline)
         return html
 
 
@@ -87,7 +93,7 @@ def _notice(message: str, inline: bool) -> str:
 
 @lru_cache
 def load(site_dir: Path | None = None) -> dict[str, ModuleType]:
-    """Every plugin by its lowercased name. Read once: a change needs a restart."""
+    """Every plugin by its folded name. Read once: a change needs a restart."""
     found = {}
     for folder in (_BUILTIN, site_dir):
         for file in sorted(folder.glob("[!_.]*.py")) if folder else ():
@@ -100,5 +106,5 @@ def load(site_dir: Path | None = None) -> dict[str, ModuleType]:
             except Exception:
                 logger.exception("plugin %s could not be loaded", file)
                 continue
-            found[file.stem.lower()] = module
+            found[fold(file.stem)] = module
     return found

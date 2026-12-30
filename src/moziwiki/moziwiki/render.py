@@ -1489,6 +1489,18 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
     wiki: Wiki | None = None
     render_plain: Callable[[str], str] | None = None
 
+    def render_token(self, token: dict, state) -> str:
+        # The block rule for macros is a top-level one. Alone in a paragraph of
+        # a quote or a list item, a macro may show a list just as well.
+        children = token.get("children") or []
+        if self.wiki and token["type"] in ("paragraph", "block_text"):
+            calls = [child for child in children if child["type"] == "wikimacro"]
+            if calls and all(child["type"] in ("wikimacro", "softbreak") for child in children):
+                return "".join(
+                    super(WikiHTMLRenderer, self).render_token({**c, "type": "wikimacro_block"}, state) for c in calls
+                )
+        return super().render_token(token, state)
+
     def _asset_url(self, url: str) -> str:
         """`url`, or the `/assets/` URL of the attachment it names in the vault."""
         if not self.asset_index or not url.lower().endswith(EMBEDDABLE_EXTENSIONS) or url.startswith(("/", "../")):

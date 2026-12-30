@@ -1,4 +1,6 @@
 import logging
+import re
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -47,6 +49,22 @@ def test_title_index_of_one_letter(show, name):
     html = show(f"<<TitleIndex({name})>>")
     assert "강릉" in html
     assert "까치" not in html and "apple" not in html
+
+
+def test_title_index_takes_a_hangul_initial(show):
+    html = show("<<TitleIndex(ㄱ)>>")
+    assert "강릉" in html and "까치" not in html and "_x" not in html
+
+
+def test_decomposed_hangul_names_are_found_and_sorted(tmp_path: Path):
+    gangneung = unicodedata.normalize("NFD", "강릉")
+    for name in (gangneung, "가방", "강릉시"):
+        (tmp_path / f"{name}.md").write_text("x\n")
+    wiki = plugins.Wiki(LocalFileStorage(tmp_path), "", plugins.load())
+    html = render.render_page_html("<<PageList(강릉)>>", [], embed=render.embed_context(None, None, wiki))
+    assert html.count("<li>") == 2
+    html = render.render_page_html("<<TitleIndex()>>", [], embed=render.embed_context(None, None, wiki))
+    assert html.index(">가방<") < html.index(f">{gangneung}<") < html.index(">강릉시<")
 
 
 def test_page_list_and_count(show):
@@ -106,7 +124,8 @@ def test_a_failing_plugin_leaves_the_page_alone(show, caplog):
 
 def test_a_failing_fence_still_shows_its_text(show):
     html = show("```Bad\na <b>\n```", Bad="def processor(wiki, text):\n    return 1 / 0\n")
-    assert "this plugin failed" in html and "<pre><code>a &lt;b&gt;\n</code></pre>" in html
+    assert html.startswith('<p><span class="wiki-embed-missing">Bad: this plugin failed')
+    assert html.endswith("<pre><code>a &lt;b&gt;\n</code></pre>\n")
 
 
 def test_a_plugin_that_cannot_be_loaded_is_left_out(show, caplog):
@@ -117,7 +136,36 @@ def test_a_plugin_that_cannot_be_loaded_is_left_out(show, caplog):
 
 def test_a_list_in_the_middle_of_a_line_is_refused(show):
     html = show("see <<PageList()>> here")
-    assert "on a line of its own" in html and "<ul>" not in html
+    assert "in a paragraph of its own" in html and "<ul>" not in html
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "> <<PageList(plan)>>",
+        "> [!note]\n> text\n>\n> <<PageList(plan)>>",
+        "- <<PageList(plan)>>\n- x",
+        "- a\n\n  <<PageList(plan)>>",
+        "> <<PageCount()>>\n> <<PageList(plan)>>",
+    ],
+)
+def test_a_list_alone_in_a_quote_or_an_item(show, text):
+    html = show(text)
+    assert "/wiki/Plan-B" in html and "of its own" not in html
+    assert not re.search(r"<p>[^<]*<ul>", html)
+
+
+def test_a_plugin_named_in_hangul(show):
+    source = "def macro(wiki, args):\n    return args\n"
+    assert show("<<공지(내일)>>", **{"공지": source}) == "<p>내일</p>\n"
+    assert show("<<공지(내일)>>", **{unicodedata.normalize("NFD", "공지"): source}) == "<p>내일</p>\n"
+
+
+def test_a_diff_compares_the_calls_and_not_their_answers(client: TestClient):
+    client.put("/pages/P.md", json={"content": "<<PageList(a)>>\n"})
+    client.put("/pages/P.md", json={"content": "<<PageList(b)>>\n"}, headers={"If-Match": "*"})
+    html = client.get("/wiki/P?action=diff&rev=1.0&rev2=1.1").text
+    assert '&lt;&lt;PageList(<del data-diff="del">a</del><ins data-diff="ins">b</ins>)&gt;&gt;' in html
 
 
 def test_calls_per_page_are_limited(show):

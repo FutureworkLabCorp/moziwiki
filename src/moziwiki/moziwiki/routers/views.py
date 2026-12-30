@@ -1209,13 +1209,13 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         # §8) off the cost of the most-hit route in the app. See
         # `markup.AliasIndex`.
         alias_index, assets = storage.alias_index(), asset_paths(storage)
+        # A diff compares the macro calls: both versions would show today's wiki.
+        wiki = None if before else Wiki(storage, path, load(settings.plugin_dir))
         rendered = [
             render.render_page_html(
                 markup.split_frontmatter(version.content)[1],
                 known_paths,
-                embed=render.embed_context(
-                    embed_source(storage), MAX_EMBED_EXPANSIONS, Wiki(storage, path, load(settings.plugin_dir))
-                ),
+                embed=render.embed_context(embed_source(storage), MAX_EMBED_EXPANSIONS, wiki),
                 alias_index=alias_index,
                 asset_paths=assets,
             )
