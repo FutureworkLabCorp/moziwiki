@@ -60,7 +60,9 @@ class _Matcher(SequenceMatcher):
     """
 
     def __init__(self, differ: "_Differ", a: list[str], b: list[str]) -> None:
-        super().__init__(None, a, b)
+        # Left on its own it ignores common words from 200 up, and then finds
+        # nothing to line up in a table of numbers.
+        super().__init__(None, a, b, autojunk=len(b) > 1000)
         self._differ = differ
         self._walked = [0, *accumulate(1 + len(self.b2j.get(item, ())) for item in a)]
 

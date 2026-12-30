@@ -199,6 +199,15 @@ def test_a_changed_line_of_code_marks_only_its_words(fence):
     assert 'c = <del data-diff="del">3</del><ins data-diff="ins">4</ins>' in html
 
 
+def test_a_repetitive_block_still_marks_only_its_change():
+    # 240 symbols of two kinds: `difflib` ignores such common ones from 200 up.
+    rows = ["0 1 0 0 1 0"] * 40
+    html = _diff(
+        "\n".join(["```", *rows, "```", ""]), "\n".join(["```", rows[0], "0 1 0 9 1 0", *rows[2:], "```", ""])
+    ).html
+    assert _marks(html, "del") == ["0"] and _marks(html, "ins") == ["9"]
+
+
 def test_an_edited_block_counts_for_the_share_that_changed():
     text = " ".join(f"word{n}" for n in range(60))
     assert _diff(f"{text} smal\n", f"{text} small\n").changed < 0.05
@@ -236,7 +245,7 @@ def test_the_source_diff_links_to_the_page_one(edited):
 
 def test_the_notice_says_when_the_source_diff_is_better(edited):
     assert "is marked in the page" in edited.get("/wiki/hello?action=diff&rev=1.0&rev2=1.1").text
-    assert "No words changed" in edited.get("/wiki/hello?action=diff&rev=1.1&rev2=1.1").text
+    assert "No words changed in the page's text" in edited.get("/wiki/hello?action=diff&rev=1.1&rev2=1.1").text
     edited.put("/pages/hello.md", json={"content": "Another text altogether.\n"}, headers={"If-Match": "*"})
     assert "Most of the page changed" in edited.get("/wiki/hello?action=diff&rev=1.0").text
 
