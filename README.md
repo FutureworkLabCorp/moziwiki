@@ -114,6 +114,40 @@ def macro(wiki, args):
 - 목록이나 표를 내는 매크로는 한 줄에 혼자 쓴다. 인용문이나 목록 항목 안이면 그 문단에 매크로만 둔다.
 - **`WIKI_PLUGIN_DIR`은 `WIKI_ROOT` 밖이어야 한다.** 안에 있으면 위키를 고치거나 push할 수 있는 사람이 서버에서 코드를 실행할 수 있어서, 서버가 시작하지 않는다.
 
+### 테마
+
+`WIKI_THEME_DIR`이 가리키는 폴더로 위키 전체의 모양을 바꾼다. 필요한 파일만 둔다.
+
+```
+my-theme/
+  static/theme.css     # 기본 CSS 뒤에 붙는다
+  static/logo.svg      # static/ 아래는 /theme/logo.svg처럼 열린다
+  base.html            # 모든 화면이 쓰는 틀
+  view_page.html       # 화면 하나를 통째로 바꿀 때
+```
+
+색만 바꾸려면 `theme.css`에서 변수를 다시 정한다. 이름은 `moziwiki/static/wiki.css` 맨 위에 있다. 어두운 화면의 색은 따로 정한다.
+
+```css
+:root { --accent: #0B7A53; --accent-solid: #0B7A53; }
+@media (prefers-color-scheme: dark) { :root { --accent: #4CC38A; } }
+```
+
+틀을 바꾸려면 `base.html`이 기본 틀을 이어받아 바꿀 블록만 적는다. 블록은 `theme_head`(`<head>` 안), `header`, 그 안의 `wordmark`와 `nav`, `sidebar`, `footer`다. `{{ super() }}`는 원래 내용이다.
+
+```jinja
+{% extends "default/base.html" %}
+{% block wordmark %}<a class="wordmark" href="/wiki"><img src="/theme/logo.svg" alt="우리 위키" height="24"></a>{% endblock %}
+{% block nav %}{{ super() }} <a href="/wiki/Help">도움말</a>{% endblock %}
+{% block footer %}<footer>사내용</footer>{% endblock %}
+```
+
+- 화면 파일의 이름은 `moziwiki/templates/`에 있는 것과 같다. 테마에 있으면 그것을, 없으면 기본 것을 쓰고, 기본 것은 언제나 `default/이름`으로 부를 수 있다.
+- 파일을 고치면 새로고침으로 보인다. 폴더를 바꾸거나 `static/`을 새로 만들었으면 서버를 다시 시작한다.
+- 문법이 틀린 템플릿이 있으면 서버가 시작하지 않는다.
+- 통째로 바꾼 화면은 위키를 업데이트할 때 기본 화면과 비교해 본다. 블록만 바꾼 틀은 그럴 일이 적다.
+- **`WIKI_THEME_DIR`은 `WIKI_ROOT` 밖이어야 한다.** 템플릿도 서버에서 코드를 실행할 수 있다.
+
 ## 덮어쓰기 보호 (428)
 
 **이미 존재하는 페이지**를 `If-Match`/`If-None-Match` 없이 PUT하거나 DELETE하면 **428 Precondition Required**(RFC 6585 §3)로 거부된다. 없는 페이지를 새로 만드는 건 그대로다 — 잃을 내용이 없으니까.
@@ -242,7 +276,7 @@ src/moziwiki/moziwiki/
   render.py                       # mistune 파이프라인 조립 (위키링크/태그/콜아웃/블록참조/수식 플러그인)
   plugins.py, plugin/*.py          # 매크로와 코드 블록 플러그인 — 읽어 오는 곳과 기본 제공 플러그인
   callout.py, blockref.py          # 옵시디언 콜아웃 / 블록 참조 — mistune 커스텀 그래머 플러그인
-  templating.py                     # Jinja2 환경 + 필터/전역 (autoescape=on, StrictUndefined)
+  templating.py                     # 테마(WIKI_THEME_DIR)와 Jinja2 환경 + 필터/전역 (autoescape=on, StrictUndefined)
   templates/                         # Jinja2 템플릿 — 화면당 1개 + base.html/_macros.html
     search.html                       # 검색 화면 (/search-page) — JSON은 /search
     office.css                        # 오피스 미리보기 전용 시트 — 이 앱이 인라인하는 유일한 시트,

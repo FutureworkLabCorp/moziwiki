@@ -63,11 +63,12 @@ to put JetBrains Mono first to match AxFlow's own code-font stack.
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 from urllib.parse import quote
 
 from fastapi.responses import HTMLResponse
-from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
+from jinja2 import ChoiceLoader, Environment, FileSystemLoader, PrefixLoader, StrictUndefined, select_autoescape
 from markupsafe import Markup
 
 from moziwiki import markup, office
@@ -242,8 +243,10 @@ def version_label(version: str) -> str:
     return f"v{version}" if "." in version else version[:7]
 
 
+_BUILTIN_TEMPLATES = FileSystemLoader(TEMPLATE_DIR)
+
 env = Environment(
-    loader=FileSystemLoader(TEMPLATE_DIR),
+    loader=_BUILTIN_TEMPLATES,
     # Explicit `default=True` on top of the `.html` mapping: the templates
     # here are all `.html`, but a future `.txt`/`.svg` one would silently
     # render UNescaped under `select_autoescape`'s defaults -- exactly the
@@ -344,6 +347,34 @@ def snapshot_banner() -> object | None:
 
 
 env.globals["snapshot_banner"] = snapshot_banner
+
+
+env.globals["theme_css_url"] = lambda: None
+
+
+def use_theme(folder: Path) -> None:
+    """Puts `folder`'s templates in front of the built-in ones of the same name,
+    which stay reachable as `default/<name>`, and links its `static/theme.css`.
+
+    Raises for a template that does not compile, and for a shell that does not
+    render: every page extends it, the error page included.
+    """
+
+    def theme_css_url() -> str | None:
+        # Read per page, so that an edit to the file shows on the next reload.
+        try:
+            return f"/theme/theme.css?v={(folder / 'static' / 'theme.css').stat().st_mtime_ns:x}"
+        except FileNotFoundError:
+            return None
+
+    env.loader = ChoiceLoader(
+        [FileSystemLoader(folder), _BUILTIN_TEMPLATES, PrefixLoader({"default": _BUILTIN_TEMPLATES})]
+    )
+    env.globals["theme_css_url"] = theme_css_url
+    for name in sorted(os.listdir(folder)):  # raises for a folder that cannot be read, where `glob` finds nothing
+        if name.endswith(".html"):
+            env.get_template(name)
+    error_response(500, "")
 
 
 def render(template_name: str, /, **context: object) -> str:

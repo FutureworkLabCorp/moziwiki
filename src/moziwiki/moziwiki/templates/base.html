@@ -17,6 +17,11 @@
   See wiki.css's `.shell-layout`/`.content-group` comment for why
   `page-wrap` + `toc` are wrapped in an extra `.content-group` div here
   rather than the toc nesting inside the body (the original version of this).
+
+  The blocks `theme_head`, `header`, `wordmark`, `nav`, `sidebar` and `footer`
+  are for a theme's own base.html to fill (docs/SPEC.md §4.18): renaming one
+  makes themes in use lose that part without an error. `extra_head`, `body` and
+  `toc` belong to the screens.
 #}
 {%- import "_macros.html" as m -%}
 <!doctype html>
@@ -36,7 +41,10 @@
    measurement. -#}
 <link rel="stylesheet" href="{{ CSS_URL }}">
 {% block extra_head %}{% endblock %}
-</head>
+{% block theme_head %}{% endblock -%}
+{# Last, so that at equal specificity the theme's rule wins. -#}
+{% set theme_css = theme_css_url() %}{% if theme_css %}<link rel="stylesheet" href="{{ theme_css }}">
+{% endif %}</head>
 <body>
 {# Standard "skip to content" pattern: off-screen until the link itself
    receives keyboard focus (Tab from the very top of the page), then snaps
@@ -45,17 +53,17 @@
    to #main-content in one keystroke, instead of tabbing through every nav
    link and sidebar entry first. -#}
 <a class="skip-link" href="#main-content">Skip to content</a>
-<header class="site-header">
+{% block header %}<header class="site-header">
 <div class="site-header-inner">
-  <a class="wordmark" href="/wiki"><span class="tag">mozi</span> wiki</a>
+  {% block wordmark %}<a class="wordmark" href="/wiki"><span class="tag">mozi</span> wiki</a>{% endblock %}
   <nav class="site-nav" aria-label="Site">
-    <a href="/wiki">All pages</a>
+    {% block nav %}<a href="/wiki">All pages</a>
     <a href="/recent-changes-page">Recent changes</a>
-    <a href="/graph-page">Graph</a>
+    <a href="/graph-page">Graph</a>{% endblock %}
   </nav>
   {{ m.search_form() }}
 </div>
-</header>
+</header>{% endblock %}
 {# Sits between the header and the content, on every page, because a stopped
    backup is not something a reader goes looking for -- it has to arrive
    unasked. `snapshot_banner()` returns None in the normal case (and always
@@ -72,8 +80,8 @@
    so a folder the reader collapsed is re-collapsed before first paint. Deferred
    to the end of the page it would instead flash open on every navigation --
    the exact annoyance it exists to remove. -#}
-{% if sidebar %}<nav class="sidebar" aria-label="Pages">{{ m.sidebar_nav(sidebar) }}</nav>
-<script>{{ SIDEBAR_JS }}</script>{% endif %}
+{% if sidebar %}{% block sidebar %}<nav class="sidebar" aria-label="Pages">{{ m.sidebar_nav(sidebar) }}</nav>
+<script>{{ SIDEBAR_JS }}</script>{% endblock %}{% endif %}
 <main id="main-content" class="content-group" tabindex="-1">
 <div class="page-wrap">
 {% block body %}{% endblock %}
@@ -81,5 +89,6 @@
 {% if toc %}<aside class="page-aside">{% block toc %}{% endblock %}</aside>{% endif %}
 </main>
 </div>
+{% block footer %}{% endblock -%}
 </body>
 </html>
