@@ -94,7 +94,7 @@ routers/pages.py (see that file's module docstring): `/edit` and
 `/history` are literal suffixes a valid `*.md` page path can never end
 with, so — like `/history`/`/diff` in pages.py — they're safe by
 construction as long as they're declared before the bare view route below.
-`/versions/{version:version}` reuses the same custom "version" path
+`/versions/{version:version}`, now only a redirect for old links, reuses the same custom "version" path
 converter both this module and pages.py register — each imports
 `moziwiki.converters` directly (see that module's docstring for why it was
 split out of pages.py specifically so this module *wouldn't* have to
@@ -112,7 +112,7 @@ from dataclasses import asdict
 from html.parser import HTMLParser
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from moziwiki import (
@@ -136,6 +136,7 @@ from moziwiki.storage.exceptions import (
     StorageMisconfiguredError,
     VersionNotFoundError,
 )
+from moziwiki.storage.local import _for_simple_rcs
 from moziwiki.templating import error_response, html_response, version_label
 
 router = APIRouter(include_in_schema=False)
@@ -610,7 +611,7 @@ def list_pages_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -> HT
 def _version_or_error_page(storage: WikiStorage, path: str, version: str) -> PageContent | HTMLResponse:
     """One historical version, or the styled HTML error page for why not.
 
-    Two screens read a version now -- `version_view` displays one, and
+    Two screens read a version now -- `view_page` displays one (`?rev=`), and
     `edit_page_view` prefills the editor from one (`?version=`) so an author
     can put an old revision back. Both owe the caller the same thing on
     failure: this app's HTML shell rather than the app-wide raw-JSON
@@ -647,6 +648,20 @@ def _version_or_error_page(storage: WikiStorage, path: str, version: str) -> Pag
         # Same reasoning as edit_page_view's identical fix -- found
         # auditing this in round 12: never imported into this file at all.
         return error_response(500, str(exc), sidebar=_sidebar_model(storage, path))
+
+
+def _is_current_version(storage: WikiStorage, page: PageContent) -> bool:
+    """False for every version of a page that is deleted or cannot be read now.
+
+    The text counts too: a file changed outside the wiki still has the number
+    of its last recorded version until the next capture.
+    """
+    try:
+        live = storage.read_page(page.path)
+        # As history stores it: a file saved outside need not end in a newline.
+        return live.version == page.version and _for_simple_rcs(live.content) == _for_simple_rcs(page.content)
+    except (*PAGE_LEVEL_READ_ERRORS, StorageMisconfiguredError):
+        return False
 
 
 # -- suffixed routes: must come before the bare "/wiki/{path:path}" view below --
@@ -698,7 +713,7 @@ def edit_page_view(
         # and Save still can't be silently overwritten either.
         version = None
     except InvalidPagePathError as exc:
-        # Same reasoning as history_view/version_view/view_page's own
+        # Same reasoning as history_view/view_page's own
         # InvalidPagePathError handling below: left uncaught, this falls
         # through to the app-wide JSON handler in moziwiki/errors.py (400,
         # correct for the JSON API) and dumps raw application/json into
@@ -763,7 +778,7 @@ def edit_page_view(
         # a DANGLING alias symlink over a deleted page's surviving history,
         # never arrives here: _normalize_rel_path()'s round-36 guard answers
         # it 400 first (measured). The line stays because this route should
-        # say what version_view says on the line right after its own call to
+        # say what view_page says on the line right after its own call to
         # the same helper, and because that is the version that keeps being
         # right if the 400 above is ever relaxed.
         #
@@ -872,14 +887,20 @@ def edit_page_view(
     )
 
 
+HISTORY_PAGE_SIZE = 20
+
+
 @router.get("/wiki/{path:path}/history")
 def history_view(
     path: str,
     storage: Annotated[WikiStorage, Depends(get_storage)],
     a: str | None = None,
     b: str | None = None,
+    # `str`, not `int`: a hand-typed `?count=x` must not answer this screen with JSON.
+    count: str = "",
 ) -> HTMLResponse:
     path = markup.page_path_from_url(path)
+    shown = max(int(count), HISTORY_PAGE_SIZE) if re.fullmatch(r"[0-9]{1,6}", count) else HISTORY_PAGE_SIZE
     try:
         entries = storage.get_history(path)
     except PageNotFoundError as exc:
@@ -900,7 +921,7 @@ def history_view(
         # Same reasoning again -- a corrupted .srcs history file (see
         # storage/local.py's get_history) shouldn't leak raw JSON into this
         # HTML view either. Found auditing this in round 8: this route (and
-        # version_view/the diff sub-section below) were the ones missed
+        # the old-version view/the diff sub-section below) were the ones missed
         # when StorageCorruptionError handling was added to every storage
         # method in round 7 -- storage.py itself was covered everywhere,
         # but not every HTML view calling into it. 500, matching what the
@@ -963,8 +984,11 @@ def history_view(
             "date": e.date,
             "message": e.message,
         }
-        for i, e in enumerate(entries)
+        for i, e in enumerate(entries[:shown])
     ]
+
+    listed = [row["version"] for row in rows]
+    checked = (a, b) if a in listed and b in listed else (listed[1], listed[0]) if len(listed) > 1 else ("", "")
 
     diff = None
     if a and b:
@@ -1007,7 +1031,7 @@ def history_view(
             # expected), diff_versions() raises PageNotFoundError, which
             # used to propagate straight past this except tuple to the
             # app-wide JSON handler -- the same "HTML shell, not raw JSON"
-            # gap version_view() (a few lines below) already closed for
+            # gap _version_or_error_page() already closes for
             # its own, near-identical get_version() call; this diff
             # sub-section was the one place it was missed.
             diff = {"a": a, "b": b, "pieces": [], "error": str(exc)}
@@ -1017,32 +1041,23 @@ def history_view(
         title=f"History: {markup.page_name(path)}",
         path=path,
         entries=rows,
-        a=a or "",
-        b=b or "",
+        # The two radio buttons that start out checked: the pair being compared,
+        # else the newest version against the one before it.
+        a=checked[0],
+        b=checked[1],
+        count=shown,
+        page_size=HISTORY_PAGE_SIZE,
+        older=max(len(entries) - shown, 0),
         diff=diff,
         sidebar=_sidebar_model(storage, path),
     )
 
 
 @router.get("/wiki/{path:path}/versions/{version:version}")
-def version_view(path: str, version: str, storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
-    path = markup.page_path_from_url(path)
-    page = _version_or_error_page(storage, path, version)
-    if isinstance(page, HTMLResponse):
-        return page
-    # Canonical path, not the raw URL parameter, from here on -- same fix
-    # and reasoning as view_page()'s own identical one (round 22, missed
-    # for this route until round 23). `page.path` (PageContent's own
-    # field) is already the RESOLVED path get_version() returns.
-    path = page.path
-    return html_response(
-        "version.html",
-        title=f"{markup.page_name(path)} @ {version_label(version)}",
-        path=path,
-        version=version,
-        content=page.content,
-        sidebar=_sidebar_model(storage, path),
-    )
+def version_view(path: str, version: str) -> RedirectResponse:
+    """The address an old version had before `?action=recall&rev=`."""
+    url = markup.page_url(markup.page_path_from_url(path))
+    return RedirectResponse(f"{url}?action=recall&rev={version}", status_code=307)
 
 
 # -- bare page view -------------------------------------------------------------
@@ -1050,8 +1065,13 @@ def version_view(path: str, version: str, storage: Annotated[WikiStorage, Depend
 
 @router.get("/wiki/{path:path}")
 def view_page(  # noqa: C901 -- one branch per storage error, plus the old-address redirect
+    request: Request,
     path: str,
     storage: Annotated[WikiStorage, Depends(get_storage)],
+    # MoniWiki's addresses: `?action=recall&rev=1.3` is the page as version 1.3
+    # had it, and `?action=raw` is the source, of `rev` or of the live page.
+    action: str = "",
+    rev: str = "",
     # "Also compute this page's backlinks and render them into the panel."
     # PRESENCE is the whole signal -- `?backlinks`, `?backlinks=`,
     # `?backlinks=1` and `?backlinks=yes-please` all mean the same thing, and
@@ -1072,11 +1092,11 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
 ) -> HTMLResponse:
     if path.endswith(".md") and not (url := markup.page_url(path)).endswith(".md"):
         # An address from before the URLs dropped `.md`, or a relative `[x](Page.md)`.
-        return RedirectResponse(f"{url}?backlinks=1" if backlinks is not None else url, status_code=307)
+        return RedirectResponse(f"{url}?{request.url.query}" if request.url.query else url, status_code=307)
     if ".md/versions/" not in path:  # else a malformed version, explained below
         path = markup.page_path_from_url(path)
     try:
-        page = storage.read_page(path)
+        page = _version_or_error_page(storage, path, rev) if rev else storage.read_page(path)
     except PageNotFoundError:
         return html_response(
             "missing_page.html",
@@ -1111,6 +1131,9 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         # auditing this in round 12: never imported into this file at all.
         return error_response(500, str(exc), sidebar=_sidebar_model(storage, path))
 
+    if isinstance(page, HTMLResponse):
+        return page
+
     # Reassigned to the CANONICAL path `page` itself already carries, not
     # the raw URL parameter -- found auditing this in round 22. Since
     # round 21, storage.read_page() returns the RESOLVED, canonical
@@ -1136,6 +1159,22 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
     # feature and nav highlight silently do nothing, with zero indication
     # anything went wrong.
     path = page.path
+    old = bool(rev) and not _is_current_version(storage, page)
+    title = f"{markup.page_name(path)} @ {version_label(page.version)}" if old else markup.page_name(path)
+
+    if action == "raw":
+        return html_response(
+            "version.html",
+            title=title,
+            path=path,
+            old=old,
+            version=page.version,
+            author=page.author,
+            date=page.date,
+            message=page.message,
+            content=page.content,
+            sidebar=_sidebar_model(storage, path),
+        )
 
     # list_page_paths()/get_backlinks() below are a SECOND pair of storage
     # calls, made after read_page() (above) already succeeded -- and
@@ -1234,14 +1273,17 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
 
     return html_response(
         "view_page.html",
-        title=markup.page_name(path),
+        title=title,
         path=path,
+        old=old,
         version=page.version,
         author=page.author,
         date=page.date,
+        message=page.message,
         content_html=content_html,
         toc_items=_toc_items(content_html),
         backlinks=backlinks_result,
+        query=request.url.query,
         # Only pages that actually contain math pay for loading KaTeX (a
         # CDN round-trip from the viewer's browser, not this server -- see
         # templates/katex_head.html for why that's an accepted, scoped

@@ -3,4 +3,4 @@
 {#- No line breaks inside the block: the f-string this replaced built this
     screen's body as a single unbroken string, and base.html already supplies
     the newlines around `.page-wrap`. -#}
-{% block body %}<h1>Recent changes</h1><ul class="page-list">{% for c in changes %}<li>{{ m.version_badge(c.version) }} {{ m.page_link(c.path) }} {{ m.meta_text(c.author, c.date, c.message) }}</li>{% else %}<li class="empty-state">Nothing yet.</li>{% endfor %}</ul>{% endblock %}
+{% block body %}<h1>Recent changes</h1><ul class="page-list">{% for c in changes %}<li>{{ m.history_badge(c.path, c.version) }} {{ m.page_link(c.path) }} {{ m.meta_text(c.author, c.date, c.message) }}</li>{% else %}<li class="empty-state">Nothing yet.</li>{% endfor %}</ul>{% endblock %}

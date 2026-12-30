@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import unicodedata
+from html import unescape
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -871,7 +872,7 @@ def test_wiki_version_view_preserves_a_leading_blank_line_in_page_content(client
     content = "\n\nSecond line\n"
     client.put("/pages/version-leading-blank.md", json={"content": content})
 
-    resp = client.get("/wiki/version-leading-blank.md/versions/1.0")
+    resp = client.get("/wiki/version-leading-blank?action=raw&rev=1.0")
 
     # `</p>\n<pre>`, not a bare `<pre>`. The reason was the inline <style>
     # block, whose CSS carried a literal `<pre>` inside a comment
@@ -896,7 +897,7 @@ def test_wiki_version_view_does_not_add_a_spurious_leading_blank_line_for_ordina
     content = "First line\nSecond line\n"
     client.put("/pages/version-no-leading-blank.md", json={"content": content})
 
-    resp = client.get("/wiki/version-no-leading-blank.md/versions/1.0")
+    resp = client.get("/wiki/version-no-leading-blank?action=raw&rev=1.0")
 
     # See the sibling test above for why this anchors on `</p>\n<pre>`
     # rather than a bare `<pre>`.
@@ -3195,10 +3196,150 @@ def test_graph_page_depth_control_has_aria_live_region(client):
     assert 'role="status" aria-live="polite" aria-labelledby="graph-depth-label"' in resp.text
 
 
-def test_history_diff_form_to_field_has_descriptive_label(client):
+def _save(client, path, content):
+    exists = client.get(f"/pages/{path}").status_code == 200
+    client.put(f"/pages/{path}", json={"content": content}, headers={"If-Match": "*"} if exists else {})
+
+
+def _checked(html):
+    return dict(re.findall(r'<input type="radio" name="(.)" value="([^"]+)"[^>]* checked>', html))
+
+
+def test_history_compares_two_versions_picked_with_radio_buttons(client):
+    for n in range(4):
+        _save(client, "hello.md", f"text {n}\n")
+    history = client.get("/wiki/hello/history").text
+    assert 'aria-label="Compare from v1.0"' in history and 'aria-label="Compare to v1.0"' in history
+    assert '<input name="a"' not in history
+    assert _checked(history) == {"a": "1.2", "b": "1.3"}
+
+    compared = client.get("/wiki/hello/history?a=1.0&b=1.2").text
+    assert '<h2 id="diff">Diff v1.0 → v1.2</h2>' in compared
+    assert _checked(compared) == {"a": "1.0", "b": "1.2"}
+
+
+def test_a_version_cannot_be_picked_against_itself():
+    # The rule lives in the stylesheet and names the two fields of the form.
+    for picked, other in (("a", "b"), ("b", "a")):
+        assert f'.delta-actions:has(input[name="{picked}"]:checked) input[name="{other}"]' in templating._CSS
+
+
+def test_history_of_one_version_has_nothing_to_compare(client):
     client.put("/pages/hello.md", json={"content": "hi\n"})
-    resp = client.get("/wiki/hello.md/history")
-    assert "<label>&rarr; To <input" in resp.text
+    history = client.get("/wiki/hello/history").text
+    assert 'type="radio"' not in history and "Compare" not in history
+
+
+def test_history_shows_twenty_versions_and_then_more(client):
+    for n in range(45):
+        _save(client, "hello.md", f"text {n}\n")
+
+    def rows(query=""):
+        html = client.get(f"/wiki/hello/history{query}").text
+        return html.count('class="delta-node"'), html
+
+    shown, html = rows()
+    assert shown == 20
+    # A button of the form, so the versions picked so far go along with it.
+    assert 'name="count" value="40" formaction="/wiki/hello/history#r20">Show more (25 older)</button>' in html
+    shown, html = rows("?a=1.20&b=1.40&count=40")
+    assert shown == 40 and "Show more (5 older)" in html
+    assert _checked(html) == {"a": "1.20", "b": "1.40"}
+    # Comparing from the longer list has to come back to it.
+    assert html.count('<button type="submit" name="count" value="40">Compare</button>') == 2
+    shown, html = rows("?count=60")
+    assert shown == 45 and "Show more" not in html
+    for odd in ("", "x", "-1", "0", "9" * 5000):
+        assert rows(f"?count={odd}")[0] == 20, odd
+
+
+@pytest.mark.parametrize("url", ["/wiki/hello", "/wiki", "/recent-changes-page"])
+def test_a_version_badge_leads_to_the_history(client, url):
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    link = r'<a class="history-link" href="/wiki/hello/history"[^>]*><span class="version-badge'
+    assert re.search(link, client.get(url).text)
+
+
+def test_an_old_version_is_shown_as_the_page_it_was(client):
+    client.put("/pages/hello.md", json={"content": "# Old title\n\n**bold** then\n"})
+    _save(client, "hello.md", "# New title\n")
+    history = client.get("/wiki/hello/history").text
+    assert 'href="/wiki/hello?action=recall&amp;rev=1.0">view</a>' in history
+    assert 'href="/wiki/hello?action=raw&amp;rev=1.0">source</a>' in history
+
+    old = client.get("/wiki/hello?action=recall&rev=1.0").text
+    assert "<strong>bold</strong> then" in old and "New title" not in old
+
+    assert "**bold** then" in client.get("/wiki/hello?action=raw&rev=1.0").text
+    assert "\n# New title\n</pre>" in client.get("/wiki/hello?action=raw").text
+
+
+@pytest.mark.parametrize("action", ["recall", "raw"])
+def test_only_an_old_version_carries_a_notice(client, action):
+    client.put("/pages/hello.md", json={"content": "one\n"})
+    _save(client, "hello.md", "two\n")
+
+    old = client.get(f"/wiki/hello?action={action}&rev=1.0").text
+    assert "You are viewing an old version, v1.0." in old
+    assert '<a href="/wiki/hello">View the current page</a>' in old
+    assert '<span class="version-badge">v1.0</span>' in old
+    # The current version, by its own address or by its number, is just the page.
+    for url in ("/wiki/hello", f"/wiki/hello?action={action}", f"/wiki/hello?action={action}&rev=1.1"):
+        current = client.get(url).text
+        assert "old version" not in current, url
+        assert '<span class="version-badge head">v1.1</span>' in current, url
+
+
+@pytest.mark.parametrize("action", ["recall", "raw"])
+def test_the_last_recorded_version_is_old_once_the_file_was_changed_outside(client, tmp_path, action):
+    client.put("/pages/hello.md", json={"content": "recorded\n"})
+    (tmp_path / "wiki" / "hello.md").write_text("changed outside\n", encoding="utf-8")
+    recorded = client.get(f"/wiki/hello?action={action}&rev=1.0").text
+    assert "You are viewing an old version, v1.0." in recorded
+    assert 'href="/wiki/hello/edit?version=1.0"' in recorded
+
+
+@pytest.mark.parametrize("text", ["no final newline", "two\r\nlines\r\n"])
+def test_the_last_recorded_version_is_current_however_the_file_ends_its_lines(client, tmp_path, text):
+    (tmp_path / "wiki").mkdir(exist_ok=True)
+    (tmp_path / "wiki" / "hello.md").write_bytes(text.encode())
+    client.post("/reconcile")
+    assert "old version" not in client.get("/wiki/hello?action=recall&rev=1.0").text
+
+
+def test_the_backlinks_link_without_scripts_stays_on_the_version_shown(client):
+    client.put("/pages/hello.md", json={"content": "one\n"})
+    _save(client, "hello.md", "two\n")
+    link = re.compile(r'<noscript><a href="([^"]+)">Show backlinks</a>')
+    assert link.search(client.get("/wiki/hello").text)[1] == "/wiki/hello?backlinks=1#backlinks-panel"
+    href = unescape(link.search(client.get("/wiki/hello?action=recall&rev=1.0").text)[1])
+    assert href == "/wiki/hello?action=recall&rev=1.0&backlinks=1#backlinks-panel"
+    followed = client.get(href).text
+    assert "old version, v1.0" in followed and "No backlinks." in followed
+
+
+def test_an_old_version_of_a_deleted_page_is_still_shown(client):
+    client.put("/pages/gone.md", json={"content": "**was here**\n"})
+    client.delete("/pages/gone.md", headers={"If-Match": "*"})
+    assert client.get("/wiki/gone").status_code == 404
+    old = client.get("/wiki/gone?action=recall&rev=1.0").text
+    assert "<strong>was here</strong>" in old and "You are viewing an old version" in old
+
+
+def test_a_version_that_does_not_exist_is_not_the_live_page(client):
+    client.put("/pages/hello.md", json={"content": "live content\n"})
+    for action in ("recall", "raw"):
+        resp = client.get(f"/wiki/hello?action={action}&rev=9.9")
+        assert resp.status_code == 404
+        assert "live content" not in resp.text
+
+
+def test_old_version_addresses_lead_to_the_recall_one(client):
+    client.put("/pages/한글.md", json={"content": "text\n"})
+    old = client.get("/wiki/한글/versions/1.0", follow_redirects=False)
+    assert (old.status_code, old.headers["location"]) == (307, f"/wiki/{quote('한글')}?action=recall&rev=1.0")
+    with_md = client.get("/wiki/한글.md?action=raw&rev=1.0", follow_redirects=False)
+    assert with_md.headers["location"] == f"/wiki/{quote('한글')}?action=raw&rev=1.0"
 
 
 def test_diff_view_colors_an_added_line_starting_with_plusplus(client):
@@ -3383,7 +3524,7 @@ def test_callout_tip_success_icon_and_border_clear_wcag_non_text_contrast():
 def test_form_control_borders_clear_wcag_non_text_contrast_in_both_themes():
     # Regression test for a confirmed major round-27 audit finding: every
     # plain (non-solid-accent) form control's border -- textarea.wiki-editor,
-    # .wiki-toolbar/.diff-form/.graph-toolbar's input/button elements --
+    # .wiki-toolbar/.graph-toolbar's input and .diff-form's button elements --
     # used var(--rule) (#E5E7EB light / #27272A dark), a token meant for
     # barely-visible DECORATIVE dividers (table borders, the sidebar/TOC
     # rule) elsewhere in this file. Measured against --bg/--bg-raised (the
@@ -3408,7 +3549,6 @@ def test_form_control_borders_clear_wcag_non_text_contrast_in_both_themes():
     from moziwiki.templating import _CSS
 
     for selector in (
-        ".diff-form input",
         ".diff-form button",
         "textarea.wiki-editor",
         '.wiki-toolbar input[type="text"]',
@@ -5081,7 +5221,7 @@ def test_page_addresses_and_lists_leave_out_md(client):
 
     listing = client.get("/wiki").text
     assert '<a href="/wiki/notes/Decision-Log">notes/Decision-Log</a>' in listing
-    for url in ("", "/edit", "/history", "/versions/1.0"):
+    for url in ("", "/edit", "/history", "?action=recall&rev=1.0", "?action=raw&rev=1.0"):
         screen = client.get(f"/wiki/notes/Decision-Log{url}", follow_redirects=False)
         assert screen.status_code == 200, url
         assert "Decision-Log.md<" not in screen.text, url

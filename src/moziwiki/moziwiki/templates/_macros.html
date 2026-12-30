@@ -34,6 +34,14 @@
 <span class="version-badge{% if head %} head{% endif %}">{% if not version %}unversioned{% else %}{{ version|version_label }}{% endif %}</span>
 {%- endmacro %}
 
+{% macro history_badge(path, version, head=False) -%}
+<a class="history-link" href="{{ path|page_url }}/history" title="History">{{ version_badge(version, head) }}</a>
+{%- endmacro %}
+
+{% macro old_version_notice(path, version, author, date, message, other_action, other_label) -%}
+<div class="old-version" role="note"><strong>You are viewing an old version, {{ version|version_label }}.</strong> {{ meta_text(author, date, message) }}<br><a href="{{ path|page_url }}">View the current page</a> · <a href="{{ path|page_url }}?action={{ other_action }}&amp;rev={{ version|urlpath }}">{{ other_label }}</a></div>
+{%- endmacro %}
+
 {% macro page_url_script() -%}
 {#- `wikiPageUrl()` for the page scripts, under the same exceptions as `markup.page_url()`. -#}
 const WIKI_PAGE_URL_KEEPS_MD = {{ json_for_script(PAGE_URL_KEEPS_MD) }};
