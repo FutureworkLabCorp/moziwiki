@@ -14,7 +14,7 @@
 {% block extra_head %}{% if needs_katex %}{% include "katex_head.html" %}{% endif %}{% endblock %}
 {% block body %}
 {{ m.doc_header(path, badge=m.history_badge(path, version, head=not old)) }}
-{% if old %}{{ m.old_version_notice(path, version, author, date, message, "raw", "source") }}{% endif %}
+{% if before %}{{ m.diff_notice(path, before, version, changed, "data-diff=" in content_html) }}{% elif old %}{{ m.old_version_notice(path, version, author, date, message, "raw", "source") }}{% endif %}
 {# This comment's OPENING delimiter deliberately omits the
    whitespace-stripping hyphen, while its closing one keeps it: the
    comment sits between two emitted lines, so stripping before it would

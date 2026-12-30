@@ -122,6 +122,7 @@ from moziwiki import (
 )
 from moziwiki.config import Settings, get_settings
 from moziwiki.dependencies import get_storage
+from moziwiki.render_diff import diff_rendered
 from moziwiki.render_inputs import MAX_EMBED_EXPANSIONS, asset_paths, embed_source
 from moziwiki.routers.pages import _clarify_error_for_malformed_version
 from moziwiki.schemas import _MAX_PREVIEW_BYTES as MAX_PREVIEW_BYTES
@@ -1063,8 +1064,11 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
     storage: Annotated[WikiStorage, Depends(get_storage)],
     # MoniWiki's addresses: `?action=recall&rev=1.3` is the page as version 1.3
     # had it, and `?action=raw` is the source, of `rev` or of the live page.
+    # `?action=diff&rev=1.2&rev2=1.3` is version 1.3, or the live page without
+    # `rev2`, with what changed since 1.2 marked in it.
     action: str = "",
     rev: str = "",
+    rev2: str = "",
     # "Also compute this page's backlinks and render them into the panel."
     # PRESENCE is the whole signal -- `?backlinks`, `?backlinks=`,
     # `?backlinks=1` and `?backlinks=yes-please` all mean the same thing, and
@@ -1088,8 +1092,12 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         return RedirectResponse(f"{url}?{request.url.query}" if request.url.query else url, status_code=307)
     if ".md/versions/" not in path:  # else a malformed version, explained below
         path = markup.page_path_from_url(path)
+    before = _version_or_error_page(storage, path, rev) if action == "diff" and rev else None
+    if isinstance(before, HTMLResponse):
+        return before
+    shown = rev2 if before else rev
     try:
-        page = _version_or_error_page(storage, path, rev) if rev else storage.read_page(path)
+        page = _version_or_error_page(storage, path, shown) if shown else storage.read_page(path)
     except PageNotFoundError:
         return html_response(
             "missing_page.html",
@@ -1152,8 +1160,10 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
     # feature and nav highlight silently do nothing, with zero indication
     # anything went wrong.
     path = page.path
-    old = bool(rev) and not _is_current_version(storage, path, page.version)
+    old = bool(shown) and not _is_current_version(storage, path, page.version)
     title = f"{markup.page_name(path)} @ {version_label(page.version)}" if old else markup.page_name(path)
+    if before:
+        title = f"{markup.page_name(path)}: {version_label(before.version)} → {version_label(page.version)}"
 
     if action == "raw":
         return html_response(
@@ -1182,7 +1192,6 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
     # auditing this in round 13). No `sidebar=` -- see list_pages_view's
     # identical fix above for why (building it would hit the same failure).
     try:
-        _meta, body_md = markup.split_frontmatter(page.content)
         known_paths = storage.list_page_paths()
         # `storage.alias_index()` is a THUNK -- constructing it reads
         # nothing. The wiki-wide frontmatter scan behind it happens only if
@@ -1190,13 +1199,22 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         # is what keeps the frontmatter-`aliases:` support (docs/SPEC.md
         # §8) off the cost of the most-hit route in the app. See
         # `markup.AliasIndex`.
-        content_html = render.render_page_html(
-            body_md,
-            known_paths,
-            embed=render.embed_context(embed_source(storage), MAX_EMBED_EXPANSIONS),
-            alias_index=storage.alias_index(),
-            asset_paths=asset_paths(storage),
-        )
+        alias_index, assets = storage.alias_index(), asset_paths(storage)
+        rendered = [
+            render.render_page_html(
+                markup.split_frontmatter(version.content)[1],
+                known_paths,
+                embed=render.embed_context(embed_source(storage), MAX_EMBED_EXPANSIONS),
+                alias_index=alias_index,
+                asset_paths=assets,
+            )
+            for version in (page, before)
+            if version
+        ]
+        content_html = page_html = rendered[0]
+        diff = diff_rendered(rendered[1], page_html) if before else None
+        if diff:
+            content_html = diff.html
         # The wiki-wide scan, and it now happens only when the reader asked
         # for it. Measured on the real 113-page vault (round 56, min-of-9):
         # this single call was 80.6-96.7% of this route's wall clock --
@@ -1274,7 +1292,10 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         date=page.date,
         message=page.message,
         content_html=content_html,
-        toc_items=_toc_items(content_html),
+        before=before.version if before else None,
+        # None when the two are too large to compare.
+        changed=diff.changed if diff else None,
+        toc_items=_toc_items(page_html),
         backlinks=backlinks_result,
         # Only pages that actually contain math pay for loading KaTeX (a
         # CDN round-trip from the viewer's browser, not this server -- see
@@ -1325,7 +1346,7 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         # constant, not a repeated literal -- see MERMAID_BLOCK_MARKER's
         # comment, including why page content cannot forge it).
         needs_office=render.OFFICE_ATTACHMENT_MARKER in content_html,
-        needs_fallback_h1=not _content_has_a_top_level_h1(content_html),
+        needs_fallback_h1=not _content_has_a_top_level_h1(page_html),
         sidebar=_sidebar_model(storage, path),
         toc=True,
     )
