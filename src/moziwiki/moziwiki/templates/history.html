@@ -44,6 +44,6 @@
     list that reads as broken. routers/views.py's `_diff_pieces()` is what
     decides which pieces need the separator -- only two adjacent PLAIN
     (non-block) lines do. -#}
-{% if diff is not none %}{% if diff.error %}<p class="meta" id="diff">{{ diff.error }}</p>{% else %}<h2 id="diff">Diff {{ diff.a|version_label }} → {{ diff.b|version_label }}</h2><pre class="diff-view">{% if diff.pieces %}{% for p in diff.pieces %}{% if p.sep %}
+{% if diff is not none %}{% if diff.error %}<p class="meta" id="diff">{{ diff.error }}</p>{% else %}<h2 id="diff">Diff {{ diff.a|version_label }} → {{ diff.b|version_label }}</h2><p class="meta"><a href="{{ path|page_url }}?action=diff&amp;rev={{ diff.a|urlpath }}&amp;rev2={{ diff.b|urlpath }}">show in the page</a></p><pre class="diff-view">{% if diff.pieces %}{% for p in diff.pieces %}{% if p.sep %}
 {% endif %}{% if p.cls %}<span class="{{ p.cls }}">{{ p.text }}</span>{% else %}{{ p.text }}{% endif %}{% endfor %}{% else %}(no textual difference){% endif %}</pre>{% endif %}{% endif %}
 {% endblock %}

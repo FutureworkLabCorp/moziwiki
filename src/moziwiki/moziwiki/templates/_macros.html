@@ -38,8 +38,13 @@
 <a class="history-link" href="{{ path|page_url }}/history" title="History">{{ version_badge(version, head) }}</a>
 {%- endmacro %}
 
+{% macro diff_notice(path, a, b, changed, marked) -%}
+{#- The source diff shows every change; this one cannot show markup that looks the same. -#}
+<div class="page-notice" role="note"><strong>Changes from {{ a|version_label }} to {{ b|version_label }}.</strong> {% if changed is none %}These versions are too large to compare here.{% elif not marked %}No words changed in the page's text, so there is nothing to mark; the source diff shows any change in markup or frontmatter.{% elif changed > 0.5 %}Most of the page changed, so the source diff may be easier to follow.{% else %}<ins data-diff="ins">Added</ins> and <del data-diff="del">removed</del> text is marked in the page.{% endif %}<br><a href="{{ path|page_url }}/history?a={{ a|urlpath }}&amp;b={{ b|urlpath }}#diff">source diff</a> · <a href="{{ path|page_url }}/history">history</a></div>
+{%- endmacro %}
+
 {% macro old_version_notice(path, version, author, date, message, other_action, other_label) -%}
-<div class="old-version" role="note"><strong>You are viewing an old version, {{ version|version_label }}.</strong> {{ meta_text(author, date, message) }}<br><a href="{{ path|page_url }}">View the current page</a> · <a href="{{ path|page_url }}?action={{ other_action }}&amp;rev={{ version|urlpath }}">{{ other_label }}</a></div>
+<div class="page-notice old-version" role="note"><strong>You are viewing an old version, {{ version|version_label }}.</strong> {{ meta_text(author, date, message) }}<br><a href="{{ path|page_url }}">View the current page</a> · <a href="{{ path|page_url }}?action={{ other_action }}&amp;rev={{ version|urlpath }}">{{ other_label }}</a></div>
 {%- endmacro %}
 
 {% macro page_url_script() -%}
