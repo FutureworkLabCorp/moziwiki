@@ -212,10 +212,11 @@ def test_choosing_the_engine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         RcsFileStorage(root, GnuRcs).check_usable()
 
 
-def test_a_history_out_of_reach_does_not_choose_another_engine(root: Path, tmp_path: Path) -> None:
-    (tmp_path / "mount/srcs").mkdir(parents=True)
+@pytest.mark.parametrize("folder", [".srcs", "RCS"])
+def test_a_history_out_of_reach_does_not_choose_another_engine(root: Path, tmp_path: Path, folder: str) -> None:
+    (tmp_path / "mount/history").mkdir(parents=True)
     root.mkdir(exist_ok=True)
-    (root / ".srcs").symlink_to(tmp_path / "mount/srcs")
+    (root / folder).symlink_to(tmp_path / "mount/history")
     git(root, "init", "--quiet")
     (tmp_path / "mount").chmod(0)
     try:
@@ -223,6 +224,15 @@ def test_a_history_out_of_reach_does_not_choose_another_engine(root: Path, tmp_p
             _local_storage(str(root), ".srcs", "auto", "RCS")
     finally:
         (tmp_path / "mount").chmod(0o755)
+
+
+def test_an_rcs_link_that_leads_nowhere_stops_auto_and_a_file_does_not(root: Path, tmp_path: Path) -> None:
+    root.mkdir(exist_ok=True)
+    (root / "RCS").symlink_to(tmp_path / "not-mounted")
+    with pytest.raises(FileNotFoundError):
+        _local_storage(str(root), ".srcs", "auto", "RCS")
+    (tmp_path / "not-mounted").write_text("a file, not a folder")
+    assert type(_local_storage(str(root), ".srcs", "auto", "RCS")) is LocalFileStorage
 
 
 def test_a_link_to_a_folder_is_no_history(root: Path, storage: RcsFileStorage) -> None:

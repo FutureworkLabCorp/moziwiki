@@ -432,8 +432,11 @@ class GnuRcs(RcsLite):
 def has_rcs_history(root: Path, rcs_dir: str) -> bool:
     """Raises when an `rcs_dir` cannot be listed. Taken for "none", it would let
     another engine start a second history beside it."""
-    for folder, dirnames, _filenames in os.walk(root):
-        if rcs_dir in dirnames and any(name.endswith(f".md{_SUFFIX}") for name in os.listdir(Path(folder, rcs_dir))):
+    for folder, dirnames, filenames in os.walk(root):
+        path = Path(folder, rcs_dir)
+        # A link whose target is out of reach is among the file names.
+        found = rcs_dir in dirnames or (rcs_dir in filenames and not path.is_file())
+        if found and any(name.endswith(f".md{_SUFFIX}") for name in os.listdir(path)):
             return True
         dirnames[:] = [name for name in dirnames if not name.startswith(".")]
     return False
