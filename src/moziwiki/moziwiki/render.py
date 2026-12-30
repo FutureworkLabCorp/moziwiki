@@ -49,6 +49,7 @@ from collections.abc import Callable
 from functools import partial
 from html import escape
 from itertools import groupby
+from typing import cast
 from urllib.parse import quote, unquote
 
 import mistune
@@ -654,7 +655,7 @@ def _parse_embed(inline, m, state) -> int:
     return m.end()
 
 
-def _parse_embed_block(block, m, state) -> int:
+def _parse_embed_block(block, m, state) -> int | None:
     """Block-level `![[...]]` on a line of its own -- Obsidian's block embed.
 
     Returns the offset PAST the line's own newline, not `m.end()`. The
@@ -1057,8 +1058,9 @@ def _macro_plugin(wiki: Wiki | None, render_plain: Callable[[str], str]):
         md.inline.register("wikimacro", MACRO_PATTERN, _parse_macro, before="link")
         # `before="table"` for the reason `embed_block_plugin` gives.
         md.block.register("wikimacro_block", MACRO_BLOCK_PATTERN, _parse_macro_block, before="table")
-        md.renderer.register("wikimacro", render_macro)
-        md.renderer.register("wikimacro_block", render_macro_block)
+        if md.renderer:
+            md.renderer.register("wikimacro", render_macro)
+            md.renderer.register("wikimacro_block", render_macro_block)
 
     return plugin
 
@@ -1518,8 +1520,8 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
         return super().image(text, self._asset_url(url), title)
 
     def link(self, text: str, url: str, title: str | None = None) -> str:
-        page = markdown_link_target(url) if self.path_index is not None else None
-        if page is None or markdown_link_stays_relative(page[0], self.path_index):
+        page = markdown_link_target(url)
+        if self.path_index is None or page is None or markdown_link_stays_relative(page[0], self.path_index):
             return super().link(text, self._asset_url(url), title)
         target, heading = page
         resolved = resolve_target_path(target, self.path_index, self.alias_index)
@@ -1550,7 +1552,7 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
         how the base implementation derives its own `language-` class.
         """
         name = info.strip().split(None, 1)[0] if info and info.strip() else ""
-        if self.wiki and self.wiki.find(name, "processor"):
+        if self.wiki and self.render_plain and self.wiki.find(name, "processor"):
             return self.wiki.run(name, "processor", code, self.render_plain)
         if name.lower() == "mermaid":
             return f"{MERMAID_BLOCK_MARKER}{escape(code)}</pre>\n"
@@ -1695,13 +1697,12 @@ def _extract_section(body: str, heading: str) -> str | None:
     # with: mistune normalizes to `\n` and splits on nothing else, and
     # `mask_fenced_blocks` itself is written on `text.split("\n")`.
     scan_lines = mask_fenced_blocks(body).split("\n")
-    start = depth = level = None
     for i, scan_line in enumerate(scan_lines):
         found = atx_heading_line(scan_line)
         if found is not None and slugify_heading(found[2]) == want:
             start, (depth, level, _text) = i, found
             break
-    if start is None:
+    else:
         return None
     out = [lines[start]]
     for i in range(start + 1, len(lines)):
@@ -1890,6 +1891,26 @@ def build_markdown(
         build_target_index(asset_paths) if asset_paths is not None else None,
     )
 
+    # Shared between the heading-id generator and blockref's plugin (see
+    # both docstrings, and markup.unique_id) so headings and block
+    # references dedupe `id` attributes against each other, not just within
+    # their own kind. `id_counters` is the "next suffix index to try" cache
+    # markup.unique_id's own docstring explains -- also shared between the
+    # two, for the same reason `used_ids` is.
+    #
+    # Pre-seeded with `RESERVED_STRUCTURAL_IDS`, not started empty -- found
+    # auditing this in round 41, see that constant's own docstring for the
+    # full finding: without this, a heading/block-ref slugifying to
+    # exactly "main-content"/"page-content" silently collided with the
+    # SURROUNDING document's own structural wrapper ids (templates/
+    # base.html and templates/view_page.html), which this function has
+    # no visibility into otherwise (it only ever sees `content_html`'s own
+    # body, never the page shell it later gets embedded in).
+    # Seeded fresh for a top-level render; handed down by a transcluding one
+    # so host and embedded content dedupe ids against each other (see this
+    # function's docstring).
+    used_ids, id_counters = _id_state(used_ids, id_counters)
+
     def wikilink_plugin(md: mistune.Markdown) -> None:
         md.inline.register("wikilink", _WIKILINK_PATTERN, _parse_wikilink, before="link")
         if md.renderer and md.renderer.NAME == "html":
@@ -1947,25 +1968,6 @@ def build_markdown(
     def comment_plugin(md: mistune.Markdown) -> None:
         md.inline.register("wikicomment", _COMMENT_PATTERN, _parse_comment, before="link")
 
-    # Shared between the heading-id generator and blockref's plugin (see
-    # both docstrings, and markup.unique_id) so headings and block
-    # references dedupe `id` attributes against each other, not just within
-    # their own kind. `id_counters` is the "next suffix index to try" cache
-    # markup.unique_id's own docstring explains -- also shared between the
-    # two, for the same reason `used_ids` is.
-    #
-    # Pre-seeded with `RESERVED_STRUCTURAL_IDS`, not started empty -- found
-    # auditing this in round 41, see that constant's own docstring for the
-    # full finding: without this, a heading/block-ref slugifying to
-    # exactly "main-content"/"page-content" silently collided with the
-    # SURROUNDING document's own structural wrapper ids (templates/
-    # base.html and templates/view_page.html), which this function has
-    # no visibility into otherwise (it only ever sees `content_html`'s own
-    # body, never the page shell it later gets embedded in).
-    # Seeded fresh for a top-level render; handed down by a transcluding one
-    # so host and embedded content dedupe ids against each other (see this
-    # function's docstring).
-    used_ids, id_counters = _id_state(used_ids, id_counters)
     embed_ctx = embed or _EmbedContext()
 
     renderer = WikiHTMLRenderer(escape=True)
@@ -2088,7 +2090,7 @@ def render_page_html(
         asset_paths=asset_paths,
         prebuilt_indexes=prebuilt_indexes,
     )
-    return md(body)
+    return cast(str, md(body))
 
 
 class EmbedExpansionsExhausted(Exception):  # noqa: N818 -- a signal, not an error state

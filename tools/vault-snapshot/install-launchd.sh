@@ -38,7 +38,10 @@ mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG")"
 # "옮긴 뒤에 끊기는 것") is to re-run THIS script. A `|` in a path was the same
 # class one step louder: it ended sed's `s` command, and the redirect had
 # already truncated a working plist to zero bytes. `${var//pat/rep}` treats the
-# replacement literally, so neither exists here.
+# replacement literally, so neither exists here -- once `patsub_replacement` is
+# off: bash 5.2 has it on, and `&` means the matched text again. Older ones do
+# not know the option.
+shopt -u patsub_replacement 2>/dev/null || true
 #
 # The values then go into XML text nodes, where `&`, `<` and `>` are markup:
 # unescaped, `<` alone made the plist unparseable. Escaping order matters --

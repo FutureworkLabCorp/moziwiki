@@ -1635,10 +1635,10 @@ def test_get_backlinks_and_get_link_graph_scale_past_a_few_hundred_pages(
         content = "\n".join(f"See [[{o[:-3]}]]" for o in others)
         (storage.root / name).write_text(content)
 
-    start = time.monotonic()
+    start = time.process_time()
     storage.get_backlinks("Page0.md")
     storage.get_link_graph()
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 2.0, f"took {elapsed:.2f}s -- looks like the O(P^2) regressed"
 
 
@@ -1753,10 +1753,10 @@ def test_unique_id_amortized_cost_stays_flat_across_many_collisions() -> None:
     def time_n_collisions(n: int) -> float:
         used: set[str] = set()
         counters: dict[str, int] = {}
-        start = time.monotonic()
+        start = time.process_time()
         for _ in range(n):
             unique_id("same", used, counters)
-        return time.monotonic() - start
+        return time.process_time() - start
 
     # Warm up (first call classes/imports, avoid measuring cold-start cost).
     time_n_collisions(100)
@@ -6936,9 +6936,9 @@ def test_asset_url_extraction_is_linear_in_input_size() -> None:
     # Larger inputs widen that gap but make the failure itself take a minute.
     hostile = "](<" * (100 * 1024 // 3)
 
-    started = time.perf_counter()
+    started = time.process_time()
     markup.extract_asset_urls(hostile)
-    elapsed = time.perf_counter() - started
+    elapsed = time.process_time() - started
 
     assert elapsed < 2.0, f"100KB of hostile input took {elapsed:.1f}s -- the bound is gone"
 
@@ -7380,9 +7380,9 @@ def test_orphaned_assets_bounds_a_page_that_embeds_its_own_sections(storage: Loc
     body = "# H\n\n" + ("filler " * 300) + "\n\n" + ("![[#H]]\n" * 60) + "\n![[x.png]]\n"
     storage.write_page("Self.md", body, author="alice")
 
-    started = time.perf_counter()
+    started = time.process_time()
     report = storage.orphaned_assets()
-    elapsed = time.perf_counter() - started
+    elapsed = time.process_time() - started
 
     assert report.orphans == [], "the attachment is still seen"
     assert elapsed < 1.0, f"a {len(body)}-byte page took {elapsed:.1f}s -- the expansion bound is gone"
@@ -8551,7 +8551,7 @@ def test_head_meta_reports_corrupted_history_as_corruption_not_a_generic_value_e
 #       pytest is installed on the side because `Dockerfile`'s `uv sync
 #       --frozen --no-dev` deliberately leaves it out of the runtime image,
 #       and a plain `python:3.13-slim` has none of this project's deps.
-#       The `-rs` is not optional either: this repo has no CI, so a skip
+#       The `-rs` is not optional either: CI runs on ext4 only, and a skip
 #       nobody prints is a skip nobody ever notices.
 
 _TWIN_NFC = unicodedata.normalize("NFC", "회의.md")

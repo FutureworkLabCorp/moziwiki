@@ -21,7 +21,7 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +170,7 @@ def read_snapshot_status(
     last_error = _clip(data.get("last_error"))
     verify_error = _clip(data.get("last_verify_error"))
 
-    common = {
+    common: dict[str, Any] = {
         "last_success": last_success,
         "last_verified": last_verified,
         "consecutive_failures": failures,

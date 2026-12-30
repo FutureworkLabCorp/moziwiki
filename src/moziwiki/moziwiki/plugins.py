@@ -73,7 +73,7 @@ class Wiki:
             return _notice(f"{name}: this page calls more than {_MAX_CALLS} plugins", inline) + source
         self._calls_left -= 1
         try:
-            answer = self.find(name, kind)(self, text)
+            answer = getattr(self._plugins[fold(name)], kind)(self, text)
             html = str(answer) if isinstance(answer, Markup) else render(str(answer))
         except Exception:
             logger.exception("plugin %s failed on %r", name, self.path)
@@ -99,6 +99,8 @@ def load(site_dir: Path | None = None) -> dict[str, ModuleType]:
     for folder in (_BUILTIN, site_dir):
         for file in sorted(folder.glob("[!_.]*.py")) if folder else ():
             spec = importlib.util.spec_from_file_location(f"moziwiki_plugin_{file.stem}", file)
+            if spec is None or spec.loader is None:  # never so for a `.py` file
+                continue
             module = importlib.util.module_from_spec(spec)
             # Before it runs: `dataclasses` looks its module up here.
             sys.modules[spec.name] = module

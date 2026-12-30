@@ -127,6 +127,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from itertools import chain
 from pathlib import Path
+from typing import cast
 
 logger = logging.getLogger(__name__)
 
@@ -1342,7 +1343,7 @@ class _XmlPart:
     """
 
     def __init__(self, *, track_depth: bool = False) -> None:
-        self._parser = ET.XMLPullParser(("start", "end") if track_depth else ("end",))
+        self._parser: ET.XMLPullParser[ET.Element] = ET.XMLPullParser(("start", "end") if track_depth else ("end",))
         self._carry = b""
         self._started = False
         self._track_depth = track_depth
@@ -1387,7 +1388,8 @@ class _XmlPart:
         """
         closed: list[tuple[ET.Element, ET.Element | None]] = []
         try:
-            for event, element in self._parser.read_events():
+            # Only "start" and "end" are asked for, and both carry an element.
+            for event, element in cast("Iterator[tuple[str, ET.Element]]", self._parser.read_events()):
                 if event == "start":
                     self._open.append(element)
                     self.max_depth = max(self.max_depth, len(self._open))
@@ -2921,7 +2923,7 @@ def _read_spreadsheet(archive: zipfile.ZipFile) -> Preview:
             else "No sheets could be found in this file.",
         )
     strings, strings_capped = _shared_strings(archive)
-    styles = ({}, set())
+    styles: tuple[dict[int, str], set[int]] = ({}, set())
     styles_capped = False
     if "xl/styles.xml" in archive.namelist():
         style_data, styles_capped = _read_capped(archive, "xl/styles.xml", _INDEX_BYTE_LIMIT)

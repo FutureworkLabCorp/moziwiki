@@ -55,12 +55,13 @@ surface, so it does not get to be the thing that ships unauthenticated by
 accident.
 """
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
 
 import anyio.to_thread
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from moziwiki import __version__
 from moziwiki.config import _has_control_character, get_settings
@@ -254,7 +255,7 @@ def _storage() -> WikiStorage:
     return _local_storage(str(settings.root), settings.history_dirname, settings.engine, settings.rcs_dir)
 
 
-async def _run(fn: Callable[[], object]) -> object:
+async def _run[T](fn: Callable[[], T]) -> T:
     """Runs a blocking storage call off the event loop.
 
     Every `WikiStorage` method is synchronous filesystem I/O (SimpleRCS
@@ -1116,11 +1117,11 @@ class BearerTokenMiddleware:
     recommendation is the one to follow.
     """
 
-    def __init__(self, app: object, token: str) -> None:
+    def __init__(self, app: ASGIApp, token: str) -> None:
         self.app = app
         self.token = token
 
-    async def __call__(self, scope: dict, receive: object, send: object) -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -1135,7 +1136,7 @@ class BearerTokenMiddleware:
         await self.app(scope, receive, send)
 
 
-def _first_header_value(scope: dict, name: bytes) -> bytes:
+def _first_header_value(scope: Scope, name: bytes) -> bytes:
     """The FIRST `name` header in the ASGI scope, raw, or `b""`.
 
     `dict(scope["headers"])`, which this replaced in round 51, collapses a
@@ -1169,7 +1170,7 @@ def _tokens_equal(presented: bytes, expected: bytes) -> bool:
     return secrets.compare_digest(presented, expected)
 
 
-async def _send_401(send: Callable[[dict], Awaitable[None]]) -> None:
+async def _send_401(send: Send) -> None:
     body = b'{"detail":"missing or invalid bearer token"}'
     await send(
         {

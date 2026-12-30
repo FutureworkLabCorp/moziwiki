@@ -210,6 +210,7 @@ docker compose up -d --build
 uv run pytest tests/ -v
 uv run ruff check .
 uv run ruff format --check .
+uv run mypy
 ```
 
 ## PyPI 패키지 만들기

@@ -2191,7 +2191,7 @@ class LocalFileStorage(WikiStorage):
         normalization boundary, and "shortest prefix first" still equals
         "sorted" after the transform.
         """
-        prefixes = set()
+        prefixes: set[str] = set()
         for rel_path in rel_paths:
             parts = Path(rel_path).parts
             prefixes.update(unicodedata.normalize("NFC", "/".join(parts[:i])) for i in range(1, len(parts) + 1))
@@ -5029,7 +5029,7 @@ class LocalFileStorage(WikiStorage):
         for rel_path in candidates:
             scanned += 1
             try:
-                head = self.get_history(rel_path, limit=1)
+                newest = self.get_history(rel_path, limit=1)
             except WikiStorageError as exc:
                 # Into the report, not only into the log. A history this call
                 # cannot read produces no entry, and an empty answer reads as
@@ -5038,7 +5038,7 @@ class LocalFileStorage(WikiStorage):
                 logger.warning("external_changes: could not read history for %r: %s", rel_path, exc)
                 unscanned.append(rel_path)
                 continue
-            if not head:
+            if not newest:
                 # A history file that yields no commits. MEASURED: this is what
                 # a corrupted `.srcs` looks like from here -- `get_history()`
                 # returns `[]` rather than raising, so the `except` above never
@@ -5052,7 +5052,7 @@ class LocalFileStorage(WikiStorage):
                 logger.warning("external_changes: history for %r yields no commits", rel_path)
                 unscanned.append(rel_path)
                 continue
-            message = head[0].message or ""
+            message = newest[0].message or ""
             # The wiki's own machine-recognizable markers (see `_CAPTURE_LOG`'s
             # comment on the convention). A page that left through the front
             # door is not an external change.
@@ -5091,7 +5091,7 @@ class LocalFileStorage(WikiStorage):
             # live file and all.
             if self._live_page_is_there_after_all(rel_path):
                 continue
-            orphans.append((rel_path, head[0]))
+            orphans.append((rel_path, newest[0]))
 
         if not orphans:
             return ExternalChangeReport(changes=[], scanned=scanned, unscanned=unscanned, complete=not unscanned)
@@ -7248,7 +7248,7 @@ class LocalFileStorage(WikiStorage):
             # path, and it runs at the very top of this method, so that
             # state never reaches this line at all (measured -- identical
             # with and without this return).
-            if not page_exists_live:
+            if capture is None:  # i.e. not `page_exists_live`
                 return
 
             # The tombstone commit above is already durable (SimpleRCS's

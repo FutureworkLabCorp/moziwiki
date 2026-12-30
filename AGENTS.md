@@ -16,6 +16,7 @@ project once the wiki itself was feature-complete.
 uv sync
 uv run pytest tests/ -v                        # full suite — must stay green
 uv run ruff check . && uv run ruff format --check .
+uv run mypy                                    # defaults, not strict; CI runs all of these
 WIKI_ROOT=./wiki_data uv run python -m uvicorn moziwiki.main:app --reload
 docker compose up -d --build                   # containerised; see compose.yaml
 ```

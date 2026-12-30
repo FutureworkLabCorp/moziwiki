@@ -93,7 +93,7 @@ class _Tokens:
         if match is None:
             raise SimpleRCSCorruptionError(f"RCS file breaks off at byte {self.pos} of {len(self.data)}")
         self.pos = match.end()
-        return slice(*match.span(match.lastindex))
+        return slice(*match.span(match.lastindex or 0))
 
     def value(self) -> slice:
         """The rest of a `keyword value;` phrase."""
