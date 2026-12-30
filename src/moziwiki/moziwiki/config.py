@@ -6,7 +6,7 @@ import logging
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from dotenv import dotenv_values
 from pydantic import field_validator, model_validator
@@ -582,7 +582,7 @@ class Settings(BaseSettings):
     written to — so it fails closed rather than inheriting "no auth yet"
     by default. Setting this is the deliberate act of turning it on."""
 
-    def __init__(self, **kwargs: object) -> None:
+    def __init__(self, **kwargs: Any) -> None:
         # Records which field names the caller explicitly passed, for
         # `_no_unrecognized_wiki_env_vars` below to read once it runs
         # (during `super().__init__()`, via `model_validator(mode="after")`)

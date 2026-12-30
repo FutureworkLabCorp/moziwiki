@@ -113,7 +113,7 @@ from html.parser import HTMLParser
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from moziwiki import (
     converters,  # noqa: F401 -- imported for its registration side-effect, not used by name
@@ -1095,7 +1095,7 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
     # refused, because there is no reader-facing question a 422 here would
     # be answering.
     backlinks: str | None = None,
-) -> HTMLResponse:
+) -> Response:
     if path.endswith(".md") and not (url := markup.page_url(path)).endswith(".md"):
         # An address from before the URLs dropped `.md`, or a relative `[x](Page.md)`.
         return RedirectResponse(f"{url}?{request.url.query}" if request.url.query else url, status_code=307)

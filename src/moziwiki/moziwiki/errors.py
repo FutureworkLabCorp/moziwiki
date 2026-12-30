@@ -565,7 +565,8 @@ def register_exception_handlers(app: FastAPI) -> None:
     # up, it is short, and it is the copy that cannot rot. Each row's own
     # comment there carries the reasoning for its status.
 
-    app.add_exception_handler(StarletteHTTPException, _handle_http_exception)
+    # Starlette types every handler as taking a plain `Exception`.
+    app.add_exception_handler(StarletteHTTPException, _handle_http_exception)  # type: ignore[arg-type]
 
     @app.exception_handler(Exception)
     async def _handle_unmapped_exception(request: Request, exc: Exception) -> JSONResponse:

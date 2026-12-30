@@ -531,13 +531,16 @@ def get_asset(path: str, request: Request, storage: Annotated[WikiStorage, Depen
         # existence oracle" reasoning the comment below already applies to a
         # disallowed extension (found auditing this in round 9).
         stat_result = None
-    is_file = stat_result is not None and stat_module.S_ISREG(stat_result.st_mode)
     # 404, not 403: a disallowed extension (or an inaccessible/missing path,
     # see above) is indistinguishable from "not found" to the client, same
     # as every other reason this route 404s -- a 403 would instead confirm
     # "there's a file here, you just can't have it", which is exactly the
     # kind of oracle worth not handing out for free.
-    if not is_file or file_path.suffix.lower() not in _ALLOWED_EXTENSIONS:
+    if (
+        stat_result is None
+        or not stat_module.S_ISREG(stat_result.st_mode)
+        or file_path.suffix.lower() not in _ALLOWED_EXTENSIONS
+    ):
         raise HTTPException(status_code=404, detail=f"Asset not found: {path!r}")
     # Office files only. Adding `attachment` to the other four kinds would
     # break every embed on the wiki: `attachment` is precisely the header that

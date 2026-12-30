@@ -3303,7 +3303,7 @@ def _mask_quoted_run(
     ends the run at one), so the prefix arithmetic below always has a real
     marker to work with.
     """
-    stripped_source = [_strip_one_blockquote_level(line) for line in source_lines]
+    stripped_source = [rest for line in source_lines if (rest := _strip_one_blockquote_level(line)) is not None]
     prefixes = [len(line) - len(rest) for line, rest in zip(source_lines, stripped_source, strict=True)]
     stripped_masked = [line[width:] for line, width in zip(masked_lines, prefixes, strict=True)]
     body = _mask_indented_code_blocks(

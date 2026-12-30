@@ -59,6 +59,10 @@ class _Matcher(SequenceMatcher):
     cannot be told from the input: scattered matches make it quadratic.
     """
 
+    # Set by `SequenceMatcher`; its type stub leaves them out.
+    a: list[str]
+    b2j: dict[str, list[int]]
+
     def __init__(self, differ: "_Differ", a: list[str], b: list[str]) -> None:
         # Left on its own it ignores common words from 200 up, and then finds
         # nothing to line up in a table of numbers.
