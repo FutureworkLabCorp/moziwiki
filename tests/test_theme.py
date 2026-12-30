@@ -1,0 +1,122 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from jinja2 import TemplateNotFound, TemplateSyntaxError
+from pydantic import ValidationError
+
+from moziwiki import templating
+from moziwiki.config import Settings
+
+SCREENS = ("/wiki", "/wiki/Home", "/wiki/Home/edit", "/wiki/Missing", "/recent-changes-page", "/search-page?q=x")
+
+
+@pytest.fixture
+def theme(tmp_path: Path):
+    """Puts a theme made of `files` in use."""
+    loader, css_url = templating.env.loader, templating.env.globals["theme_css_url"]
+
+    def _use(files: dict[str, str]) -> Path:
+        folder = tmp_path / "theme"
+        for name, text in files.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(text)
+        templating.use_theme(folder)
+        return folder
+
+    yield _use
+    templating.env.loader = loader
+    templating.env.globals["theme_css_url"] = css_url
+
+
+def test_a_theme_fills_the_shell_of_every_screen(client: TestClient, theme):
+    client.put("/pages/Home.md", json={"content": "# Home\n"})
+    theme(
+        {
+            "base.html": '{% extends "default/base.html" %}'
+            '{% block theme_head %}<link rel="icon" href="/theme/i.svg">{% endblock %}'
+            "{% block wordmark %}<b>Our wiki</b>{% endblock %}"
+            '{% block nav %}{{ super() }}<a href="/wiki/Help">Help</a>{% endblock %}'
+            "{% block sidebar %}<aside>{{ super() }}</aside>{% endblock %}"
+            "{% block footer %}<footer>{{ title }}</footer>{% endblock %}"
+        }
+    )
+    for screen in SCREENS:
+        page = client.get(screen).text
+        for part in ('href="/theme/i.svg"', "<b>Our wiki</b>", ">Graph</a><a href", '<aside><nav class="sidebar"'):
+            assert part in page, (screen, part)
+        assert "<footer>" in page and 'class="tag"' not in page, screen
+
+
+def test_a_theme_replaces_the_header_and_can_reuse_its_parts(client: TestClient, theme):
+    theme(
+        {
+            "base.html": '{% extends "default/base.html" %}'
+            "{% block header %}<header id=ours>{{ self.nav() }}{{ m.search_form() }}</header>{% endblock %}"
+        }
+    )
+    page = client.get("/wiki").text
+    assert "<header id=ours>" in page and "Recent changes" in page and "/search-page" in page
+    assert "site-header" not in page
+
+
+def test_a_theme_replaces_one_screen(client: TestClient, theme):
+    theme({"missing_page.html": '{% extends "base.html" %}{% block body %}Nothing at {{ path }}{% endblock %}'})
+    assert "Nothing at &lt;b&gt;.md" in client.get("/wiki/<b>").text  # escaped, as in the built-in templates
+    assert "All pages (0)" in client.get("/wiki").text
+
+
+def test_the_theme_stylesheet_comes_after_the_wikis_and_follows_an_edit(client: TestClient, theme):
+    assert "/theme/" not in client.get("/wiki").text
+    css = theme({"static/theme.css": ":root { --accent: red; }"}) / "static" / "theme.css"
+    page = client.get("/wiki").text
+    assert page.index(templating.CSS_URL) < page.index("/theme/theme.css?v=") < page.index("</head>")
+    os.utime(css, ns=(1, 1))
+    assert "/theme/theme.css?v=1" in client.get("/wiki").text
+    css.unlink()
+    assert "/theme/" not in client.get("/wiki").text
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "error"),
+    [
+        ("search.html", "{% if %}", TemplateSyntaxError),
+        ("base.html", '{% extends "default/bse.html" %}', TemplateNotFound),
+    ],
+)
+def test_a_broken_theme_is_refused(theme, name, text, error):
+    with pytest.raises(error):
+        theme({name: text})
+
+
+def test_theme_dir_must_be_a_folder_outside_the_wiki(tmp_path: Path):
+    root = tmp_path / "wiki"
+    (root / "theme").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(root / "theme")
+    for folder in (root, root / "theme", tmp_path / "link", tmp_path / "missing"):
+        with pytest.raises(ValidationError, match="WIKI_THEME_DIR"):
+            Settings(root=root, theme_dir=folder)
+    assert Settings(root=root, theme_dir="").theme_dir is None
+
+
+def test_the_server_serves_only_the_static_part_of_a_theme(tmp_path: Path):
+    (tmp_path / "theme" / "static").mkdir(parents=True)
+    (tmp_path / "theme" / "static" / "theme.css").write_text("body { color: red }")
+    (tmp_path / "theme" / "base.html").write_text('{% extends "default/base.html" %}')
+    code = (
+        "from fastapi.testclient import TestClient\n"
+        "from moziwiki.main import app\n"
+        "client = TestClient(app)\n"
+        "assert client.get('/theme/theme.css').text == 'body { color: red }'\n"
+        "assert '/theme/theme.css?v=' in client.get('/wiki').text\n"
+        "for path in ('base.html', '..%2Fbase.html', '%2e%2e/base.html'):\n"
+        "    assert client.get('/theme/' + path).status_code == 404, path\n"
+    )
+    env = {**os.environ, "WIKI_ROOT": str(tmp_path / "wiki"), "WIKI_THEME_DIR": str(tmp_path / "theme")}
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr

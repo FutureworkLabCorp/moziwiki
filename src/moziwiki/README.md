@@ -40,6 +40,7 @@ Settings are environment variables, also read from `.env` in the working directo
 | `WIKI_RCS_DIR` | `RCS` | Name of the folder that holds RCS files, beside the pages |
 | `WIKI_DEFAULT_AUTHOR` | `anonymous` | Author of an edit saved without a name; `Name <mail>` is accepted |
 | `WIKI_PLUGIN_DIR` | unset | Folder of your own plugins, outside `WIKI_ROOT` |
+| `WIKI_THEME_DIR` | unset | Folder of your own theme, outside `WIKI_ROOT` |
 | `WIKI_ALLOW_UPLOAD` | `true` | Whether attachments can be uploaded |
 | `WIKI_MCP_TOKEN` | unset | Mounts the MCP server at `/mcp` when set |
 
@@ -64,6 +65,18 @@ def macro(wiki, args):
 ```
 
 What it returns is Markdown. For HTML, return `markupsafe.Markup`, and put values in with `Markup("<b>{}</b>").format(value)`, which escapes them. `wiki` has `pages`, `changes`, `path`, `storage` and `link(path)`. A macro that shows a list goes on a line of its own, or alone in a paragraph of a quote or list item. Restart the server after changing a plugin.
+
+## Themes
+
+A theme is the folder `WIKI_THEME_DIR` names. `static/theme.css` is linked after the wiki's own stylesheet, whose variables (`--accent`, `--bg`, ...) it can set again, and the rest of `static/` is served under `/theme/`. A Jinja template named like [a built-in one](https://github.com/FutureworkLabCorp/moziwiki/tree/main/src/moziwiki/moziwiki/templates) replaces it. The built-in one stays available as `default/<name>`, so `base.html`, the shell of every screen, needs only the blocks it changes: `theme_head`, `header`, `wordmark`, `nav`, `sidebar`, `footer`.
+
+```jinja
+{% extends "default/base.html" %}
+{% block wordmark %}<a class="wordmark" href="/wiki">Our wiki</a>{% endblock %}
+{% block nav %}{{ super() }} <a href="/wiki/Help">Help</a>{% endblock %}
+```
+
+Changes show on reload. The server does not start with a template that has a syntax error. Templates can run code, so keep the folder to people you trust with the server.
 
 ## License
 

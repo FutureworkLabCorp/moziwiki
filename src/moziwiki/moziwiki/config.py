@@ -315,21 +315,27 @@ class Settings(BaseSettings):
     (`plugins.py`). Outside `root`: what is in there runs as part of the server,
     and `root` is what everyone who edits the wiki, or pushes to it, writes to."""
 
-    @field_validator("plugin_dir", mode="before")
+    theme_dir: Path | None = None
+    """Folder of this site's own look: templates that replace the built-in ones
+    of the same name, and `static/theme.css` (`templating.use_theme`). Outside
+    `root` for the reason `plugin_dir` is: a template can run code."""
+
+    @field_validator("plugin_dir", "theme_dir", mode="before")
     @classmethod
-    def _blank_plugin_dir_is_none(cls, value: object) -> object:
+    def _blank_folder_is_none(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value
 
     @model_validator(mode="after")
-    def _plugin_dir_must_be_a_folder_outside_root(self) -> "Settings":
-        if self.plugin_dir is None:
-            return self
-        folder = self.plugin_dir.expanduser().resolve()
-        if not folder.is_dir():
-            raise ValueError(f"WIKI_PLUGIN_DIR: no such folder: {folder}")
-        if folder.is_relative_to(self.root.resolve()):
-            raise ValueError("WIKI_PLUGIN_DIR must be outside WIKI_ROOT: whoever edits the wiki could run code here")
-        self.plugin_dir = folder
+    def _code_folders_must_be_outside_root(self) -> "Settings":
+        for field in ("plugin_dir", "theme_dir"):
+            if (folder := getattr(self, field)) is None:
+                continue
+            folder, name = folder.expanduser().resolve(), f"WIKI_{field.upper()}"
+            if not folder.is_dir():
+                raise ValueError(f"{name}: no such folder: {folder}")
+            if folder.is_relative_to(self.root.resolve()):
+                raise ValueError(f"{name} must be outside WIKI_ROOT: whoever edits the wiki could run code here")
+            setattr(self, field, folder)
         return self
 
     reconcile_on_startup: bool = False
