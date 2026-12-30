@@ -88,6 +88,7 @@ def test_table_fence(show):
     html = show('```table\nname,note\nA,"x, <b>y</b>"\n```\n')
     assert "<th>name</th>" in html
     assert "<td>x, &lt;b&gt;y&lt;/b&gt;</td>" in html
+    assert "<td>x, y</td>" in show('```table\nname, note\nA, "x, y"\n```\n')
 
 
 @pytest.mark.parametrize(
@@ -153,6 +154,16 @@ def test_a_list_alone_in_a_quote_or_an_item(show, text):
     html = show(text)
     assert "/wiki/Plan-B" in html and "of its own" not in html
     assert not re.search(r"<p>[^<]*<ul>", html)
+
+
+@pytest.mark.parametrize("call", ["<<PageCount()>>", "<<PageList(plan)>>"])
+def test_a_block_id_after_a_call_stays(show, call):
+    assert show(f"{call} ^here\n").count('id="here"') == 1
+    assert show(f"> {call} ^here\n").count('id="here"') == 1
+
+
+def test_calls_that_share_a_line_stay_on_it(show):
+    assert show("<<PageCount()>><<PageCount()>>") == "<p>88</p>\n"
 
 
 def test_a_plugin_named_in_hangul(show):

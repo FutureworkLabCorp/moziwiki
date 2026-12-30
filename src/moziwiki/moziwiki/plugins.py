@@ -5,7 +5,8 @@
 same name in `WIKI_PLUGIN_DIR` replaces the one that comes with the wiki.
 
 Both functions get a `Wiki` and the text they were called with, and return
-Markdown, rendered as a page is, or HTML wrapped in `markupsafe.Markup`.
+Markdown, or HTML wrapped in `markupsafe.Markup`. In that Markdown other macros
+stay text and `![[Page]]` shows a link.
 """
 
 import importlib.util

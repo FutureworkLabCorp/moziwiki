@@ -1494,11 +1494,17 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
         # a quote or a list item, a macro may show a list just as well.
         children = token.get("children") or []
         if self.wiki and token["type"] in ("paragraph", "block_text"):
-            calls = [child for child in children if child["type"] == "wikimacro"]
-            if calls and all(child["type"] in ("wikimacro", "softbreak") for child in children):
-                return "".join(
+            calls, breaks = children[::2], children[1::2]
+            if (
+                calls
+                and all(child["type"] == "wikimacro" for child in calls)
+                and all(child["type"] == "softbreak" for child in breaks)
+            ):
+                html = "".join(
                     super(WikiHTMLRenderer, self).render_token({**c, "type": "wikimacro_block"}, state) for c in calls
                 )
+                block_id = token.get("attrs", {}).get("id")
+                return f'<div id="{escape(block_id)}">\n{html}</div>\n' if block_id else html
         return super().render_token(token, state)
 
     def _asset_url(self, url: str) -> str:

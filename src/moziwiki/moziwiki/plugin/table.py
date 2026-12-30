@@ -12,7 +12,7 @@ def _row(tag, cells):
 
 
 def processor(wiki, text):
-    head, *rows = csv.reader(text.strip().splitlines())
+    head, *rows = csv.reader(text.strip().splitlines(), skipinitialspace=True)
     return Markup("<table>\n<thead>\n{}</thead>\n<tbody>\n{}</tbody>\n</table>\n").format(
         _row("th", head), Markup("").join(_row("td", row) for row in rows if row)
     )
