@@ -80,9 +80,9 @@ class StorageAccessError(WikiStorageError):
     `PermissionError` from a containing directory with restrictive
     permissions (a realistic scenario for a Dropbox/JuiceFS-synced or
     admin-locked-down subtree -- see `storage/local.py`'s module docstring
-    on that use case; `pathlib.Path.exists()`/`is_file()` only swallow
+    on that use case; its `_mode()` only swallows
     OSErrors shaped like "doesn't exist" -- ENOENT/ENOTDIR/EBADF/ELOOP --
-    and re-raise everything else, including EACCES).
+    and re-raises everything else, including EACCES).
 
     Distinct from `StorageMisconfiguredError` (that's specifically about
     `WIKI_ROOT` itself not being a directory) and from

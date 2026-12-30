@@ -784,6 +784,23 @@ _MAX_ORPHAN_EMBED_EXPANSIONS = 200
 _MAX_ORPHAN_RENDER_BYTES = 1_000_000
 
 
+def _mode(path: Path, *, follow_symlinks: bool = True) -> int:
+    """`path`'s `st_mode`, or 0 where there is nothing. Any other error raises.
+
+    Not `Path.exists()`, `is_file()` or `is_dir()`: since Python 3.14 they answer
+    `False` for a path this process may not look at. A delete would then record
+    a page as deleted while its file is still there.
+    """
+    try:
+        return path.stat(follow_symlinks=follow_symlinks).st_mode
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
+            return 0
+        raise
+    except ValueError:  # a name no file can have, such as one with a NUL
+        return 0
+
+
 def _walk_tree(top: Path) -> Iterator[tuple[Path, list[str], list[str]]]:
     """`Path.walk()`, which Python 3.11 does not have. Folder names removed from
     the first list are not entered, and a folder that cannot be listed raises."""
@@ -1583,9 +1600,9 @@ class LocalFileStorage(WikiStorage):
         otherwise-fine root).
         """
         try:
-            exists = path.exists()
-            is_dangling_symlink = not exists and path.is_symlink()
-            is_usable = not (exists and not path.is_dir()) and not is_dangling_symlink
+            mode = _mode(path)
+            is_dangling_symlink = not mode and stat.S_ISLNK(_mode(path, follow_symlinks=False))
+            is_usable = not (mode and not stat.S_ISDIR(mode)) and not is_dangling_symlink
         except OSError as exc:
             logger.error("%s (%s): permission/OS error while checking it: %s", label, path, exc)
             raise StorageMisconfiguredError from exc
@@ -1658,7 +1675,7 @@ class LocalFileStorage(WikiStorage):
         # it. Checked together, not as two separate `if`s each raising
         # immediately, so a directory missing BOTH bits gets one clear
         # log line naming both, not just whichever check happened first.
-        if exists:
+        if mode:
             missing_perms = [
                 perm_name
                 for perm_flag, perm_name in ((os.W_OK, "writable (W_OK)"), (os.X_OK, "traversable (X_OK)"))
@@ -1918,7 +1935,7 @@ class LocalFileStorage(WikiStorage):
         for part in parts:
             literal_prefix = literal_prefix / part
             try:
-                is_dangling = literal_prefix.is_symlink() and not literal_prefix.exists()
+                is_dangling = stat.S_ISLNK(_mode(literal_prefix, follow_symlinks=False)) and not _mode(literal_prefix)
             except OSError:
                 # Deliberately NOT re-raised as StorageAccessError here --
                 # unlike `_safe_exists()`'s own identical-looking guard,
@@ -2209,12 +2226,12 @@ class LocalFileStorage(WikiStorage):
 
     @staticmethod
     def _safe_exists(fs_path: Path, rel_path: str) -> bool:
-        """`fs_path.is_file()`, but with the OS errors `Path.is_file()` can
+        """Whether `fs_path` is a file, with the OS errors `_mode()` can
         still raise turned into a clear, mapped `StorageAccessError`
         instead of an unhandled crash.
 
-        `Path.exists()`/`Path.is_file()` only swallow OSErrors shaped like
-        "doesn't exist" (ENOENT/ENOTDIR/EBADF/ELOOP) -- they re-raise
+        `_mode()` only swallows OSErrors shaped like
+        "doesn't exist" (ENOENT/ENOTDIR/EBADF/ELOOP) -- it re-raises
         everything else, including `PermissionError` (EACCES) from a
         containing directory with restrictive permissions. A realistic
         scenario, not a contrived one: this module's own docstring above
@@ -2248,7 +2265,7 @@ class LocalFileStorage(WikiStorage):
         round 13).
         """
         try:
-            return fs_path.is_file()
+            return stat.S_ISREG(_mode(fs_path))
         except OSError as exc:
             logger.error("Permission/OS error checking %r: %s", rel_path, exc)
             raise StorageAccessError(rel_path) from exc
@@ -2369,13 +2386,13 @@ class LocalFileStorage(WikiStorage):
         try:
             for i in range(1, len(rel_parts)):
                 ancestor = self.root.joinpath(*rel_parts[:i])
-                if ancestor.exists() and not ancestor.is_dir():
+                if (mode := _mode(ancestor)) and not stat.S_ISDIR(mode):
                     raise InvalidPagePathError(
                         rel_path,
                         f"path collides with an existing page at {'/'.join(rel_parts[:i])!r} "
                         "(used here as a directory prefix)",
                     )
-            if page_path.is_dir():
+            if stat.S_ISDIR(_mode(page_path)):
                 raise InvalidPagePathError(
                     rel_path,
                     f"path collides with another page nested underneath it (e.g. {rel_path}/some-other-page.md)",
@@ -2648,7 +2665,7 @@ class LocalFileStorage(WikiStorage):
             segment = parts[i - 1]
             ancestor = self.root.joinpath(*parts[:i])
             try:
-                if ancestor.exists():
+                if _mode(ancestor):
                     continue
             except OSError as exc:
                 logger.error(
@@ -2833,14 +2850,14 @@ class LocalFileStorage(WikiStorage):
         try:
             for i in range(1, len(history_rel_parts)):
                 ancestor = history_root.joinpath(*history_rel_parts[:i])
-                if ancestor.exists() and not ancestor.is_dir():
+                if (mode := _mode(ancestor)) and not stat.S_ISDIR(mode):
                     raise InvalidPagePathError(
                         rel_path,
                         "path's history location collides with an existing page's history "
                         f"file at {'/'.join(history_rel_parts[:i])!r} (under the history tree, "
                         "used here as a directory prefix)",
                     )
-            if self._history_fs_path(rel_path).is_dir():
+            if stat.S_ISDIR(_mode(self._history_fs_path(rel_path))):
                 raise InvalidPagePathError(
                     rel_path,
                     "path's history location collides with another page's history nested underneath it",
@@ -3961,7 +3978,7 @@ class LocalFileStorage(WikiStorage):
             # (the WHOLE wiki listing / sidebar, hit on nearly every
             # route), the crash here was strictly worse: one colliding
             # page broke the entire site's page listing, not just itself.
-            if not history_path.is_file():
+            if not stat.S_ISREG(_mode(history_path)):
                 return {}
         except OSError:
             # Degrades to "no metadata" rather than raising a
@@ -4080,7 +4097,7 @@ class LocalFileStorage(WikiStorage):
                         "_head_meta: failed to close history file handle for %s; treating as unknown",
                         history_path,
                     )
-                    return {}
+                    entries = []
         if not entries:
             return {}
         if _log_has_corrupted_entry(entries):
@@ -4272,7 +4289,7 @@ class LocalFileStorage(WikiStorage):
             # scope for a POC) but it shrinks the window to the absolute
             # minimum this architecture allows: everything between this
             # `stat()` and the `replace()` syscall two lines below.
-            if path.is_file():
+            if stat.S_ISREG(_mode(path)):
                 LocalFileStorage._refuse_if_hard_linked(path, rel_path)
                 # Preserves the destination's existing POSIX permission
                 # bits onto `tmp_path` before the rename -- found auditing
@@ -4711,7 +4728,7 @@ class LocalFileStorage(WikiStorage):
         # is broken.
         try:
             fs_path = self.resolve_readable_path(posixpath.normpath(candidate))
-            if not fs_path.is_file():
+            if not stat.S_ISREG(_mode(fs_path)):
                 return set()
             stat_result = fs_path.stat()
         except (InvalidPagePathError, OSError, ValueError):
@@ -4906,7 +4923,7 @@ class LocalFileStorage(WikiStorage):
         self._check_history_dir_is_usable()
         history_root = self.root / self.history_dirname
         try:
-            if not history_root.is_dir():
+            if not stat.S_ISDIR(_mode(history_root)):
                 return []
             history_resolved = history_root.resolve()
         except OSError as exc:
@@ -4950,7 +4967,7 @@ class LocalFileStorage(WikiStorage):
             if any(segment.startswith(".") for segment in rel.split("/")):
                 continue
             try:
-                if not fs_path.is_file():
+                if not stat.S_ISREG(_mode(fs_path)):
                     continue
                 # Resolved UNCONDITIONALLY rather than only when the leaf is
                 # itself a symlink, matching `_list_vault_paths()`. Measured,
@@ -5443,7 +5460,7 @@ class LocalFileStorage(WikiStorage):
         # and keeps this method's failure mode consistent with every other
         # entry point on this class.
         try:
-            root_exists = self.root.exists()
+            root_exists = _mode(self.root) != 0
         except OSError as exc:
             logger.error("WIKI_ROOT (%s): permission/OS error while checking it: %s", self.root, exc)
             raise StorageMisconfiguredError from exc
@@ -5649,7 +5666,7 @@ class LocalFileStorage(WikiStorage):
                 # get_link_graph()/tag_view()/get_recent_changes().
                 continue
             try:
-                is_real_file = fs_path.is_file()
+                is_real_file = stat.S_ISREG(_mode(fs_path))
             except OSError as exc:
                 # Every OTHER `.is_file()`/`.exists()` call in this class
                 # is guarded against OSError (_safe_exists() itself, this
@@ -5659,7 +5676,7 @@ class LocalFileStorage(WikiStorage):
                 # history_path.is_file()) -- this per-entry check, added
                 # in round 13 alongside the directory-collision filter
                 # below, was the one remaining unguarded copy (found
-                # auditing this in round 18). `.is_file()` only swallows
+                # auditing this in round 18). `_mode()` only swallows
                 # OSErrors shaped like "doesn't exist" and re-raises
                 # everything else, including PermissionError from a
                 # containing directory whose access changes in the narrow
