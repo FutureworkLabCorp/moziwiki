@@ -16,7 +16,7 @@ from fastapi import Depends, Header, HTTPException
 from moziwiki.config import Settings, _has_control_character, get_settings
 from moziwiki.storage.base import WikiStorage
 from moziwiki.storage.git import GitFileStorage, is_git_root
-from moziwiki.storage.local import LocalFileStorage
+from moziwiki.storage.local import LocalFileStorage, _mode
 from moziwiki.storage.rcs import GnuRcs, RcsFileStorage, RcsLite, has_rcs_history
 
 
@@ -24,7 +24,7 @@ from moziwiki.storage.rcs import GnuRcs, RcsFileStorage, RcsLite, has_rcs_histor
 def _local_storage(root: str, history_dirname: str, engine: str, rcs_dir: str) -> LocalFileStorage:
     if engine == "auto":
         # An existing history wins, so a vault someone also keeps in git does not lose it from view.
-        if (Path(root) / history_dirname).exists():
+        if _mode(Path(root) / history_dirname):
             engine = "srcs"
         elif has_rcs_history(Path(root), rcs_dir):
             engine = "rcslite"

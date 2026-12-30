@@ -1587,7 +1587,7 @@ class LocalFileStorage(WikiStorage):
         `mkdir(parents=True)` as needed); this only catches "`path` exists
         but is the wrong kind of thing."
 
-        `path.exists()`/`.is_dir()`/`.is_symlink()` are wrapped in
+        The `_mode()` calls are wrapped in
         `try`/`except OSError` here rather than going through
         `_safe_exists()` (used everywhere else in this class for the
         identical reason): a `PermissionError` here means the check for
@@ -2239,8 +2239,8 @@ class LocalFileStorage(WikiStorage):
         `WIKI_ROOT` as a normal, supported case. Found auditing this in
         round 10: round 9 already fixed the identical gap one router over,
         in `routers/assets.py`'s asset-serving route -- every method below
-        that calls `.exists()`/`.is_file()` on a page/history path goes
-        through this instead of calling it directly, so that fix now
+        that looks for a page/history path goes
+        through this instead of calling `_mode()` directly, so that fix now
         covers the core storage methods too, not just asset serving.
 
         `.is_file()`, not the bare `.exists()` this originally shipped
@@ -2326,6 +2326,19 @@ class LocalFileStorage(WikiStorage):
             except OSError:
                 return
             current = current.parent
+
+    @staticmethod
+    def _refuse_if_folder_takes_no_writes(page_path: Path, rel_path: str) -> None:
+        """Before the history is written, because a commit cannot be undone.
+
+        `os.access()` does not see every reason a write can fail, so the
+        handling after the commit stays."""
+        folder = page_path.parent
+        while not _mode(folder):
+            folder = folder.parent
+        if not os.access(folder, os.W_OK | os.X_OK):
+            logger.error("%s cannot be written: this process may not write to %s", rel_path, folder)
+            raise InvalidPagePathError(rel_path, "filesystem rejected this path (see server logs)")
 
     def _check_no_directory_collision(self, rel_path: str, page_path: Path, *, caller: str) -> None:
         """Refuses a write whose LIVE path collides, in either direction,
@@ -6003,6 +6016,7 @@ class LocalFileStorage(WikiStorage):
             # each carrying its own, easy-to-drift copy of the same
             # distinction.
             page_exists_live = self._safe_exists(page_path, rel_path)
+            self._refuse_if_folder_takes_no_writes(page_path, rel_path)
             if page_exists_live:
                 # Checked as early as possible -- before any precondition
                 # gate, commit, or write -- see _refuse_if_hard_linked's
@@ -6773,6 +6787,7 @@ class LocalFileStorage(WikiStorage):
             # resource states on the identical page.
             page_exists_live = self._safe_exists(page_path, rel_path)
             if page_exists_live:
+                self._refuse_if_folder_takes_no_writes(page_path, rel_path)
                 # Checked as early as possible -- before If-Match is even
                 # evaluated, let alone any commit/unlink -- same fix and
                 # reasoning as write_page()'s own identical call (see

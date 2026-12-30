@@ -54,6 +54,7 @@ from moziwiki.storage.local import (
     _is_page_filename,
     _live_file_unchanged,
     _LiveFileWitness,
+    _mode,
     _normalized_expected_version,
     _without_cr,
 )
@@ -102,7 +103,7 @@ def _parse_log(output: str) -> list[_Commit]:
 
 
 def is_git_root(root: Path) -> bool:
-    return (root / ".git").exists()
+    return _mode(root / ".git") != 0
 
 
 class GitFileStorage(LocalFileStorage):
