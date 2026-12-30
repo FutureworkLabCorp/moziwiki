@@ -763,10 +763,10 @@ def test_check_root_is_usable_raises_storage_misconfigured_on_permission_denied(
     `tmp_path`, since actually locking out an ancestor directory would also
     block pytest's own tmp_path cleanup."""
 
-    def _raise(self: Path) -> bool:
+    def _raise(path: Path, **kwargs: bool) -> int:
         raise PermissionError("[Errno 13] Permission denied")
 
-    monkeypatch.setattr(Path, "exists", _raise)
+    monkeypatch.setattr(local_storage, "_mode", _raise)
 
     with pytest.raises(StorageMisconfiguredError):
         storage.list_page_paths()
@@ -903,32 +903,32 @@ def test_list_page_paths_second_root_exists_check_also_raises_storage_misconfigu
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Regression test for a confirmed round-11 audit finding:
-    `list_page_paths()` calls `self.root.exists()` a *second* time (after
+    `list_page_paths()` looks for `self.root` a *second* time (after
     `_check_root_is_usable()`'s own, separately-fixed call) to decide
     whether to short-circuit to `[]` for a not-yet-created root -- this
     second call was still unguarded, so a permission error landing in the
     narrow window between the two calls (or a symlink loop that only
     manifests non-deterministically) could still crash the request with a
     raw, uncaught OSError. Simulated here by making only the *second* call
-    to `Path.exists()` on `self.root` raise -- the first (inside
+    to `_mode()` on `self.root` raise -- the first (inside
     `_check_root_is_usable()`) succeeds normally, isolating this specific
     call site from the one covered by the test above."""
     call_count = 0
-    real_exists = Path.exists
+    real_mode = local_storage._mode
 
-    def _raise_on_second_call(self: Path) -> bool:
+    def _raise_on_second_call(path: Path, **kwargs: bool) -> int:
         nonlocal call_count
-        if self == storage.root:
+        if path == storage.root:
             call_count += 1
             if call_count == 2:
                 raise PermissionError("[Errno 13] Permission denied")
-        return real_exists(self)
+        return real_mode(path, **kwargs)
 
-    monkeypatch.setattr(Path, "exists", _raise_on_second_call)
+    monkeypatch.setattr(local_storage, "_mode", _raise_on_second_call)
 
     with pytest.raises(StorageMisconfiguredError):
         storage.list_page_paths()
-    assert call_count == 2, "test setup didn't isolate the second self.root.exists() call as intended"
+    assert call_count == 2, "test setup didn't isolate the second look at self.root as intended"
 
 
 # -- regression tests for round-12 audit findings ------------------------
@@ -1913,16 +1913,37 @@ def test_list_page_paths_per_entry_is_file_permission_error_raises_storage_acces
     StorageAccessError."""
     storage.write_page("a.md", "content\n", author="alice")
 
-    real_is_file = Path.is_file
+    real_mode = local_storage._mode
 
-    def flaky_is_file(self):
-        if self.name == "a.md":
+    def flaky_mode(path: Path, **kwargs: bool) -> int:
+        if path.name == "a.md":
             raise PermissionError("simulated TOCTOU permission error")
-        return real_is_file(self)
+        return real_mode(path, **kwargs)
 
-    monkeypatch.setattr(Path, "is_file", flaky_is_file)
+    monkeypatch.setattr(local_storage, "_mode", flaky_mode)
     with pytest.raises(StorageAccessError):
         storage.list_page_paths()
+
+
+def test_a_page_that_cannot_be_looked_at_is_not_a_missing_page(storage: LocalFileStorage) -> None:
+    """`Path.is_file()` answers `False` for one since Python 3.14. Taken for
+    "missing", a delete and a create both wrote to the history of a page whose
+    file they never touched."""
+    storage.write_page("sub/a.md", "x\n", author="alice")
+    history = storage.root / ".srcs" / "sub" / "a.md.srcs"
+    before = history.read_bytes()
+    (storage.root / "sub").chmod(0o444)  # its names can be read, its files cannot
+    try:
+        for call in (
+            lambda: storage.delete_page("sub/a.md", author="bob"),
+            lambda: storage.write_page("sub/a.md", "y\n", author="bob", if_none_match="*"),
+            storage.list_page_paths,
+        ):
+            with pytest.raises(StorageAccessError):
+                call()
+    finally:
+        (storage.root / "sub").chmod(0o755)
+    assert history.read_bytes() == before
 
 
 def test_a_link_to_a_folder_is_neither_a_page_nor_entered(storage: LocalFileStorage) -> None:
@@ -5720,14 +5741,14 @@ def test_list_asset_paths_permission_error_raises_storage_access_error(
     storage.root.mkdir(parents=True, exist_ok=True)
     (storage.root / "photo.png").write_bytes(b"png")
 
-    real_is_file = Path.is_file
+    real_mode = local_storage._mode
 
-    def flaky_is_file(self):
-        if self.name == "photo.png":
+    def flaky_mode(path: Path, **kwargs: bool) -> int:
+        if path.name == "photo.png":
             raise PermissionError("simulated TOCTOU permission error")
-        return real_is_file(self)
+        return real_mode(path, **kwargs)
 
-    monkeypatch.setattr(Path, "is_file", flaky_is_file)
+    monkeypatch.setattr(local_storage, "_mode", flaky_mode)
     with pytest.raises(StorageAccessError):
         storage.list_asset_paths()
 
@@ -6260,14 +6281,14 @@ def test_list_history_paths_per_entry_permission_error_raises_rather_than_shrink
     so a page genuinely gone from the vault goes unreported while the report
     still calls itself complete."""
     storage.write_page("real.md", "x\n", author="alice")
-    real_is_file = Path.is_file
+    real_mode = local_storage._mode
 
-    def flaky_is_file(self: Path) -> bool:
-        if self.name == "real.md.srcs":
+    def flaky_mode(path: Path, **kwargs: bool) -> int:
+        if path.name == "real.md.srcs":
             raise PermissionError("simulated TOCTOU permission error")
-        return real_is_file(self)
+        return real_mode(path, **kwargs)
 
-    monkeypatch.setattr(Path, "is_file", flaky_is_file)
+    monkeypatch.setattr(local_storage, "_mode", flaky_mode)
 
     with pytest.raises(StorageAccessError):
         storage.list_history_paths()
@@ -6379,14 +6400,14 @@ def test_list_history_paths_maps_an_os_error_on_the_history_root_to_misconfigure
     what this pins is that it surfaces as `StorageMisconfiguredError` rather
     than a bare `OSError` escaping into a raw 500."""
     storage.write_page("real.md", "x\n", author="alice")
-    real_is_dir = Path.is_dir
+    real_mode = local_storage._mode
 
-    def flaky_is_dir(self: Path) -> bool:
-        if self.name == ".srcs":
+    def flaky_mode(path: Path, **kwargs: bool) -> int:
+        if path.name == ".srcs":
             raise OSError("simulated TOCTOU")
-        return real_is_dir(self)
+        return real_mode(path, **kwargs)
 
-    monkeypatch.setattr(Path, "is_dir", flaky_is_dir)
+    monkeypatch.setattr(local_storage, "_mode", flaky_mode)
 
     with pytest.raises(StorageMisconfiguredError):
         storage.list_history_paths()
@@ -8431,14 +8452,14 @@ def test_directory_collision_os_error_is_logged_against_the_caller_that_hit_it(
     is the only diagnostic these paths have."""
     storage.write_page("Old.md", "content\n", author="alice")
 
-    real_is_dir = Path.is_dir
+    real_mode = local_storage._mode
 
-    def flaky_is_dir(self, *args, **kwargs):
-        if self.name == "New.md":
+    def flaky_mode(path: Path, **kwargs: bool) -> int:
+        if path.name == "New.md":
             raise PermissionError(13, "simulated permission denied")
-        return real_is_dir(self, *args, **kwargs)
+        return real_mode(path, **kwargs)
 
-    monkeypatch.setattr(Path, "is_dir", flaky_is_dir)
+    monkeypatch.setattr(local_storage, "_mode", flaky_mode)
     with caplog.at_level(logging.ERROR), pytest.raises(StorageAccessError):
         storage.move_page("Old.md", "New.md", author="alice")
 
