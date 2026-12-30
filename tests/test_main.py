@@ -643,12 +643,30 @@ def test_every_markup_call_is_a_declared_trust_boundary() -> None:
             if not call.search(line):
                 continue
             where = source.relative_to(root)
+            if where.parts[0] in ("plugins.py", "plugin"):
+                continue  # held to `test_plugins_wrap_only_literals_in_markup`
             if where.as_posix() != "templating.py":
                 offenders.append(f"{where}:{number} builds Markup outside the template layer")
             elif "noqa: S704" not in line:
                 offenders.append(f"{where}:{number} builds Markup with no S704 justification")
 
     assert offenders == [], offenders
+
+
+def test_plugins_wrap_only_literals_in_markup() -> None:
+    """A plugin builds HTML, so `Markup` is its tool. Around a literal it is
+    safe, and `.format()` escapes what goes in; around a value it is not."""
+    import ast
+
+    root = Path(__file__).resolve().parent.parent / "src" / "moziwiki" / "moziwiki"
+    calls = [
+        (source.name, call)
+        for source in (root / "plugins.py", *(root / "plugin").glob("*.py"))
+        for call in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "Markup"
+    ]
+    assert calls
+    assert [(name, call.lineno) for name, call in calls if not isinstance(call.args[0], ast.Constant)] == []
 
 
 def test_every_safe_filter_in_a_template_is_argued_for() -> None:

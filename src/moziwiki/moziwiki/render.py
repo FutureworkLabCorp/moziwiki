@@ -45,7 +45,10 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable
+from functools import partial
 from html import escape
+from itertools import groupby
 from urllib.parse import quote, unquote
 
 import mistune
@@ -60,6 +63,8 @@ from moziwiki.markup import (
 from moziwiki.markup import (
     COMBINING_MARK_CHAR_CLASS_RANGES,
     EMBED_BLOCK_PATTERN,
+    MACRO_BLOCK_PATTERN,
+    MACRO_PATTERN,
     WIKILINK_TEXT_DISPLAY,
     WIKILINK_TEXT_HEADING,
     AliasIndex,
@@ -96,6 +101,7 @@ from moziwiki.markup import (
 from moziwiki.markup import (
     VIDEO_EXTENSIONS as _MARKUP_VIDEO_EXTENSIONS,
 )
+from moziwiki.plugins import Wiki
 
 # "math" renders $inline$/$$block$$ math wrapped in \(...\)/$$...$$ delimiters
 # (already HTML-escaped by mistune itself — no new Python dependency), left
@@ -999,7 +1005,11 @@ def _make_embed_block_renderer(
             fragment,
             known_paths,
             embed=_EmbedContext(
-                source=ctx.source, stack=(*ctx.stack, key), body=source_body, expansions=ctx.expansions
+                source=ctx.source,
+                stack=(*ctx.stack, key),
+                body=source_body,
+                expansions=ctx.expansions,
+                wiki=ctx.wiki,
             ),
             used_ids=used_ids,
             id_counters=id_counters,
@@ -1014,6 +1024,43 @@ def _make_embed_block_renderer(
         return f'<div class="wiki-embed">{inner}</div>\n'
 
     return render_embed_block
+
+
+def _macro_call(m: re.Match[str]) -> dict[str, str]:
+    return {"macro": m.group("macro_name"), "args": m.group("macro_args")}
+
+
+def _parse_macro(inline, m, state) -> int:
+    state.append_token({"type": "wikimacro", "raw": m.group(0), "attrs": _macro_call(m)})
+    return m.end()
+
+
+def _parse_macro_block(block, m, state) -> int:
+    state.append_token({"type": "wikimacro_block", "raw": m.group(0).strip(), "attrs": _macro_call(m)})
+    return m.end() + 1
+
+
+def _macro_plugin(wiki: Wiki | None, render_plain: Callable[[str], str]):
+    """The mistune plugin that answers macro calls with `wiki`'s plugins."""
+
+    def render_macro(renderer, raw: str, macro: str, args: str) -> str:
+        if wiki and wiki.find(macro, "macro"):
+            return wiki.run(macro, "macro", args, render_plain, inline=True)
+        return escape(raw)
+
+    def render_macro_block(renderer, raw: str, macro: str, args: str) -> str:
+        if wiki and wiki.find(macro, "macro"):
+            return wiki.run(macro, "macro", args, render_plain)
+        return f"<p>{escape(raw)}</p>\n"
+
+    def plugin(md: mistune.Markdown) -> None:
+        md.inline.register("wikimacro", MACRO_PATTERN, _parse_macro, before="link")
+        # `before="table"` for the reason `embed_block_plugin` gives.
+        md.block.register("wikimacro_block", MACRO_BLOCK_PATTERN, _parse_macro_block, before="table")
+        md.renderer.register("wikimacro", render_macro)
+        md.renderer.register("wikimacro_block", render_macro_block)
+
+    return plugin
 
 
 def _parse_tag(inline, m, state) -> int:
@@ -1440,6 +1487,25 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
     path_index: dict[str, list[str]] | None = None
     alias_index: AliasIndex = None
     asset_index: dict[str, list[str]] | None = None
+    wiki: Wiki | None = None
+    render_plain: Callable[[str], str] | None = None
+
+    def render_token(self, token: dict, state) -> str:
+        # The block rule for macros is a top-level one. Alone in a paragraph of
+        # a quote or a list item, a macro may show a list just as well.
+        children = token.get("children") or []
+        if self.wiki and token["type"] in ("paragraph", "block_text"):
+            # What a reader sees, line by line: a comment leaves no token, only the blanks around it.
+            shown = (c for c in children if c["type"] != "text" or c["raw"].strip(" \t\n\r\f\v"))
+            by_line = groupby(shown, key=lambda c: c["type"] in ("softbreak", "linebreak"))
+            lines = [list(line) for is_break, line in by_line if not is_break]
+            if lines and all(len(line) == 1 and line[0]["type"] == "wikimacro" for line in lines):
+                html = "".join(
+                    super(WikiHTMLRenderer, self).render_token({**c, "type": "wikimacro_block"}, state) for [c] in lines
+                )
+                block_id = token.get("attrs", {}).get("id")
+                return f'<div id="{escape(block_id)}">\n{html}</div>\n' if block_id else html
+        return super().render_token(token, state)
 
     def _asset_url(self, url: str) -> str:
         """`url`, or the `/assets/` URL of the attachment it names in the vault."""
@@ -1483,7 +1549,10 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
         ```mermaid, ```Mermaid and ```mermaid title=x all count -- matching
         how the base implementation derives its own `language-` class.
         """
-        if info and info.strip().split(None, 1)[0].lower() == "mermaid":
+        name = info.strip().split(None, 1)[0] if info and info.strip() else ""
+        if self.wiki and self.wiki.find(name, "processor"):
+            return self.wiki.run(name, "processor", code, self.render_plain)
+        if name.lower() == "mermaid":
             return f"{MERMAID_BLOCK_MARKER}{escape(code)}</pre>\n"
         return super().block_code(code, info)
 
@@ -1540,9 +1609,12 @@ class _EmbedContext:
     bounded BREADTH, and a same-document `![[#Heading]]` never reaches `source`
     at all -- so a caller budgeting by bytes read (the orphan scan) could not
     see it. None means unbounded, which is what ordinary page rendering uses.
+
+    `wiki` is what plugins are called with and found in. Without one, macros
+    and plugin fences stay the text they are.
     """
 
-    __slots__ = ("source", "stack", "body", "expansions")
+    __slots__ = ("source", "stack", "body", "expansions", "wiki")
 
     def __init__(
         self,
@@ -1550,8 +1622,10 @@ class _EmbedContext:
         stack: tuple[str, ...] = (),
         body: str = "",
         expansions: list[int] | None = None,
+        wiki: Wiki | None = None,
     ) -> None:
         self.source = source
+        self.wiki = wiki
         self.stack = stack
         self.expansions = expansions
         # The document currently being rendered, so a same-note embed
@@ -1896,6 +1970,16 @@ def build_markdown(
 
     renderer = WikiHTMLRenderer(escape=True)
     renderer.path_index, renderer.alias_index, renderer.asset_index = path_index, alias_index, asset_index
+    # Without a `wiki`, so what a plugin writes cannot call one.
+    render_plain = partial(
+        render_page_html,
+        known_paths=known_paths,
+        used_ids=used_ids,
+        id_counters=id_counters,
+        alias_index=alias_index,
+        prebuilt_indexes=(path_index, asset_index),
+    )
+    renderer.wiki, renderer.render_plain = embed_ctx.wiki, render_plain
     md = mistune.create_markdown(
         # WikiHTMLRenderer, not the default "html" -> HTMLRenderer(escape=True)
         # shorthand: blockref.py's paragraph-id support and this module's own
@@ -1926,6 +2010,7 @@ def build_markdown(
             embed_plugin,
             tag_plugin,
             comment_plugin,
+            _macro_plugin(embed_ctx.wiki, render_plain),
         ],
     )
     # Order matters here, not just for readability: before_render_hooks run
@@ -1991,7 +2076,9 @@ def render_page_html(
     ctx = embed if embed is not None else _EmbedContext()
     # `body` is what a same-note `![[#Heading]]` slices its section out of, so
     # the context always carries the document currently being rendered.
-    ctx = _EmbedContext(source=ctx.source, stack=ctx.stack, body=ctx.body or body, expansions=ctx.expansions)
+    ctx = _EmbedContext(
+        source=ctx.source, stack=ctx.stack, body=ctx.body or body, expansions=ctx.expansions, wiki=ctx.wiki
+    )
     md = build_markdown(
         known_paths,
         embed=ctx,
@@ -2008,7 +2095,7 @@ class EmbedExpansionsExhausted(Exception):  # noqa: N818 -- a signal, not an err
     """A capped render hit its expansion limit. Only raised when a cap is set."""
 
 
-def embed_context(source, max_expansions: int | None = None) -> _EmbedContext:
+def embed_context(source, max_expansions: int | None = None, wiki: Wiki | None = None) -> _EmbedContext:
     """Public constructor for the transclusion context -- `routers/views.py`
     passes a `source(path) -> str | None` reader backed by `WikiStorage`.
 
@@ -2016,5 +2103,7 @@ def embed_context(source, max_expansions: int | None = None) -> _EmbedContext:
     ordinary page rendering; the orphan scan passes one because it renders every
     page in the vault and a byte budget on the SOURCE cannot see a same-document
     `![[#Heading]]`, which never consults the source at all.
+
+    `wiki` turns the plugins on. The orphan scan leaves them off.
     """
-    return _EmbedContext(source=source, expansions=None if max_expansions is None else [max_expansions])
+    return _EmbedContext(source=source, expansions=None if max_expansions is None else [max_expansions], wiki=wiki)

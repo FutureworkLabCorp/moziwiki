@@ -4,6 +4,7 @@ A small wiki server over a folder of Markdown files. There is no database and no
 
 - Opens a GitHub Wiki checkout as it is: `[text](Page)`, `[[text|Page]]`, relative images.
 - Reads Obsidian Markdown: `[[wikilinks]]`, aliases, embeds, callouts, block references, tags, math and Mermaid diagrams.
+- Macros such as `<<TitleIndex()>>` and `<<RecentChanges(10)>>`, and your own as one Python file each.
 - History, diffs, backlinks, recent changes, link graph and full-text search.
 - A browser editor with live preview, a JSON API, and an optional MCP server for AI agents.
 
@@ -38,10 +39,31 @@ Settings are environment variables, also read from `.env` in the working directo
 | `WIKI_ENGINE` | `auto` | What keeps history: `srcs` (SimpleRCS), `git`, `rcs` (the GNU RCS commands), `rcslite` (the same files, in Python), or `auto` (whichever the folder already has, else `srcs`) |
 | `WIKI_RCS_DIR` | `RCS` | Name of the folder that holds RCS files, beside the pages |
 | `WIKI_DEFAULT_AUTHOR` | `anonymous` | Author of an edit saved without a name; `Name <mail>` is accepted |
+| `WIKI_PLUGIN_DIR` | unset | Folder of your own plugins, outside `WIKI_ROOT` |
 | `WIKI_ALLOW_UPLOAD` | `true` | Whether attachments can be uploaded |
 | `WIKI_MCP_TOKEN` | unset | Mounts the MCP server at `/mcp` when set |
 
 [All settings](https://github.com/FutureworkLabCorp/moziwiki/blob/main/.env.example)
+
+## Plugins
+
+| In a page | Shows |
+|---|---|
+| `<<TitleIndex()>>`, `<<TitleIndex(A)>>` | Every page under its first letter, or one letter's |
+| `<<PageList(Plan)>>` | Pages with `Plan` in their name |
+| `<<RecentChanges(10)>>` | The pages changed last, by day |
+| `<<PageCount()>>` | How many pages there are |
+| a ```` ```table ```` fence | Comma-separated lines as a table, the first one its headings |
+
+A plugin is one file in `WIKI_PLUGIN_DIR`, called by the file's name. `macro` answers `<<Hello(...)>>`; `processor` gets the text of a ```` ```Hello ```` fence.
+
+```python
+# Hello.py
+def macro(wiki, args):
+    return f"Hello **{args}**, this is [[{wiki.path}]]."
+```
+
+What it returns is Markdown. For HTML, return `markupsafe.Markup`, and put values in with `Markup("<b>{}</b>").format(value)`, which escapes them. `wiki` has `pages`, `changes`, `path`, `storage` and `link(path)`. A macro that shows a list goes on a line of its own, or alone in a paragraph of a quote or list item. Restart the server after changing a plugin.
 
 ## License
 

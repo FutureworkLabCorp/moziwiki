@@ -20,6 +20,7 @@ from moziwiki import __version__, templating
 from moziwiki.config import Settings, get_settings
 from moziwiki.dependencies import _local_storage, get_storage
 from moziwiki.errors import register_exception_handlers
+from moziwiki.plugins import load
 from moziwiki.routers.assets import router as assets_router
 from moziwiki.routers.pages import router as pages_router
 from moziwiki.routers.views import router as views_router
@@ -154,6 +155,8 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # whoever next reorders this file. It's `lru_cache`d, so this is
         # the same object, not a second validation pass.
         settings = get_settings()
+        # Here so that a plugin that cannot be loaded is in the log from the start.
+        load(settings.plugin_dir)
         if settings.mcp_token:
             await stack.enter_async_context(mcp_session_manager())
         if settings.reconcile_on_startup:

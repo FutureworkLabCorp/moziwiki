@@ -6,7 +6,9 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from moziwiki import markup, render
+from moziwiki.config import Settings, get_settings
 from moziwiki.dependencies import get_storage
+from moziwiki.plugins import Wiki, load
 from moziwiki.render_inputs import MAX_EMBED_EXPANSIONS, asset_paths, embed_source
 from moziwiki.schemas import (
     AmbiguousTargetRead,
@@ -157,6 +159,7 @@ def check_links(
 def preview(
     body: PreviewRequest,
     storage: Annotated[WikiStorage, Depends(get_storage)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> PreviewRead:
     """Renders markdown that has not been saved yet, for the browser editor's
     live preview pane.
@@ -195,7 +198,9 @@ def preview(
         html = render.render_page_html(
             body_md,
             storage.list_page_paths(),
-            embed=render.embed_context(embed_source(storage), MAX_EMBED_EXPANSIONS),
+            embed=render.embed_context(
+                embed_source(storage), MAX_EMBED_EXPANSIONS, Wiki(storage, body.path, load(settings.plugin_dir))
+            ),
             alias_index=storage.alias_index(),
             asset_paths=asset_paths(storage),
         )

@@ -112,9 +112,16 @@ EMBED_BLOCK_PATTERN = (
     r"(?:\|(?P<eb_display>" + WIKILINK_TEXT_DISPLAY + r"*))?\]\][ \t]*$"
 )
 
-#: `EMBED_BLOCK_PATTERN` compiled for a SINGLE line (no `re.M`) -- what the
-#: chunk splitter asks of each line in turn.
-_EMBED_BLOCK_LINE_RE = re.compile(EMBED_BLOCK_PATTERN)
+#: A macro call, `<<RecentChanges(10)>>` (`plugins.py`), spelled as MoinMoin and
+#: Gollum do. The parentheses are required: GitHub reads a bare `<<TOC>>` as an
+#: HTML tag and drops it. What they hold is the plugin's, so no link or tag is
+#: in there. It has no `<` or `>`, which keeps a run of unclosed calls linear.
+MACRO_PATTERN = r"<<(?P<macro_name>[^\W\d_]\w*)\((?P<macro_args>[^<>\n]*)\)>>"
+MACRO_BLOCK_PATTERN = r"^ {0,3}" + MACRO_PATTERN + r"[ \t]*$"
+
+#: The two whole-line block rules, compiled for a SINGLE line (no `re.M`) --
+#: what the chunk splitter asks of each line in turn.
+_EMBED_BLOCK_LINE_RE = re.compile(f"{EMBED_BLOCK_PATTERN}|{MACRO_BLOCK_PATTERN}")
 
 # Kept in sync with render.py's own identical `_COMMENT_PATTERN` -- can't
 # just import it from there (render.py already imports FROM this module,
@@ -232,7 +239,7 @@ _INLINE_HTML_RE = re.compile(INLINE_HTML)
 # there on purpose: both mean the same thing to this scanner, an opaque
 # span with no live wikilink or tag possible inside it.
 _SCAN_RE = re.compile(
-    _WIKILINK_RE.pattern + "|" + _COMMENT_RE.pattern + "|" + _MATH_RE.pattern + "|" + _INLINE_HTML_RE.pattern,
+    "|".join((_WIKILINK_RE.pattern, _COMMENT_RE.pattern, _MATH_RE.pattern, _INLINE_HTML_RE.pattern, MACRO_PATTERN)),
 )
 
 

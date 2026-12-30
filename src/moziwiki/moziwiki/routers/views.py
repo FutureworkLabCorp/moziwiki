@@ -122,6 +122,7 @@ from moziwiki import (
 )
 from moziwiki.config import Settings, get_settings
 from moziwiki.dependencies import get_storage
+from moziwiki.plugins import Wiki, load
 from moziwiki.render_diff import diff_rendered
 from moziwiki.render_inputs import MAX_EMBED_EXPANSIONS, asset_paths, embed_source
 from moziwiki.routers.pages import _clarify_error_for_malformed_version
@@ -1069,6 +1070,7 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
     request: Request,
     path: str,
     storage: Annotated[WikiStorage, Depends(get_storage)],
+    settings: Annotated[Settings, Depends(get_settings)],
     # MoniWiki's addresses: `?action=recall&rev=1.3` is the page as version 1.3
     # had it, and `?action=raw` is the source, of `rev` or of the live page.
     # `?action=diff&rev=1.2&rev2=1.3` is version 1.3, or the live page without
@@ -1207,11 +1209,13 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         # §8) off the cost of the most-hit route in the app. See
         # `markup.AliasIndex`.
         alias_index, assets = storage.alias_index(), asset_paths(storage)
+        # A diff compares the macro calls: both versions would show today's wiki.
+        wiki = None if before else Wiki(storage, path, load(settings.plugin_dir))
         rendered = [
             render.render_page_html(
                 markup.split_frontmatter(version.content)[1],
                 known_paths,
-                embed=render.embed_context(embed_source(storage), MAX_EMBED_EXPANSIONS),
+                embed=render.embed_context(embed_source(storage), MAX_EMBED_EXPANSIONS, wiki),
                 alias_index=alias_index,
                 asset_paths=assets,
             )
