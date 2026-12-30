@@ -48,6 +48,7 @@ import unicodedata
 from collections.abc import Callable
 from functools import partial
 from html import escape
+from itertools import groupby
 from urllib.parse import quote, unquote
 
 import mistune
@@ -1494,14 +1495,13 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
         # a quote or a list item, a macro may show a list just as well.
         children = token.get("children") or []
         if self.wiki and token["type"] in ("paragraph", "block_text"):
-            calls, breaks = children[::2], children[1::2]
-            if (
-                calls
-                and all(child["type"] == "wikimacro" for child in calls)
-                and all(child["type"] == "softbreak" for child in breaks)
-            ):
+            # What a reader sees, line by line: a comment leaves no token, only the blanks around it.
+            shown = (c for c in children if c["type"] != "text" or c["raw"].strip(" \t\n\r\f\v"))
+            by_line = groupby(shown, key=lambda c: c["type"] in ("softbreak", "linebreak"))
+            lines = [list(line) for is_break, line in by_line if not is_break]
+            if lines and all(len(line) == 1 and line[0]["type"] == "wikimacro" for line in lines):
                 html = "".join(
-                    super(WikiHTMLRenderer, self).render_token({**c, "type": "wikimacro_block"}, state) for c in calls
+                    super(WikiHTMLRenderer, self).render_token({**c, "type": "wikimacro_block"}, state) for [c] in lines
                 )
                 block_id = token.get("attrs", {}).get("id")
                 return f'<div id="{escape(block_id)}">\n{html}</div>\n' if block_id else html

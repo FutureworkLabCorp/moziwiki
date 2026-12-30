@@ -148,6 +148,10 @@ def test_a_list_in_the_middle_of_a_line_is_refused(show):
         "- <<PageList(plan)>>\n- x",
         "- a\n\n  <<PageList(plan)>>",
         "> <<PageCount()>>\n> <<PageList(plan)>>",
+        "> <<PageCount()>>  \n> <<PageList(plan)>>",
+        "> %%memo%%\n> <<PageList(plan)>>",
+        "> %%memo%% <<PageList(plan)>>",
+        "> <<PageList(plan)>>\n> %%memo%%\n> <<PageList(plan)>>",
     ],
 )
 def test_a_list_alone_in_a_quote_or_an_item(show, text):
@@ -160,6 +164,8 @@ def test_a_list_alone_in_a_quote_or_an_item(show, text):
 def test_a_block_id_after_a_call_stays(show, call):
     assert show(f"{call} ^here\n").count('id="here"') == 1
     assert show(f"> {call} ^here\n").count('id="here"') == 1
+    html = show(f"%%memo%%\n{call} ^here\n")
+    assert html.count('id="here"') == 1 and "of its own" not in html
 
 
 def test_calls_that_share_a_line_stay_on_it(show):
