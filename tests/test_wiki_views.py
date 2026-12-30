@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import unicodedata
+from html import unescape
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -3239,11 +3240,13 @@ def test_history_shows_twenty_versions_and_then_more(client):
 
     shown, html = rows()
     assert shown == 20
-    assert '<a href="/wiki/hello/history?count=40#r20">Show more (25 older)</a>' in html
-    shown, html = rows("?count=40")
+    # A button of the form, so the versions picked so far go along with it.
+    assert 'name="count" value="40" formaction="/wiki/hello/history#r20">Show more (25 older)</button>' in html
+    shown, html = rows("?a=1.20&b=1.40&count=40")
     assert shown == 40 and "Show more (5 older)" in html
+    assert _checked(html) == {"a": "1.20", "b": "1.40"}
     # Comparing from the longer list has to come back to it.
-    assert '<input type="hidden" name="count" value="40">' in html
+    assert html.count('<button type="submit" name="count" value="40">Compare</button>') == 2
     shown, html = rows("?count=60")
     assert shown == 45 and "Show more" not in html
     for odd in ("", "x", "-1", "0", "9" * 5000):
@@ -3285,6 +3288,26 @@ def test_only_an_old_version_carries_a_notice(client, action):
         current = client.get(url).text
         assert "old version" not in current, url
         assert '<span class="version-badge head">v1.1</span>' in current, url
+
+
+@pytest.mark.parametrize("action", ["recall", "raw"])
+def test_the_last_recorded_version_is_old_once_the_file_was_changed_outside(client, tmp_path, action):
+    client.put("/pages/hello.md", json={"content": "recorded\n"})
+    (tmp_path / "wiki" / "hello.md").write_text("changed outside\n", encoding="utf-8")
+    recorded = client.get(f"/wiki/hello?action={action}&rev=1.0").text
+    assert "You are viewing an old version, v1.0." in recorded
+    assert 'href="/wiki/hello/edit?version=1.0"' in recorded
+
+
+def test_the_backlinks_link_without_scripts_stays_on_the_version_shown(client):
+    client.put("/pages/hello.md", json={"content": "one\n"})
+    _save(client, "hello.md", "two\n")
+    link = re.compile(r'<noscript><a href="([^"]+)">Show backlinks</a>')
+    assert link.search(client.get("/wiki/hello").text)[1] == "/wiki/hello?backlinks=1#backlinks-panel"
+    href = unescape(link.search(client.get("/wiki/hello?action=recall&rev=1.0").text)[1])
+    assert href == "/wiki/hello?action=recall&rev=1.0&backlinks=1#backlinks-panel"
+    followed = client.get(href).text
+    assert "old version, v1.0" in followed and "No backlinks." in followed
 
 
 def test_an_old_version_of_a_deleted_page_is_still_shown(client):

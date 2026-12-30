@@ -13,11 +13,11 @@
 <p>{{ m.page_link(path) }}</p>
 {#- Below the list, so the form's address ends in `#diff`: a browser keeps that
     fragment when it submits, and the reader lands on the result. -#}
+{% set compare %}<button type="submit"{% if count > page_size %} name="count" value="{{ count }}"{% endif %}>Compare</button>{% endset %}
 <form method="get" action="{{ path|page_url }}/history#diff" class="diff-form">
-{% if entries|length > 1 %}<p class="diff-bar"><button type="submit">Compare</button></p>{% endif %}
+{% if entries|length > 1 %}<p class="diff-bar">{{ compare }}</p>{% endif %}
 <ol class="delta-spine">{% for e in entries %}<li class="delta-node" id="r{{ loop.index0 }}" style="--fade:{{ e.fade }}">{% if e.head %}<span class="head-tag">HEAD</span>{% endif %}{{ m.version_badge(e.version) }} {{ m.meta_text(e.author, e.date, e.message) }} <span class="delta-actions"><a href="{{ path|page_url }}?action=recall&amp;rev={{ e.version|urlpath }}">view</a> <a href="{{ path|page_url }}?action=raw&amp;rev={{ e.version|urlpath }}">source</a>{% if entries|length > 1 %} <input type="radio" name="a" value="{{ e.version }}" title="Compare from" aria-label="Compare from {{ e.version|version_label }}"{% if e.version == a %} checked{% endif %}><input type="radio" name="b" value="{{ e.version }}" title="Compare to" aria-label="Compare to {{ e.version|version_label }}"{% if e.version == b %} checked{% endif %}>{% endif %}</span></li>{% else %}<li class="empty-state">No history yet.</li>{% endfor %}</ol>
-{% if entries|length > 1 %}<p class="diff-bar">{% if older %}<a href="{{ path|page_url }}/history?count={{ count + page_size }}#r{{ count }}">Show more ({{ older }} older)</a>{% endif %}<button type="submit">Compare</button></p>{% endif %}
-{% if count > page_size %}<input type="hidden" name="count" value="{{ count }}">{% endif %}
+{% if entries|length > 1 %}<p class="diff-bar">{% if older %}<button type="submit" name="count" value="{{ count + page_size }}" formaction="{{ path|page_url }}/history#r{{ count }}">Show more ({{ older }} older)</button>{% endif %}{{ compare }}</p>{% endif %}
 </form>
 {# This comment's OPENING delimiter deliberately omits the
    whitespace-stripping hyphen, while its closing one keeps it: the

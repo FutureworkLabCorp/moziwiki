@@ -702,7 +702,7 @@ regardless of distance from HEAD. */
 }
 
 .diff-bar { display: flex; gap: 0.8rem; align-items: center; margin: 0.6rem 0; font-size: 0.88rem; }
-.diff-bar button { margin-left: auto; }
+.diff-bar button:last-child { margin-left: auto; }
 .diff-form button {
   padding: 0.4em 0.9em; border: 1px solid var(--control-border); border-radius: 4px; background: var(--bg-raised);
   color: var(--ink); cursor: pointer; font-family: inherit;

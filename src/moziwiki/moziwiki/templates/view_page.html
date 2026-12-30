@@ -211,7 +211,7 @@
 <ul class="backlinks">{% for b in backlinks %}<li>{{ m.page_link(b) }}</li>{% else %}<li class="empty-state">No backlinks.</li>{% endfor %}</ul>
 {% else %}
 <ul class="backlinks"></ul>
-<p class="backlinks-status" role="status"><noscript><a href="{{ path|page_url }}?backlinks=1#backlinks-panel">Show backlinks</a></noscript></p>
+<p class="backlinks-status" role="status"><noscript><a href="{{ path|page_url }}?{% if query %}{{ query }}&amp;{% endif %}backlinks=1#backlinks-panel">Show backlinks</a></noscript></p>
 {% endif %}
 </details>
 {% if backlinks is none %}
