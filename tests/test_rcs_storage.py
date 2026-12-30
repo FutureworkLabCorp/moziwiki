@@ -197,10 +197,32 @@ def test_choosing_the_engine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     RcsFileStorage(root).write_page("sub/a.md", "x\n", author="a")
     assert _local_storage(str(root), ".srcs", "auto", "RCS").engine is RcsLite
 
+    # Not "no history": another engine would start a second one beside it.
+    _local_storage.cache_clear()
+    (root / "sub/RCS").chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            _local_storage(str(root), ".srcs", "auto", "RCS")
+    finally:
+        (root / "sub/RCS").chmod(0o755)
+
     monkeypatch.setenv("PATH", "")
     RcsFileStorage(root, RcsLite).check_usable()
     with pytest.raises(StorageMisconfiguredError):
         RcsFileStorage(root, GnuRcs).check_usable()
+
+
+def test_a_history_out_of_reach_does_not_choose_another_engine(root: Path, tmp_path: Path) -> None:
+    (tmp_path / "mount/srcs").mkdir(parents=True)
+    root.mkdir(exist_ok=True)
+    (root / ".srcs").symlink_to(tmp_path / "mount/srcs")
+    git(root, "init", "--quiet")
+    (tmp_path / "mount").chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            _local_storage(str(root), ".srcs", "auto", "RCS")
+    finally:
+        (tmp_path / "mount").chmod(0o755)
 
 
 def test_a_link_to_a_folder_is_no_history(root: Path, storage: RcsFileStorage) -> None:

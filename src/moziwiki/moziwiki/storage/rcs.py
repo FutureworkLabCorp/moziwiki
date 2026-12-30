@@ -12,7 +12,6 @@ locking, preconditions and the capture of outside edits are all inherited.
 
 import contextlib
 import difflib
-import glob
 import logging
 import os
 import re
@@ -431,7 +430,13 @@ class GnuRcs(RcsLite):
 
 
 def has_rcs_history(root: Path, rcs_dir: str) -> bool:
-    return next(root.glob(f"**/{glob.escape(rcs_dir)}/*.md{_SUFFIX}"), None) is not None
+    """Raises when an `rcs_dir` cannot be listed. Taken for "none", it would let
+    another engine start a second history beside it."""
+    for folder, dirnames, _filenames in os.walk(root):
+        if rcs_dir in dirnames and any(name.endswith(f".md{_SUFFIX}") for name in os.listdir(Path(folder, rcs_dir))):
+            return True
+        dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+    return False
 
 
 class RcsFileStorage(LocalFileStorage):

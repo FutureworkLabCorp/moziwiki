@@ -1946,6 +1946,23 @@ def test_a_page_that_cannot_be_looked_at_is_not_a_missing_page(storage: LocalFil
     assert history.read_bytes() == before
 
 
+@pytest.mark.parametrize("path", ["sub/a.md", "sub/new.md", "sub/deeper/new.md"])
+def test_a_folder_that_takes_no_writes_leaves_the_history_alone(storage: LocalFileStorage, path: str) -> None:
+    """The history is written first and cannot be undone, so a write or a delete
+    that is bound to fail at the page's file has to fail before it."""
+    storage.write_page("sub/a.md", "x\n", author="alice")
+    (storage.root / "sub").chmod(0o555)  # noqa: S103
+    try:
+        with pytest.raises(InvalidPagePathError):
+            storage.write_page(path, "y\n", author="bob")
+        with pytest.raises(InvalidPagePathError if path == "sub/a.md" else PageNotFoundError):
+            storage.delete_page(path, author="bob")
+    finally:
+        (storage.root / "sub").chmod(0o755)  # noqa: S103
+    assert storage.list_history_paths() == ["sub/a.md"]
+    assert [entry.author for entry in storage.get_history("sub/a.md")] == ["alice"]
+
+
 def test_a_link_to_a_folder_is_neither_a_page_nor_entered(storage: LocalFileStorage) -> None:
     storage.write_page("sub/a.md", "x\n", author="alice")
     (storage.root / "linked.md").symlink_to(storage.root / "sub", target_is_directory=True)
