@@ -310,6 +310,28 @@ class Settings(BaseSettings):
             raise ValueError("WIKI_DEFAULT_AUTHOR must be 1 to 200 characters on one line, e.g. 'Name <mail>'")
         return value
 
+    plugin_dir: Path | None = None
+    """Folder of this site's own plugins, on top of the built-in ones
+    (`plugins.py`). Outside `root`: what is in there runs as part of the server,
+    and `root` is what everyone who edits the wiki, or pushes to it, writes to."""
+
+    @field_validator("plugin_dir", mode="before")
+    @classmethod
+    def _blank_plugin_dir_is_none(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @model_validator(mode="after")
+    def _plugin_dir_must_be_a_folder_outside_root(self) -> "Settings":
+        if self.plugin_dir is None:
+            return self
+        folder = self.plugin_dir.expanduser().resolve()
+        if not folder.is_dir():
+            raise ValueError(f"WIKI_PLUGIN_DIR: no such folder: {folder}")
+        if folder.is_relative_to(self.root.resolve()):
+            raise ValueError("WIKI_PLUGIN_DIR must be outside WIKI_ROOT: whoever edits the wiki could run code here")
+        self.plugin_dir = folder
+        return self
+
     reconcile_on_startup: bool = False
     """Run one `reconcile()` sweep when the app starts.
 

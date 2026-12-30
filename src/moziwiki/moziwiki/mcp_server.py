@@ -146,6 +146,9 @@ Markup conventions (this wiki, not generic Markdown):
   callout's TITLE line -- backticks there render literally. Put it in the
   body.
 - `#tag` inline, or `tags:` in YAML frontmatter. Both feed the same index.
+- `<<TitleIndex()>>`, `<<PageList(Plan)>>`, `<<RecentChanges(10)>>` on a line of
+  their own list pages, and stay current. Use one instead of writing such a
+  list out. `get_backlinks` and `/graph` do not see the links they show.
 - ```` ```mermaid ```` for diagrams, `$...$`/`$$...$$` for math.
 - `^block-id` at the end of a PARAGRAPH to make it linkable. A bullet's
   paragraph counts, but only in a LOOSE list (a blank line between items).

@@ -394,6 +394,7 @@ def test_explicit_kwargs_skip_actually_fires_even_for_a_near_typo_env_var(
             engine="auto",
             rcs_dir="RCS",
             default_author="anonymous",
+            plugin_dir=None,
             mcp_token="",
             mcp_allowed_hosts="",
             require_write_preconditions=True,
