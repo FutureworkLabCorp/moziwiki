@@ -2,7 +2,7 @@
   // Persists which sidebar folders the reader collapsed, across navigations.
   //
   // The sidebar is server-rendered fresh on every request (see base.html),
-  // and _macros.html's `sidebar_tree` emits every folder as `<details open>`
+  // and `plugin/PageTree.py` emits every folder as `<details open>`
   // -- so without this, collapsing a folder lasted exactly until the next
   // link click. That's the correct DEFAULT (it keeps every page reachable
   // with JS off, which is why the markup says `open` rather than relying on

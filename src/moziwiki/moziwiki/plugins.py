@@ -1,7 +1,8 @@
 """Plugins, the way MoniWiki has them: one file per plugin, found by its name.
 
 `plugin/PageCount.py` answers `<<PageCount(...)>>` when it defines `macro`, and a
-```PageCount fence when it defines `processor`. Names ignore case. A file of the
+```PageCount fence when it defines `processor`. A theme's template calls the first
+as `{{ macro("PageCount", "...") }}` (`templating.py`). Names ignore case. A file of the
 same name in `WIKI_PLUGIN_DIR` replaces the one that comes with the wiki.
 
 Both functions get a `Wiki` and the text they were called with, and return
@@ -80,11 +81,17 @@ class Wiki:
             return _notice(f"{name}: this plugin failed; the server's log says why", inline) + source
         if not inline:
             return html
-        if paragraph := re.fullmatch(r"<p>(.*)</p>\s*", html, re.DOTALL):
-            html = paragraph[1]
+        html = unwrap(html)
         if _NOT_INLINE_RE.search(html):
             return _notice(f"{name}: put this macro in a paragraph of its own", inline)
         return html
+
+
+def unwrap(html: str) -> str:
+    """What is in the `<p>`, when `html` is one paragraph and nothing else."""
+    text = html.rstrip()
+    alone = text.startswith("<p>") and text.endswith("</p>") and text.count("</p>") == 1
+    return text[3:-4] if alone else html
 
 
 def _notice(message: str, inline: bool) -> str:

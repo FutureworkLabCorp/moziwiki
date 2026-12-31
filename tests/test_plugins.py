@@ -67,6 +67,32 @@ def test_decomposed_hangul_names_are_found_and_sorted(tmp_path: Path):
     assert html.index(">가방<") < html.index(f">{gangneung}<") < html.index(">강릉시<")
 
 
+def test_page_tree_in_a_page(show):
+    html = show("<<PageTree()>>")
+    assert "Pages (8)" in html
+    assert '<li><a class="active" aria-current="page" href="/wiki/Home">Home</a></li>' in html
+
+
+def test_page_tree_finds_the_page_under_its_other_spelling(tmp_path: Path):
+    (tmp_path / f"{unicodedata.normalize('NFD', '강릉')}.md").write_text("x\n")
+    wiki = plugins.Wiki(LocalFileStorage(tmp_path), "강릉.md", plugins.load())
+    assert 'aria-current="page"' in wiki.run("PageTree", "macro", "", str)
+
+
+@pytest.mark.parametrize(
+    ("html", "inside"),
+    [
+        ("<p>a</p>\n", "a"),
+        ("<p>a</p>\n<p>b</p>\n", None),
+        ('<p>a</p>\n<p class="n">b</p>\n', None),
+        ("<ul></ul>\n", None),
+        ("", None),
+    ],
+)
+def test_unwrap_takes_one_paragraph_only(html, inside):
+    assert plugins.unwrap(html) == (html if inside is None else inside)
+
+
 def test_page_list_and_count(show):
     html = show("There are <<PageCount()>> pages.\n\n<<PageList(plan)>>\n\n<<PageList(none)>>\n")
     assert "<p>There are 8 pages.</p>" in html

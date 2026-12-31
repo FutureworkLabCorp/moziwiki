@@ -99,6 +99,7 @@ cp .env.example .env
 | `<<PageList(Plan)>>` | 이름에 `Plan`이 든 문서. 비우면 전부 |
 | `<<RecentChanges(10)>>` | 최근에 바뀐 문서를 날짜별로 |
 | `<<PageCount()>>` | 문서 수 |
+| `<<PageTree()>>` | 모든 문서를 폴더별로. 화면 왼쪽의 목록이 이것이다 |
 | ```` ```table ```` 코드 블록 | 쉼표로 나눈 줄을 표로. 첫 줄이 머리글 |
 
 직접 만든 파일은 `WIKI_PLUGIN_DIR` 폴더에 두고 서버를 다시 시작한다. 이름이 같으면 기본 플러그인 대신 쓰인다. `macro`는 `<<Hello(...)>>`에, `processor`는 ```` ```Hello ```` 코드 블록에 답한다.
@@ -142,6 +143,20 @@ my-theme/
 {% block footer %}<footer>사내용</footer>{% endblock %}
 ```
 
+템플릿에서도 플러그인의 매크로를 부를 수 있다. 본문의 `<<이름(인자)>>`를 `{{ macro("이름", "인자") }}`로 쓴다.
+
+```jinja
+{% block sidebar %}<nav class="sidebar" aria-label="문서">
+  {{ macro("PageTree") }}
+  <h2>최근 변경</h2>{{ macro("RecentChanges", "5") }}
+</nav>{% endblock %}
+{% block footer %}<footer>문서 {{ macro("PageCount") }}개</footer>{% endblock %}
+```
+
+- 틀에 넣은 매크로는 화면을 열 때마다 실행된다. `RecentChanges`는 모든 문서의 이력을 읽으므로 문서가 많으면 느려진다.
+- 실패한 매크로는 그 자리에만 안내를 보이고, 없는 이름은 `<<이름()>>` 글자로 보인다.
+- 템플릿을 여러 파일로 나눠 매크로를 부르면 `{% import "parts.html" as p with context %}`처럼 `with context`를 붙인다. 없으면 아무것도 나오지 않는다.
+- 왼쪽 목록만 바꾸려면 `WIKI_PLUGIN_DIR`에 `PageTree.py`를 두어도 된다.
 - 화면 파일의 이름은 `moziwiki/templates/`에 있는 것과 같다. 테마에 있으면 그것을, 없으면 기본 것을 쓰고, 기본 것은 언제나 `default/이름`으로 부를 수 있다.
 - 있던 파일을 고치면 새로고침으로 보인다. 템플릿을 새로 추가하거나, 폴더를 바꾸거나, `static/`을 새로 만들었으면 서버를 다시 시작한다.
 - 폴더 맨 위의 템플릿에 문법이 틀린 것이 있으면 서버가 시작하지 않는다. 하위 폴더에 둔 템플릿의 오류는 그것을 쓰는 화면에서 드러난다.

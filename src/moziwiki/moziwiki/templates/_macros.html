@@ -9,7 +9,7 @@
   rendering change. Two ways to satisfy it, both in use: write the macro on
   a single line between `{% macro ... -%}` and `{%- endmacro %}` (most of
   them), or write it multi-line and strip the breaks with `{%-`/`-%}`
-  markers (`sidebar_tree`). Pick one for anything added here.
+  markers (`office_list`). Pick one for anything added here.
 
   `search_form` is the deliberate exception: five source lines, no stripping
   markers, so it really does expand with four literal newlines. They are all
@@ -96,42 +96,6 @@ const WIKI_PAGE_URL_KEEPS_MD = {{ json_for_script(PAGE_URL_KEEPS_MD) }};
 <div class="doc-header"><span class="doc-path">{{ path|page_name }}</span>{{ badge }}</div>
 {%- endmacro %}
 
-{% macro sidebar_tree(node, current, prefix='') -%}
-{#- Folders render as native `<details open>` (zero JS, same collapse
-    affordance the callout plugin already uses) so nested pages don't need a
-    click-handler to reveal; `open` by default keeps every page reachable
-    even before any JS-free interaction, at the cost of a long list for a
-    very deep/wide wiki -- acceptable at the page counts this app targets
-    (§6 of docs/SPEC.md).
-
-    `open` stays in the MARKUP rather than being set by script, so the no-JS
-    render is the fully-expanded one; templates/js/sidebar.js re-collapses
-    whatever the reader collapsed last, keyed by the `data-folder` path
-    below. That path is the full slash-joined one (`prefix` accumulates it
-    down the recursion), not the bare `key` shown in the summary, because two
-    folders at different depths can share a leaf name.
-
-    `""` is the leaf-list key at each level (a real folder segment can never
-    be empty -- LocalFileStorage._normalize_rel_path rejects empty path
-    segments -- so it can't collide with one); `if key` below is what skips
-    it while iterating folders. -#}
-<ul class="sidebar-tree">
-{%- for key in node.keys()|sort if key -%}
-<li><details open data-folder="{{ prefix }}{{ key }}"><summary>{{ key }}</summary>{{ sidebar_tree(node[key], current, prefix ~ key ~ '/') }}</details></li>
-{%- endfor -%}
-{%- for path in node['']|sort -%}
-{#- `aria-current="page"` alongside the `active` CSS class -- found auditing
-    this in round 44. The `active` class is CSS-only (its visual highlight
-    means nothing to assistive tech), so a screen-reader user browsing this
-    sidebar had no way to tell which link -- if any -- was the page they were
-    already on, unlike a sighted user glancing at the highlighted row. This
-    is the standard WAI-ARIA way to expose that same "you are here" state
-    (https://www.w3.org/TR/wai-aria-1.1/#aria-current). -#}
-<li><a{% if path == current %} class="active" aria-current="page"{% endif %} href="{{ path|page_url }}">{{ (path|page_name).rsplit('/', 1)[-1] }}</a></li>
-{%- endfor -%}
-</ul>
-{%- endmacro %}
-
 {% macro graph_fallback(pages, unresolved, tags) -%}
 {#- A plain, real-`<a>`-tag list of every page/unresolved-link/tag the graph
     shows -- keyboard- and screen-reader-reachable alternative navigation,
@@ -140,7 +104,7 @@ const WIKI_PAGE_URL_KEEPS_MD = {{ json_for_script(PAGE_URL_KEEPS_MD) }};
     equivalent and no tabindex on any node: a keyboard-only or screen-reader
     user could not reach a single page/tag from this view at all. Collapsed by
     default via `<details>` -- the same zero-JS disclosure widget
-    `sidebar_tree` uses for folders -- so it doesn't visually compete with the
+    `PageTree` uses for folders -- so it doesn't visually compete with the
     canvas for sighted mouse users who don't need it, but (unlike
     `display: none`, which would also hide it from assistive tech) stays fully
     keyboard-reachable either way.
@@ -167,14 +131,6 @@ const WIKI_PAGE_URL_KEEPS_MD = {{ json_for_script(PAGE_URL_KEEPS_MD) }};
     list, tag view, backlinks all render an explicit empty-state `<li>`
     instead). This wrapper gives that function something to hide as a whole. -#}
 {% if pages or unresolved or tags %}<details class="graph-fallback-list"><summary>List view (keyboard-accessible alternative to the graph canvas)</summary>{% if pages %}<section class="graph-fallback-section"><h3>Pages</h3><ul>{% for p in pages %}<li data-node="page:{{ p.path }}"{% if p.hidden %} hidden{% endif %}>{{ page_link(p.path) }}</li>{% endfor %}</ul></section>{% endif %}{% if unresolved %}<section class="graph-fallback-section"><h3>Not created yet</h3><ul>{% for u in unresolved %}<li data-node="unresolved:{{ u.target }}"{% if u.hidden %} hidden{% endif %}><a class="wikilink wikilink-new" href="{{ u.href }}">{{ u.target|page_name }}</a></li>{% endfor %}</ul></section>{% endif %}{% if tags %}<section class="graph-fallback-section"><h3>Tags</h3><ul>{% for t in tags %}<li data-node="tag:{{ t.tag }}"{% if t.hidden %} hidden{% endif %}><a class="wikitag" href="/tags/{{ t.tag|urlpath }}">#{{ t.tag }}</a></li>{% endfor %}</ul></section>{% endif %}</details>{% endif %}
-{%- endmacro %}
-
-{% macro sidebar_nav(sb) -%}
-{#- `sb` is routers/views.py's `_sidebar_model()` result. The "error" state
-    is a deliberate degrade, not an oversight -- see that function's own
-    comment for why a storage failure here renders an empty-state sidebar
-    instead of propagating past the route's own error handling. -#}
-{% if sb.state == 'error' %}<div class="sidebar-section-label">Pages</div><p class="empty-state">Unable to load the page list.</p>{% elif sb.state == 'empty' %}<div class="sidebar-section-label">Pages</div><p class="empty-state">No pages yet.</p>{% else %}<div class="sidebar-section-label">Pages ({{ sb.count }})</div>{{ sidebar_tree(sb.tree, sb.current) }}{% endif %}
 {%- endmacro %}
 
 {% macro office_notes(preview) -%}
@@ -311,7 +267,7 @@ const WIKI_PAGE_URL_KEEPS_MD = {{ json_for_script(PAGE_URL_KEEPS_MD) }};
 
     **Every pane is VISIBLE in this markup, and every pane carries its own
     name**, and `office_preview.js` hides all but the first as it initialises
-    -- the same rule `sidebar_tree` follows with `<details open>`. Shipping
+    -- the same rule `PageTree` follows with `<details open>`. Shipping
     `hidden` on the panes instead would mean that any failure in that script
     leaves a reader looking at one sheet of four with no way to reach the
     others; this way the failure mode is the vertical stack this feature
@@ -347,8 +303,7 @@ const WIKI_PAGE_URL_KEEPS_MD = {{ json_for_script(PAGE_URL_KEEPS_MD) }};
 {%- endmacro %}
 
 {% macro office_list(items) -%}
-{#- A real `<ul>` tree, recursive over `office.Item` -- the same shape
-    `sidebar_tree` above uses, and for the same reason: the nesting is built
+{#- A real `<ul>` tree, recursive over `office.Item`: the nesting is built
     by the TEMPLATE opening and closing literal tags, so no element name is
     ever assembled as a string in Python. What the file chose is how deep an
     item sits, and `office._list_tree()` has already clamped that to at most
@@ -370,7 +325,7 @@ const WIKI_PAGE_URL_KEEPS_MD = {{ json_for_script(PAGE_URL_KEEPS_MD) }};
     an anchor NUMBER it minted itself.
 
     Server-rendered, real `<a href="#...">`, and `<details open>` -- the
-    `sidebar_tree` rule again: the un-scripted state is the COMPLETE one, and
+    `PageTree` rule again: the un-scripted state is the COMPLETE one, and
     office_preview.js collapses it on a narrow viewport rather than the markup
     shipping collapsed. Fetch `/assets/{path}/preview` on its own with no
     stylesheet and this is still a `navigation` landmark holding an ordered

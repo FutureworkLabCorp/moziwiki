@@ -139,7 +139,7 @@ from moziwiki.storage.exceptions import (
     VersionNotFoundError,
 )
 from moziwiki.storage.local import _for_simple_rcs
-from moziwiki.templating import error_response, html_response, version_label
+from moziwiki.templating import error_response, html_response, shell_wiki, version_label
 
 router = APIRouter(include_in_schema=False)
 
@@ -210,110 +210,11 @@ def _diff_pieces(diff_text: str) -> list[dict]:
 # (see templating.py's module docstring for the color/font side of that same
 # reference): a persistent left sidebar listing every page, and — on the
 # rendered page view specifically — a right-hand nav of that page's own
-# headings. Both are computed on the fly from data every screen already has
-# (list_page_paths(), the page's own rendered HTML), not a second index —
+# headings. The first is the `PageTree` macro (moziwiki/plugin/PageTree.py),
+# which base.html calls with the `wiki` every screen hands it. Both are computed
+# on the fly (list_page_paths(), the page's own rendered HTML), not a second index —
 # same "no persisted index" discipline as backlinks/recent-changes/graph
 # (docs/SPEC.md §4).
-
-
-def _sidebar_page_tree(paths: list[str]) -> dict:
-    """Nests flat page paths ("notes/hello.md") by folder segment.
-
-    `""` is used as the leaf-list key at each level (a real folder segment
-    can never be empty -- LocalFileStorage._normalize_rel_path rejects
-    empty path segments -- so it can't collide with one)."""
-    root: dict = {"": []}
-    for path in paths:
-        segments = path.split("/")
-        node = root
-        for segment in segments[:-1]:
-            node = node.setdefault(segment, {"": []})
-        node[""].append(path)
-    return root
-
-
-def _sidebar_model(storage: WikiStorage, current_path: str | None = None) -> dict:
-    """Data for the persistent left nav (base.html's `sidebar`), shown on
-    every screen -- `current_path` highlights the page being viewed, if any
-    (screens with no single "current" page, e.g. the tag index, just pass
-    None). Rendered by _macros.html's `sidebar_nav`/`sidebar_tree`."""
-    # Resolved here, once, rather than at every `path == current`
-    # comparison inside the sidebar_tree macro -- `current_path` is the
-    # raw route parameter straight from the incoming request URL
-    # (threaded through unchanged from view_page(path)/edit_page_view(path)/
-    # history_view(path)/etc.), while `paths` (and therefore each `path`
-    # compared against it) is the as-stored composition from
-    # list_page_paths(). A normalization-folding filesystem (this
-    # project's own macOS/APFS dev target, and network/cloud-sync mounts)
-    # can serve the identical file successfully under two
-    # different-but-canonically-equivalent Unicode compositions, so
-    # read_page() (called by view_page()) can succeed with a normal 200
-    # via the filesystem's own folding lookup while a raw `==` still
-    # fails to recognize the SAME page in the sidebar -- a working page
-    # view whose own nav entry silently fails to show it's the active one
-    # (found auditing this in round 21; same underlying gap as
-    # graph_view()'s `focus` param a few hundred lines below, and the same
-    # NFC-normalization discipline get_backlinks()/get_link_graph()/
-    # tag_view()'s incoming tag param already apply to this exact class of
-    # comparison).
-    if current_path is not None:
-        current_path = unicodedata.normalize("NFC", current_path)
-    try:
-        paths = storage.list_page_paths()
-    except (StorageMisconfiguredError, StorageAccessError):
-        # This function is called from literally every route in this file
-        # (most of them multiple times: once per except-branch, once more
-        # in the success-path return). Every route's *first* storage call
-        # is already wrapped to catch StorageMisconfiguredError and render
-        # a full error page instead -- but if WIKI_ROOT becomes unusable
-        # only *after* that first call already succeeded (a network/FUSE-
-        # mounted root unmounting mid-request, a permission change race),
-        # every one of those routes' LATER calls into this function --
-        # most visibly the final `sidebar=_sidebar_model(...)` in each
-        # route's own success-path return statement -- used to raise this
-        # same exception straight past this file's own error handling,
-        # falling through to the app-wide raw-JSON 500 handler instead of
-        # the styled HTML shell every other StorageMisconfiguredError case
-        # here already gets (found auditing this in round 13). Degrading
-        # to an error-state sidebar here, rather than propagating, closes
-        # this off at the one call site nearly every route shares, instead
-        # of needing the identical guard repeated at each of their own
-        # success-path return statements.
-        #
-        # StorageAccessError added in round 19: list_page_paths() itself
-        # started raising it (round 18) whenever its per-entry directory-
-        # collision filter hits a permission/OS error on any ONE page
-        # encountered mid-scan -- but nothing in this file was updated to
-        # catch the new exception type, so a transient permission blip on
-        # any single page (the exact "Dropbox/JuiceFS-synced or admin-
-        # locked-down subtree" scenario storage/local.py's own docstring
-        # already treats as real) turned almost the entire wiki's UI into
-        # an unstyled raw-JSON 500, since this function backs the sidebar
-        # on nearly every screen. Same degrade-gracefully treatment as
-        # StorageMisconfiguredError, for the identical reason.
-        return {"state": "error"}
-    if not paths:
-        return {"state": "empty"}
-    if current_path is not None and current_path not in paths:
-        # Both sides folded, not just the incoming one -- found auditing
-        # this in round 47. Round 21 above normalized `current_path` on
-        # the assumption that as-stored is already NFC; it need not be.
-        # `_normalize_rel_path` does no Unicode normalization and
-        # list_page_paths() hands back `fs_path.relative_to(root)`
-        # verbatim, so a page whose filename is NFD-composed on disk is
-        # listed (and linked) as NFD -- and normalizing only the query
-        # side moved the mismatch to the other direction instead of
-        # closing it, losing the `active` highlight AND round 44's
-        # `aria-current="page"` on every screen for that page. Exact `==`
-        # first (the `not in paths` guard above), the folded scan only as
-        # a fallback, and the as-stored spelling is what gets returned --
-        # the macro compares it against `paths`, and its `href` has to
-        # keep the composition the filesystem actually uses.
-        current_path = next(
-            (path for path in paths if unicodedata.normalize("NFC", path) == current_path),
-            current_path,
-        )
-    return {"state": "tree", "count": len(paths), "tree": _sidebar_page_tree(paths), "current": current_path}
 
 
 _TOC_HEADING_RE = re.compile(r'<h([23]) id="([^"]*)">(.*?)</h\1>', re.DOTALL)
@@ -590,23 +491,22 @@ def list_pages_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -> HT
         # exception this file catches (InvalidPagePathError/
         # PageEncodingError/StorageCorruptionError) -- found auditing this
         # in round 10: StorageMisconfiguredError was never included in any
-        # of the 8 routes in this file. No `sidebar=` here (unlike those
-        # other handlers): _sidebar_model(storage) itself calls
+        # of the 8 routes in this file. No `wiki=` here (unlike those
+        # other handlers): the sidebar's `PageTree` macro itself calls
         # list_page_paths(), which is exactly what would raise this same
         # exception again -- the degrade-to-no-sidebar path error_response()
         # already supports for exactly this "storage itself is unusable"
         # case. StorageAccessError added in round 19 -- list_pages() calls
         # list_page_paths() first, which can raise it (round 18) on a
         # single page's permission blip mid-scan; this was the one
-        # remaining call site never given the same treatment as
-        # _sidebar_model's own identical fix.
+        # remaining call site never given the same treatment.
         return error_response(500, str(exc))
     return html_response(
         "list_pages.html",
         title="Wiki",
         pages=sorted(pages, key=lambda p: p.path),
         new_page_path=_unused_new_page_path({p.path for p in pages}),
-        sidebar=_sidebar_model(storage),
+        wiki=shell_wiki(storage),
     )
 
 
@@ -631,25 +531,25 @@ def _version_or_error_page(storage: WikiStorage, path: str, version: str) -> Pag
     try:
         return storage.get_version(path, version)
     except (PageNotFoundError, VersionNotFoundError) as exc:
-        return error_response(404, str(exc), sidebar=_sidebar_model(storage, path))
+        return error_response(404, str(exc), wiki=shell_wiki(storage, path))
     except InvalidPagePathError as exc:
-        return error_response(400, str(exc), sidebar=_sidebar_model(storage))
+        return error_response(400, str(exc), wiki=shell_wiki(storage))
     except StorageCorruptionError as exc:
         # Same "HTML shell, not raw JSON" reasoning as InvalidPagePathError
         # above -- get_version() can raise this too (a corrupted .srcs
         # file), and this route was one of the two missed when
         # StorageCorruptionError handling was added everywhere in round 7
         # (see history_view's identical fix, added in round 8).
-        return error_response(500, str(exc), sidebar=_sidebar_model(storage, path))
+        return error_response(500, str(exc), wiki=shell_wiki(storage, path))
     except StorageMisconfiguredError as exc:
         # Same reasoning again -- found auditing this in round 10, missed
-        # across all 8 routes in this file. No `sidebar=` -- see
+        # across all 8 routes in this file. No `wiki=` -- see
         # list_pages_view's identical fix for why.
         return error_response(500, str(exc))
     except StorageAccessError as exc:
         # Same reasoning as edit_page_view's identical fix -- found
         # auditing this in round 12: never imported into this file at all.
-        return error_response(500, str(exc), sidebar=_sidebar_model(storage, path))
+        return error_response(500, str(exc), wiki=shell_wiki(storage, path))
 
 
 def _is_current_version(storage: WikiStorage, page: PageContent) -> bool:
@@ -720,30 +620,30 @@ def edit_page_view(
         # through to the app-wide JSON handler in moziwiki/errors.py (400,
         # correct for the JSON API) and dumps raw application/json into
         # this HTML view instead of the wiki UI shell.
-        return error_response(400, str(exc), sidebar=_sidebar_model(storage))
+        return error_response(400, str(exc), wiki=shell_wiki(storage))
     except PageEncodingError as exc:
         # A page whose on-disk .md file isn't valid UTF-8 text -- same "HTML
         # shell, not raw JSON" reasoning as InvalidPagePathError above. There's
         # nothing sensible to prefill the editor with, so this is a full
         # error page rather than an empty textarea (which would look like
         # "new page" and risk silently overwriting the undecodable content).
-        return error_response(422, str(exc), sidebar=_sidebar_model(storage))
+        return error_response(422, str(exc), wiki=shell_wiki(storage))
     except StorageMisconfiguredError as exc:
         # Same reasoning again -- found auditing this in round 10, missed
-        # across all 8 routes in this file. No `sidebar=` -- see
+        # across all 8 routes in this file. No `wiki=` -- see
         # list_pages_view's identical fix for why.
         return error_response(500, str(exc))
     except StorageAccessError as exc:
         # A PermissionError (or similar OSError) reading this specific
         # page -- unlike StorageMisconfiguredError above, this doesn't mean
-        # the whole root is broken, so `sidebar=` is safe here, same as
+        # the whole root is broken, so `wiki=` is safe here, same as
         # PageEncodingError just above. Found auditing this in round 12:
         # this exception (raised by _safe_exists()/read_page() since round
         # 10) was never imported into this file at all, so it fell through
         # to the app-wide raw-JSON 500 handler in every one of this file's
         # routes -- same "HTML shell, not raw JSON" gap StorageMisconfiguredError
         # itself had before round 10 fixed it here.
-        return error_response(500, str(exc), sidebar=_sidebar_model(storage))
+        return error_response(500, str(exc), wiki=shell_wiki(storage))
 
     if from_version is not None:
         # Reverting, round 56. SimpleRCS is this project's ONLY version
@@ -885,7 +785,7 @@ def edit_page_view(
         # against the same shared extension tuple -- not by a substring scan
         # of the markdown, which would fire on prose that merely names a file.
         needs_office=any(attachment.lower().endswith(markup.OFFICE_EXTENSIONS) for attachment in attachments),
-        sidebar=_sidebar_model(storage, path),
+        wiki=shell_wiki(storage, path),
     )
 
 
@@ -912,13 +812,13 @@ def history_view(
         # this HTML view, breaking out of the wiki UI shell (no nav, no
         # styling) — the same reasoning view_page already applies for its
         # own PageNotFoundError case.
-        return error_response(404, str(exc), sidebar=_sidebar_model(storage, path))
+        return error_response(404, str(exc), wiki=shell_wiki(storage, path))
     except InvalidPagePathError as exc:
         # Same reasoning, different exception -- a malformed path (bad
         # characters, missing .md, a stale/hand-edited URL) shouldn't leak
         # JSON into this HTML view either. 400, matching what the app-wide
         # handler would have used anyway.
-        return error_response(400, str(exc), sidebar=_sidebar_model(storage))
+        return error_response(400, str(exc), wiki=shell_wiki(storage))
     except StorageCorruptionError as exc:
         # Same reasoning again -- a corrupted .srcs history file (see
         # storage/local.py's get_history) shouldn't leak raw JSON into this
@@ -928,14 +828,14 @@ def history_view(
         # method in round 7 -- storage.py itself was covered everywhere,
         # but not every HTML view calling into it. 500, matching what the
         # app-wide handler would have used anyway.
-        return error_response(500, str(exc), sidebar=_sidebar_model(storage, path))
+        return error_response(500, str(exc), wiki=shell_wiki(storage, path))
     except StorageMisconfiguredError as exc:
         # Same reasoning again -- found auditing this in round 10, missed
-        # across all 8 routes in this file. No `sidebar=` -- unlike
+        # across all 8 routes in this file. No `wiki=` -- unlike
         # StorageCorruptionError just above (that one only means THIS
         # page's history is corrupted; storage itself, and therefore
-        # _sidebar_model(storage, ...), is still fine), a misconfigured
-        # root means _sidebar_model would just raise the same exception
+        # the sidebar's page list, is still fine), a misconfigured root
+        # means that list would just fail for the same reason
         # again -- see list_pages_view's identical fix for the full
         # reasoning.
         return error_response(500, str(exc))
@@ -944,8 +844,8 @@ def history_view(
         # auditing this in round 12: never imported into this file at all,
         # so it fell through to the app-wide raw-JSON 500 handler. Like
         # StorageCorruptionError just above (not StorageMisconfiguredError),
-        # this is scoped to THIS page's history, so `sidebar=` is safe.
-        return error_response(500, str(exc), sidebar=_sidebar_model(storage, path))
+        # this is scoped to THIS page's history, so `wiki=` is safe.
+        return error_response(500, str(exc), wiki=shell_wiki(storage, path))
 
     # Canonical path, not the raw URL parameter, from here on -- same fix
     # and reasoning as view_page()'s own identical one (round 22, missed
@@ -1051,7 +951,7 @@ def history_view(
         page_size=HISTORY_PAGE_SIZE,
         older=max(len(entries) - shown, 0),
         diff=diff,
-        sidebar=_sidebar_model(storage, path),
+        wiki=shell_wiki(storage, path),
     )
 
 
@@ -1113,7 +1013,7 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
             status_code=404,
             title=markup.page_name(path),
             path=path,
-            sidebar=_sidebar_model(storage, path),
+            wiki=shell_wiki(storage, path),
         )
     except InvalidPagePathError as exc:
         # `_clarify_error_for_malformed_version()` (routers/pages.py,
@@ -1128,18 +1028,18 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
             _clarify_error_for_malformed_version(path, exc)
         except InvalidPagePathError as clarified:
             exc = clarified
-        return error_response(400, str(exc), sidebar=_sidebar_model(storage))
+        return error_response(400, str(exc), wiki=shell_wiki(storage))
     except PageEncodingError as exc:
-        return error_response(422, str(exc), sidebar=_sidebar_model(storage, path))
+        return error_response(422, str(exc), wiki=shell_wiki(storage, path))
     except StorageMisconfiguredError as exc:
         # Same reasoning again -- found auditing this in round 10, missed
-        # across all 8 routes in this file. No `sidebar=` -- see
+        # across all 8 routes in this file. No `wiki=` -- see
         # list_pages_view's identical fix for why.
         return error_response(500, str(exc))
     except StorageAccessError as exc:
         # Same reasoning as edit_page_view's identical fix -- found
         # auditing this in round 12: never imported into this file at all.
-        return error_response(500, str(exc), sidebar=_sidebar_model(storage, path))
+        return error_response(500, str(exc), wiki=shell_wiki(storage, path))
 
     if isinstance(page, HTMLResponse):
         return page
@@ -1162,8 +1062,8 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
     # 21's own list_page_paths() companion fix) never lists an internal
     # alias, only its canonical target -- so `focus` silently failed to
     # match and fell back to the full, unscoped wiki graph with no error;
-    # (2) the sidebar's `current_path == path` active-highlight comparison
-    # in the sidebar_tree macro could never match either, for the
+    # (2) the sidebar's active-highlight comparison
+    # (`plugin/PageTree.py`) could never match either, for the
     # identical reason -- the sidebar tree is built from the same
     # list_page_paths() call. A working page view whose own "Local graph"
     # feature and nav highlight silently do nothing, with zero indication
@@ -1185,7 +1085,7 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
             date=page.date,
             message=page.message,
             content=page.content,
-            sidebar=_sidebar_model(storage, path),
+            wiki=shell_wiki(storage, path),
         )
 
     # list_page_paths()/get_backlinks() below are a SECOND pair of storage
@@ -1198,7 +1098,7 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
     # only wraps read_page()) to the app-wide raw-JSON 500 handler,
     # instead of the styled error page every other
     # StorageMisconfiguredError case in this file already gets (found
-    # auditing this in round 13). No `sidebar=` -- see list_pages_view's
+    # auditing this in round 13). No `wiki=` -- see list_pages_view's
     # identical fix above for why (building it would hit the same failure).
     try:
         known_paths = storage.list_page_paths()
@@ -1272,7 +1172,7 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
             f"This page expands more than {MAX_EMBED_EXPANSIONS} transclusions "
             "(`![[...]]` embeds, counted through every level of nesting) and was not rendered. "
             "Reduce the number of embeds, or the number of embeds on the pages it embeds.",
-            sidebar=_sidebar_model(storage, path),
+            wiki=shell_wiki(storage, path),
         )
     except (StorageMisconfiguredError, StorageAccessError) as exc:
         # StorageAccessError added in round 19: list_page_paths() (called
@@ -1359,7 +1259,7 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         # comment, including why page content cannot forge it).
         needs_office=render.OFFICE_ATTACHMENT_MARKER in content_html,
         needs_fallback_h1=not _content_has_a_top_level_h1(page_html),
-        sidebar=_sidebar_model(storage, path),
+        wiki=shell_wiki(storage, path),
         toc=True,
     )
 
@@ -1393,7 +1293,7 @@ def tag_view(tag: str, storage: Annotated[WikiStorage, Depends(get_storage)]) ->
     # not raw JSON" 400 shape (see InvalidPagePathError's own handling a
     # few routes up).
     if not tag:
-        return error_response(400, "tag must not be empty", sidebar=_sidebar_model(storage))
+        return error_response(400, "tag must not be empty", wiki=shell_wiki(storage))
     if "" in tag.split("/"):
         # Found auditing this in round 37: the `not tag` check right above
         # only ever catches a WHOLLY empty tag -- it does nothing for a
@@ -1426,14 +1326,14 @@ def tag_view(tag: str, storage: Annotated[WikiStorage, Depends(get_storage)]) ->
         return error_response(
             400,
             "tag must not contain an empty ('//' or leading/trailing '/') segment",
-            sidebar=_sidebar_model(storage),
+            wiki=shell_wiki(storage),
         )
     try:
         page_paths = storage.list_page_paths()
     except (StorageMisconfiguredError, StorageAccessError) as exc:
         # Same "HTML shell, not raw JSON" reasoning as every other storage
         # exception this file catches -- found auditing this in round 10,
-        # missed across all 8 routes in this file. No `sidebar=` -- see
+        # missed across all 8 routes in this file. No `wiki=` -- see
         # list_pages_view's identical fix for why. StorageAccessError
         # added in round 19 -- list_page_paths() itself can raise it
         # (round 18) on a single page's permission blip mid-scan; this is
@@ -1507,7 +1407,7 @@ def tag_view(tag: str, storage: Annotated[WikiStorage, Depends(get_storage)]) ->
         title=f"#{tag}",
         tag=tag,
         matches=sorted(matches),
-        sidebar=_sidebar_model(storage),
+        wiki=shell_wiki(storage),
     )
 
 
@@ -1518,7 +1418,7 @@ def recent_changes_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -
     except (StorageMisconfiguredError, StorageAccessError) as exc:
         # Same "HTML shell, not raw JSON" reasoning as every other storage
         # exception this file catches -- found auditing this in round 10,
-        # missed across all 8 routes in this file. No `sidebar=` -- see
+        # missed across all 8 routes in this file. No `wiki=` -- see
         # list_pages_view's identical fix for why. StorageAccessError
         # added in round 19 -- get_recent_changes() -> list_pages() ->
         # list_page_paths() can raise it (round 18) on a single page's
@@ -1528,7 +1428,7 @@ def recent_changes_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -
         "recent_changes.html",
         title="Recent changes",
         changes=changes,
-        sidebar=_sidebar_model(storage),
+        wiki=shell_wiki(storage),
     )
 
 
@@ -1569,12 +1469,11 @@ def search_view(
     """
     try:
         hits = storage.search(q, limit=_SEARCH_VIEW_LIMIT) if q.strip() else []
-        sidebar = _sidebar_model(storage)
     except (StorageMisconfiguredError, StorageAccessError) as exc:
         # Same "HTML shell, not raw JSON" handling every other route in
         # this file applies -- and the same StorageAccessError catch, which
         # search() can raise transitively via list_page_paths() on a single
-        # unrelated page's permission blip mid-scan. No `sidebar=` here for
+        # unrelated page's permission blip mid-scan. No `wiki=` here for
         # the same reason list_pages_view omits it: building one would hit
         # the identical failure.
         return error_response(500, str(exc))
@@ -1587,7 +1486,7 @@ def search_view(
         # STOPS at the limit, so a full result set means "there may be
         # more", not "there are exactly this many".
         truncated=len(hits) >= _SEARCH_VIEW_LIMIT,
-        sidebar=sidebar,
+        wiki=shell_wiki(storage),
     )
 
 
@@ -1702,7 +1601,7 @@ def graph_view(
     except (StorageMisconfiguredError, StorageAccessError) as exc:
         # Same "HTML shell, not raw JSON" reasoning as every other storage
         # exception this file catches -- found auditing this in round 10,
-        # missed across all 8 routes in this file. No `sidebar=` -- see
+        # missed across all 8 routes in this file. No `wiki=` -- see
         # list_pages_view's identical fix for why. StorageAccessError
         # added in round 19 -- get_link_graph() -> list_page_paths() can
         # raise it (round 18) on a single page's permission blip mid-scan.
@@ -1798,5 +1697,5 @@ def graph_view(
             "focus": focus,
             "depth": clamped_depth,
         },
-        sidebar=_sidebar_model(storage),
+        wiki=shell_wiki(storage),
     )

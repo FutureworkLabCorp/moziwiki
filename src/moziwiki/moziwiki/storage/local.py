@@ -5675,7 +5675,7 @@ class LocalFileStorage(WikiStorage):
                 # concrete trigger -- this is that trigger). Filtering it
                 # out here, at the source, fixes every caller at once
                 # instead of requiring the same defensive catch at each of
-                # list_pages()/_sidebar_model()/get_backlinks()/
+                # list_pages()/the sidebar/get_backlinks()/
                 # get_link_graph()/tag_view()/get_recent_changes().
                 continue
             try:
