@@ -707,7 +707,7 @@ def test_every_safe_filter_in_a_template_is_argued_for() -> None:
     assert offenders == [], offenders
     # The scan itself needs a guard: a broken regex or a moved template
     # directory would make `offenders` empty for the wrong reason.
-    assert checked == ["view_page.html:content_html", "view_page.html:item.text"], checked
+    assert checked == ["action.html:content_html", "view_page.html:content_html", "view_page.html:item.text"], checked
 
 
 def test_every_http_route_is_named_in_the_readme(client) -> None:

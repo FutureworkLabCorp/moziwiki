@@ -1,6 +1,9 @@
 import logging
 import re
+import time
 import unicodedata
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import pytest
@@ -254,3 +257,84 @@ def test_site_plugins_are_read_from_the_setting(client: TestClient, tmp_path: Pa
     assert "<p>there on P.md</p>" in client.get("/wiki/P").text
     preview = client.post("/preview", json={"content": "<<Hi(there)>>", "path": "P.md"})
     assert preview.json()["html"] == "<p>there on P.md</p>\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "groups"),
+    [("plan_c", ["plan…"]), ("Notes-B", ["…B"]), ("PlanB", ["Plan…", "…B"]), ("none", []), ("-", [])],
+)
+def test_like_pages(show, name, groups):
+    html = show(f"<<LikePages({name})>>")
+    assert re.findall("<strong>(.*?)</strong>", html) == groups
+    assert html.count("/wiki/Plan-B") == len(groups)
+    assert ("No such pages." in html) == (not groups)
+
+
+@pytest.fixture
+def site(client: TestClient, tmp_path: Path):
+    """The client of a wiki with these plugins of its own."""
+    (tmp_path / "site").mkdir()
+    for name, body in {
+        "Say": "return f'**{params.get(\"value\")}** on {wiki.path} at {wiki.site}'",
+        "Html": "return Markup('<b>{}</b>').format(wiki.path)",
+        "Text": "return Response('plain', media_type='text/plain', status_code=202)",
+        "Bad": "raise RuntimeError",
+        "raw": "return 'not me'",
+    }.items():
+        (tmp_path / "site" / f"{name}.py").write_text(
+            f"from fastapi import Response\nfrom markupsafe import Markup\ndef action(wiki, params):\n    {body}\n"
+        )
+    settings = Settings(root=tmp_path / "wiki", history_dirname=".srcs", plugin_dir=tmp_path / "site")
+    app.dependency_overrides[get_settings] = lambda: settings
+    client.put("/pages/P.md", json={"content": "body of P\n"})
+    return client
+
+
+def test_an_action_answers_in_the_wikis_shell(site: TestClient):
+    page = site.get("/wiki/P?action=say&value=<i>hi</i>").text
+    assert "<strong>&lt;i&gt;hi&lt;/i&gt;</strong> on P.md at" in page and "http://testserver/" in page
+    assert "<h1>say: P</h1>" in page and 'class="sidebar"' in page and "body of P" not in page
+    assert "<b>P.md</b>" in site.get("/wiki/P?action=Html").text
+    assert "<b>&lt;x&gt;.md</b>" in site.get("/wiki/<x>?action=Html").text  # a page that does not exist
+
+
+def test_an_action_may_answer_for_itself(site: TestClient):
+    answer = site.get("/wiki/P?action=Text")
+    assert (answer.status_code, answer.text, answer.headers["content-type"]) == (
+        202,
+        "plain",
+        "text/plain; charset=utf-8",
+    )
+
+
+def test_a_failing_action_is_an_error_page(site: TestClient, caplog):
+    answer = site.get("/wiki/P?action=Bad")
+    assert answer.status_code == 500 and "Bad: this action failed" in answer.text and 'class="sidebar"' in answer.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_the_wikis_own_actions_and_unknown_ones(site: TestClient):
+    assert "not me" not in site.get("/wiki/P?action=raw").text
+    for name in ("nothing", "PageCount"):  # a plugin without an `action` is no action
+        assert "body of P" in site.get(f"/wiki/P?action={name}").text
+    assert site.post("/wiki/P?action=say").status_code == 405
+
+
+def test_like_pages_of_the_page_being_shown(client: TestClient):
+    for name in ("Plan-A", "Plan-B", "sub/Plan-C", "Other"):
+        client.put(f"/pages/{name}.md", json={"content": "x\n"})
+    article = client.get("/wiki/Plan-A?action=LikePages").text.split("<article>")[1].split("</article>")[0]
+    assert "Plan-B" in article and "Plan-C" in article and "Plan-A" not in article and "Other" not in article
+
+
+def test_rss(client: TestClient, tmp_path: Path):
+    client.put("/pages/A & B.md", json={"content": "x\n", "message": "<b>one</b>"}, headers={"X-Wiki-Author": "me"})
+    client.put("/pages/강릉.md", json={"content": "x\n"})
+    (tmp_path / "wiki" / "unsaved.md").write_text("x\n")
+    answer = client.get("/wiki/Home?action=Rss")
+    assert answer.headers["content-type"] == "application/rss+xml"
+    items = ET.fromstring(answer.content).findall("channel/item")  # noqa: S314 -- our own feed
+    assert [item.findtext("title") for item in items] == ["강릉", "A & B"]
+    assert items[1].findtext("link") == "http://testserver/wiki/A%20%26%20B"
+    assert items[1].findtext("description") == "me: &lt;b&gt;one&lt;/b&gt;"  # HTML to a feed reader
+    assert abs(parsedate_to_datetime(items[1].findtext("pubDate") or "").timestamp() - time.time()) < 60
