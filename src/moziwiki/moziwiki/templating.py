@@ -68,12 +68,24 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi.responses import HTMLResponse
-from jinja2 import ChoiceLoader, Environment, FileSystemLoader, PrefixLoader, StrictUndefined, select_autoescape
+from jinja2 import (
+    ChoiceLoader,
+    Environment,
+    FileSystemLoader,
+    PrefixLoader,
+    StrictUndefined,
+    pass_context,
+    select_autoescape,
+)
+from jinja2.runtime import Context
 from markupsafe import Markup
 
 from moziwiki import markup, office
 from moziwiki.config import get_settings
+from moziwiki.plugins import Wiki, load, unwrap
+from moziwiki.render import render_page_html
 from moziwiki.snapshot_status import read_snapshot_status
+from moziwiki.storage.base import WikiStorage
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
 #: The directory `main.py` mounts at `/static`, named HERE rather than spelled
@@ -349,10 +361,34 @@ def snapshot_banner() -> object | None:
 env.globals["snapshot_banner"] = snapshot_banner
 
 
+def shell_wiki(storage: WikiStorage, path: str = "") -> Wiki:
+    """What the macros in a screen's templates work with. `path` is the page the
+    screen is about. Reads nothing until a macro does."""
+    return Wiki(storage, path, load(get_settings().plugin_dir))
+
+
+@pass_context
+def _macro(context: Context, name: str, args: str = "") -> str:
+    """`{{ macro("Name", "args") }}` shows what `<<Name(args)>>` shows in a page.
+
+    One paragraph comes without its `<p>`, to fit in a line. Nothing is shown on
+    a screen that has no `wiki`, which is the one for a storage that cannot be read.
+    """
+    wiki: Wiki | None = context.get("wiki")
+    if wiki is None:
+        return ""
+    if not wiki.find(name, "macro"):
+        return f"<<{name}({args})>>"
+    html = wiki.run(name, "macro", args, lambda text: render_page_html(text, wiki.pages))
+    # HTML already: `Wiki.run` renders whatever a plugin did not mark as such.
+    return Markup(unwrap(html))  # noqa: S704
+
+
+env.globals["macro"] = _macro
 env.globals["theme_css_url"] = lambda: None
 
 
-def use_theme(folder: Path) -> None:
+def use_theme(folder: Path, storage: WikiStorage) -> None:
     """Puts `folder`'s templates in front of the built-in ones of the same name,
     which stay reachable as `default/<name>`, and links its `static/theme.css`.
 
@@ -374,10 +410,8 @@ def use_theme(folder: Path) -> None:
     for name in sorted(os.listdir(folder)):  # raises for a folder that cannot be read, where `glob` finds nothing
         if name.endswith(".html") and not name.startswith("."):  # `._x.html` and `.#x.html` are not templates
             env.get_template(name)
-    # What `_sidebar_model` in routers/views.py gives a wiki with no pages, and one that has some.
-    pages = {"state": "tree", "count": 2, "tree": {"": ["A.md"], "b": {"": ["b/C.md"]}}, "current": None}
-    for sidebar in (None, {"state": "empty"}, pages):
-        error_response(500, "", sidebar=sidebar)
+    for wiki in (None, shell_wiki(storage)):  # the shell has a sidebar only with one
+        error_response(500, "", wiki=wiki)
 
 
 def render(template_name: str, /, **context: object) -> str:
@@ -385,7 +419,7 @@ def render(template_name: str, /, **context: object) -> str:
     # screen's template extends that shell, so leaving these to each call
     # site would mean repeating them at ~20 `html_response(...)` calls in
     # routers/views.py just to satisfy StrictUndefined.
-    context.setdefault("sidebar", None)
+    context.setdefault("wiki", None)
     context.setdefault("toc", False)
     return env.get_template(template_name).render(**context)
 
@@ -394,12 +428,12 @@ def html_response(template_name: str, /, status_code: int = 200, **context: obje
     return HTMLResponse(render(template_name, **context), status_code=status_code)
 
 
-def error_response(status_code: int, detail: str, *, sidebar: object = None) -> HTMLResponse:
+def error_response(status_code: int, detail: str, *, wiki: Wiki | None = None) -> HTMLResponse:
     """The styled HTML error shell every route in routers/views.py falls back
     to, rather than letting moziwiki/errors.py's app-wide JSON handlers dump
     `application/json` into an HTML view.
 
-    `sidebar=None` means "don't render one at all" -- used by the handlers
+    `wiki=None` means "no sidebar and no macros at all" -- used by the handlers
     for storage-level failures (a misconfigured/unreadable WIKI_ROOT), where
     building a sidebar would just hit the same failure again. See
     list_pages_view's own comment in routers/views.py.
@@ -410,5 +444,5 @@ def error_response(status_code: int, detail: str, *, sidebar: object = None) -> 
         title=f"Error {status_code}",
         status=status_code,
         detail=detail,
-        sidebar=sidebar,
+        wiki=wiki,
     )

@@ -1936,13 +1936,11 @@ def test_wiki_view_not_hijacked_by_edit_or_history_suffix_routes(client):
 
 
 def test_sidebar_lists_every_page_on_every_screen(client):
-    # Every _sidebar_model(...) call site in views.py, not just a sample --
+    # Every shell_wiki(...) call site in views.py, not just a sample --
     # this used to cover 4 of the 8 routes that actually render a sidebar,
     # which the name implied but didn't deliver. /search-page joined the
     # list in round 47: there are NINE such routes, and search_view was the
-    # missing one -- the only route that builds its sidebar inside its own
-    # try block rather than in the return statement, so the likeliest to
-    # drift, and dropping `sidebar=sidebar` from it left the whole suite
+    # missing one, and dropping the sidebar from it left the whole suite
     # green with the search screen rendering no left nav at all.
     client.put("/pages/hello.md", json={"content": "#demo hi\n"})
     client.put("/pages/world.md", json={"content": "hi\n"})
@@ -2051,7 +2049,7 @@ def test_sidebar_collapse_state_script_ships_on_every_screen_with_a_sidebar(clie
 
 
 def test_sidebar_collapse_script_absent_when_no_sidebar_is_rendered(client):
-    # The no-storage error degrade (see error_response's `sidebar=None`)
+    # The no-storage error degrade (see error_response's `wiki=None`)
     # renders no nav at all, so the script has nothing to bind to and must
     # not ship either.
     from moziwiki.templating import error_response
@@ -2306,8 +2304,8 @@ def test_the_global_stylesheet_answers_a_conditional_request(client):
         "/recent-changes-page",
         # `?q=` is required for the search screen to reach storage at all:
         # with a blank query search_view() skips search() by contract and
-        # its only other call, _sidebar_model(), degrades to an error-state
-        # sidebar internally rather than raising -- so the blank case is a
+        # its only other read, the sidebar's, degrades to an error-state
+        # sidebar rather than raising -- so the blank case is a
         # styled 200, not a 500. Added in round 47; this list, like the two
         # "on every screen" sidebar guards, had never covered /search-page.
         "/search-page?q=x",

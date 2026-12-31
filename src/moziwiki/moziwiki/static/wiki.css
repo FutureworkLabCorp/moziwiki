@@ -169,7 +169,7 @@ with sit centered 100s of px inward. */
 receives keyboard focus (Tab from the very top of the page), then snaps
 into view above everything else. Lets a keyboard/screen-reader user jump
 straight past the header nav + full page-tree sidebar (potentially long,
-per routers/views.py's _sidebar_page_tree docstring) to #main-content in
+it lists every page) to #main-content in
 one keystroke, instead of tabbing through every nav link and sidebar entry
 first (found auditing this -- there was previously no way to do this at
 all). */

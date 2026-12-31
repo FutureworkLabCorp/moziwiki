@@ -24,7 +24,7 @@
    and `document.body` scanning would reach that page's own literal name
    EVERYWHERE it appears verbatim in the DOM outside the actual math span
    it's meant for -- most consequentially the sidebar's full page tree
-   (_macros.html's `sidebar_tree`, present on every screen and listing
+   (`plugin/PageTree.py`, present on every screen and listing
    every page path in the wiki), present on any OTHER page that happens to
    load KaTeX (i.e. any page that legitimately contains real math). The
    escaped page name is only HTML-escaped, not KaTeX-delimiter-escaped, so

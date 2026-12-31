@@ -54,6 +54,7 @@ Settings are environment variables, also read from `.env` in the working directo
 | `<<PageList(Plan)>>` | Pages with `Plan` in their name |
 | `<<RecentChanges(10)>>` | The pages changed last, by day |
 | `<<PageCount()>>` | How many pages there are |
+| `<<PageTree()>>` | Every page under its folder, as in the left column |
 | a ```` ```table ```` fence | Comma-separated lines as a table, the first one its headings |
 
 A plugin is one file in `WIKI_PLUGIN_DIR`, called by the file's name. `macro` answers `<<Hello(...)>>`; `processor` gets the text of a ```` ```Hello ```` fence.
@@ -75,6 +76,8 @@ A theme is the folder `WIKI_THEME_DIR` names. `static/theme.css` is linked after
 {% block wordmark %}<a class="wordmark" href="/wiki">Our wiki</a>{% endblock %}
 {% block nav %}{{ super() }} <a href="/wiki/Help">Help</a>{% endblock %}
 ```
+
+A template calls a plugin's macro as `{{ macro("RecentChanges", "5") }}`, which shows what `<<RecentChanges(5)>>` shows in a page. In the shell it runs on every screen, and `RecentChanges` reads the history of every page. The left column is `{{ macro("PageTree") }}`.
 
 Edits to a file show on reload; restart the server after adding a template or creating `static/`. It does not start when a template at the top of the folder has a syntax error. Templates can run code, so keep the folder to people you trust with the server.
 

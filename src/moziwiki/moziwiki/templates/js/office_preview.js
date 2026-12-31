@@ -93,7 +93,7 @@
   //     FRAGMENT ships every pane visible and named on purpose, so a failure
   //     in here degrades to the vertical stack this feature replaced rather
   //     than to one sheet of four with no way to reach the rest -- the same
-  //     rule `sidebar_tree` follows by shipping `<details open>` and letting
+  //     rule `PageTree` follows by shipping `<details open>` and letting
   //     sidebar.js re-collapse. The strip is the other way round because it
   //     is the one thing here that does nothing on its own: the radios still
   //     check and restyle on click, so an unwired strip looks live and is
@@ -945,7 +945,7 @@
   //     both. The worst case it is fixing is a dead link, never an element the
   //     file chose -- the id is an integer this server counted.
   //   * COLLAPSING the pane under 62rem, and RE-OPENING it above. It ships
-  //     `open`, the same rule `sidebar_tree` follows, so a failure in here
+  //     `open`, the same rule `PageTree` follows, so a failure in here
   //     leaves a reader an expanded table of contents rather than a widget
   //     nobody can open. The re-opening half is not symmetry for its own
   //     sake: the collapse used to be a one-shot write at fragment-load time,

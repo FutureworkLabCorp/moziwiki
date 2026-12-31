@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from moziwiki import templating
 from moziwiki.config import Settings
+from moziwiki.storage.local import LocalFileStorage
 
 SCREENS = ("/wiki", "/wiki/Home", "/wiki/Home/edit", "/wiki/Missing", "/recent-changes-page", "/search-page?q=x")
 
@@ -24,7 +25,7 @@ def theme(tmp_path: Path):
         for name, text in files.items():
             (folder / name).parent.mkdir(parents=True, exist_ok=True)
             (folder / name).write_text(text)
-        templating.use_theme(folder)
+        templating.use_theme(folder, LocalFileStorage(tmp_path / "wiki"))
         return folder
 
     yield _use
@@ -63,6 +64,36 @@ def test_a_theme_replaces_the_header_and_can_reuse_its_parts(client: TestClient,
     assert "site-header" not in page
 
 
+def test_a_theme_calls_macros(client: TestClient, theme, tmp_path: Path, monkeypatch):
+    (tmp_path / "site").mkdir()
+    for name, body in {
+        "Where": "return f'*{args}* {wiki.path}'",
+        "Two": "return 'a\\n\\nb'",
+        "Raw": "return '<i>x</i>'",
+        "Bad": "raise RuntimeError",
+    }.items():
+        (tmp_path / "site" / f"{name}.py").write_text(f"def macro(wiki, args):\n    {body}\n")
+    settings = Settings(root=tmp_path / "wiki", history_dirname=".srcs", plugin_dir=tmp_path / "site")
+    monkeypatch.setattr(templating, "get_settings", lambda: settings)
+    client.put("/pages/Home.md", json={"content": "x\n"})
+    calls = (
+        '1{{ macro("Where", "on") }}2{{ macro("Two") }}3{{ macro("raw") }}4{{ macro("Bad") }}5{{ macro("None", "<") }}6'
+    )
+    theme({"base.html": '{% extends "default/base.html" %}{% block footer %}' + calls + "{% endblock %}"})
+    page = client.get("/wiki/Home").text
+    assert "1<em>on</em> Home.md2<p>a</p>\n<p>b</p>\n3&lt;i&gt;x&lt;/i&gt;4" in page
+    assert '4<span class="wiki-embed-missing">Bad: this plugin failed' in page
+    assert "5&lt;&lt;None(&lt;)&gt;&gt;6" in page
+    assert "1<em>on</em>2" in client.get("/wiki").text  # a screen about no page
+    assert "123456" in templating.error_response(500, "").body.decode()  # a storage that cannot be read
+
+
+def test_a_theme_with_its_own_sidebar_still_remembers_closed_folders(client: TestClient, theme):
+    block = '{% block sidebar %}<nav class="sidebar">{{ macro("PageTree") }}</nav>{% endblock %}'
+    theme({"base.html": '{% extends "default/base.html" %}' + block})
+    assert "wiki:sidebar:collapsed" in client.get("/wiki").text
+
+
 def test_a_theme_replaces_one_screen(client: TestClient, theme):
     theme({"missing_page.html": '{% extends "base.html" %}{% block body %}Nothing at {{ path }}{% endblock %}'})
     assert "Nothing at &lt;b&gt;.md" in client.get("/wiki/<b>").text  # escaped, as in the built-in templates
@@ -86,12 +117,6 @@ def test_the_theme_stylesheet_comes_after_the_wikis_and_follows_an_edit(client: 
         ("search.html", "{% if %}", TemplateSyntaxError),
         ("base.html", '{% extends "default/bse.html" %}', TemplateNotFound),
         ("base.html", '{% extends "default/base.html" %}{% block sidebar %}{{ typo }}{% endblock %}', UndefinedError),
-        (
-            "base.html",
-            '{% extends "default/base.html" %}'
-            '{% block sidebar %}{% if sidebar.state == "tree" %}{{ typo }}{% endif %}{% endblock %}',
-            UndefinedError,
-        ),
     ],
 )
 def test_a_broken_theme_is_refused(theme, name, text, error):

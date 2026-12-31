@@ -1,14 +1,13 @@
 {#
   The page shell every screen extends (previously templates.page_shell).
 
-  `sidebar` and `toc`, when given, render as a left and right column
+  `wiki` and `toc`, when given, render as a left and right column
   flanking the body -- the AxFlow/Nextra docs-site structure (left page
   tree + content + a per-page right "on this page"/backlinks rail) this
-  shell follows. Both optional, but for different reasons: `sidebar` is
-  built the same way (`_sidebar_model(storage, ...)`) at every route in
-  routers/views.py, including its own error branches, and is always
-  present as long as `storage.list_page_paths()` can run -- it stays
-  optional only so a caller with no storage in scope at all still degrades
+  shell follows. Both optional, but for different reasons: `wiki` is what
+  `macro()` hands to plugins (`shell_wiki(storage, ...)`), and every route in
+  routers/views.py passes it, including its own error branches -- it stays
+  optional only so a caller whose storage cannot be read at all still degrades
   to the old single-column layout instead of rendering an empty nav.
   `toc`, on the other hand, really is view_page-only (its own headings +
   backlinks -- no other screen has either), so every other route simply
@@ -20,7 +19,7 @@
 
   The blocks `theme_head`, `header`, `wordmark`, `nav`, `sidebar` and `footer`
   are for a theme's own base.html to fill (docs/SPEC.md §4.18): renaming one
-  makes themes in use lose that part without an error. `extra_head`, `body` and
+  makes themes in use lose that part without an error. So is `macro()`. `extra_head`, `body` and
   `toc` belong to the screens.
 #}
 {%- import "_macros.html" as m -%}
@@ -73,15 +72,15 @@
   <strong>{{ snapshot.headline }}</strong>
   {% if snapshot.detail %}<span class="vault-warning-detail">{{ snapshot.detail }}</span>{% endif %}
 </div>{% endif %}
-<div class="shell-layout{% if sidebar %} has-sidebar{% endif %}{% if toc %} has-toc{% endif %}">
+<div class="shell-layout{% if wiki %} has-sidebar{% endif %}{% if toc %} has-toc{% endif %}">
 {# The restore script sits immediately after the nav, inline and unconditional
    on the sidebar being present, rather than at the end of `<body>` or behind
    DOMContentLoaded: it runs while the rest of the document is still parsing,
    so a folder the reader collapsed is re-collapsed before first paint. Deferred
    to the end of the page it would instead flash open on every navigation --
    the exact annoyance it exists to remove. -#}
-{% if sidebar %}{% block sidebar %}<nav class="sidebar" aria-label="Pages">{{ m.sidebar_nav(sidebar) }}</nav>
-<script>{{ SIDEBAR_JS }}</script>{% endblock %}{% endif %}
+{% if wiki %}{% block sidebar %}<nav class="sidebar" aria-label="Pages">{{ macro("PageTree") }}</nav>{% endblock %}
+<script>{{ SIDEBAR_JS }}</script>{% endif %}
 <main id="main-content" class="content-group" tabindex="-1">
 <div class="page-wrap">
 {% block body %}{% endblock %}

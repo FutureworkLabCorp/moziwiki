@@ -766,7 +766,7 @@ table.office-grid th.office-cur-head, table.office-grid td.office-cur-head {
 .office-page .office-scroll { margin: 1.2em 0; }
 
 /* The outline pane. Sticky beside the page on a wide viewport, a one-line
-   `<details>` above it on a narrow one. It ships `open` -- the `sidebar_tree`
+   `<details>` above it on a narrow one. It ships `open` -- the `PageTree`
    rule that the un-scripted state is the complete one -- and
    office_preview.js closes it under 62rem AND RE-OPENS IT ABOVE, on the media
    query's own `change` event: a one-shot write at load time left a reader who

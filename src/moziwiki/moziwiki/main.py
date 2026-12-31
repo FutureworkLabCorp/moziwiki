@@ -334,7 +334,7 @@ app.mount("/static", StaticFiles(directory=templating.STATIC_DIR), name="static"
 
 if _settings.theme_dir:
     # Here so that a theme that would break every page stops the start instead.
-    templating.use_theme(_settings.theme_dir)
+    templating.use_theme(_settings.theme_dir, _storage)
     # Only `static/`: the templates beside it are not for visitors to read.
     if (_settings.theme_dir / "static").is_dir():
         app.mount("/theme", StaticFiles(directory=_settings.theme_dir / "static"), name="theme")

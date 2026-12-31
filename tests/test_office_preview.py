@@ -1593,7 +1593,7 @@ def test_no_attribute_in_the_grid_is_built_from_the_file(tmp_path):
 def test_the_panes_ship_visible_and_named_so_a_broken_script_degrades_to_the_old_stack(tmp_path):
     """`office_preview.js` hides all but the checked sheet as it initialises,
     and the fragment must NOT ship `hidden` on a pane -- the same rule
-    `sidebar_tree` follows by emitting `<details open>` and letting sidebar.js
+    `PageTree` follows by emitting `<details open>` and letting sidebar.js
     re-collapse.
 
     The failure this prevents is specific: with `hidden` in the markup, any
@@ -4237,7 +4237,7 @@ def test_the_outline_is_server_rendered_and_works_with_the_script_dead(tmp_path)
     """The pane is real markup, not something the script builds: fetch
     `/assets/{path}/preview` on its own and it is a `navigation` landmark
     holding an ordered list of anchors that resolve. `<details open>`, the
-    `sidebar_tree` rule -- the un-scripted state is the complete one."""
+    `PageTree` rule -- the un-scripted state is the complete one."""
     source = _docx(
         tmp_path / "outlined.docx",
         "".join(_paragraph(f"Section {index}", style=f"Heading{1 + index % 3}") for index in range(6)),
