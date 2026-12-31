@@ -64,6 +64,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from urllib.parse import quote
 
@@ -83,7 +84,8 @@ from markupsafe import Markup
 from moziwiki import markup, office
 from moziwiki.config import get_settings
 from moziwiki.plugins import Wiki, load, unwrap
-from moziwiki.render import render_page_html
+from moziwiki.render import RESERVED_STRUCTURAL_IDS, render_page_html
+from moziwiki.render_inputs import asset_paths
 from moziwiki.snapshot_status import read_snapshot_status
 from moziwiki.storage.base import WikiStorage
 
@@ -367,8 +369,21 @@ def shell_wiki(storage: WikiStorage, path: str = "") -> Wiki:
     return Wiki(storage, path, load(get_settings().plugin_dir))
 
 
+def plugin_html(wiki: Wiki, text: str, page_html: str = "") -> str:
+    """The Markdown a plugin answered, with the links and attachments it has in
+    a page. An id that `page_html` has stays the page's, for the links to it."""
+    return render_page_html(
+        text,
+        wiki.pages,
+        used_ids={*RESERVED_STRUCTURAL_IDS, *re.findall(r' id="([^"]+)"', page_html)},
+        alias_index=wiki.alias_index,
+        # Walks the whole wiki, on every screen for a macro in the shell. All that needs it has a `[`.
+        asset_paths=asset_paths(wiki.storage) if "[" in text else None,
+    )
+
+
 @pass_context
-def _macro(context: Context, name: str, args: str = "") -> str:
+def _macro(context: Context, name: str, args: object = "") -> str:
     """`{{ macro("Name", "args") }}` shows what `<<Name(args)>>` shows in a page.
 
     One paragraph comes without its `<p>`, to fit in a line. Nothing is shown on
@@ -379,7 +394,7 @@ def _macro(context: Context, name: str, args: str = "") -> str:
         return ""
     if not wiki.find(name, "macro"):
         return f"<<{name}({args})>>"
-    html = wiki.run(name, "macro", args, lambda text: render_page_html(text, wiki.pages))
+    html = wiki.run(name, "macro", str(args), lambda text: plugin_html(wiki, text, context.get("content_html", "")))
     # HTML already: `Wiki.run` renders whatever a plugin did not mark as such.
     return Markup(unwrap(html))  # noqa: S704
 
