@@ -53,17 +53,24 @@ Settings are environment variables, also read from `.env` in the working directo
 | `<<TitleIndex()>>`, `<<TitleIndex(A)>>` | Every page under its first letter, or one letter's |
 | `<<PageList(Plan)>>` | Pages with `Plan` in their name |
 | `<<RecentChanges(10)>>` | The pages changed last, by day |
+| `<<LikePages(Plan-B)>>` | Pages whose name starts or ends with the same word |
 | `<<PageCount()>>` | How many pages there are |
 | `<<PageTree()>>` | Every page under its folder, as in the left column |
 | a ```` ```table ```` fence | Comma-separated lines as a table, the first one its headings |
 
-A plugin is one file in `WIKI_PLUGIN_DIR`, called by the file's name. `macro` answers `<<Hello(...)>>`; `processor` gets the text of a ```` ```Hello ```` fence.
+A plugin is one file in `WIKI_PLUGIN_DIR`, called by the file's name. `macro` answers `<<Hello(...)>>`; `processor` gets the text of a ```` ```Hello ```` fence; `action` answers `/wiki/<page>?action=Hello`. A file may have all three.
 
 ```python
 # Hello.py
 def macro(wiki, args):
     return f"Hello **{args}**, this is [[{wiki.path}]]."
+
+
+def action(wiki, params):
+    return macro(wiki, params.get("value", ""))
 ```
+
+`?action=LikePages` and `?action=Rss` come with the wiki. What an action returns is shown in the wiki's own layout, except a `fastapi.Response`, which is sent as it is. An action must only read, because following a link is enough to run it. Math, mermaid diagrams and Office previews are not drawn there. `wiki.site` is the wiki's address, for links that are read elsewhere. It comes from the request, so a proxy in front has to pass `Host` and `X-Forwarded-Proto`, and one on another host or in another container has to be listed in `FORWARDED_ALLOW_IPS`.
 
 What it returns is Markdown. For HTML, return `markupsafe.Markup`, and put values in with `Markup("<b>{}</b>").format(value)`, which escapes them. `wiki` has `pages`, `changes`, `path`, `storage` and `link(path)`. A macro that shows a list goes on a line of its own, or alone in a paragraph of a quote or list item. Restart the server after changing a plugin.
 

@@ -106,6 +106,7 @@ this route hijack a real page whose path happens to contain a `versions`
 segment. Don't reorder these routes, and don't drop `:version`.
 """
 
+import logging
 import re
 import unicodedata
 from dataclasses import asdict
@@ -114,6 +115,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from markupsafe import Markup
 
 from moziwiki import (
     converters,  # noqa: F401 -- imported for its registration side-effect, not used by name
@@ -142,6 +144,7 @@ from moziwiki.storage.local import _for_simple_rcs
 from moziwiki.templating import error_response, html_response, shell_wiki, version_label
 
 router = APIRouter(include_in_schema=False)
+logger = logging.getLogger(__name__)
 
 
 def _diff_pieces(diff_text: str) -> list[dict]:
@@ -965,6 +968,25 @@ def version_view(path: str, version: str) -> RedirectResponse:
 # -- bare page view -------------------------------------------------------------
 
 
+def _plugin_action(request: Request, storage: WikiStorage, settings: Settings, path: str, name: str) -> Response | None:
+    """What the plugin called `name` answers to `?action=<name>`. None when there is none, or it has no action."""
+    wiki = Wiki(storage, path, load(settings.plugin_dir), site=str(request.base_url))
+    action = wiki.find(name, "action")
+    if action is None:
+        return None
+    try:
+        answer = action(wiki, request.query_params)
+        if isinstance(answer, Response):
+            return answer
+        html = str(answer) if isinstance(answer, Markup) else render.render_page_html(str(answer), wiki.pages)
+    except Exception:
+        logger.exception("action %s failed on %r", name, path)
+        detail = f"{name}: this action failed; the server's log says why"
+        return error_response(500, detail, wiki=shell_wiki(storage, path))
+    title = f"{name}: {markup.page_name(path)}"
+    return html_response("action.html", title=title, path=path, content_html=html, wiki=shell_wiki(storage, path))
+
+
 @router.get("/wiki/{path:path}")
 def view_page(  # noqa: C901 -- one branch per storage error, plus the old-address redirect
     request: Request,
@@ -974,7 +996,8 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
     # MoniWiki's addresses: `?action=recall&rev=1.3` is the page as version 1.3
     # had it, and `?action=raw` is the source, of `rev` or of the live page.
     # `?action=diff&rev=1.2&rev2=1.3` is version 1.3, or the live page without
-    # `rev2`, with what changed since 1.2 marked in it.
+    # `rev2`, with what changed since 1.2 marked in it. Any other name is a
+    # plugin's (`_plugin_action`), and without such a plugin the page is shown.
     action: str = "",
     rev: str = "",
     rev2: str = "",
@@ -1001,6 +1024,10 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         return RedirectResponse(f"{url}?{request.url.query}" if request.url.query else url, status_code=307)
     if ".md/versions/" not in path:  # else a malformed version, explained below
         path = markup.page_path_from_url(path)
+    if action not in ("", "recall", "raw", "diff"):
+        answer = _plugin_action(request, storage, settings, path, action)
+        if answer is not None:
+            return answer
     before = _version_or_error_page(storage, path, rev) if action == "diff" and rev else None
     if isinstance(before, HTMLResponse):
         return before

@@ -98,20 +98,30 @@ cp .env.example .env
 | `<<TitleIndex()>>`, `<<TitleIndex(가)>>` | 첫 글자(영문, 숫자, 한글 초성)별 문서 목록. 글자를 주면 그 글자만 |
 | `<<PageList(Plan)>>` | 이름에 `Plan`이 든 문서. 비우면 전부 |
 | `<<RecentChanges(10)>>` | 최근에 바뀐 문서를 날짜별로 |
+| `<<LikePages(Plan-B)>>` | 이름의 첫 단어나 끝 단어가 같은 문서 |
 | `<<PageCount()>>` | 문서 수 |
 | `<<PageTree()>>` | 모든 문서를 폴더별로. 화면 왼쪽의 목록이 이것이다 |
 | ```` ```table ```` 코드 블록 | 쉼표로 나눈 줄을 표로. 첫 줄이 머리글 |
 
-직접 만든 파일은 `WIKI_PLUGIN_DIR` 폴더에 두고 서버를 다시 시작한다. 이름이 같으면 기본 플러그인 대신 쓰인다. `macro`는 `<<Hello(...)>>`에, `processor`는 ```` ```Hello ```` 코드 블록에 답한다.
+직접 만든 파일은 `WIKI_PLUGIN_DIR` 폴더에 두고 서버를 다시 시작한다. 이름이 같으면 기본 플러그인 대신 쓰인다. `macro`는 `<<Hello(...)>>`에, `processor`는 ```` ```Hello ```` 코드 블록에, `action`은 주소 `/wiki/문서?action=Hello`에 답한다. 한 파일에 여럿을 함께 둘 수 있다.
 
 ```python
 # Hello.py
 def macro(wiki, args):
     return f"안녕하세요 **{args}**, 여기는 [[{wiki.path}]]입니다."
+
+
+def action(wiki, params):
+    return macro(wiki, params.get("value", ""))
 ```
+
+처음부터 있는 액션은 `?action=LikePages`(지금 문서와 이름이 비슷한 문서)와 `?action=Rss`(최근에 바뀐 문서의 RSS)다.
 
 - 돌려준 글은 마크다운으로 읽는다. HTML을 내려면 `markupsafe.Markup`으로 돌려주고, 값은 `Markup("<b>{}</b>").format(값)`으로 넣는다. 그래야 값이 이스케이프된다.
 - `wiki`에는 `pages`(모든 경로), `changes`(최근에 바뀐 순), `path`(지금 문서), `storage`, `link(경로)`가 있다.
+- `action`이 돌려준 글은 위키 화면 안에 보인다. `fastapi.Response`를 돌려주면 그대로 보내므로 RSS나 파일도 낼 수 있다. 마크다운 안의 수식, mermaid 그림, 오피스 미리보기는 액션 화면에서 그려지지 않는다.
+- 다른 곳에서 읽을 링크에는 위키 주소 `wiki.site`를 붙인다. 요청의 주소에서 얻으므로, 프록시 뒤에 두었으면 프록시가 `Host`와 `X-Forwarded-Proto`를 넘겨야 한다. 프록시가 다른 기계나 컨테이너에 있으면 `FORWARDED_ALLOW_IPS`에 그 주소도 적는다.
+- **`action`은 읽기만 해야 한다.** 링크를 누르거나 검색 로봇이 링크를 따라가기만 해도 실행된다. `recall`, `raw`, `diff`는 위키가 쓰는 이름이다.
 - 목록이나 표를 내는 매크로는 한 줄에 혼자 쓴다. 인용문이나 목록 항목 안이면 그 문단에 매크로만 둔다.
 - **`WIKI_PLUGIN_DIR`은 `WIKI_ROOT` 밖이어야 한다.** 안에 있으면 위키를 고치거나 push할 수 있는 사람이 서버에서 코드를 실행할 수 있어서, 서버가 시작하지 않는다.
 

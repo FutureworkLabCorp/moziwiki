@@ -2,12 +2,15 @@
 
 `plugin/PageCount.py` answers `<<PageCount(...)>>` when it defines `macro`, and a
 ```PageCount fence when it defines `processor`. A theme's template calls the first
-as `{{ macro("PageCount", "...") }}` (`templating.py`). Names ignore case. A file of the
+as `{{ macro("PageCount", "...") }}` (`templating.py`). One that defines `action`
+answers `/wiki/<page>?action=PageCount`. Names ignore case. A file of the
 same name in `WIKI_PLUGIN_DIR` replaces the one that comes with the wiki.
 
-Both functions get a `Wiki` and the text they were called with, and return
-Markdown, or HTML wrapped in `markupsafe.Markup`. In that Markdown other macros
-stay text and `![[Page]]` shows a link.
+They get a `Wiki` and the text they were called with, or the address's
+parameters for an `action`, and return Markdown, or HTML wrapped in `markupsafe.Markup`. In that Markdown other macros
+stay text and `![[Page]]` shows a link. An `action` may also return a
+`fastapi.Response`, which is sent as it is. It must only read: a link, or a
+search engine that follows one, is enough to run it.
 """
 
 import importlib.util
@@ -43,10 +46,13 @@ class Wiki:
     """What a plugin is handed. Made for one render of one page, so what it
     has read once is not read again."""
 
-    def __init__(self, storage: WikiStorage, path: str, plugins: dict[str, ModuleType]) -> None:
+    def __init__(self, storage: WikiStorage, path: str, plugins: dict[str, ModuleType], site: str = "") -> None:
         self.storage = storage
         #: The page being shown, also inside one it embeds. Empty for an unsaved one.
         self.path = path
+        #: The wiki's own address, `https://wiki.example/`, for links that are
+        #: read elsewhere. Only an action has it.
+        self.site = site
         self._plugins = plugins
         self._calls_left = _MAX_CALLS
 

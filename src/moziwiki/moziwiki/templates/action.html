@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{%- import "_macros.html" as m -%}
+{#- What a plugin's `action` answered to `?action=<its name>`. `content_html` is
+    a plugin's `Markup`, or Markdown this server rendered, hence `|safe`. -#}
+{% block body %}
+{{ m.doc_header(path) }}
+<h1>{{ title }}</h1>
+<article>{{ content_html|safe }}</article>
+<p><a href="{{ path|page_url }}">Back to {{ path|page_name }}</a></p>
+{% endblock %}
