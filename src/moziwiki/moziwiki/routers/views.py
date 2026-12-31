@@ -141,7 +141,7 @@ from moziwiki.storage.exceptions import (
     VersionNotFoundError,
 )
 from moziwiki.storage.local import _for_simple_rcs
-from moziwiki.templating import error_response, html_response, shell_wiki, version_label
+from moziwiki.templating import error_response, html_response, plugin_html, shell_wiki, version_label
 
 router = APIRouter(include_in_schema=False)
 logger = logging.getLogger(__name__)
@@ -978,7 +978,7 @@ def _plugin_action(request: Request, storage: WikiStorage, settings: Settings, p
         answer = action(wiki, request.query_params)
         if isinstance(answer, Response):
             return answer
-        html = str(answer) if isinstance(answer, Markup) else render.render_page_html(str(answer), wiki.pages)
+        html = str(answer) if isinstance(answer, Markup) else plugin_html(wiki, str(answer))
     except Exception:
         logger.exception("action %s failed on %r", name, path)
         detail = f"{name}: this action failed; the server's log says why"

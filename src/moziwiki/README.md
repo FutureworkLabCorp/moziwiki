@@ -70,7 +70,7 @@ def action(wiki, params):
     return macro(wiki, params.get("value", ""))
 ```
 
-`?action=LikePages` and `?action=Rss` come with the wiki. What an action returns is shown in the wiki's own layout, except a `fastapi.Response`, which is sent as it is. An action must only read, because following a link is enough to run it. Math, mermaid diagrams and Office previews are not drawn there. `wiki.site` is the wiki's address, for links that are read elsewhere. It comes from the request, so a proxy in front has to pass `Host` and `X-Forwarded-Proto`, and one on another host or in another container has to be listed in `FORWARDED_ALLOW_IPS`.
+`?action=LikePages` and `?action=Rss` come with the wiki. What an action returns is shown in the wiki's own layout, except a `fastapi.Response`, which is sent as it is. An action must only read, because following a link is enough to run it. Math, mermaid diagrams and Office previews are not drawn there. `wiki.site` is the wiki's address, for links that are read elsewhere. It comes from the request, so a proxy in front has to pass `Host` and `X-Forwarded-Proto`, and unless the wiki sees it at `127.0.0.1`, the address it is seen at has to be in the environment variable `FORWARDED_ALLOW_IPS`. For a proxy on the host of a wiki in Docker, that is the gateway of the Docker network, such as `172.17.0.1`. uvicorn reads it, not the wiki, so outside compose a line in `.env` does nothing.
 
 What it returns is Markdown. For HTML, return `markupsafe.Markup`, and put values in with `Markup("<b>{}</b>").format(value)`, which escapes them. `wiki` has `pages`, `changes`, `path`, `storage` and `link(path)`. A macro that shows a list goes on a line of its own, or alone in a paragraph of a quote or list item. Restart the server after changing a plugin.
 
@@ -84,7 +84,7 @@ A theme is the folder `WIKI_THEME_DIR` names. `static/theme.css` is linked after
 {% block nav %}{{ super() }} <a href="/wiki/Help">Help</a>{% endblock %}
 ```
 
-A template calls a plugin's macro as `{{ macro("RecentChanges", "5") }}`, which shows what `<<RecentChanges(5)>>` shows in a page. In the shell it runs on every screen, and `RecentChanges` reads the history of every page. The left column is `{{ macro("PageTree") }}`.
+A template calls a plugin's macro as `{{ macro("RecentChanges", "5") }}`, which shows what `<<RecentChanges(5)>>` shows in a page. In the shell it runs on every screen, and `RecentChanges` reads the history of every page; Markdown with a link by an alias, or to a page not written yet, reads every page. Do not count on math, mermaid diagrams or Office previews there, whose scripts load only when the page needs them, and use `TitleIndex` once per screen. The left column is `{{ macro("PageTree") }}`.
 
 Edits to a file show on reload; restart the server after adding a template or creating `static/`. It does not start when a template at the top of the folder has a syntax error. Templates can run code, so keep the folder to people you trust with the server.
 

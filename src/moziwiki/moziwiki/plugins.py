@@ -66,6 +66,11 @@ class Wiki:
         """Every page with its last change, the newest first."""
         return self.storage.get_recent_changes()
 
+    @cached_property
+    def alias_index(self) -> Callable[[], dict[str, list[str]]]:
+        """For links by a page's alias. Reads every page once a link needs it."""
+        return self.storage.alias_index()
+
     def link(self, path: str) -> Markup:
         return Markup('<a class="wikilink" href="{}">{}</a>').format(page_url(path), page_name(path))
 

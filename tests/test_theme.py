@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -9,7 +10,8 @@ from jinja2 import TemplateNotFound, TemplateSyntaxError, UndefinedError
 from pydantic import ValidationError
 
 from moziwiki import templating
-from moziwiki.config import Settings
+from moziwiki.config import Settings, get_settings
+from moziwiki.main import app
 from moziwiki.storage.local import LocalFileStorage
 
 SCREENS = ("/wiki", "/wiki/Home", "/wiki/Home/edit", "/wiki/Missing", "/recent-changes-page", "/search-page?q=x")
@@ -88,10 +90,68 @@ def test_a_theme_calls_macros(client: TestClient, theme, tmp_path: Path, monkeyp
     assert "123456" in templating.error_response(500, "").body.decode()  # a storage that cannot be read
 
 
+def test_a_macro_in_a_theme_gives_what_it_gives_in_a_page(client: TestClient, theme, tmp_path: Path, monkeypatch):
+    (tmp_path / "site").mkdir()
+    (tmp_path / "site" / "Notice.py").write_text(
+        "def macro(wiki, args):\n    return wiki.storage.read_page('Notice.md').content\n"
+        "def action(wiki, params):\n    return macro(wiki, '')\n"
+    )
+    settings = Settings(root=tmp_path / "wiki", history_dirname=".srcs", plugin_dir=tmp_path / "site")
+    monkeypatch.setattr(templating, "get_settings", lambda: settings)
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    client.put("/pages/Guide.md", json={"content": "---\naliases: [Handbook]\n---\nx\n"})
+    notice = "## News\n\n[[Handbook]] ![[logo.png]] ![l](logo.png) [r](report.pdf)\n"
+    client.put("/pages/Notice.md", json={"content": notice})
+    client.put("/pages/Home.md", json={"content": "## News\n\n<<Notice()>>\n"})
+    (tmp_path / "wiki" / "images").mkdir()
+    for name in ("logo.png", "report.pdf"):
+        (tmp_path / "wiki" / "images" / name).write_bytes(b"x")
+    theme(
+        {
+            "base.html": '{% extends "default/base.html" %}'
+            '{% block sidebar %}<nav>{{ macro("Notice") }}{{ macro("RecentChanges", 1) }}</nav>{% endblock %}'
+        }
+    )
+    page = client.get("/wiki/Home").text
+    shell, article = page.split("<nav>")[1].split("</nav>")[0], page.split("<article")[1].split("</article>")[0]
+    action = client.get("/wiki/Home?action=Notice").text.split("<article>")[1].split("</article>")[0]
+    for html in (shell, article, action):
+        assert 'href="/wiki/Guide"' in html and "wikilink-new" not in html
+        assert html.count('src="/assets/images/logo.png"') == 2 and 'href="/assets/images/report.pdf"' in html
+    # The page's own heading keeps the anchor its links use, though the sidebar comes first.
+    assert '<h2 id="news">' in article and '<h2 id="news">' not in shell
+    assert "this plugin failed" not in shell and shell.count("<li>") == 1
+
+
 def test_a_theme_with_its_own_sidebar_still_remembers_closed_folders(client: TestClient, theme):
     block = '{% block sidebar %}<nav class="sidebar">{{ macro("PageTree") }}</nav>{% endblock %}'
     theme({"base.html": '{% extends "default/base.html" %}' + block})
     assert "wiki:sidebar:collapsed" in client.get("/wiki").text
+
+
+def test_closed_folders_are_remembered_in_a_list_below_the_script():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("needs node")
+    script = """
+        let nav = null, later;
+        const folder = { open: true, getAttribute: () => "f" };
+        globalThis.window = { localStorage: { getItem: () => '["f"]', setItem() {} } };
+        globalThis.document = {
+          readyState: "loading",
+          querySelector: () => nav,
+          addEventListener: (event, run) => (later = run),
+        };
+    """
+    script += (templating.TEMPLATE_DIR / "js" / "sidebar.js").read_text()
+    script += """
+        nav = { querySelectorAll: () => [folder], querySelector: () => null, addEventListener() {} };
+        document.readyState = "interactive";
+        later();
+        console.log(folder.open);
+    """
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True)  # noqa: S603
+    assert result.stdout == "false\n", result.stderr
 
 
 def test_a_theme_replaces_one_screen(client: TestClient, theme):

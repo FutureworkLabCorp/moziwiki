@@ -1,4 +1,4 @@
-(function () {
+(function restore() {
   // Persists which sidebar folders the reader collapsed, across navigations.
   //
   // The sidebar is server-rendered fresh on every request (see base.html),
@@ -15,7 +15,11 @@
   var STORAGE_KEY = "wiki:sidebar:collapsed";
 
   var nav = document.querySelector("nav.sidebar");
-  if (!nav) return;
+  if (!nav) {
+    // A theme may put the list further down, which is not parsed yet.
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", restore);
+    return;
+  }
   // `data-folder` carries the full slash-joined folder path, not just the
   // segment shown in the `<summary>` -- two folders can share a leaf name at
   // different depths ("notes/2026" and "archive/2026").
