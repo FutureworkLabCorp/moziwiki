@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from simple_rcs.simple_rcs import SimpleRCS
 from tests.test_git_storage import git
 
 from export_srcs import export, main
@@ -48,6 +49,15 @@ def test_export_carries_a_git_wiki_over(root: Path, tmp_path: Path) -> None:
     assert [e.message for e in exported.get_history("gone.md")][0] == "[deleted]"
     assert exported.external_changes().changes == []
     assert exported.reconcile().captured == []
+
+
+def test_export_stops_when_simplercs_would_not_give_a_version_back(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    GitFileStorage(root).write_page("a.md", "x\n", author="a")
+    monkeypatch.setattr(SimpleRCS, "verify", lambda self: False)
+    with pytest.raises(ValueError, match=r"a\.md: SimpleRCS cannot store this history"):
+        export(root, tmp_path / "out")
 
 
 def test_export_stops_at_an_old_version_that_is_not_utf8(
