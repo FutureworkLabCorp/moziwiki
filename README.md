@@ -294,8 +294,8 @@ uv run mypy
 
 GitHub에서 릴리스를 만들면 `.github/workflows/publish.yml`이 패키지를 만들고, 설치해서 화면이 나오는지 확인한 뒤 PyPI에 올린다.
 
-1. `src/moziwiki/moziwiki/__init__.py`의 `__version__`을 올려 `main`에 머지한다. 첫 배포는 `0.1.0` 그대로다.
-2. 그 버전에 `v`를 붙인 태그로 릴리스를 만든다: `gh release create v0.1.0 --generate-notes`. 태그와 버전이 다르면 올리지 않고 멈춘다.
+1. `src/moziwiki/moziwiki/__init__.py`의 `__version__`을 올려 `main`에 머지한다.
+2. 그 버전에 `v`를 붙인 태그로 릴리스를 만든다. 예: `gh release create v0.1.1 --generate-notes`. 태그와 버전이 다르면 올리지 않고 멈춘다.
 
 **한 번 올린 버전은 지워도 다시 올릴 수 없다.** PyPI 소개 글은 `src/moziwiki/README.md`다.
 
