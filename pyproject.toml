@@ -18,10 +18,10 @@ classifiers = [
 ]
 requires-python = ">=3.11"
 dependencies = [
-    # 0.2.6 is the floor: earlier releases return the wrong text for older
+    # 0.2.7 is the floor: earlier releases return the wrong text for older
     # versions without raising (tests/test_simple_rcs.py, docs/SPEC.md section
     # 10). Capped because `storage/local.py` depends on its on-disk format.
-    "simple-rcs>=0.2.6,<0.3",
+    "simple-rcs>=0.2.7,<0.3",
     "fastapi>=0.115",
     # Autoescaping HTML templates. The reason this is worth a dependency in
     # a project that otherwise refuses them (README "핵심 원칙" 2): the HTML
