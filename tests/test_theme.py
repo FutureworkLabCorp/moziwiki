@@ -159,12 +159,12 @@ def test_every_screen_offers_light_and_dark_and_a_theme_can_move_it(client: Test
     theme({"static/theme.css": ":root { --accent: red; }"})
     for screen in (*SCREENS, "/graph-page"):
         page = client.get(screen).text
-        assert page.count('<select class="color-scheme"') == 1, screen
+        assert page.count('class="color-scheme"') == 1, screen
         # It reads the stylesheets, so it has to come after the last of them.
         assert page.index("/theme/theme.css") < page.index('"wiki:color-scheme"') < page.index("</head>"), screen
     block = "{% block header %}<header id=ours>{{ self.color_scheme() }}</header>{% endblock %}"
     theme({"base.html": '{% extends "default/base.html" %}' + block})
-    assert '<header id=ours><select class="color-scheme"' in client.get("/wiki").text
+    assert '<header id=ours><button type="button" class="color-scheme"' in client.get("/wiki").text
 
 
 def test_the_choice_of_light_or_dark_reaches_every_stylesheet():
@@ -210,30 +210,40 @@ def test_the_choice_of_light_or_dark_reaches_every_stylesheet():
         assert.deepEqual(state(), DARK);  // before the page is drawn
         assert.equal(wide.media.mediaText, "(min-width: 900px)");
 
-        let change;
-        const select = { hidden: true, addEventListener: (_, run) => (change = run) };
-        const choose = (value) => { select.value = value; change(); };
-        window.wikiColorScheme(select);
-        assert.deepEqual([select.hidden, select.value], [false, "dark"]);
+        let click, device = "light";
+        window.matchMedia = (query) => ({ matches: query.includes(device) });
+        const shown = {};
+        const button = {
+          hidden: true,
+          setAttribute: (name, value) => (shown[name] = value),
+          addEventListener: (_, run) => (click = run),
+        };
+        window.wikiColorScheme(button);
+        assert.deepEqual([button.hidden, shown["data-scheme"], shown["aria-label"]],
+                         [false, "dark", "Color theme: dark"]);
         on.beforeprint();
         assert.deepEqual(state(), LIGHT);
         on.afterprint();
         assert.deepEqual(state(), DARK);
 
-        choose("light");
+        click();
         assert.deepEqual([state(), stored["wiki:color-scheme"], redrawn], [LIGHT, "light", 1]);
-        choose("");
-        assert.deepEqual([state(), stored], [AUTO, {}]);
+        click();
+        assert.deepEqual([state(), stored, shown["data-scheme"]], [AUTO, {}, "auto"]);
 
         style.colorScheme = "only light";  // nothing is chosen, so it is the theme's to set
         on.pageshow();
         assert.deepEqual([style.colorScheme, redrawn], ["only light", 2]);
         stored["wiki:color-scheme"] = "dark";  // chosen on the page the reader comes back from
         on.pageshow();
-        assert.deepEqual([state(), select.value, redrawn], [DARK, "dark", 3]);
+        assert.deepEqual([state(), shown["data-scheme"], redrawn], [DARK, "dark", 3]);
+
+        device = "dark";  // the other way round: auto, light, dark
+        const order = [0, 1, 2, 3].map(() => (click(), shown["data-scheme"]));
+        assert.deepEqual(order, ["auto", "light", "dark", "auto"]);
 
         blocked = true;
-        choose("light");
+        click();
         on.afterprint();
         assert.deepEqual(state(), LIGHT);
     """

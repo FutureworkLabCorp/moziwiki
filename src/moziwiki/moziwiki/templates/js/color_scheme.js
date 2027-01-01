@@ -11,7 +11,7 @@
   var rootScheme = root.style.colorScheme; // a theme may have set one
   var applied = "";
   var chosen = "";
-  var select = null;
+  var button = null;
 
   function read() {
     // Throws where storage is blocked: the choice then lasts for this page only.
@@ -49,7 +49,7 @@
   function sync() {
     var scheme = read();
     apply(scheme);
-    if (select) select.value = scheme;
+    label(scheme);
   }
 
   // For what a script drew: graph.js and mermaid_init.js draw again. Do not
@@ -58,18 +58,34 @@
     window.dispatchEvent(new Event("wiki:color-scheme"));
   }
 
-  // base.html calls this right below the control, which is hidden without scripts.
+  function label(scheme) {
+    if (!button) return;
+    button.setAttribute("data-scheme", scheme || "auto"); // wiki.css shows its icon
+    button.title = "Color theme: " + (scheme || "auto");
+    button.setAttribute("aria-label", button.title);
+  }
+
+  // auto, the opposite of the device's look, the device's look, auto: the first
+  // click always changes what the reader sees.
+  function next(scheme) {
+    var device = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    if (!scheme) return device === "dark" ? "light" : "dark";
+    return scheme === device ? "" : device;
+  }
+
+  // base.html calls this right below the button, which is hidden without scripts.
   window.wikiColorScheme = function (control) {
-    select = control;
-    select.value = read();
-    select.hidden = false;
-    select.addEventListener("change", function () {
-      chosen = select.value;
+    button = control;
+    label(read());
+    button.hidden = false;
+    button.addEventListener("click", function () {
+      chosen = next(read());
       try {
         if (chosen) window.localStorage.setItem(STORAGE_KEY, chosen);
         else window.localStorage.removeItem(STORAGE_KEY);
       } catch (e) {}
       apply(chosen);
+      label(chosen);
       redraw();
     });
   };
