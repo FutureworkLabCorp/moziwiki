@@ -11,6 +11,7 @@ on:
       - uv.lock
       - src/moziwiki/README.md
       - src/moziwiki/moziwiki/__init__.py
+      - src/moziwiki/moziwiki/__main__.py
       - .github/workflows/publish.yml
 
 permissions:
@@ -37,7 +38,7 @@ jobs:
       - name: The installed wheel serves a page
         run: |
           mkdir "$RUNNER_TEMP/wiki" && echo 'pages: <<PageCount()>>' > "$RUNNER_TEMP/wiki/Home.md"
-          WIKI_ROOT="$RUNNER_TEMP/wiki" uv run --isolated --no-project --with dist/*.whl python -m uvicorn moziwiki.main:app &
+          uv run --isolated --no-project --with dist/*.whl moziwiki "$RUNNER_TEMP/wiki" &
           get() { curl -fsS --retry 60 --retry-delay 1 --retry-connrefused "http://127.0.0.1:8000$1"; }
           get /wiki/Home | grep 'pages: 1'
           get /static/wiki.css > /dev/null

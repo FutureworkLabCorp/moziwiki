@@ -59,6 +59,9 @@ dependencies = [
     "mcp>=2.0.0",
 ]
 
+[project.scripts]
+moziwiki = "moziwiki.__main__:main"
+
 [project.urls]
 Repository = "https://github.com/FutureworkLabCorp/moziwiki"
 Issues = "https://github.com/FutureworkLabCorp/moziwiki/issues"

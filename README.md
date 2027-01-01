@@ -32,7 +32,18 @@
 - **위키 밖에서 한 편집도 히스토리에 남는다** — 옵시디언/에디터/동기화로 직접 고친 내용을 별도 버전(`(external edit)`)으로 캡처한다. 쓰기·삭제 시 자동으로, 그 외에는 `POST /reconcile` 스윕으로 ([아래](#위키-밖에서-편집했을-때))
 - 서버렌더 HTML UI: 페이지 목록/보기/**검색**/편집/히스토리+diff/그래프
 
+## 설치해서 띄우기
+
+```bash
+uvx moziwiki ./my-wiki        # 또는 pip install moziwiki 뒤 moziwiki ./my-wiki
+# http://localhost:8000
+```
+
+포트와 주소는 `--port`, `--host`로 바꾼다. 기본은 이 PC에서만 열린다. 나머지 설정은 [`.env`](#설정-env)로 한다.
+
 ## 로컬에서 띄우기
+
+이 저장소를 고치면서 볼 때다.
 
 ```bash
 uv sync
@@ -59,7 +70,7 @@ WIKI_ROOT=./wiki_data uv run python -m uvicorn moziwiki.main:app --reload
 
 ```bash
 git clone git@github.com:<조직>/<저장소>.wiki.git
-WIKI_ROOT=./<저장소>.wiki uv run python -m uvicorn moziwiki.main:app
+uvx moziwiki ./<저장소>.wiki
 ```
 
 변환도 설정도 필요 없다. 저장·삭제·이동·첨부가 각각 커밋 하나가 되고, 버전은 커밋 해시다. 작성자 이름을 `이름 <메일>`로 적으면 커밋에 메일까지 들어가 GitHub 계정과 연결된다. 이름을 비운 저장은 `WIKI_DEFAULT_AUTHOR="이름 <메일>"`로 지정한 기본 사용자로 남는다. **커밋은 로컬에만 쌓인다** — GitHub와 맞추는 `git pull`·`git push`는 운영자가 한다. 자세한 것은 스펙 문서 §4.15.
@@ -309,6 +320,7 @@ GitHub에서 릴리스를 만들면 `.github/workflows/publish.yml`이 패키지
 
 ```
 src/moziwiki/moziwiki/
+  __main__.py              # `moziwiki` 명령 — 폴더·주소·포트를 받아 uvicorn으로 main.py를 띄운다
   main.py                  # FastAPI 앱 엔트리포인트 — get_settings() 즉시 호출(WIKI_* 설정 오류를 기동 시점에 fail-fast)
   config.py                 # Settings(WIKI_* 환경변수) — root/history_dirname/mcp_token 검증
   mcp_server.py              # AI 에이전트용 MCP 서버 — WIKI_MCP_TOKEN 있을 때만 /mcp 에 마운트
