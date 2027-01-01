@@ -57,7 +57,7 @@ The package is `src/moziwiki/moziwiki/`; every `moziwiki/...` path below starts 
   `WIKI_ENGINE` picks one per vault (`storage/local.py`, `storage/git.py`, `storage/rcs.py`).
   Don't add another log format (DB table, jsonl, etc.) for anything
   history-shaped. A change to what `WikiStorage` promises has to hold in all of them.
-- **`simple-rcs` has a floor (0.2.6), not a pin.** Earlier releases return the
+- **`simple-rcs` has a floor (0.2.7), not a pin.** Earlier releases return the
   wrong text for older versions without raising. `tests/test_simple_rcs.py`
   asserts what this app needs from it, against the raw dependency. The guards in
   `storage/local.py` stay: they protect histories an older build already

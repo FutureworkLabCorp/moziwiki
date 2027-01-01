@@ -50,25 +50,16 @@ def test_export_carries_a_git_wiki_over(root: Path, tmp_path: Path) -> None:
     assert exported.reconcile().captured == []
 
 
-def test_export_stops_where_simplercs_would_lose_an_old_version(
+def test_export_stops_at_an_old_version_that_is_not_utf8(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    wiki = GitFileStorage(root)
-    # SimpleRCS 0.2.6 gives back "a\nB" for the first one (wkpark/SimpleRCS#30).
-    first = wiki.write_page("a.md", "a\x0cb\nc\n", author="a")
-    wiki.write_page("a.md", "a\x0cB\nc\n", author="a", if_match=first.version)
-    monkeypatch.setattr("sys.argv", ["export_srcs.py", str(root), str(tmp_path / "out")])
-    assert main() == 1
-    assert "a.md: SimpleRCS cannot store this history" in capsys.readouterr().err
-
-
-def test_export_stops_at_an_old_version_that_is_not_utf8(root: Path, tmp_path: Path) -> None:
     for text in ("한글 문서\n".encode("euc-kr"), "한글 문서\n".encode()):
         (root / "a.md").write_bytes(text)
         git(root, "add", "--all")
         git(root, "commit", "--quiet", "--message=save")
-    with pytest.raises(ValueError, match=r"a\.md: SimpleRCS cannot store this history"):
-        export(root, tmp_path / "out")
+    monkeypatch.setattr("sys.argv", ["export_srcs.py", str(root), str(tmp_path / "out")])
+    assert main() == 1
+    assert "a.md: SimpleRCS cannot store this history" in capsys.readouterr().err
 
 
 def test_export_refuses_a_wiki_that_already_has_simplercs_history(root: Path, tmp_path: Path) -> None:

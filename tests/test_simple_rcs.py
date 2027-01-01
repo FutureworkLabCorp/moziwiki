@@ -1,8 +1,7 @@
 """What `storage/local.py` needs from `simple_rcs`, asserted against the raw dependency.
 
-Both defects below shipped in the build this project was pinned to until
-2026-12-29. Neither raises: the wrong text simply comes back. See docs/SPEC.md
-section 10.
+Every defect below shipped in a release this project once used. None raises: the
+wrong text simply comes back. See docs/SPEC.md section 10.
 """
 
 from itertools import pairwise
@@ -33,6 +32,13 @@ def _commit_all(path: Path, versions: list[str]) -> list[str]:
 def test_text_that_looks_like_a_block_header_round_trips(tmp_path: Path, line: str) -> None:
     """Fixed in 0.2.0: `ver @` inside a field was taken for the start of a block."""
     versions = [f"intro\n{line}\ntail\n", "intro\nedited\ntail\n", f"intro\n{line}\n"]
+    assert _commit_all(tmp_path / "a.srcs", versions) == versions
+
+
+@pytest.mark.parametrize("separator", ["\x0b", "\x0c", "\x1c", "\x85", "\u2028"])
+def test_a_line_separator_inside_a_line_round_trips(tmp_path: Path, separator: str) -> None:
+    """Fixed in 0.2.7: reading a delta broke lines where writing it had not."""
+    versions = [f"a{separator}b\nc\n", f"a{separator}B\nc\n", f"new\na{separator}B\n"]
     assert _commit_all(tmp_path / "a.srcs", versions) == versions
 
 
