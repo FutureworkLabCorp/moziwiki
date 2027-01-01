@@ -27,6 +27,7 @@ The package is `src/moziwiki/moziwiki/`; every `moziwiki/...` path below starts 
 
 | Path | Role |
 |---|---|
+| `moziwiki/__main__.py` | The `moziwiki` command: sets `WIKI_ROOT` and runs `main.py` under uvicorn, one worker. |
 | `moziwiki/markup.py` | Pure functions: frontmatter/wikilink/tag/alias extraction, path resolution. Builds no mistune pipeline and renders nothing — keep it that way. It does import mistune's own pattern constants at module scope rather than hand-copying them, precisely so the extractors cannot drift from the renderer; this line used to say "no mistune dependency", which stopped being true when those imports landed. **The claim is that property, not a list of the constants** — the list said `BLOCK_TAGS`/`PRE_TAGS` and `INLINE_MATH_PATTERN` until round 48 added a third, `INLINE_HTML` from `mistune.inline_parser`, which is what makes an HTML comment, PI, declaration or CDATA opaque to the extractors and closed the `<!-- [[Link]] #tag -->` phantom. `markup.py`'s own import block is the enumerated copy and is the one that cannot rot. |
 | `moziwiki/render.py` | Builds the mistune `Markdown` pipeline: plugin registration order matters (see its own comments — heading IDs must claim contested slugs before block references). |
 | `moziwiki/render_diff.py` | Marks what changed between two versions inside the rendered page (`?action=diff`). Works on `render.py`'s HTML and knows its elements, so a new block element there needs a look at `_LEAF`/`_BOX` here. |

@@ -14,15 +14,17 @@ Requires Python 3.11 or later.
 
 ```bash
 pip install moziwiki
-WIKI_ROOT=./my-wiki python -m uvicorn moziwiki.main:app
+moziwiki ./my-wiki
 # http://localhost:8000
 ```
 
-To serve a GitHub Wiki, clone it and point `WIKI_ROOT` at the clone. Each save, move, delete or upload becomes one local commit; pulling and pushing are up to you.
+Or without installing it: `uvx moziwiki ./my-wiki`. `--port` and `--host` change where it listens; by default only this machine can reach it.
+
+To serve a GitHub Wiki, clone it and open the clone. Each save, move, delete or upload becomes one local commit; pulling and pushing are up to you.
 
 ```bash
 git clone https://github.com/OWNER/REPO.wiki.git
-WIKI_ROOT=./REPO.wiki python -m uvicorn moziwiki.main:app
+moziwiki ./REPO.wiki
 ```
 
 To copy a git wiki, history included, into a folder with RCS (`RCS/<page>.md,v`) or SimpleRCS history, use `scripts/export_rcs.py` or `scripts/export_srcs.py` from [the repository](https://github.com/FutureworkLabCorp/moziwiki).
