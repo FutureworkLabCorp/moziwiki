@@ -154,6 +154,139 @@ def test_closed_folders_are_remembered_in_a_list_below_the_script():
     assert result.stdout == "false\n", result.stderr
 
 
+def test_every_screen_offers_light_and_dark_and_a_theme_can_move_it(client: TestClient, theme):
+    client.put("/pages/Home.md", json={"content": "# Home\n"})
+    theme({"static/theme.css": ":root { --accent: red; }"})
+    for screen in (*SCREENS, "/graph-page"):
+        page = client.get(screen).text
+        assert page.count('class="color-scheme"') == 1, screen
+        # It reads the stylesheets, so it has to come after the last of them.
+        assert page.index("/theme/theme.css") < page.index('"wiki:color-scheme"') < page.index("</head>"), screen
+    block = "{% block header %}<header id=ours>{{ self.color_scheme() }}</header>{% endblock %}"
+    theme({"base.html": '{% extends "default/base.html" %}' + block})
+    assert '<header id=ours><button type="button" class="color-scheme"' in client.get("/wiki").text
+
+
+def test_the_choice_of_light_or_dark_reaches_every_stylesheet():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("needs node")
+    script = """
+        const assert = require("node:assert");
+        const rule = (text, cssRules = []) => ({ media: { mediaText: text }, cssRules });
+        const wiki = rule("(prefers-color-scheme: dark)");
+        const wide = rule("(min-width: 900px)");
+        const both = rule("screen and (min-width: 9px) and (prefers-color-scheme:light)");
+        const imported = { styleSheet: rule("", [rule("(prefers-color-scheme: dark)")]) };
+        const foreign = { media: { mediaText: "" }, get cssRules() { throw new Error("SecurityError"); } };
+        const nested = { cssRules: [both] };  // @supports, @layer
+        const on = {}, stored = { "wiki:color-scheme": "dark" };
+        let blocked = false, redrawn = 0;
+        const check = () => { if (blocked) throw new Error("SecurityError"); };
+        globalThis.window = {
+          localStorage: {
+            getItem: (k) => (check(), stored[k] ?? null),
+            setItem: (k, v) => (check(), (stored[k] = v)),
+            removeItem: (k) => (check(), delete stored[k]),
+          },
+          addEventListener: (event, run) => (on[event] = run),
+          dispatchEvent: () => redrawn++,
+        };
+        const style = { colorScheme: "light dark" };  // set by a theme
+        globalThis.document = {
+          documentElement: { style },
+          styleSheets: [foreign, rule("", [wiki, wide, nested]), rule("", [imported])],
+        };
+    """
+    script += (templating.TEMPLATE_DIR / "js" / "color_scheme.js").read_text()
+    script += """
+        const ON = "(min-width: 0px)", OFF = "(max-width: 0px)";
+        const late = imported.styleSheet.cssRules[0];
+        const state = () => [style.colorScheme, wiki.media.mediaText, late.media.mediaText, both.media.mediaText];
+        const DARK = ["dark", ON, ON, "screen and (min-width: 9px) and " + OFF];
+        const LIGHT = ["light", OFF, OFF, "screen and (min-width: 9px) and " + ON];
+        const AUTO = ["light dark", "(prefers-color-scheme: dark)", "(prefers-color-scheme: dark)",
+                      "screen and (min-width: 9px) and (prefers-color-scheme:light)"];
+        assert.deepEqual(state(), DARK);  // before the page is drawn
+        assert.equal(wide.media.mediaText, "(min-width: 900px)");
+
+        let click, device = "light";
+        window.matchMedia = (query) => ({ matches: query.includes(device) });
+        const shown = {};
+        const button = {
+          hidden: true,
+          setAttribute: (name, value) => (shown[name] = value),
+          addEventListener: (_, run) => (click = run),
+        };
+        window.wikiColorScheme(button);
+        assert.deepEqual([button.hidden, shown["data-scheme"], shown["aria-label"]],
+                         [false, "dark", "Color theme: dark"]);
+        on.beforeprint();
+        assert.deepEqual(state(), LIGHT);
+        on.afterprint();
+        assert.deepEqual(state(), DARK);
+
+        click();
+        assert.deepEqual([state(), stored["wiki:color-scheme"], redrawn], [LIGHT, "light", 1]);
+        click();
+        assert.deepEqual([state(), stored, shown["data-scheme"]], [AUTO, {}, "auto"]);
+
+        style.colorScheme = "only light";  // nothing is chosen, so it is the theme's to set
+        on.pageshow();
+        assert.deepEqual([style.colorScheme, redrawn], ["only light", 2]);
+        stored["wiki:color-scheme"] = "dark";  // chosen on the page the reader comes back from
+        on.pageshow();
+        assert.deepEqual([state(), shown["data-scheme"], redrawn], [DARK, "dark", 3]);
+
+        device = "dark";  // the other way round: auto, light, dark
+        const order = [0, 1, 2, 3].map(() => (click(), shown["data-scheme"]));
+        assert.deepEqual(order, ["auto", "light", "dark", "auto"]);
+
+        blocked = true;
+        click();
+        on.afterprint();
+        assert.deepEqual(state(), LIGHT);
+    """
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True)  # noqa: S603
+    assert result.returncode == 0, result.stderr
+
+
+def test_diagrams_are_drawn_again_from_their_source_in_the_chosen_colours():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("needs node")
+    script = """
+        const assert = require("node:assert");
+        let redraw, theme;
+        const attributes = new Set();
+        const pre = {
+          textContent: "graph LR",
+          hasAttribute: (name) => attributes.has(name),
+          removeAttribute: (name) => attributes.delete(name),
+        };
+        const content = { querySelectorAll: (css) => (css === "pre.mermaid" || attributes.size ? [pre] : []) };
+        const style = { colorScheme: "light dark" };  // a theme's, so the device decides
+        globalThis.window = { matchMedia: () => ({ matches: true }), addEventListener: (_, run) => (redraw = run) };
+        globalThis.document = { documentElement: { style }, getElementById: () => content };
+        globalThis.mermaid = {
+          initialize: (options) => (theme = options.theme),
+          run() {
+            if (!attributes.has("data-processed")) pre.textContent = theme + " of " + pre.textContent;
+            attributes.add("data-processed");
+          },
+        };
+    """
+    script += (templating.TEMPLATE_DIR / "js" / "mermaid_init.js").read_text()
+    script += """
+        assert.equal(pre.textContent, "dark of graph LR");
+        style.colorScheme = "light";
+        redraw();
+        assert.equal(pre.textContent, "default of graph LR");
+    """
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True)  # noqa: S603
+    assert result.returncode == 0, result.stderr
+
+
 def test_a_theme_replaces_one_screen(client: TestClient, theme):
     theme({"missing_page.html": '{% extends "base.html" %}{% block body %}Nothing at {{ path }}{% endblock %}'})
     assert "Nothing at &lt;b&gt;.md" in client.get("/wiki/<b>").text  # escaped, as in the built-in templates

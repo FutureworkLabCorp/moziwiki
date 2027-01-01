@@ -159,6 +159,7 @@ CSS_URL = f"/static/wiki.css?v={hashlib.sha256(_CSS.encode()).hexdigest()[:12]}"
 # has to think about whether a JS object literal might collide with a
 # Jinja delimiter.
 _BACKLINKS_JS = (TEMPLATE_DIR / "js" / "backlinks.js").read_text(encoding="utf-8")
+_COLOR_SCHEME_JS = (TEMPLATE_DIR / "js" / "color_scheme.js").read_text(encoding="utf-8")
 _EDIT_SAVE_JS = (TEMPLATE_DIR / "js" / "edit_save.js").read_text(encoding="utf-8")
 _EDITOR_JS = (TEMPLATE_DIR / "js" / "editor.js").read_text(encoding="utf-8")
 _GRAPH_JS = (TEMPLATE_DIR / "js" / "graph.js").read_text(encoding="utf-8")
@@ -324,6 +325,7 @@ env.globals["CSS_URL"] = CSS_URL
 # and go through `json_for_script` above. If any of these ever gains a
 # formatting hole, this is the line that has to change.
 env.globals["BACKLINKS_JS"] = Markup(_BACKLINKS_JS)  # noqa: S704
+env.globals["COLOR_SCHEME_JS"] = Markup(_COLOR_SCHEME_JS)  # noqa: S704
 env.globals["EDIT_SAVE_JS"] = Markup(_EDIT_SAVE_JS)  # noqa: S704
 env.globals["EDITOR_JS"] = Markup(_EDITOR_JS)  # noqa: S704
 env.globals["GRAPH_JS"] = Markup(_GRAPH_JS)  # noqa: S704

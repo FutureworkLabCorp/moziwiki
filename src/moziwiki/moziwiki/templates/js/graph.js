@@ -4,18 +4,18 @@
   if (!container) return;
 
   const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-  // Resolved once at load, not re-read per style computation (Cytoscape
-  // warns function-valued style properties carry real per-frame cost) --
-  // the trade-off is these colors don't live-update on an OS theme flip
-  // without a page reload, same as the rest of this page's inline SVG/JS
-  // already implicitly assumed.
-  const COLOR = {
+  // Resolved at load and when the reader picks light or dark, not re-read per
+  // style computation (Cytoscape warns function-valued style properties carry
+  // real per-frame cost) -- the trade-off is these colors don't live-update on
+  // an OS theme flip without a page reload, same as the rest of this page's
+  // inline SVG/JS already implicitly assumed.
+  const readColors = () => ({
     accent: cssVar("--accent"),
     inkDim: cssVar("--ink-dim"),
     del: cssVar("--del"),
     rule: cssVar("--rule"),
     bgRaised: cssVar("--bg-raised"),
-  };
+  });
 
   function hrefFor(node) {
     const kind = node.data("kind");
@@ -142,62 +142,65 @@
     return els;
   }
 
+  const graphStyle = (COLOR) => [
+    {
+      selector: "node",
+      style: {
+        "background-color": COLOR.accent,
+        label: "data(label)",
+        "font-family": '"SF Mono", "JetBrains Mono", ui-monospace, monospace',
+        "font-size": 9,
+        color: COLOR.inkDim,
+        "text-valign": "bottom",
+        "text-margin-y": 4,
+        width: "mapData(linkDegree, 0, " + maxDegree + ", 14, 46)",
+        height: "mapData(linkDegree, 0, " + maxDegree + ", 14, 46)",
+      },
+    },
+    {
+      selector: 'node[kind = "unresolved"]',
+      style: {
+        "background-color": COLOR.bgRaised,
+        "border-width": 1.6,
+        "border-style": "dashed",
+        "border-color": COLOR.del,
+        color: COLOR.del,
+        width: 12,
+        height: 12,
+      },
+    },
+    {
+      selector: 'node[kind = "tag"]',
+      style: {
+        shape: "diamond",
+        "background-color": COLOR.inkDim,
+        width: 16,
+        height: 16,
+        "font-size": 8.5,
+      },
+    },
+    {
+      selector: "edge",
+      style: {
+        width: 1,
+        "line-color": COLOR.rule,
+        "curve-style": "haystack",
+        "target-arrow-shape": "none",
+      },
+    },
+    {
+      selector: 'edge[kind = "tag-link"]',
+      style: { "line-style": "dashed", width: 0.8, opacity: 0.55 },
+    },
+    { selector: ".graph-dim", style: { opacity: 0.15 } },
+  ];
+
   const cy = cytoscape({
     container: container,
     elements: pageEls.concat(unresolvedEls, linkEdgeEls),
-    style: [
-      {
-        selector: "node",
-        style: {
-          "background-color": COLOR.accent,
-          label: "data(label)",
-          "font-family": '"SF Mono", "JetBrains Mono", ui-monospace, monospace',
-          "font-size": 9,
-          color: COLOR.inkDim,
-          "text-valign": "bottom",
-          "text-margin-y": 4,
-          width: "mapData(linkDegree, 0, " + maxDegree + ", 14, 46)",
-          height: "mapData(linkDegree, 0, " + maxDegree + ", 14, 46)",
-        },
-      },
-      {
-        selector: 'node[kind = "unresolved"]',
-        style: {
-          "background-color": COLOR.bgRaised,
-          "border-width": 1.6,
-          "border-style": "dashed",
-          "border-color": COLOR.del,
-          color: COLOR.del,
-          width: 12,
-          height: 12,
-        },
-      },
-      {
-        selector: 'node[kind = "tag"]',
-        style: {
-          shape: "diamond",
-          "background-color": COLOR.inkDim,
-          width: 16,
-          height: 16,
-          "font-size": 8.5,
-        },
-      },
-      {
-        selector: "edge",
-        style: {
-          width: 1,
-          "line-color": COLOR.rule,
-          "curve-style": "haystack",
-          "target-arrow-shape": "none",
-        },
-      },
-      {
-        selector: 'edge[kind = "tag-link"]',
-        style: { "line-style": "dashed", width: 0.8, opacity: 0.55 },
-      },
-      { selector: ".graph-dim", style: { opacity: 0.15 } },
-    ],
+    style: graphStyle(readColors()),
   });
+  window.addEventListener("wiki:color-scheme", () => cy.style(graphStyle(readColors())));
 
   cy.on("tap", "node", (evt) => {
     window.location.href = hrefFor(evt.target);

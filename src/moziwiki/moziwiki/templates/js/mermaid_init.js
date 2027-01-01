@@ -9,9 +9,12 @@
 // `fontFamily` and above all `securityLevel: "strict"` are one decision, and
 // a decision spelled in two files is re-made in one. The editor calls this.
 (function () {
-  // Once per document, not once per render: `initialize()` is configuration,
-  // and `dark` below is deliberately read a single time (see its comment).
-  var configured = false;
+  // The theme `initialize()` was last given. It is configuration, so it runs
+  // again only when that changes, not once per render.
+  var configured = null;
+  // Each drawn `<pre>` -> its diagram source, which mermaid replaces.
+  var sources = new WeakMap();
+  var shown = null;
 
   // `root` defaults to the page view's own `#page-content` -- the argument
   // exists for the editor's preview pane, which is a different element
@@ -37,19 +40,21 @@
     // source rather than throwing while the bundle is still in flight.
     if (typeof mermaid === "undefined") return;
 
-    if (!configured) {
-      configured = true;
-      // Read once, at the first render that needs it, rather than subscribing
-      // to the media query: matching the same trade-off graph.js documents for
-      // its own `cssVar` colors -- theme changes need a reload, which is
-      // acceptable, and re-rendering every diagram on an OS theme flip is not
-      // worth the complexity.
-      var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    // The reader's choice, which color_scheme.js puts here, or the device's.
+    // Not subscribed to the media query: matching the same trade-off graph.js
+    // documents for its own `cssVar` colors, an OS theme flip needs a reload.
+    var chosen = document.documentElement.style.colorScheme;
+    var dark = chosen === "light" || chosen === "dark"
+      ? chosen === "dark"
+      : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    var theme = dark ? "dark" : "default";
+    if (configured !== theme) {
+      configured = theme;
       mermaid.initialize({
         // `run()` is called explicitly below so the node set can be scoped; the
         // default auto-scan would take the whole document.
         startOnLoad: false,
-        theme: dark ? "dark" : "default",
+        theme: theme,
         // Explicit, not left to mermaid's default: diagram text is
         // author-controlled and this app has no real auth (render.py's own
         // comments), so HTML labels and click-handler directives must stay
@@ -87,8 +92,21 @@
     // detectInit throw cost only its own diagram, at the price of turning one
     // pass over the page into N. Worth doing if this ever bites for real; the
     // comment is what was wrong, not the call.
+    shown = scope;
+    nodes.forEach(function (node) {
+      if (!node.hasAttribute("data-processed")) sources.set(node, node.textContent);
+    });
     mermaid.run({ nodes: nodes, suppressErrors: true });
   };
+
+  window.addEventListener("wiki:color-scheme", function () {
+    if (!shown) return;
+    shown.querySelectorAll("pre.mermaid[data-processed]").forEach(function (node) {
+      node.textContent = sources.get(node);
+      node.removeAttribute("data-processed"); // or mermaid skips it
+    });
+    window.wikiRenderMermaid(shown);
+  });
 
   // What this file has always done, unchanged: scan `#page-content` once at
   // load. On the edit page it is a no-op -- the preview pane is empty at load,

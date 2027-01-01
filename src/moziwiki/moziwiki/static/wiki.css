@@ -225,6 +225,22 @@ its own label -- see routers/views.py's edit_page_view). */
 .site-nav { display: flex; gap: 1.3rem; font-size: 0.88rem; }
 .site-nav a { color: var(--ink-dim); text-decoration: none; }
 .site-nav a:hover { color: var(--accent); }
+.site-tools { display: flex; gap: 0.6rem; align-items: center; min-width: 0; }
+.site-tools .search-form { min-width: 0; }
+/* No background of its own: a theme that colours the header colours its
+   buttons' text to match, and that has to reach this icon too. */
+.color-scheme {
+  flex: none; padding: 0.35rem; cursor: pointer; line-height: 0;
+  color: var(--ink-dim); background: transparent; border: 1px solid transparent; border-radius: 4px;
+}
+.color-scheme:hover { color: var(--accent); border-color: var(--accent-solid); }
+.color-scheme:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 1px; }
+.color-scheme svg {
+  display: none; width: 1.25rem; height: 1.25rem;
+  fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
+.color-scheme[data-scheme="auto"] .auto, .color-scheme[data-scheme="light"] .light,
+.color-scheme[data-scheme="dark"] .dark { display: inline; }
 /* The header is already `flex-wrap: wrap` with `justify-content:
    space-between`, so on a narrow viewport the form drops to its own row
    rather than crushing the wordmark -- no media query needed. `min-width:
