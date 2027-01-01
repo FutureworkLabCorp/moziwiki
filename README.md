@@ -274,15 +274,18 @@ uv run ruff format --check .
 uv run mypy
 ```
 
-## PyPI 패키지 만들기
+## PyPI에 배포하기
 
-버전은 `src/moziwiki/moziwiki/__init__.py`의 `__version__` 한 곳에서 올린다. PyPI 소개 글은 `src/moziwiki/README.md`다.
+GitHub에서 릴리스를 만들면 `.github/workflows/publish.yml`이 패키지를 만들고, 설치해서 화면이 나오는지 확인한 뒤 PyPI에 올린다.
 
-```bash
-rm -rf dist && uv build
-uvx twine check --strict dist/*
-uv publish                       # PyPI 토큰 필요 — 한 번 올린 버전은 다시 올릴 수 없다
-```
+1. `src/moziwiki/moziwiki/__init__.py`의 `__version__`을 올려 `main`에 머지한다. 첫 배포는 `0.1.0` 그대로다.
+2. 그 버전에 `v`를 붙인 태그로 릴리스를 만든다: `gh release create v0.1.0 --generate-notes`. 태그와 버전이 다르면 올리지 않고 멈춘다.
+
+**한 번 올린 버전은 지워도 다시 올릴 수 없다.** PyPI 소개 글은 `src/moziwiki/README.md`다.
+
+처음 한 번은 PyPI 계정의 [Publishing](https://pypi.org/manage/account/publishing/)에서 이 저장소를 등록해야 한다(pending publisher). 프로젝트 `moziwiki`, 소유자 `FutureworkLabCorp`, 저장소 `moziwiki`, 워크플로 `publish.yml`이고 environment는 비운다. 토큰은 쓰지 않는다.
+
+올리기 전에 직접 확인하려면 `rm -rf dist && uv build && uvx twine check --strict dist/*`를 실행한다.
 
 ## 아키텍처 한눈에
 
