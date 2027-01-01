@@ -1,6 +1,6 @@
 # MoziWiki
 
-A small wiki server over a folder of Markdown files. There is no database and no build step: pages stay plain files, and history is kept in git, in RCS files or in per-page [SimpleRCS](https://github.com/wkpark/SimpleRCS) files.
+A small wiki server over a folder of Markdown files. There is no database and no build step: pages stay plain files, and history is kept in **git**, in **RCS** files as [MoniWiki](https://github.com/wkpark/moniwiki) does, or in [SimpleRCS](https://github.com/wkpark/SimpleRCS) files.
 
 - Opens a GitHub Wiki checkout as it is: `[text](Page)`, `[[text|Page]]`, relative images.
 - Reads Obsidian Markdown: `[[wikilinks]]`, aliases, embeds, callouts, block references, tags, math and Mermaid diagrams.
@@ -25,9 +25,29 @@ git clone https://github.com/OWNER/REPO.wiki.git
 WIKI_ROOT=./REPO.wiki python -m uvicorn moziwiki.main:app
 ```
 
-To copy a git wiki, history included, into a folder with RCS (`RCS/<page>.md,v`) or SimpleRCS history, use `scripts/export_rcs.py` or `scripts/export_srcs.py` from [the repository](https://github.com/FutureworkLabCorp/moziwiki).
-
 **There is no login.** Anyone who can reach the server can read and edit every page, so keep it on localhost or behind a proxy that authenticates. Run a single worker: page locks are held per process.
+
+## History
+
+`WIKI_ENGINE` says what keeps it. Pages are `folder/page.md` with any of them, and the screens and the API are the same.
+
+| `WIKI_ENGINE` | Where history is kept | Needs |
+|---|---|---|
+| `git` | One commit per save. Opens a GitHub Wiki as it is | git, and a folder that is the top of a repository (`git init` a new one first) |
+| `rcs` | `folder/RCS/page.md,v`, through the GNU RCS commands `ci` and `co` | GNU RCS |
+| `rcslite` | The same files, read and written in Python | nothing |
+| `srcs` | `.srcs/folder/page.md.srcs`, SimpleRCS files | nothing |
+
+```bash
+WIKI_ENGINE=rcslite WIKI_ROOT=./my-wiki python -m uvicorn moziwiki.main:app
+cd my-wiki && rlog page.md    # the RCS commands work on the same files
+```
+
+With `auto`, the default, the history the folder already has decides: `.srcs`, then RCS files (opened with `rcslite`), then a git repository. A folder without any gets `srcs`.
+
+This is what `version_class` does in MoniWiki. `rcs` and `rcslite` follow its `RCS` and `RcsLite`: the files are in the same place, `WIKI_RCS_DIR` is its `rcs_dir`, and the author is read from the `address;;name;;message` that MoniWiki logs. New versions put the name in the log, as `;;name;;message`, only when RCS cannot take it as an author, such as one with a space or in Hangul. Pages have to be `.md` files, so a MoniWiki data folder does not open directly.
+
+To move a git wiki to RCS or SimpleRCS with its history, use `scripts/export_rcs.py` or `scripts/export_srcs.py` from [the repository](https://github.com/FutureworkLabCorp/moziwiki).
 
 ## Settings
 
@@ -36,7 +56,7 @@ Settings are environment variables, also read from `.env` in the working directo
 | Variable | Default | Meaning |
 |---|---|---|
 | `WIKI_ROOT` | `./wiki_data` | Folder that holds the pages |
-| `WIKI_ENGINE` | `auto` | What keeps history: `srcs` (SimpleRCS), `git`, `rcs` (the GNU RCS commands), `rcslite` (the same files, in Python), or `auto` (whichever the folder already has, else `srcs`) |
+| `WIKI_ENGINE` | `auto` | What keeps [history](#history): `git`, `rcs`, `rcslite` or `srcs` |
 | `WIKI_RCS_DIR` | `RCS` | Name of the folder that holds RCS files, beside the pages |
 | `WIKI_DEFAULT_AUTHOR` | `anonymous` | Author of an edit saved without a name; `Name <mail>` is accepted |
 | `WIKI_PLUGIN_DIR` | unset | Folder of your own plugins, outside `WIKI_ROOT` |

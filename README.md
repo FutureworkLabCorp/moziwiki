@@ -1,12 +1,12 @@
 # MoziWiki
 
-파일시스템 기반 Obsidian 스타일 위키. 버전 관리를 별도 DB나 로그 포맷 없이 [SimpleRCS](https://github.com/FutureworkLabCorp/SimpleRCS)(리버스-델타 버전관리 라이브러리) 하나로 해결한다 — 페이지 히스토리도, 위키 전역 "최근 변경"도, 전부 SimpleRCS의 `commit`/`log`/`diff`를 그대로 재사용.
+마크다운 파일이 든 폴더를 그대로 여는 위키. 문서는 평범한 파일로 남고, 이력은 **git, RCS, [SimpleRCS](https://github.com/wkpark/SimpleRCS) 가운데 하나**로 남긴다. RCS는 [모니위키](https://github.com/wkpark/moniwiki)처럼 GNU RCS 명령을 쓰는 엔진(`rcs`)과 설치할 것이 없는 엔진(`rcslite`) 둘을 지원한다. DB는 없다. GitHub Wiki와 옵시디언의 문법을 읽는다.
 
 원래 [FutureworkLabCorp/SimpleRCS](https://github.com/FutureworkLabCorp/SimpleRCS)의 `poc/gpc-188-wiki-api` 브랜치에서 GPC-188 POC로 시작해서, 위키 자체가 완성된 뒤 독립 프로젝트로 분리됨(커밋 히스토리는 그대로 가져옴 — `git log` 참고). SimpleRCS는 이제 PyPI 패키지 `simple-rcs`로 받는다.
 
 ## 핵심 원칙
 
-1. **버전관리는 SimpleRCS, git, RCS 중 하나로만 한다.** `WIKI_ROOT`가 git 저장소(예: GitHub Wiki 체크아웃)면 git 커밋이 곧 버전이고, `RCS/*.md,v` 파일이 있으면 RCS를, 아니면 SimpleRCS를 쓴다(`WIKI_ENGINE`). 별도 DB/로그 포맷을 새로 들여오지 않는다.
+1. **이력은 git, RCS, SimpleRCS 중 하나로만 남긴다.** `WIKI_ENGINE`으로 고르고, 정하지 않으면 폴더에 이미 있는 것을 따른다([이력 저장 방식](#이력-저장-방식)). 별도 DB나 로그 포맷을 새로 들여오지 않는다.
 2. **최대한 가볍게.** 빌드 스텝 없음, JS 프레임워크 없음, 별도 DB/캐시 서버 없음. 서버 렌더 HTML + 바닐라 JS(에디터 저장 버튼)뿐 — 예외는 JS 라이브러리 셋이다: 그래프 뷰의 Cytoscape.js(근거는 스펙 문서 §4.4 "결정 변경")와 다이어그램 렌더링의 mermaid(§5.3.3)는 CDN이 아니라 자체 서빙하고(`moziwiki/static/vendor/`), 수식 렌더링의 KaTeX(§5.3.2 Tier 3)는 CDN에서 받아온다.
 
    그래서 "외부 서비스 없음"은 정확히는 **서버 프로세스**의 성질이다 — 서버는 외부에 아무 요청도 하지 않는다. KaTeX 하나가 의도적 예외로, 수식이 있는 페이지를 열 때 **뷰어의 브라우저**가 버전 고정 + SRI 해시가 박힌 태그로 cdn.jsdelivr.net에서 스크립트를 받는다(`moziwiki/templates/katex_head.html`). 수식이 없는 페이지는 요청 자체가 안 나가지만, 이그레스가 막힌 망에 배포하면 수식만 스타일 없이 보인다 — 스펙 문서 §6이 기록한 그 예외다.
@@ -17,7 +17,8 @@
 
 ## 기능
 
-- 페이지 CRUD, 버전 히스토리, 버전 간 diff, **옛 버전으로 되돌리기**(버전 화면의 "이 버전으로 편집" — 옛 내용이 든 편집기가 열리고, 저장하면 **새 버전으로 덧붙는다**. 히스토리는 지워지지도 다시 쓰이지도 않는다) — 전부 SimpleRCS 위에서
+- 페이지 CRUD, 버전 히스토리, 버전 간 diff, **옛 버전으로 되돌리기**(버전 화면의 "이 버전으로 편집" — 옛 내용이 든 편집기가 열리고, 저장하면 **새 버전으로 덧붙는다**. 히스토리는 지워지지도 다시 쓰이지도 않는다)
+- **이력 저장 방식 네 가지** — `git`, `rcs`, `rcslite`, `srcs`. 같은 화면과 API로 쓴다([이력 저장 방식](#이력-저장-방식))
 - **GitHub Wiki 저장소를 변환 없이 그대로 연다** — `[글자](페이지)`, `[글자](페이지#헤딩)`, `[[글자|페이지]]`, `-`와 공백을 같게 보는 페이지명, `![그림](images/x.png)`, 칸 수가 어긋난 표 (스펙 문서 §4.14)
 - 옵시디언 마크다운: `[[위키링크]]`(프론트매터 `aliases:`로 선언한 별칭으로도 해석 — 스펙 문서 §8), `[[페이지#헤딩]]`, `[[#헤딩]]`(같은 문서), `![[임베드]]`(실제 트랜스클루전), `#태그`, `%%코멘트%%`, YAML 프론트매터, `> [!type]` 콜아웃(`-`로 기본 접힘), `^블록참조`, 인라인/블록 수식(KaTeX), ` ```mermaid ` 다이어그램
 - **매크로와 플러그인** — `<<TitleIndex()>>`(첫 글자별 문서 목록), `<<RecentChanges(10)>>` 등. 파이썬 파일 하나로 직접 만들 수 있다([플러그인](#플러그인))
@@ -38,6 +39,21 @@ uv sync
 WIKI_ROOT=./wiki_data uv run python -m uvicorn moziwiki.main:app --reload
 # http://localhost:8000
 ```
+
+### 이력 저장 방식
+
+`WIKI_ENGINE`으로 고른다. 문서는 어느 쪽이든 `폴더/문서.md` 그대로다.
+
+| `WIKI_ENGINE` | 이력이 남는 곳 | 필요한 것 |
+|---|---|---|
+| `git` | 저장할 때마다 커밋 하나. GitHub Wiki를 그대로 연다 | git. 폴더가 저장소의 맨 위여야 한다(새 폴더면 `git init` 먼저) |
+| `rcs` | `폴더/RCS/문서.md,v`. GNU RCS의 `ci`와 `co`로 쓰고 읽는다 | GNU RCS |
+| `rcslite` | `rcs`와 같은 파일. 순수 Python으로 쓰고 읽는다 | 없음 |
+| `srcs` | `.srcs/폴더/문서.md.srcs`. SimpleRCS 파일 | 없음 |
+
+정하지 않으면(`auto`) 폴더에 있는 이력을 `.srcs`, RCS 파일(`rcslite`로 연다), git 저장소 순서로 찾고, 아무것도 없으면 `srcs`를 쓴다.
+
+**모니위키와의 관계:** 모니위키가 `version_class`로 이력 엔진을 고르는 것과 같다. `rcs`와 `rcslite`는 모니위키의 `RCS`와 `RcsLite`를 따랐다. 이력 파일의 자리와 `WIKI_RCS_DIR`(모니위키의 `rcs_dir`)이 같고, 모니위키가 로그에 적은 `주소;;이름;;메시지`에서 작성자를 읽는다. 새로 적을 때는 RCS의 작성자 칸에 못 넣는 한글이나 공백이 든 이름만 `;;이름;;메시지`로 적는다. 다만 문서 파일은 `.md`여야 하므로, 모니위키의 데이터 폴더를 바로 열 수는 없다.
 
 ### GitHub Wiki 띄우기
 
@@ -278,8 +294,8 @@ uv run mypy
 
 GitHub에서 릴리스를 만들면 `.github/workflows/publish.yml`이 패키지를 만들고, 설치해서 화면이 나오는지 확인한 뒤 PyPI에 올린다.
 
-1. `src/moziwiki/moziwiki/__init__.py`의 `__version__`을 올려 `main`에 머지한다. 첫 배포는 `0.1.0` 그대로다.
-2. 그 버전에 `v`를 붙인 태그로 릴리스를 만든다: `gh release create v0.1.0 --generate-notes`. 태그와 버전이 다르면 올리지 않고 멈춘다.
+1. `src/moziwiki/moziwiki/__init__.py`의 `__version__`을 올려 `main`에 머지한다.
+2. 그 버전에 `v`를 붙인 태그로 릴리스를 만든다. 예: `gh release create v0.1.1 --generate-notes`. 태그와 버전이 다르면 올리지 않고 멈춘다.
 
 **한 번 올린 버전은 지워도 다시 올릴 수 없다.** PyPI 소개 글은 `src/moziwiki/README.md`다.
 
@@ -348,6 +364,8 @@ SimpleRCS로 이력을 읽고 쓰는 곳은 `moziwiki/storage/local.py`의 `_ope
 
 ## 저장소 레이아웃 (`WIKI_ROOT`)
 
+SimpleRCS(`srcs`)를 쓸 때의 모습이다. git과 RCS는 [이력 저장 방식](#이력-저장-방식)에 있다.
+
 `LocalFileStorage`(`moziwiki/storage/local.py`)는 페이지 본문과 버전 히스토리를 분리된 트리로 관리한다(GPC-185 — tentative):
 
 ```
@@ -393,12 +411,12 @@ curl -X POST localhost:8000/pages/System-Overview.md/move \
 
 ## Vault 백업 — 두 번째 사본
 
-`.srcs`는 **페이지 안에서만** 시간을 안다. 위키 전체의 "어제 상태"도, 옵시디언에서 그냥 지운
+`.srcs`를 기준으로 적었지만 RCS도 마찬가지다. 이력이 `WIKI_ROOT` 안에 있기 때문이다. `.srcs`는 **페이지 안에서만** 시간을 안다. 위키 전체의 "어제 상태"도, 옵시디언에서 그냥 지운
 페이지도(툼스톤조차 안 남는다), `.srcs` 자체의 손실도 다루지 못한다. 무엇보다 `.srcs`는
 `WIKI_ROOT` **안에** 있어서 `rm -rf wiki_data` 한 번에 라이브 내용과 전체 히스토리가 함께 사라진다.
 
 그래서 Vault 디렉토리 자체를 별도 git 저장소로 두고 타이머가 스냅샷을 뜬다 —
-`tools/vault-snapshot/`. **git은 페이지 히스토리가 아니다**(그건 여전히 SimpleRCS 하나다).
+`tools/vault-snapshot/`. 여기서 **git은 페이지 히스토리가 아니다**(그건 `.srcs`가 맡는다).
 Vault 전체의 시점 스냅샷이고, 위키 UI·API·MCP 어디에도 노출되지 않는다.
 
 ```bash
