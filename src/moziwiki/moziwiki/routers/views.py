@@ -14,16 +14,16 @@ not (AGENTS.md makes the same move for templating.py's `Markup` calls).
 
 "Script file", not "the inline JavaScript this app ships IS the set of
 `.js` files under templates/js/", which is what this sentence claimed until
-round 49 and was never true. Four templates also write JavaScript
+round 49 and was never true. Five templates also write JavaScript
 LITERALLY, and none of it is a file here: graph.html's own `<script>`
 declaring `GRAPH_DATA` from `json_for_script`, edit_page.html's two `const`
 declarations wrapped around `EDIT_SAVE_JS` (its own comment says as much,
 calling `json_for_script` "the single audited definition both inline
 scripts share") plus its Save button's `onclick=`, view_page.html's
-`DOMContentLoaded` wrapper around `MERMAID_JS`, and katex_head.html's
-`onload=`. So an auditor who read the old sentence as "reviewing
+`DOMContentLoaded` wrapper around `MERMAID_JS`, katex_head.html's
+`onload=`, and base.html's one call of `wikiColorScheme()`. So an auditor who read the old sentence as "reviewing
 templates/js/ covers this app's client-side surface" was reading past all
-four, and two of them are HTML ATTRIBUTES, where the escaping rules are not
+five, and two of them are HTML ATTRIBUTES, where the escaping rules are not
 a `<script>` body's. That is a false claim about the enumeration and not an
 open hole: no HTML sink lives in any of them today (checked directly --
 `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`srcdoc`
@@ -65,9 +65,10 @@ read into a `templating.env` global and inlined by a template, and no global
 carries a script from anywhere else. That is the only direction it checks --
 it reads the `.js` directory, this docstring and `templating.env.globals`,
 and never opens a template looking for a `<script>` body -- which is exactly
-why the four literal snippets above are named in prose here instead.
+why the five literal snippets above are named in prose here instead.
 
-sidebar.js ships on EVERY screen here that renders a sidebar (base.html),
+color_scheme.js ships on EVERY screen, in the `<head>` (base.html), and
+sidebar.js on every one that renders a sidebar (base.html),
 mermaid_init.js on any page view whose content needs it -- and, since the
 editor gained a live preview, on the edit screen unconditionally, where it
 is inert until editor.js hands it a pane (the file is a function on

@@ -164,14 +164,14 @@ my-theme/
   view_page.html       # 화면 하나를 통째로 바꿀 때
 ```
 
-색만 바꾸려면 `theme.css`에서 변수를 다시 정한다. 이름은 `moziwiki/static/wiki.css` 맨 위에 있다. 어두운 화면의 색은 따로 정한다.
+색만 바꾸려면 `theme.css`에서 변수를 다시 정한다. 이름은 `moziwiki/static/wiki.css` 맨 위에 있다. 어두운 화면의 색은 따로 정한다. 읽는 사람이 머리글에서 밝게나 어둡게를 직접 골라도 이 조건이 그대로 맞는다. 다른 사이트에서 불러온 스타일시트 안의 조건은 선택을 따르지 않는다.
 
 ```css
 :root { --accent: #0B7A53; --accent-solid: #0B7A53; }
 @media (prefers-color-scheme: dark) { :root { --accent: #4CC38A; } }
 ```
 
-틀을 바꾸려면 `base.html`이 기본 틀을 이어받아 바꿀 블록만 적는다. 블록은 `theme_head`(`<head>` 안), `header`, 그 안의 `wordmark`와 `nav`, `sidebar`, `footer`다. `{{ super() }}`는 원래 내용이다.
+틀을 바꾸려면 `base.html`이 기본 틀을 이어받아 바꿀 블록만 적는다. 블록은 `theme_head`(`<head>` 안), `header`, 그 안의 `wordmark`와 `nav`와 `color_scheme`(밝게/어둡게 선택), `sidebar`, `footer`다. `{{ super() }}`는 원래 내용이다.
 
 ```jinja
 {% extends "default/base.html" %}
@@ -195,6 +195,7 @@ my-theme/
 - `TitleIndex`는 한 화면에 한 번만 쓴다. 두 번이면 글자를 눌렀을 때 늘 앞의 목록으로 간다.
 - 실패한 매크로는 그 자리에만 안내를 보이고, 없는 이름은 `<<이름()>>` 글자로 보인다.
 - 템플릿을 여러 파일로 나눠 매크로를 부르면 `{% import "parts.html" as p with context %}`처럼 `with context`를 붙인다. 없으면 아무것도 나오지 않는다.
+- `header`를 통째로 바꾼 테마는 `{{ self.color_scheme() }}`으로 밝게/어둡게 선택을 다시 넣는다.
 - 왼쪽 목록만 바꾸려면 `WIKI_PLUGIN_DIR`에 `PageTree.py`를 두어도 된다.
 - 화면 파일의 이름은 `moziwiki/templates/`에 있는 것과 같다. 테마에 있으면 그것을, 없으면 기본 것을 쓰고, 기본 것은 언제나 `default/이름`으로 부를 수 있다.
 - 있던 파일을 고치면 새로고침으로 보인다. 템플릿을 새로 추가하거나, 폴더를 바꾸거나, `static/`을 새로 만들었으면 서버를 다시 시작한다.
@@ -340,7 +341,7 @@ src/moziwiki/moziwiki/
     office.css                        # 오피스 미리보기 전용 시트 — 이 앱이 인라인하는 유일한 시트,
                                       #  view_page.html이 {% if needs_office %} 게이트에서만 인라인
     office_preview.html               # /assets/{path}/preview 응답 — 페이지가 아니라 조각(fragment)
-    js/edit_save.js, js/editor.js, js/page_url.js,     # 인라인 <script> 본문 — 보간 없는 순수 JS
+    js/color_scheme.js, js/edit_save.js, js/editor.js, js/page_url.js, # 인라인 <script> 본문 — 보간 없는 순수 JS
       js/graph.js, js/mermaid_init.js,
       js/sidebar.js, js/office_preview.js,
       js/backlinks.js

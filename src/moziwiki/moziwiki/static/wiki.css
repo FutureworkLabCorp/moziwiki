@@ -225,6 +225,14 @@ its own label -- see routers/views.py's edit_page_view). */
 .site-nav { display: flex; gap: 1.3rem; font-size: 0.88rem; }
 .site-nav a { color: var(--ink-dim); text-decoration: none; }
 .site-nav a:hover { color: var(--accent); }
+.site-tools { display: flex; gap: 0.6rem; align-items: center; min-width: 0; }
+.site-tools .search-form { min-width: 0; }
+/* Its own background, so that it stays readable on a header a theme colours. */
+.color-scheme {
+  padding: 0.35rem 0.4rem; font: inherit; font-size: 0.85rem; cursor: pointer;
+  color: var(--ink); background: var(--bg); border: 1px solid var(--control-border); border-radius: 4px;
+}
+.color-scheme:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 1px; }
 /* The header is already `flex-wrap: wrap` with `justify-content:
    space-between`, so on a narrow viewport the form drops to its own row
    rather than crushing the wordmark -- no media query needed. `min-width:
