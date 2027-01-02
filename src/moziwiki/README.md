@@ -98,7 +98,7 @@ What it returns is Markdown. For HTML, return `markupsafe.Markup`, and put value
 
 ## Themes
 
-A theme is the folder `WIKI_THEME_DIR` names. `static/theme.css` is linked after the wiki's own stylesheet, whose variables (`--accent`, `--bg`, ...) it can set again, and the rest of `static/` is served under `/theme/`. A Jinja template named like [a built-in one](https://github.com/FutureworkLabCorp/moziwiki/tree/main/src/moziwiki/moziwiki/templates) replaces it. The built-in one stays available as `default/<name>`, so `base.html`, the shell of every screen, needs only the blocks it changes: `theme_head`, `header`, `wordmark`, `nav`, `color_scheme` (the light or dark choice), `sidebar`, `footer`.
+A theme is the folder `WIKI_THEME_DIR` names. `static/theme.css` is linked after the wiki's own stylesheet, whose variables (`--accent`, `--bg`, ...) it can set again, and the rest of `static/` is served under `/theme/`. A Jinja template named like [a built-in one](https://github.com/FutureworkLabCorp/moziwiki/tree/main/src/moziwiki/moziwiki/templates) replaces it. The built-in one stays available as `default/<name>`, so `base.html`, the shell of every screen, needs only the blocks it changes: `theme_head`, `header`, `wordmark`, `nav`, `page_tools` (the icons for backlinks and the graph, on a page), `color_scheme` (the light or dark choice), `sidebar`, `footer`.
 
 ```jinja
 {% extends "default/base.html" %}

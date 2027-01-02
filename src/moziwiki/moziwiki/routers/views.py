@@ -1286,6 +1286,7 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         # constant, not a repeated literal -- see MERMAID_BLOCK_MARKER's
         # comment, including why page content cannot forge it).
         needs_office=render.OFFICE_ATTACHMENT_MARKER in content_html,
+        new_page_path=_unused_new_page_path(set(known_paths)),
         needs_fallback_h1=not _content_has_a_top_level_h1(page_html),
         wiki=shell_wiki(storage, path),
     )

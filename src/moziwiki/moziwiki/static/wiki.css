@@ -212,6 +212,7 @@ its own label -- see routers/views.py's edit_page_view). */
 .site-header-inner {
   max-width: 90rem; margin: 0 auto; padding: 0.9rem 1.5rem;
   display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
+  position: relative; /* for .backlinks-box */
 }
 .wordmark {
   display: inline-flex; align-items: baseline; gap: 0.55rem;
@@ -229,14 +230,15 @@ its own label -- see routers/views.py's edit_page_view). */
 .site-tools .search-form { min-width: 0; }
 /* No background of its own: a theme that colours the header colours its
    buttons' text to match, and that has to reach this icon too. */
-.color-scheme {
+.color-scheme, .icon-button {
   flex: none; padding: 0.35rem; cursor: pointer; line-height: 0;
   color: var(--ink-dim); background: transparent; border: 1px solid transparent; border-radius: 4px;
 }
-.color-scheme:hover { color: var(--accent); border-color: var(--accent-solid); }
-.color-scheme:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 1px; }
-.color-scheme svg {
-  display: none; width: 1.25rem; height: 1.25rem;
+.color-scheme:hover, .icon-button:hover, details[open] > .icon-button { color: var(--accent); border-color: var(--accent-solid); }
+.color-scheme:focus-visible, .icon-button:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 1px; }
+.color-scheme svg { display: none; }
+.color-scheme svg, .icon-button svg {
+  width: 1.25rem; height: 1.25rem;
   fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
 }
 .color-scheme[data-scheme="auto"] .auto, .color-scheme[data-scheme="light"] .light,
@@ -253,11 +255,6 @@ its own label -- see routers/views.py's edit_page_view). */
   color: var(--ink); background: var(--bg); border: 1px solid var(--rule); border-radius: 4px;
 }
 .search-form input:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 1px; }
-.search-form button {
-  padding: 0.35rem 0.7rem; font: inherit; font-size: 0.85rem; cursor: pointer;
-  color: var(--ink-dim); background: transparent; border: 1px solid var(--rule); border-radius: 4px;
-}
-.search-form button:hover { color: var(--accent); border-color: var(--accent-solid); }
 /* The search screen's own form is the primary control on that page, so it
    gets room; the header copy stays compact. */
 .page-wrap .search-form { margin: 1rem 0 1.5rem; }
@@ -349,6 +346,10 @@ a:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visib
   display: flex; align-items: baseline; justify-content: space-between; gap: 1rem;
   flex-wrap: wrap; margin-bottom: 0.3rem;
 }
+.page-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+.page-actions .button { padding: 0.3em 0.8em; font-size: 0.85rem; }
+.button.plain { color: var(--ink) !important; background: none; border: 1px solid var(--control-border); }
+.page-meta { margin: 0 0 1rem; font-size: 0.85rem; color: var(--ink-dim); }
 .doc-path { font-family: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 0.82rem; color: var(--ink-dim); word-break: break-all; }
 
 .version-badge {
@@ -640,11 +641,17 @@ _MAX_SEGMENT_BYTES). */
 }
 .page-list li:last-child { border-bottom: none; }
 .backlinks li { padding: 0.25em 0; }
-/* The backlinks rail is a `<details>` -- see templates/view_page.html for why
-   (it is Obsidian's own backlinks-pane shape, and the fold is what keeps the
-   wiki-wide scan off the page load, docs/SPEC.md §4.1). */
-.backlinks-panel summary { cursor: pointer; }
-.backlinks-panel summary h2 { display: inline; }
+/* A `<details>`, because the fold is what keeps the wiki-wide scan off the
+   page load (docs/SPEC.md §4.1). The list hangs from the whole header and not
+   from its icon, so that it fits a narrow screen too. */
+.backlinks-panel summary { list-style: none; }
+.backlinks-panel summary::-webkit-details-marker { display: none; }
+.backlinks-box {
+  position: absolute; right: 1.5rem; top: 100%; z-index: 5; width: 22rem; max-width: calc(100% - 3rem);
+  max-height: 60vh; overflow-y: auto; padding: 0.9rem 1rem; font-size: 0.88rem;
+  background: var(--bg); border: 1px solid var(--control-border); border-radius: 6px;
+}
+.backlinks-box .backlinks { margin: 0; }
 .backlinks-status:not(:empty) { color: var(--ink-dim); font-style: italic; margin: 0.5rem 0; }
 /* overflow-wrap: renders author/commit-message text (_macros.html's
 `meta_text` macro), neither of which has a whitespace requirement --
@@ -863,6 +870,7 @@ has no layout at all, so it would report every offset as zero. */
 }
 
 textarea.wiki-editor {
+  font-variant-ligatures: none; /* or JetBrains Mono draws --> as one arrow */
   width: 100%; min-height: 60vh; box-sizing: border-box; font-family: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 0.92rem;
   line-height: 1.6; padding: 1rem; border: 1px solid var(--control-border); border-radius: 5px;
   background: var(--bg-raised); color: var(--ink); resize: vertical;

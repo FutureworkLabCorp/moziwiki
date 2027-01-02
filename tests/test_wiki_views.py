@@ -2135,13 +2135,20 @@ def test_page_toc_falls_back_to_a_later_images_alt_text_when_the_first_images_al
 # -- shell layout: what the right column holds, and in which order ------------
 
 
-def test_the_right_column_has_contents_then_pages_then_links(client):
+def test_what_a_reader_does_with_a_page_is_above_it_and_the_lists_beside_it(client):
     client.put("/pages/hello.md", json={"content": "## One\n"})
     html = client.get("/wiki/hello").text
-    order = ["</main>", '<aside class="page-aside">', 'class="page-toc"', 'class="sidebar"', "/edit", "backlinks-panel"]
-    places = [html.index(mark, html.index('<article id="page-content">')) for mark in order]
+    above = [
+        'id="backlinks-panel"',
+        "/graph-page?focus=",
+        "/hello/edit",
+        "/untitled/edit",
+        "/hello/history",
+        "<article",
+    ]
+    beside = ["</article>", "</main>", '<aside class="page-aside">', 'class="page-toc"', 'class="sidebar"', "</aside>"]
+    places = [html.index(mark) for mark in above + beside]
     assert places == sorted(places)
-    assert places[-1] < html.index("</aside>")
 
 
 def test_screens_about_no_page_have_only_the_page_list_beside_them(client):
