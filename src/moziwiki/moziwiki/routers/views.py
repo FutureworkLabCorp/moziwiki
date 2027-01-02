@@ -444,20 +444,13 @@ def site_root() -> RedirectResponse:
     one address that answered like a broken API.
 
     A REDIRECT rather than the page list rendered here, and that is not
-    tidiness: `base.html`'s wordmark and its "All pages" nav link are both
-    hardcoded `href="/wiki"`. Render the list at `/` and the reader sits at
-    an address that every link in their own shell disagrees with -- the
-    wordmark they just came from is now a link away from where they are.
-    (Not the sidebar's `current_path` highlight, which is sometimes offered
-    as this argument and is not one: `list_pages_view` passes no
-    `current_path` at all.)
+    tidiness: `base.html`'s wordmark is a hardcoded `href="/wiki"`, and
+    `front_page()` below decides what that opens. Draw anything at `/` and
+    the two can differ.
 
     **307, not 308.** A permanent redirect is cached indefinitely by
-    browsers and proxies, which would make "the start page is configurable"
-    -- a decision nobody has taken, and this vault has no top-level
-    `Home.md` to take it in favour of -- irreversible in every client that
-    ever visited. A 307 costs one extra round trip and keeps that decision
-    open. Do not "clean this up" to a 308;
+    browsers and proxies, so where a wiki opens could not change again for
+    a client that ever visited. Do not "clean this up" to a 308;
     `test_the_site_root_redirects_rather_than_rendering_a_second_page_list`
     excludes 301/308 for exactly that reason.
 
@@ -487,6 +480,17 @@ def site_root() -> RedirectResponse:
 
 
 @router.get("/wiki")
+def front_page(storage: Annotated[WikiStorage, Depends(get_storage)]) -> Response:
+    """The page named Home or FrontPage, as on GitHub, or the list of all pages without one."""
+    try:
+        front = markup.front_pages(storage.list_page_paths())
+    except (StorageMisconfiguredError, StorageAccessError) as exc:
+        return error_response(500, str(exc))
+    # Not permanent: a wiki gets its Home, and may lose it.
+    return RedirectResponse(markup.page_url(front[0]) if front else "/all-pages", status_code=307)
+
+
+@router.get("/all-pages")
 def list_pages_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
     try:
         pages = storage.list_pages()

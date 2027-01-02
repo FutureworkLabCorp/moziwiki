@@ -4,7 +4,7 @@ import unicodedata
 
 from markupsafe import Markup
 
-from moziwiki.markup import page_name, page_url
+from moziwiki.markup import front_pages, page_name, page_url
 from moziwiki.storage.exceptions import StorageAccessError, StorageMisconfiguredError
 
 
@@ -14,10 +14,6 @@ def _shown(wiki):
         return wiki.path
     name = unicodedata.normalize("NFC", wiki.path)
     return next((path for path in wiki.pages if unicodedata.normalize("NFC", path) == name), None)
-
-
-# The page a wiki opens with, first in the list: GitHub's name for it, and MoniWiki's.
-_FRONT = ("home", "frontpage")
 
 
 def _page(path, shown, kind=""):
@@ -60,7 +56,7 @@ def macro(wiki, args):
             node = node.setdefault(folder, {"": []})
         node[""].append(path)
     shown = _shown(wiki)
-    front = [path for name in _FRONT for path in tree[""] if page_name(path).lower() == name]
+    front = front_pages(pages)
     tree[""] = [path for path in tree[""] if path not in front]
     # wiki.css keeps the first one in sight when the list scrolls.
     rows = [_page(path, shown, "" if i else Markup(' class="front"')) for i, path in enumerate(front)]

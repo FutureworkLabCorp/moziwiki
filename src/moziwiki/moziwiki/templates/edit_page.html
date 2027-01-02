@@ -198,7 +198,7 @@
   <input id="wiki-message" type="text" placeholder="Edit summary (optional)"
          {%- if from_version and from_version != version %} value="Revert to {{ from_version|version_label }}"{% endif %}>
   <button onclick="saveWikiPage()">Save</button>
-  <a href="{{ '/wiki' if new_name == '' else path|page_url }}">Cancel</a>
+  <a href="{{ '/all-pages' if new_name == '' else path|page_url }}">Cancel</a>
 </div>
 {% if needs_office %}
 {#- The Office dialog, gated on the content this editor OPENED with -- see

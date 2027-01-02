@@ -357,7 +357,7 @@ src/moziwiki/moziwiki/
                                          #  /preview, /sections, /orphan-assets, /ambiguous-targets,
                                          #  /external-changes, /reconcile)
     views.py                              # 서버렌더 HTML 뷰 (/ → /wiki 리다이렉트, /wiki/*, /search-page,
-                                          #  /graph-page, /recent-changes-page, /tags/{tag})
+                                          #  /all-pages, /graph-page, /recent-changes-page, /tags/{tag})
     assets.py                              # /assets/* — WIKI_ROOT 아래 첨부 서빙(이미지·PDF·비디오·오디오·오피스),
                                            #  /assets/{path}/preview — .xlsx/.docx 내용 미리보기(HTML 조각)
   static/                                 # main.py가 /static에 마운트 (templating.STATIC_DIR)

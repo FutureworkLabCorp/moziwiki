@@ -143,15 +143,12 @@ def test_the_site_root_leads_to_the_page_list(client):
 def test_the_site_root_redirects_rather_than_rendering_a_second_page_list(client):
     """A redirect, and a TEMPORARY one.
 
-    Not a second render of the list at `/`: `base.html`'s wordmark and its
-    "All pages" link are hardcoded `href="/wiki"`, so a list drawn at `/`
-    seats the reader at an address every link in their own shell disagrees
-    with.
+    Not a second render at `/`: `base.html`'s wordmark goes to `/wiki`, which
+    decides what the wiki opens with, and the two could differ.
 
     301/308 are excluded deliberately, not incidentally. A permanent
-    redirect is cached indefinitely, which would freeze "the start page is
-    configurable" -- a decision nobody has taken -- in every client that
-    ever visited. Anyone "cleaning this up" to a 308 fails here.
+    redirect is cached indefinitely, so where a wiki opens could not change
+    again for a client that ever visited.
     """
     client.put("/pages/hello.md", json={"content": "hi\n"})
     resp = client.get("/", follow_redirects=False)
@@ -195,6 +192,20 @@ def test_wiki_list_view_new_page_button_skips_multiple_taken_names(client):
     client.put("/pages/untitled-2.md", json={"content": "also taken\n"})
     resp = client.get("/wiki")
     assert 'href="/wiki/untitled-3/edit"' in resp.text
+
+
+def test_the_wiki_opens_with_its_front_page(client):
+    def opens():
+        answer = client.get("/wiki", follow_redirects=False)
+        return answer.status_code, answer.headers["location"]
+
+    client.put("/pages/notes/Home.md", json={"content": "a folder's own\n"})
+    assert opens() == (307, "/all-pages")
+    client.put("/pages/FrontPage.md", json={"content": "x\n"})
+    assert opens() == (307, "/wiki/FrontPage")
+    client.put("/pages/Home.md", json={"content": "x\n"})
+    assert opens() == (307, "/wiki/Home")
+    assert "All pages (3)" in client.get("/all-pages").text
 
 
 def test_a_new_page_asks_for_its_name(client):

@@ -86,7 +86,7 @@ def test_a_theme_calls_macros(client: TestClient, theme, tmp_path: Path, monkeyp
     assert "1<em>on</em> Home.md2<p>a</p>\n<p>b</p>\n3&lt;i&gt;x&lt;/i&gt;4" in page
     assert '4<span class="wiki-embed-missing">Bad: this plugin failed' in page
     assert "5&lt;&lt;None(&lt;)&gt;&gt;6" in page
-    assert "1<em>on</em>2" in client.get("/wiki").text  # a screen about no page
+    assert "1<em>on</em>2" in client.get("/all-pages").text  # a screen about no page
     assert "123456" in templating.error_response(500, "").body.decode()  # a storage that cannot be read
 
 

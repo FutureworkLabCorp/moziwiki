@@ -5316,6 +5316,12 @@ def page_url(path: str) -> str:
     return f"/wiki/{quote(path if _PAGE_URL_KEEPS_MD_RE.search(name) else name)}"
 
 
+def front_pages(known_paths: Iterable[str]) -> list[str]:
+    """The pages a wiki opens with, best first: GitHub's name for it, then MoniWiki's. Only at the top."""
+    names = ("home.md", "frontpage.md")
+    return sorted((path for path in known_paths if path.lower() in names), key=lambda path: names.index(path.lower()))
+
+
 def page_path_from_url(name: str) -> str:
     """The page path a `/wiki/{name}` URL means, with or without `.md`."""
     return name if not name or name.endswith("/") else normalize_wikilink_target(name)
