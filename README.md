@@ -125,17 +125,18 @@ src/moziwiki/moziwiki/
   office.py                       # .xlsx/.docx를 '데이터'로 읽는다 (표준 라이브러리만) — HTML은 매크로가 만든다
   render.py                       # mistune 파이프라인 조립 (위키링크/태그/콜아웃/블록참조/수식 플러그인)
   plugins.py, plugin/*.py          # 매크로와 코드 블록 플러그인 — 읽어 오는 곳과 기본 제공 플러그인
+  titles.py                        # 이름으로 페이지 찾기 — 한글 초성과 덜 친 글자도 맞춘다
   callout.py, blockref.py          # 옵시디언 콜아웃 / 블록 참조 — mistune 커스텀 그래머 플러그인
   templating.py                     # 테마(WIKI_THEME_DIR)와 Jinja2 환경 + 필터/전역 (autoescape=on, StrictUndefined)
   templates/                         # Jinja2 템플릿 — 화면당 1개 + base.html/_macros.html
-    search.html                       # 검색 화면 (/search-page) — JSON은 /search
+    search.html                       # 검색 화면 (/search-page) — JSON은 이름이 /titles, 본문이 /search
     office.css                        # 오피스 미리보기 전용 시트 — 이 앱이 인라인하는 유일한 시트,
                                       #  view_page.html이 {% if needs_office %} 게이트에서만 인라인
     office_preview.html               # /assets/{path}/preview 응답 — 페이지가 아니라 조각(fragment)
     js/color_scheme.js, js/edit_save.js, js/editor.js, js/page_url.js, # 인라인 <script> 본문 — 보간 없는 순수 JS
       js/graph.js, js/mermaid_init.js,
       js/sidebar.js, js/find_page.js, js/office_preview.js,
-      js/backlinks.js
+      js/backlinks.js, js/title_search.js
   storage/
     base.py                          # WikiStorage 추상 인터페이스
     local.py                          # SimpleRCS 기반 로컬 파일시스템 구현
@@ -143,7 +144,7 @@ src/moziwiki/moziwiki/
     exceptions.py                      # 스토리지 계층 예외 타입 (웹 프레임워크 비의존 — errors.py가 매핑)
   routers/
     pages.py                            # JSON API (/pages)
-    wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /search, /check-links,
+    wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /titles, /search, /check-links,
                                          #  /preview, /sections, /orphan-assets, /ambiguous-targets,
                                          #  /external-changes, /reconcile)
     views.py                              # 서버렌더 HTML 뷰 (/ → /wiki 리다이렉트, /wiki/*, /search-page,

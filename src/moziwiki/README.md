@@ -5,7 +5,7 @@ A small wiki server over a folder of Markdown files. There is no database and no
 - Opens a GitHub Wiki checkout as it is: `[text](Page)`, `[[text|Page]]`, relative images.
 - Reads Obsidian Markdown: `[[wikilinks]]`, aliases, embeds, callouts, block references, tags, math and Mermaid diagrams.
 - Macros such as `<<TitleIndex()>>` and `<<RecentChanges(10)>>`, and your own as one Python file each.
-- History, diffs, backlinks, recent changes, link graph and full-text search.
+- History, diffs, backlinks, recent changes, link graph, page names that complete as you type, and full-text search.
 - A browser editor with live preview, a JSON API, and an optional MCP server for AI agents.
 
 ## Run

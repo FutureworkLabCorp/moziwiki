@@ -4610,13 +4610,13 @@ def test_search_page_renders_the_three_distinct_empty_states(client):
     results" makes an untouched page look like a failed search."""
     client.put("/pages/Arch.md", json={"content": "The scheduler runs nightly.\n"})
 
-    no_query = _page_wrap(client.get("/search-page").text)
+    no_query = _page_wrap(client.get("/search-page?text=1").text)
     assert "Type a word or phrase" in no_query
 
-    no_hits = _page_wrap(client.get("/search-page?q=zzzz").text)
+    no_hits = _page_wrap(client.get("/search-page?text=1&q=zzzz").text)
     assert "No pages match" in no_hits
 
-    hits = _page_wrap(client.get("/search-page?q=nightly").text)
+    hits = _page_wrap(client.get("/search-page?text=1&q=nightly").text)
     assert "1 page matching" in hits
     assert "The scheduler runs nightly." in hits
     assert 'href="/wiki/Arch"' in hits
@@ -4632,7 +4632,34 @@ def test_search_page_with_no_query_is_not_an_error(client):
 def test_search_page_shows_a_name_only_match_without_pretending_it_had_lines(client):
     client.put("/pages/scheduler.md", json={"content": "unrelated body\n"})
 
-    assert "matched by name" in _page_wrap(client.get("/search-page?q=scheduler").text)
+    assert "matched by name" in _page_wrap(client.get("/search-page?text=1&q=scheduler").text)
+
+
+def test_the_search_screen_finds_names_and_links_to_the_search_through_the_text(client):
+    client.put("/pages/notes/scheduler.md", json={"content": "runs nightly\n"})
+    assert "part of a page's name" in unescape(_page_wrap(client.get("/search-page").text))
+
+    by_name = _page_wrap(client.get("/search-page?q=sched").text)
+    assert 'href="/wiki/notes/scheduler"' in by_name and "1 page matching" in by_name
+    assert "No pages match" in _page_wrap(client.get("/search-page?q=nightly").text)
+
+    form = _page_wrap(client.get("/search-page?q=a%26b+c").text)
+    other = unescape(re.search(r'href="(/search-page[^"]*)"', form)[1])
+    assert other == "/search-page?q=a%26b%20c&text=1"
+    text = _page_wrap(client.get(other).text)
+    # Searching again from there stays in the text.
+    assert 'name="text" value="1"' in text and 'href="/search-page?q=a%26b%20c"' in text
+
+
+def test_titles_answers_with_names_and_opens_no_page(client, monkeypatch):
+    from moziwiki.storage.local import LocalFileStorage
+
+    client.put("/pages/notes/회의록 1.md", json={"content": "x\n"})
+    monkeypatch.setattr(LocalFileStorage, "read_page", None)
+    found = client.get("/titles", params={"q": "ㅎㅇㄹ"}).json()
+    assert found == [{"name": "notes/회의록 1", "url": "/wiki/notes/%ED%9A%8C%EC%9D%98%EB%A1%9D%201"}]
+    assert client.get("/titles?q=+").json() == []
+    assert client.get("/titles?q=x&limit=0").status_code == 422
 
 
 def test_every_screen_carries_the_search_form(client):

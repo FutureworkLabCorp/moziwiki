@@ -280,6 +280,11 @@ class SearchRead(BaseModel):
     )
 
 
+class TitleRead(BaseModel):
+    name: str
+    url: str
+
+
 class SectionRead(BaseModel):
     id: str = Field(description="What follows `#` in a link to it, not yet percent-encoded.")
     text: str

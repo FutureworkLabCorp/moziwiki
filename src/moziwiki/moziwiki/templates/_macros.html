@@ -11,8 +11,8 @@
   them), or write it multi-line and strip the breaks with `{%-`/`-%}`
   markers (`office_list`). Pick one for anything added here.
 
-  `search_form` is the deliberate exception: five source lines, no stripping
-  markers, so it really does expand with four literal newlines. They are all
+  `search_form` is the deliberate exception: a few source lines, hardly any
+  stripping, so it really does expand with literal newlines. They are all
   INSIDE the `<form>`, between its own block-level children -- nothing is
   added at either seam, so the interpolation sites (base.html's site header,
   and search.html mid-line between `<h1>Search</h1>` and the results) see
@@ -57,17 +57,20 @@ const WIKI_PAGE_URL_KEEPS_MD = {{ json_for_script(PAGE_URL_KEEPS_MD) }};
 <a href="{{ path|page_url }}">{{ path|page_name }}</a>
 {%- endmacro %}
 
-{% macro search_form(query='', autofocus=false) -%}
+{% macro search_form(query='', autofocus=false, text=false) -%}
 {#- Rendered in two places (the site header on every screen, and the search
     screen itself), so it lives here rather than being written twice and
     drifting. A plain GET form with no JS: search has to keep working with
     scripting off, same as every other navigation surface in this app, and
     a GET means a result page is a URL a reader can bookmark or paste to a
     colleague. `name="q"` matches the /search JSON endpoint's own parameter
-    so the two never drift apart. -#}
+    so the two never drift apart. It finds pages by name, and with `text` by
+    what is in them. -#}
 <form class="search-form" action="/search-page" method="get" role="search">
 <label class="sr-only" for="site-search{{ '-page' if autofocus else '' }}">Search pages</label>
-<input type="search" id="site-search{{ '-page' if autofocus else '' }}" name="q" value="{{ query }}" placeholder="Search…" autocomplete="off"{% if autofocus %} autofocus{% endif %}>
+<input type="search" id="site-search{{ '-page' if autofocus else '' }}" name="q" value="{{ query }}" placeholder="{{ 'Search the text…' if text else 'Find a page…' }}" autocomplete="off"{% if autofocus %} autofocus{% endif %}>
+{% if text %}<input type="hidden" name="text" value="1">
+{% endif -%}
 <button type="submit" class="icon-button" title="Search" aria-label="Search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m16 16 5 5"/></svg></button>
 </form>
 {%- endmacro %}

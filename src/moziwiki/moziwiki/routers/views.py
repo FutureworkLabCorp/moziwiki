@@ -67,7 +67,8 @@ it reads the `.js` directory, this docstring and `templating.env.globals`,
 and never opens a template looking for a `<script>` body -- which is exactly
 why the five literal snippets above are named in prose here instead.
 
-color_scheme.js ships on EVERY screen, in the `<head>` (base.html), and
+color_scheme.js ships on EVERY screen, in the `<head>` (base.html), and so does
+title_search.js, at the end of the `<body>`;
 sidebar.js and find_page.js on every one that renders a sidebar (base.html),
 mermaid_init.js on any page view whose content needs it -- and, since the
 editor gained a live preview, on the edit screen unconditionally, where it
@@ -122,6 +123,7 @@ from moziwiki import (
     converters,  # noqa: F401 -- imported for its registration side-effect, not used by name
     markup,
     render,
+    titles,
 )
 from moziwiki.config import Settings, get_settings
 from moziwiki.dependencies import get_storage
@@ -130,7 +132,7 @@ from moziwiki.render_diff import diff_rendered
 from moziwiki.render_inputs import MAX_EMBED_EXPANSIONS, asset_paths, embed_source
 from moziwiki.routers.pages import _clarify_error_for_malformed_version
 from moziwiki.schemas import _MAX_PREVIEW_BYTES as MAX_PREVIEW_BYTES
-from moziwiki.storage.base import LinkGraph, PageContent, WikiStorage
+from moziwiki.storage.base import LinkGraph, PageContent, SearchHit, WikiStorage
 from moziwiki.storage.exceptions import (
     PAGE_LEVEL_READ_ERRORS,
     InvalidPagePathError,
@@ -1435,8 +1437,11 @@ _SEARCH_VIEW_LIMIT = 100
 def search_view(
     storage: Annotated[WikiStorage, Depends(get_storage)],
     q: str = "",
+    text: str = "",
 ) -> HTMLResponse:
-    """Full-text search for humans -- the browser half of `GET /search`.
+    """Pages by name, and with `text` by what is in them -- the browser half
+    of `GET /titles` and `GET /search`. The header's search comes here, and a
+    name costs no reading: the text of every page does (docs/SPEC.md §3).
 
     This screen is why `search()` lives on `WikiStorage` rather than in
     `mcp_server.py`, where it was first written: with it there, an AI agent
@@ -1451,7 +1456,12 @@ def search_view(
     `search()` answers `[]` to one by contract.
     """
     try:
-        hits = storage.search(q, limit=_SEARCH_VIEW_LIMIT) if q.strip() else []
+        if not q.strip():
+            hits = []
+        elif text:
+            hits = storage.search(q, limit=_SEARCH_VIEW_LIMIT)
+        else:
+            hits = [SearchHit(path, ()) for path in titles.find(storage.list_page_paths(), q, _SEARCH_VIEW_LIMIT)]
     except (StorageMisconfiguredError, StorageAccessError) as exc:
         # Same "HTML shell, not raw JSON" handling every other route in
         # this file applies -- and the same StorageAccessError catch, which
@@ -1464,6 +1474,7 @@ def search_view(
         "search.html",
         title=f"Search: {q}" if q else "Search",
         query=q,
+        text=bool(text),
         hits=hits,
         # `>=`, matching the JSON endpoint's own `truncated` -- scanning
         # STOPS at the limit, so a full result set means "there may be

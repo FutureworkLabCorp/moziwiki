@@ -181,6 +181,7 @@ _OFFICE_CSS = (TEMPLATE_DIR / "office.css").read_text(encoding="utf-8")
 _PAGE_URL_JS = (TEMPLATE_DIR / "js" / "page_url.js").read_text(encoding="utf-8")
 _FIND_PAGE_JS = (TEMPLATE_DIR / "js" / "find_page.js").read_text(encoding="utf-8")
 _SIDEBAR_JS = (TEMPLATE_DIR / "js" / "sidebar.js").read_text(encoding="utf-8")
+_TITLE_SEARCH_JS = (TEMPLATE_DIR / "js" / "title_search.js").read_text(encoding="utf-8")
 
 
 logger = logging.getLogger(__name__)
@@ -336,6 +337,7 @@ env.globals["OFFICE_CSS"] = Markup(_OFFICE_CSS)  # noqa: S704
 env.globals["OFFICE_PREVIEW_JS"] = Markup(_OFFICE_PREVIEW_JS)  # noqa: S704
 env.globals["PAGE_URL_JS"] = Markup(_PAGE_URL_JS)  # noqa: S704
 env.globals["SIDEBAR_JS"] = Markup(_SIDEBAR_JS)  # noqa: S704
+env.globals["TITLE_SEARCH_JS"] = Markup(_TITLE_SEARCH_JS)  # noqa: S704
 env.globals["json_for_script"] = json_for_script
 
 

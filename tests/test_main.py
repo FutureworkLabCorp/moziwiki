@@ -1115,7 +1115,7 @@ def test_the_html_search_pages_cut_banner_is_tied_to_the_limit_it_reports_on(cli
     # 99 matches: under the ceiling, nothing was cut, no banner.
     for i in range(99):
         (root / f"N{i:03d}.md").write_text("needle\n", encoding="utf-8")
-    under = client.get("/search-page", params={"q": "needle"})
+    under = client.get("/search-page", params={"q": "needle", "text": "1"})
     assert under.status_code == 200
     assert banner not in under.text
     assert "99 pages matching" in under.text
@@ -1123,7 +1123,7 @@ def test_the_html_search_pages_cut_banner_is_tied_to_the_limit_it_reports_on(cli
     # 101 matches: the scan stops at 100, so the reader must be told.
     for i in range(99, 101):
         (root / f"N{i:03d}.md").write_text("needle\n", encoding="utf-8")
-    over = client.get("/search-page", params={"q": "needle"})
+    over = client.get("/search-page", params={"q": "needle", "text": "1"})
     assert over.status_code == 200
     assert banner in over.text
     assert "100 pages matching" in over.text
