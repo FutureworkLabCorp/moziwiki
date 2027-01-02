@@ -306,7 +306,8 @@ _SLUG_WIKILINK_RE = re.compile(
     r"(?:\|(?P<display>" + WIKILINK_TEXT_DISPLAY + r"*?))?\]\]"
 )
 
-_SLUG_CODE_RE = re.compile(r"(`+[^`]*`+)")
+#: Code, which is kept, or a comment, which is not: whichever opens first has the other inside it.
+_SLUG_COMMENT_RE = re.compile(r"(`+[^`]*`+)|<!--(?:(?!<!--|-->)[\s\S])*-->")
 _SLUG_STRIP_RE = re.compile(r"[*_`~\[\]()#]")
 # `COMBINING_MARK_CHAR_CLASS_RANGES` baked directly into the ALLOWED
 # (negated) set -- round 27, see slugify_heading()'s own docstring for the
@@ -443,8 +444,7 @@ def slugify_heading(text: str) -> str:
     # above), and a link's own heading text never contains wikilink syntax,
     # so the reduction is a no-op on that side and cannot desynchronize
     # them.
-    if "<!--" in text:
-        text = "".join(p if p.startswith("`") else _without_comments(p) for p in _SLUG_CODE_RE.split(text))
+    text = _SLUG_COMMENT_RE.sub(lambda m: m.group(1) or "", text)
     text = _SLUG_WIKILINK_RE.sub(lambda m: m.group("display") or m.group("target"), text)
     text = _SLUG_STRIP_RE.sub("", text)
     text = _SLUG_NONWORD_RE.sub("", text).strip().lower()

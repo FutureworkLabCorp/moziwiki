@@ -2387,6 +2387,7 @@ def test_the_embed_expansion_budget_allows_exactly_as_many_embeds_as_it_names():
         ("a\n<!-- x -->\n<!-- y -->\n", "<p>a</p>\n"),
         ("a <!-- x -- y --> b\n", "<p>a  b</p>\n"),
         ("## Install <!-- omit in toc -->\n", '<h2 id="install">Install </h2>\n'),
+        ("## Setup <!-- was `Install` -->\n", '<h2 id="setup">Setup </h2>\n'),
         ("## The `<!-- x -->` tag\n", '<h2 id="the-x-tag">The <code>&lt;!-- x --&gt;</code> tag</h2>\n'),
         ("<!-- x --> <script>y</script>\n", "<p>&lt;script&gt;y&lt;/script&gt;</p>\n"),
         ("> <!-- x -->\n> q\n", "<blockquote>\n<p>q</p>\n</blockquote>\n"),
