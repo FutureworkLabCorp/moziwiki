@@ -1,9 +1,10 @@
 (function () {
-  // Suggests pages by name under the header's search, from `/titles`.
-  // Without it the form still goes to the list of the pages found.
+  // Suggests pages by name under the header's search, from the plugin
+  // TitleSearch. Without it the form still goes to the list of the pages found.
   document.querySelectorAll(".search-form").forEach(function (form) {
-    if (form.elements.text) return; // that one searches what is in the pages
-    var input = form.elements.q;
+    var input = form.elements.value;
+    // The other one searches what is in the pages.
+    if (!input || form.elements.action.value !== "titlesearch") return;
     var list = document.createElement("div");
     list.className = "title-list";
     list.id = input.id + "-titles";
@@ -56,7 +57,7 @@
       var q = input.value;
       var mine = turn;
       if (!q.trim()) return show([]);
-      fetch("/titles?limit=20&q=" + encodeURIComponent(q))
+      fetch("/wiki?action=titlesearch&q=" + encodeURIComponent(q))
         .then(function (response) {
           return response.ok ? response.json() : [];
         })

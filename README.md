@@ -129,7 +129,7 @@ src/moziwiki/moziwiki/
   callout.py, blockref.py          # 옵시디언 콜아웃 / 블록 참조 — mistune 커스텀 그래머 플러그인
   templating.py                     # 테마(WIKI_THEME_DIR)와 Jinja2 환경 + 필터/전역 (autoescape=on, StrictUndefined)
   templates/                         # Jinja2 템플릿 — 화면당 1개 + base.html/_macros.html
-    search.html                       # 검색 화면 (/search-page) — JSON은 이름이 /titles, 본문이 /search
+    search.html                       # 검색 화면 — 플러그인 TitleSearch와 FullSearch가 쓴다. JSON은 /search
     office.css                        # 오피스 미리보기 전용 시트 — 이 앱이 인라인하는 유일한 시트,
                                       #  view_page.html이 {% if needs_office %} 게이트에서만 인라인
     office_preview.html               # /assets/{path}/preview 응답 — 페이지가 아니라 조각(fragment)
@@ -144,10 +144,10 @@ src/moziwiki/moziwiki/
     exceptions.py                      # 스토리지 계층 예외 타입 (웹 프레임워크 비의존 — errors.py가 매핑)
   routers/
     pages.py                            # JSON API (/pages)
-    wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /titles, /search, /check-links,
+    wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /search, /check-links,
                                          #  /preview, /sections, /orphan-assets, /ambiguous-targets,
                                          #  /external-changes, /reconcile)
-    views.py                              # 서버렌더 HTML 뷰 (/ → /wiki 리다이렉트, /wiki/*, /search-page,
+    views.py                              # 서버렌더 HTML 뷰 (/ → /wiki 리다이렉트, /wiki/*, 옛 주소 /search-page,
                                           #  /all-pages, /graph-page, /recent-changes-page, /tags/{tag})
     assets.py                              # /assets/* — WIKI_ROOT 아래 첨부 서빙(이미지·PDF·비디오·오디오·오피스),
                                            #  /assets/{path}/preview — .xlsx/.docx 내용 미리보기(HTML 조각)

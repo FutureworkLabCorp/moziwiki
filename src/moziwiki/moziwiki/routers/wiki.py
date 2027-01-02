@@ -6,7 +6,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from moziwiki import markup, render, titles
+from moziwiki import markup, render
 from moziwiki.config import Settings, get_settings
 from moziwiki.dependencies import get_storage
 from moziwiki.plugins import Wiki, load
@@ -31,7 +31,6 @@ from moziwiki.schemas import (
     SearchHitRead,
     SearchRead,
     SectionRead,
-    TitleRead,
 )
 from moziwiki.storage.base import WikiStorage
 from moziwiki.storage.exceptions import PAGE_LEVEL_READ_ERRORS
@@ -123,17 +122,6 @@ def search(
         hits=[SearchHitRead(path=h.path, lines=list(h.lines), unreadable=h.unreadable) for h in hits],
         truncated=len(hits) >= limit,
     )
-
-
-@router.get("/titles")
-def find_titles(
-    storage: Annotated[WikiStorage, Depends(get_storage)],
-    q: Annotated[str, Query(description="Words in a page's name. Hangul initials (ㅎㅇㄹ) are enough.")],
-    limit: Annotated[int, Query(ge=1, le=100)] = 20,
-) -> list[TitleRead]:
-    """Pages by name, the closest first. Opens no page, so the header's search asks while one types."""
-    found = titles.find(storage.list_page_paths(), q, limit)
-    return [TitleRead(name=markup.page_name(path), url=markup.page_url(path)) for path in found]
 
 
 @router.get("/sections")

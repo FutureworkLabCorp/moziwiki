@@ -1962,7 +1962,7 @@ def test_wiki_view_not_hijacked_by_edit_or_history_suffix_routes(client):
 def test_sidebar_lists_every_page_on_every_screen(client):
     # Every shell_wiki(...) call site in views.py, not just a sample --
     # this used to cover 4 of the 8 routes that actually render a sidebar,
-    # which the name implied but didn't deliver. /search-page joined the
+    # which the name implied but didn't deliver. the search joined the
     # list in round 47: there are NINE such routes, and search_view was the
     # missing one, and dropping the sidebar from it left the whole suite
     # green with the search screen rendering no left nav at all.
@@ -1976,8 +1976,8 @@ def test_sidebar_lists_every_page_on_every_screen(client):
         "/wiki/hello.md/versions/1.0",
         "/tags/demo",
         "/recent-changes-page",
-        "/search-page",
-        "/search-page?q=hello",
+        "/wiki?action=titlesearch",
+        "/wiki?action=fullsearch&value=hello",
         "/graph-page",
     ):
         resp = client.get(url)
@@ -2063,8 +2063,8 @@ def test_sidebar_collapse_state_script_ships_on_every_screen_with_a_sidebar(clie
         "/wiki/notes/hello.md/versions/1.0",
         "/tags/demo",
         "/recent-changes-page",
-        "/search-page",
-        "/search-page?q=hello",
+        "/wiki?action=titlesearch",
+        "/wiki?action=fullsearch&value=hello",
         "/graph-page",
     ):
         resp = client.get(url)
@@ -2300,8 +2300,8 @@ def test_the_stylesheet_the_page_links_is_the_stylesheet_this_process_read(clien
         "/wiki/hello.md/versions/1.0",
         "/tags/demo",
         "/recent-changes-page",
-        "/search-page",
-        "/search-page?q=hello",
+        "/wiki?action=titlesearch",
+        "/wiki?action=fullsearch&value=hello",
         "/graph-page",
         # The "this page does not exist yet" screen and a real error page --
         # `error.html` extends the same shell, and an unstyled error page is
@@ -2369,8 +2369,8 @@ def test_the_global_stylesheet_answers_a_conditional_request(client):
         # its only other read, the sidebar's, degrades to an error-state
         # sidebar rather than raising -- so the blank case is a
         # styled 200, not a 500. Added in round 47; this list, like the two
-        # "on every screen" sidebar guards, had never covered /search-page.
-        "/search-page?q=x",
+        # "on every screen" sidebar guards, had never covered the search.
+        "/wiki?action=fullsearch&value=x",
         "/graph-page",
     ],
 )
@@ -4610,13 +4610,13 @@ def test_search_page_renders_the_three_distinct_empty_states(client):
     results" makes an untouched page look like a failed search."""
     client.put("/pages/Arch.md", json={"content": "The scheduler runs nightly.\n"})
 
-    no_query = _page_wrap(client.get("/search-page?text=1").text)
+    no_query = _page_wrap(client.get("/wiki?action=fullsearch").text)
     assert "Type a word or phrase" in no_query
 
-    no_hits = _page_wrap(client.get("/search-page?text=1&q=zzzz").text)
+    no_hits = _page_wrap(client.get("/wiki?action=fullsearch&value=zzzz").text)
     assert "No pages match" in no_hits
 
-    hits = _page_wrap(client.get("/search-page?text=1&q=nightly").text)
+    hits = _page_wrap(client.get("/wiki?action=fullsearch&value=nightly").text)
     assert "1 page matching" in hits
     assert "The scheduler runs nightly." in hits
     assert 'href="/wiki/Arch"' in hits
@@ -4626,40 +4626,52 @@ def test_search_page_with_no_query_is_not_an_error(client):
     """Reaching this screen with no query is the normal way to arrive (the
     header's Search button, a bookmark) -- answering it with the JSON
     endpoint's 422 instead of a search box would be absurd."""
-    assert client.get("/search-page").status_code == 200
+    assert client.get("/wiki?action=titlesearch").status_code == 200
+    assert client.get("/wiki?action=fullsearch").status_code == 200
 
 
 def test_search_page_shows_a_name_only_match_without_pretending_it_had_lines(client):
     client.put("/pages/scheduler.md", json={"content": "unrelated body\n"})
 
-    assert "matched by name" in _page_wrap(client.get("/search-page?text=1&q=scheduler").text)
+    assert "matched by name" in _page_wrap(client.get("/wiki?action=fullsearch&value=scheduler").text)
 
 
 def test_the_search_screen_finds_names_and_links_to_the_search_through_the_text(client):
-    client.put("/pages/notes/scheduler.md", json={"content": "runs nightly\n"})
-    assert "part of a page's name" in unescape(_page_wrap(client.get("/search-page").text))
+    for name in ("notes/scheduler", "notes/schedule", "Other"):
+        client.put(f"/pages/{name}.md", json={"content": "runs nightly\n"})
+    find = "/wiki?action=titlesearch"
+    assert "part of a page's name" in unescape(_page_wrap(client.get(find).text))
 
-    by_name = _page_wrap(client.get("/search-page?q=sched").text)
-    assert 'href="/wiki/notes/scheduler"' in by_name and "1 page matching" in by_name
-    assert "No pages match" in _page_wrap(client.get("/search-page?q=nightly").text)
+    by_name = _page_wrap(client.get(f"{find}&value=sched").text)
+    assert 'href="/wiki/notes/scheduler"' in by_name and "2 pages matching" in by_name
+    assert "No pages match" in _page_wrap(client.get(f"{find}&value=nightly").text)
 
-    form = _page_wrap(client.get("/search-page?q=a%26b+c").text)
-    other = unescape(re.search(r'href="(/search-page[^"]*)"', form)[1])
-    assert other == "/search-page?q=a%26b%20c&text=1"
+    form = _page_wrap(client.get(f"{find}&value=a%26b+c").text)
+    other = unescape(re.search(r'href="(/wiki\?action=[^"]*)"', form)[1])
+    assert other == "/wiki?action=fullsearch&value=a%26b%20c"
     text = _page_wrap(client.get(other).text)
     # Searching again from there stays in the text.
-    assert 'name="text" value="1"' in text and 'href="/search-page?q=a%26b%20c"' in text
+    assert 'name="action" value="fullsearch"' in text
+    assert 'href="/wiki?action=titlesearch&amp;value=a%26b%20c"' in text
 
 
-def test_titles_answers_with_names_and_opens_no_page(client, monkeypatch):
-    from moziwiki.storage.local import LocalFileStorage
+def test_the_only_page_of_that_name_is_opened(client):
+    client.put("/pages/notes/scheduler.md", json={"content": "x\n"})
+    answer = client.get("/wiki?action=titlesearch&value=sched", follow_redirects=False)
+    assert (answer.status_code, answer.headers["location"]) == (307, "/wiki/notes/scheduler")
 
+
+def test_names_are_suggested_without_opening_a_page(client, monkeypatch):
     client.put("/pages/notes/회의록 1.md", json={"content": "x\n"})
     monkeypatch.setattr(LocalFileStorage, "read_page", None)
-    found = client.get("/titles", params={"q": "ㅎㅇㄹ"}).json()
+    found = client.get("/wiki", params={"action": "titlesearch", "q": "ㅎㅇㄹ"}).json()
     assert found == [{"name": "notes/회의록 1", "url": "/wiki/notes/%ED%9A%8C%EC%9D%98%EB%A1%9D%201"}]
-    assert client.get("/titles?q=+").json() == []
-    assert client.get("/titles?q=x&limit=0").status_code == 422
+    assert client.get("/wiki?action=titlesearch&q=+").json() == []
+
+
+def test_the_old_address_of_the_search_still_searches_the_text(client):
+    answer = client.get("/search-page?q=a%26b+c", follow_redirects=False)
+    assert answer.headers["location"] == "/wiki?action=fullsearch&value=a%26b%20c"
 
 
 def test_every_screen_carries_the_search_form(client):
@@ -4667,14 +4679,14 @@ def test_every_screen_carries_the_search_form(client):
     reachable by a person, from anywhere, not just by an agent."""
     client.put("/pages/Arch.md", json={"content": "x\n"})
     for url in ("/wiki", "/wiki/Arch.md", "/wiki/Arch.md/edit", "/recent-changes-page", "/graph-page", "/tags/x"):
-        assert 'action="/search-page"' in client.get(url).text, url
+        assert 'name="action" value="titlesearch"' in client.get(url).text, url
 
 
 def test_search_form_ids_do_not_collide_on_the_search_screen(client):
     """The screen renders its own form while the header renders another --
     two elements with one id is invalid HTML and breaks the <label for=>
     association for screen readers."""
-    assert client.get("/search-page").text.count('id="site-search"') == 1
+    assert client.get("/wiki?action=titlesearch").text.count('id="site-search"') == 1
 
 
 # --- check-links ----------------------------------------------------------

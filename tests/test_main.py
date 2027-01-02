@@ -1088,8 +1088,8 @@ def test_every_status_these_routes_really_answer_is_in_the_generated_spec(client
 
 
 def test_the_html_search_pages_cut_banner_is_tied_to_the_limit_it_reports_on(client, tmp_path: Path) -> None:
-    """Regression test for a confirmed round-50 audit finding: `search_view()`
-    wrote the number 100 twice, forty lines apart -- `storage.search(q,
+    """Regression test for a confirmed round-50 audit finding: the search
+    screen (now the plugin FullSearch) wrote the number 100 twice, forty lines apart -- `storage.search(q,
     limit=100)` and `truncated=len(hits) >= 100`. Changing only the second
     to 10000 left the whole suite green, after which a query that really
     did stop at the limit rendered with `truncated` false and
@@ -1102,11 +1102,11 @@ def test_the_html_search_pages_cut_banner_is_tied_to_the_limit_it_reports_on(cli
     Both sides of the ceiling are driven, and the ceiling is pinned as an
     ABSOLUTE number rather than one derived from the constant it pins --
     the vault below is built from the literal 100, so moving
-    `_SEARCH_VIEW_LIMIT` without meaning to fails here instead of passing
+    `_MOST` without meaning to fails here instead of passing
     by arithmetic."""
-    from moziwiki.routers import views
+    from moziwiki.plugins import load
 
-    assert views._SEARCH_VIEW_LIMIT == 100
+    assert load()["fullsearch"]._MOST == 100
 
     root = tmp_path / "wiki"
     root.mkdir(parents=True, exist_ok=True)
@@ -1115,7 +1115,7 @@ def test_the_html_search_pages_cut_banner_is_tied_to_the_limit_it_reports_on(cli
     # 99 matches: under the ceiling, nothing was cut, no banner.
     for i in range(99):
         (root / f"N{i:03d}.md").write_text("needle\n", encoding="utf-8")
-    under = client.get("/search-page", params={"q": "needle", "text": "1"})
+    under = client.get("/wiki", params={"action": "fullsearch", "value": "needle"})
     assert under.status_code == 200
     assert banner not in under.text
     assert "99 pages matching" in under.text
@@ -1123,7 +1123,7 @@ def test_the_html_search_pages_cut_banner_is_tied_to_the_limit_it_reports_on(cli
     # 101 matches: the scan stops at 100, so the reader must be told.
     for i in range(99, 101):
         (root / f"N{i:03d}.md").write_text("needle\n", encoding="utf-8")
-    over = client.get("/search-page", params={"q": "needle", "text": "1"})
+    over = client.get("/wiki", params={"action": "fullsearch", "value": "needle"})
     assert over.status_code == 200
     assert banner in over.text
     assert "100 pages matching" in over.text

@@ -321,6 +321,26 @@ def test_the_wikis_own_actions_and_unknown_ones(site: TestClient):
     assert site.post("/wiki/P?action=say").status_code == 405
 
 
+def test_an_action_may_be_asked_of_no_page(site: TestClient):
+    page = site.get("/wiki?action=say&value=hi").text
+    assert "<strong>hi</strong> on " in page and "<h1>say</h1>" in page and "Back to" not in page
+    site.put("/pages/Home.md", json={"content": "the front page\n"})
+    for name in ("nothing", "PageCount", "raw"):
+        assert "the front page" in site.get(f"/wiki?action={name}").text
+
+
+def test_title_search_in_a_page(show):
+    html = show("<<TitleSearch(ㄱㄹ)>>\n\n<<TitleSearch(nowhere)>>\n")
+    assert "강릉</a>" in html and "Plan-B" not in html and "No such pages." in html
+
+
+def test_a_sites_own_search_answers_the_header(site: TestClient, tmp_path: Path):
+    plugins.load.cache_clear()
+    (tmp_path / "site" / "TitleSearch.py").write_text("def action(wiki, params):\n    return 'my own search'\n")
+    assert "my own search" in site.get("/wiki?action=titlesearch&value=x").text
+    plugins.load.cache_clear()
+
+
 def test_like_pages_of_the_page_being_shown(client: TestClient):
     for name in ("Plan-A", "Plan-B", "sub/Plan-C", "Other"):
         client.put(f"/pages/{name}.md", json={"content": "x\n"})
