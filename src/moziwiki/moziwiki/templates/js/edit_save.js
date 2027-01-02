@@ -75,7 +75,23 @@ function restoreWikiAuthor() {
   try { field.value = window.localStorage.getItem(WIKI_AUTHOR_KEY) || ''; } catch (e) {}
 }
 
+// A new page's name is the author's to choose. Everything that reads
+// WIKI_PAGE_PATH follows: the preview, the link check and the save.
+const wikiName = document.getElementById('wiki-name');
+if (wikiName) {
+  wikiName.addEventListener('input', () => {
+    const name = wikiName.value.trim();
+    if (name) WIKI_PAGE_PATH = /\.md$/i.test(name) ? name : name + '.md';
+    wikiName.setCustomValidity(name ? '' : 'Give the page a name.');
+  });
+}
+
 async function saveWikiPage() {
+  if (wikiName && !wikiName.value.trim()) {
+    wikiName.value = '';
+    wikiName.reportValidity();
+    return;
+  }
   const content = document.getElementById('wiki-editor').value;
   const message = document.getElementById('wiki-message').value;
   // `.trim()` so a field holding only spaces counts as blank rather than
@@ -120,6 +136,9 @@ async function saveWikiPage() {
       // is how someone tells this browser to stop offering a name.
       try { window.localStorage.setItem(WIKI_AUTHOR_KEY, author); } catch (e) {}
       window.location.href = wikiPageUrl(WIKI_PAGE_PATH);
+    } else if (resp.status === 412 && wikiName) {
+      alert('A page named "' + wikiName.value.trim() + '" already exists. Choose another name; your text is still here.');
+      wikiName.focus();
     } else if (resp.status === 412) {
       // A precondition failure specifically means someone else's edit (or
       // create) landed since this editor was opened -- a plain "Save

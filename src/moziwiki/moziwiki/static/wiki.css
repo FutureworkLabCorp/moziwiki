@@ -884,6 +884,10 @@ would otherwise show as a hairline between the two. */
 }
 
 .wiki-toolbar { margin: 0.9rem 0; display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
+.page-name {
+  width: 100%; box-sizing: border-box; margin-bottom: 0.9rem; padding: 0.5em 0.7em; font: inherit; font-size: 1.1rem;
+  color: var(--ink); background: var(--bg); border: 1px solid var(--control-border); border-radius: 4px;
+}
 /* The editor's "Your name" field. WIDTH ONLY, and that restriction is the
 whole point of this rule existing separately rather than being folded into
 the shared input rule below: an id selector outscores that shared selector,

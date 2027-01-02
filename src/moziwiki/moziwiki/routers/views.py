@@ -729,9 +729,15 @@ def edit_page_view(
 
     attachments = asset_paths(storage) or []
 
+    new_name = None
+    if version is None and from_version is None:
+        # The "New page" button's address is only a free one, not a name somebody chose.
+        new_name = "" if path == _unused_new_page_path(set(page_paths)) else markup.page_name(path)
+
     return html_response(
         "edit_page.html",
-        title=f"Editing {markup.page_name(path)}",
+        title=f"Editing {markup.page_name(path)}" if new_name is None else "New page",
+        new_name=new_name,
         path=path,
         content=content,
         version=version,

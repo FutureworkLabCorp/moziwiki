@@ -197,6 +197,19 @@ def test_wiki_list_view_new_page_button_skips_multiple_taken_names(client):
     assert 'href="/wiki/untitled-3/edit"' in resp.text
 
 
+def test_a_new_page_asks_for_its_name(client):
+    def field(url):
+        found = re.search(r'<input id="wiki-name"[^>]*>', client.get(url).text)
+        return found and found[0]
+
+    client.put("/pages/hello.md", json={"content": "hi\n"})
+    assert 'value=""' in field("/wiki/untitled/edit")
+    assert 'value="notes/Asked for"' in field("/wiki/notes/Asked%20for/edit")  # from a red link
+    assert field("/wiki/hello/edit") is None
+    client.delete("/pages/hello.md")
+    assert field("/wiki/hello/edit?version=1.0") is None  # brings back that page, under its name
+
+
 def test_wiki_page_view_renders_markdown(client):
     client.put("/pages/hello.md", json={"content": "# Title\n\nSome **bold** text.\n"})
     resp = client.get("/wiki/hello.md")
