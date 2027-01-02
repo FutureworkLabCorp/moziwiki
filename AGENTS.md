@@ -5,10 +5,10 @@ Guidance for AI coding agents working on this repository.
 ## What this is
 
 A file-system-backed, Obsidian-style wiki. FastAPI + mistune (markdown) on top
-of [SimpleRCS](https://github.com/FutureworkLabCorp/SimpleRCS) for version
+of [SimpleRCS](https://github.com/wkpark/SimpleRCS) for version
 control — no other database. Python >= 3.11 (the image runs 3.13), environment managed by `uv`.
-Grew out of a POC (`GPC-188`) in the SimpleRCS repo; split into this standalone
-project once the wiki itself was feature-complete.
+mingi built it on SimpleRCS; it became a project of its own once the wiki was
+feature-complete, and was renamed from `simplercs-wiki` later.
 
 ## Commands
 
@@ -20,6 +20,15 @@ uv run mypy                                    # defaults, not strict; CI runs a
 WIKI_ROOT=./wiki_data uv run python -m uvicorn moziwiki.main:app --reload
 docker compose up -d --build                   # containerised; see compose.yaml
 ```
+
+## Releasing to PyPI
+
+1. Raise `__version__` in `src/moziwiki/moziwiki/__init__.py` and merge that to `main`.
+2. Publish a GitHub release with that version and a `v` as its tag: `gh release create v0.1.1 --generate-notes`.
+
+`.github/workflows/publish.yml` builds the package, installs it, checks that it serves a page and uploads it. It stops
+when tag and version differ. PyPI never takes a version twice, not even a deleted one. Its project page is
+`src/moziwiki/README.md`. To check before a release: `rm -rf dist && uv build && uvx twine check --strict dist/*`.
 
 ## Layout
 

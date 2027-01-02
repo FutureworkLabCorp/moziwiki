@@ -1,6 +1,6 @@
 """Local-filesystem `WikiStorage` implementation (GPC-186).
 
-Layout convention (GPC-185 — tentative, see README's "저장소 레이아웃" section):
+Layout convention (GPC-185 — tentative, see the wiki's History-Engines page):
 
     <root>/foo/bar.md                    <- live page content, plain file
     <root>/<history_dirname>/foo/bar.md.srcs   <- SimpleRCS history for that page

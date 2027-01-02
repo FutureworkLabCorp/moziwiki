@@ -12,6 +12,9 @@ venv/
 .idea/
 .vscode/
 
+# The GitHub wiki, cloned here; it is a repository of its own
+/wiki/
+
 # Default local wiki storage root (WIKI_ROOT) when running the app locally
 /wiki_data/
 .playwright-mcp
