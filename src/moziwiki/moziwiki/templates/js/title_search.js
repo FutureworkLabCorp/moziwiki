@@ -74,6 +74,7 @@
       if (input.value === typed) return;
       typed = input.value;
       stop();
+      choose(-1); // it was for the text before
       timer = setTimeout(ask, 100);
     });
     input.addEventListener("keydown", function (event) {
