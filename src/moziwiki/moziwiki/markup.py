@@ -172,9 +172,9 @@ _MATH_RE = re.compile(INLINE_MATH_PATTERN)
 #: are -- found auditing this in round 48. Every alternative in it is a
 #: token mistune's inline scanner consumes WHOLE: an HTML comment, a
 #: processing instruction, a declaration, a CDATA section, and an open/close
-#: tag. Inline markdown is never parsed inside one, and this app builds its
-#: renderer with `escape=True`, so `<!-- [[Kappa]] #alpha -->` prints as
-#: literal escaped text with no `<a>` of any kind -- while these extractors
+#: tag. Inline markdown is never parsed inside one: the renderer leaves a
+#: comment out and escapes the rest, so `<!-- [[Kappa]] #alpha -->` has no
+#: `<a>` of any kind -- while these extractors
 #: read live wikilink and tag syntax straight out of it and fed
 #: `check_links`/`/graph`/`/tags/<tag>` a link and a tag no reader can find
 #: anywhere on the page. Commenting a link out with `<!-- -->` is the

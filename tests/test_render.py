@@ -2376,3 +2376,34 @@ def test_the_embed_expansion_budget_allows_exactly_as_many_embeds_as_it_names():
     # 0 refuses the first one outright.
     with pytest.raises(EmbedExpansionsExhausted):
         render_page_html("![[Target.md]]\n", list(pages), embed=embed_context(pages.get, 0))
+
+
+@pytest.mark.parametrize(
+    ("text", "html"),
+    [
+        ("a\n\n<!-- x -->\n\nb\n", "<p>a</p>\n<p>b</p>\n"),
+        ("<!--\nx\n\n<b>y</b>\n-->\nb\n", "<p>b</p>\n"),
+        ("a <!-- x --> b <!-- y -->\n", "<p>a  b </p>\n"),
+        ("a\n<!-- x -->\n<!-- y -->\n", "<p>a</p>\n"),
+        ("<!-- x --> <script>y</script>\n", "<p>&lt;script&gt;y&lt;/script&gt;</p>\n"),
+        ("> <!-- x -->\n> q\n", "<blockquote>\n<p>q</p>\n</blockquote>\n"),
+        # Shown: code, and a comment nobody closed.
+        ("`<!-- x -->`\n", "<p><code>&lt;!-- x --&gt;</code></p>\n"),
+        ("```\n<!-- x -->\n```\n", "<pre><code>&lt;!-- x --&gt;\n</code></pre>\n"),
+        ("a <!-- x\n", "<p>a &lt;!-- x</p>\n"),
+        # A comment that a comment's removal would put together is text, not markup.
+        ("<!-<!-- x -->- y -->\n", None),
+    ],
+)
+def test_an_html_comment_is_not_shown(text, html):
+    shown = render_page_html(text, [])
+    if html is None:
+        assert "<!-" not in shown
+    else:
+        assert shown == html
+
+
+def test_many_unclosed_comments_take_linear_time():
+    started = time.perf_counter()
+    render_page_html("<div>\n" + "<!--" * 200_000 + "\n", [])
+    assert time.perf_counter() - started < 5

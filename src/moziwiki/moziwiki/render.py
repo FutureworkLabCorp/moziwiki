@@ -1470,6 +1470,16 @@ def _patch_table_rows() -> None:
 MERMAID_BLOCK_MARKER = '<pre class="mermaid">'
 
 
+def _without_comments(html: str) -> str:
+    """`html` less its `<!-- comments -->`. One that is not closed stays, for its author to see."""
+    # Not a regex: with many openers and no closer, each would search to the end.
+    kept, at = [], 0
+    while (start := html.find("<!--", at)) >= 0 and (end := html.find("-->", start + 4)) >= 0:
+        kept.append(html[at:start])
+        at = end + 3
+    return "".join(kept) + html[at:]
+
+
 class WikiHTMLRenderer(BlockRefHTMLRenderer):
     """Adds mermaid fenced-block support on top of blockref's paragraph ids.
 
@@ -1482,7 +1492,8 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
 
     `link`/`image` are overridden for the same reason, to read a destination
     the way GitHub Wiki does: `[text](Page-Name)` opens that page and
-    `![alt](images/x.png)` shows that attachment.
+    `![alt](images/x.png)` shows that attachment. `block_html`/`inline_html`
+    leave out comments, as GitHub does; other HTML shows as it was typed.
     """
 
     #: Set by `build_markdown()`.
@@ -1508,6 +1519,13 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
                 block_id = token.get("attrs", {}).get("id")
                 return f'<div id="{escape(block_id)}">\n{html}</div>\n' if block_id else html
         return super().render_token(token, state)
+
+    def block_html(self, html: str) -> str:
+        shown = _without_comments(html)
+        return super().block_html(shown) if shown.strip() else ""
+
+    def inline_html(self, html: str) -> str:
+        return super().inline_html(_without_comments(html))
 
     def _asset_url(self, url: str) -> str:
         """`url`, or the `/assets/` URL of the attachment it names in the vault."""
