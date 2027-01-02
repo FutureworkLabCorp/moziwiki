@@ -204,7 +204,11 @@ _MATH_RE = re.compile(INLINE_MATH_PATTERN)
 #: "[[Real Page]] #realtag -->\n"` renders three paragraphs, the last
 #: carrying a live wikilink and a live tag, and both extractors returned
 #: nothing. The DELETION was the state without the boundary, not with it.
-_INLINE_HTML_RE = re.compile(INLINE_HTML)
+#:
+#: With one addition: mistune's comment cannot hold `--`, and GitHub's can. The
+#: renderer uses this pattern too. Stopping at the next opener keeps it linear.
+INLINE_HTML_PATTERN = r"<!--(?!>|->)(?:(?!<!--|-->)[\s\S])*-->|" + INLINE_HTML
+_INLINE_HTML_RE = re.compile(INLINE_HTML_PATTERN)
 
 # Combines `_WIKILINK_RE`/`_COMMENT_RE`/`_MATH_RE`/`_INLINE_HTML_RE` into
 # ONE alternation, scanned via a SINGLE `finditer()` pass in

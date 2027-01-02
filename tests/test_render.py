@@ -2385,6 +2385,9 @@ def test_the_embed_expansion_budget_allows_exactly_as_many_embeds_as_it_names():
         ("<!--\nx\n\n<b>y</b>\n-->\nb\n", "<p>b</p>\n"),
         ("a <!-- x --> b <!-- y -->\n", "<p>a  b </p>\n"),
         ("a\n<!-- x -->\n<!-- y -->\n", "<p>a</p>\n"),
+        ("a <!-- x -- y --> b\n", "<p>a  b</p>\n"),
+        ("## Install <!-- omit in toc -->\n", '<h2 id="install">Install </h2>\n'),
+        ("## The `<!-- x -->` tag\n", '<h2 id="the-x-tag">The <code>&lt;!-- x --&gt;</code> tag</h2>\n'),
         ("<!-- x --> <script>y</script>\n", "<p>&lt;script&gt;y&lt;/script&gt;</p>\n"),
         ("> <!-- x -->\n> q\n", "<blockquote>\n<p>q</p>\n</blockquote>\n"),
         # Shown: code, and a comment nobody closed.
@@ -2406,4 +2409,5 @@ def test_an_html_comment_is_not_shown(text, html):
 def test_many_unclosed_comments_take_linear_time():
     started = time.perf_counter()
     render_page_html("<div>\n" + "<!--" * 200_000 + "\n", [])
+    render_page_html("a " + "<!-- " * 20_000 + "\n\n# " + "<!-- " * 20_000 + "\n", [])
     assert time.perf_counter() - started < 5
