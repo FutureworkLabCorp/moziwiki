@@ -92,7 +92,7 @@ services:
       # where the UID is real, either `sudo chown -R 10001:10001 wiki_data`
       # or run this service as yourself:
       #
-      #   docker compose run --user "$(id -u):$(id -g)" wiki
+      #   docker compose run --service-ports --user "$(id -u):$(id -g)" wiki
       #
       # To keep the data inside Docker instead -- a deliberate copy, with
       # the divergence above accepted -- swap this line for `wiki-data:/data`,

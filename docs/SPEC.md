@@ -2,7 +2,7 @@
 
 - 배경: [Slack 스레드](https://futureworklab-work.slack.com/archives/C0BEFJD6U11/p1785722486468169) (wkpark, 2026-08-03)
 - Linear 프로젝트: 파일시스템 기반 위키 POC (SimpleRCS) — 팀 POC (`GPC-*`)
-- 상태: POC 완료, 독립 프로젝트로 분리됨. 원래 `FutureworkLabCorp/SimpleRCS`의 `poc/gpc-188-wiki-api` 브랜치에서 한 번에 구현까지 진행했고, 이 저장소는 그 결과물 — 커밋 히스토리는 그대로 옮겨왔다(`git log` 참고).
+- 상태: POC 완료, 독립 프로젝트로 분리됨. mingi가 [SimpleRCS](https://github.com/wkpark/SimpleRCS)를 가지고 한 번에 구현까지 진행했고, 이 저장소는 그 결과물이다. 커밋 히스토리는 그대로 옮겨왔다(`git log` 참고).
 
 ## 1. 목표
 
@@ -1160,7 +1160,7 @@ WIKI_ROOT=./wiki_data uv run python -m uvicorn moziwiki.main:app --reload
 새로 만들어야 하는 것이 아니라 이미 그렇게 동작한다. 중복 서술을 피해 포인터만 남긴다.
 
 - **`.md`가 정본, 인덱스 없음** (§4.1). `read_page()`는 히스토리 checkout이 아니라 라이브 파일을 읽으므로 옵시디언 편집이 즉시 보이고, 동기화할 인덱스가 애초에 존재하지 않는다.
-- **히스토리는 별도 미러 트리** `<root>/.srcs/foo/bar.md.srcs` (README "저장소 레이아웃"). co-located 대신 분리한 이유는 `WIKI_ROOT`를 `.md`만 있는 깨끗한 디렉토리로 유지하기 위함 — 그래야 에디터·옵시디언·동기화 도구가 그대로 다룰 수 있다.
+- **히스토리는 별도 미러 트리** `<root>/.srcs/foo/bar.md.srcs` (위키 History-Engines). co-located 대신 분리한 이유는 `WIKI_ROOT`를 `.md`만 있는 깨끗한 디렉토리로 유지하기 위함 — 그래야 에디터·옵시디언·동기화 도구가 그대로 다룰 수 있다.
 - **Vault 밖 편집이 정상 경로** (§4.5 캡처 커밋, §4.6 reconcile 스윕).
 - **이동/이름변경이 히스토리를 데리고 간다** (§4.7).
 - **첨부 임베드는 페이지가 아니다** (§4.8).
@@ -1386,7 +1386,7 @@ G2를 먼저 두는 이유는 우선순위가 높아서가 아니라 **나머지
 
 **428도 발동하지 않는다.** `WIKI_REQUIRE_WRITE_PRECONDITIONS`는 "읽지도 않은 내용을 조용히
 버리는 쓰기"를 막는 장치인데, 라이브 파일이 없는 경로의 `DELETE`는 버릴 내용이 없다. 만족시킬
-수도 없는 전제조건을 요구하면 그 자체가 또 하나의 막다른 길이 된다. **README의 428 매트릭스는
+수도 없는 전제조건을 요구하면 그 자체가 또 하나의 막다른 길이 된다. **위키 Configuration의 428 매트릭스는
 "이미 존재하는 페이지"라고 쓰여 있어서 그대로 참이다** — 밖에서 지워진 페이지는 존재하지 않는다.
 
 **`renamed` — 밖에서 되돌린 뒤 move.**
