@@ -402,7 +402,7 @@ already have their own dedicated word-break rules). */
 article { max-width: none; overflow-wrap: anywhere; }
 
 /* AxFlow/Nextra's right-hand "on this page" heading nav, built by
-routers/views.py's _toc_items from the page's own rendered h2/h3 ids and
+render.py's toc_items from the page's own rendered h2/h3 ids and
 rendered by templates/view_page.html -- the first thing in .page-aside,
 where a long list of pages cannot push it out of sight. */
 .page-toc { margin-bottom: 1.5rem; }

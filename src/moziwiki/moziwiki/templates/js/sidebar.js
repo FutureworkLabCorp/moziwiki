@@ -38,7 +38,7 @@
   // The list scrolls by itself, so bring the page being shown into it. Not
   // scrollIntoView(), which would scroll the whole page as well.
   function reveal() {
-    var list = nav.querySelector(".sidebar-tree");
+    var list = nav.querySelector(".sidebar-pages > .sidebar-tree"); // not the finder's results
     var shown = nav.querySelector("a.active");
     if (!list || !shown) return;
     var box = list.getBoundingClientRect();

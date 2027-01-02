@@ -492,7 +492,7 @@ def _make_heading_id_hook(heading_id):
     all: silently unreachable from a `[[Page#Heading]]` wikilink (its
     `href` still resolves to a fragment matching no element in the DOM)
     and silently dropped from the "On this page" TOC (routers/views.py's
-    `views._toc_items` requires the `id` attribute to even notice the heading
+    `toc_items` requires the `id` attribute to even notice the heading
     exists) -- found auditing this in round 12. This directly contradicted
     this codebase's own test_heading_inside_footnote_is_not_assigned_an_id
     (test_render.py), whose comment claims a missing `id` is unique to
@@ -502,7 +502,7 @@ def _make_heading_id_hook(heading_id):
     `before_render_hooks` slot) rather than layering a second pass on top
     of it: this app never reads `add_toc_hook`'s own
     `state.env["toc_items"]`/`mistune.toc.render_toc_ul` output (the "On
-    this page" nav is built a different way -- see `_toc_items` above --
+    this page" nav is built a different way -- see `toc_items` below --
     by regex-scanning the rendered HTML for `id="..."`), so nothing this
     project actually relies on is lost by not calling it.
     """
@@ -2112,6 +2112,62 @@ def render_headings_html(body: str) -> str:
 
     md.before_render_hooks.append(keep_headings)  # after the one that gives the ids
     return cast(str, md(body))
+
+
+_TOC_HEADING_RE = re.compile(r'<h([23]) id="([^"]*)">(.*?)</h\1>', re.DOTALL)
+_STRIP_TAGS_RE = re.compile(r"<[^>]+>")
+_ALT_TEXT_RE = re.compile(r'alt="([^"]*)"')
+
+
+def toc_items(content_html: str) -> list[dict]:
+    """Entries for the right-side "on this page" nav (view_page.html), built
+    by scanning the already-rendered HTML for h2/h3 ids rather than adding a
+    second traversal in render.py -- the ids markup/render.py assigns
+    (`markup.unique_id`, shared with block references, see render.py) are
+    already sitting right there in the output. h1 (the page's own title,
+    already shown as the article heading) is skipped, matching Nextra's own
+    on-this-page convention of starting at h2.
+
+    `text` comes back as already-escaped HTML text with inner markup stripped
+    (a wikilink inside a heading becomes its plain label) -- view_page.html
+    renders it with `|safe` for that reason; re-escaping would turn a
+    heading's `&amp;` into `&amp;amp;`."""
+    items: list[dict] = []
+    for level, heading_id, inner in _TOC_HEADING_RE.findall(content_html):
+        text = _STRIP_TAGS_RE.sub("", inner).strip()
+        if not text:
+            # A heading whose only content is an image/embed (e.g.
+            # `## ![[pic.png]]`) strips down to nothing here, even though
+            # it's a real, visibly-rendered heading with a genuine `id`
+            # attribute in the article -- reachable by a direct #id link,
+            # just invisible in the very nav that's supposed to enumerate
+            # this page's headings. Falling back to the image's own `alt`
+            # text (already HTML-escaped by render.py's embed renderer, so
+            # used as-is here just like `text` above -- not re-escaped)
+            # keeps the entry instead of silently dropping it (found
+            # auditing this).
+            #
+            # `finditer()` over EVERY `alt="..."` in the heading, not
+            # `.search()`'s first match alone -- found auditing this in
+            # round 39: a heading can contain more than one image (e.g.
+            # `## ![](decorative.png)![](real.png "caption")`), and
+            # `.search()` only ever looked at the FIRST one -- if THAT
+            # image's `alt` happened to be empty (a legitimate, common
+            # choice for a purely decorative image), the heading was
+            # dropped from the TOC entirely even when a LATER image in the
+            # exact same heading had perfectly good, usable alt text that
+            # could have supplied the fallback. Uses the first NON-EMPTY
+            # one found, in document order.
+            text = ""
+            for alt_match in _ALT_TEXT_RE.finditer(inner):
+                candidate = alt_match.group(1).strip()
+                if candidate:
+                    text = candidate
+                    break
+            if not text:
+                continue
+        items.append({"level": level, "id": heading_id, "text": text})
+    return items
 
 
 class EmbedExpansionsExhausted(Exception):  # noqa: N818 -- a signal, not an error state

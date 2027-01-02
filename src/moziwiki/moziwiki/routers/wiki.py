@@ -11,7 +11,6 @@ from moziwiki.config import Settings, get_settings
 from moziwiki.dependencies import get_storage
 from moziwiki.plugins import Wiki, load
 from moziwiki.render_inputs import MAX_EMBED_EXPANSIONS, asset_paths, embed_source
-from moziwiki.routers.views import _toc_items
 from moziwiki.schemas import (
     AmbiguousTargetRead,
     AmbiguousTargetsRead,
@@ -138,7 +137,7 @@ def sections(storage: Annotated[WikiStorage, Depends(get_storage)]) -> list[Page
             body = markup.split_frontmatter(storage.read_page(path).content)[1]
         except PAGE_LEVEL_READ_ERRORS:
             body = ""  # the page can still be found by its name
-        items = _toc_items(render.render_headings_html(body))
+        items = render.toc_items(render.render_headings_html(body))
         read = [SectionRead(id=html.unescape(item["id"]), text=html.unescape(item["text"])) for item in items]
         found.append(PageSectionsRead(path=path, url=markup.page_url(path), sections=read))
     return found

@@ -167,7 +167,7 @@ def test_the_page_list_opens_only_for_a_reader_who_left_it_open(saved, is_open):
         const folder = {{ tagName: "DETAILS", open: true, parentNode: pages, getAttribute: () => "f" }};
         const link = {{ parentNode: folder, getBoundingClientRect: box }};
         const list = {{ getBoundingClientRect: box }};
-        const found = {{ ".sidebar-pages": pages, "a.active": link, ".sidebar-tree": list }};
+        const found = {{ ".sidebar-pages": pages, "a.active": link, ".sidebar-pages > .sidebar-tree": list }};
         nav.querySelector = (selector) => found[selector];
         nav.querySelectorAll = () => [folder];
         const stored = {{ "wiki:sidebar:pages": "{saved}", "wiki:sidebar:collapsed": '["f"]' }};

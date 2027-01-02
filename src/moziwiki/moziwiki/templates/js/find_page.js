@@ -97,6 +97,9 @@
     });
 
     var hits = byName.concat(bySection);
+    var rows = hits.reduce(function (sum, hit) {
+      return sum + 1 + hit.sections.length;
+    }, 0);
     left = MAX_ROWS;
     hits.forEach(function (hit) {
       if (left <= 0) return;
@@ -107,7 +110,7 @@
       });
       if (list.firstChild) item.appendChild(list);
     });
-    var said = !hits.length ? "No page or section found." : left <= 0 ? "Only the first " + MAX_ROWS + " are shown." : "";
+    var said = !hits.length ? "No page or section found." : rows > MAX_ROWS ? "Only the first " + MAX_ROWS + " are shown." : "";
     status.textContent = [said, note].filter(Boolean).join(" ");
   }
 

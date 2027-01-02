@@ -209,8 +209,8 @@ const WIKI_BACKLINKS_PATH = {{ json_for_script(path) }};
 {#- In the right column, above base.html's list of all pages.
 
     `item.text` is `|safe` for the same reason `content_html` above is: it's
-    already-rendered, already-escaped heading markup that routers/views.py's
-    `_toc_items()` merely strips tags out of -- re-escaping it here would
+    already-rendered, already-escaped heading markup that render.py's
+    `toc_items()` merely strips tags out of -- re-escaping it here would
     double-encode an `&amp;` in a heading into `&amp;amp;`. Inner markup (e.g.
     a wikilink inside a heading) is stripped to plain text rather than
     preserved: nesting an `<a>` inside this TOC's own `<a href="#...">` would
