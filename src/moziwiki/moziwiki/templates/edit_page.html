@@ -50,9 +50,15 @@
 {% if needs_office %}<style>{{ OFFICE_CSS }}</style>
 {% endif %}{% endblock %}
 {% block body %}
-{{ m.doc_header(path) }}
+{% if new_name is none %}{{ m.doc_header(path) }}
 <h1>Edit</h1>
-{# `from_version != version` as well as `from_version`, and both conditions
+{% else %}<h1>New page</h1>
+{# edit_save.js saves under what this says. Empty for the "New page" button,
+   and the link's own name for a page that a red link asks for. -#}
+<label class="sr-only" for="wiki-name">Page name</label>
+<input id="wiki-name" class="page-name" type="text" required autocomplete="off" placeholder="Page name, or folder/name"
+       value="{{ new_name }}"{% if not new_name %} autofocus{% endif %}>
+{% endif %}{# `from_version != version` as well as `from_version`, and both conditions
    are load-bearing: `?version=` pointing at the version this page is
    ALREADY at is a no-op edit, and without the second test this banner would
    announce a revert that isn't one and prefill "Revert to v1.1" as the
@@ -192,7 +198,7 @@
   <input id="wiki-message" type="text" placeholder="Edit summary (optional)"
          {%- if from_version and from_version != version %} value="Revert to {{ from_version|version_label }}"{% endif %}>
   <button onclick="saveWikiPage()">Save</button>
-  <a href="{{ path|page_url }}">Cancel</a>
+  <a href="{{ '/all-pages' if new_name == '' else path|page_url }}">Cancel</a>
 </div>
 {% if needs_office %}
 {#- The Office dialog, gated on the content this editor OPENED with -- see
@@ -236,7 +242,7 @@
     unauthenticated PUT alike. One page named `</script>...` would otherwise
     break out of this block on every OTHER page's edit screen. -#}
 <script>
-const WIKI_PAGE_PATH = {{ json_for_script(path) }};
+let WIKI_PAGE_PATH = {{ json_for_script(path) }};
 // The version this editor loaded the page AT -- `null` if the page didn't
 // exist yet (see edit_page_view()'s own comment). Sent back as If-Match
 // (an existing page) / If-None-Match (a not-yet-created one) below, the

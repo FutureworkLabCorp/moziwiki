@@ -68,7 +68,7 @@ const WIKI_PAGE_URL_KEEPS_MD = {{ json_for_script(PAGE_URL_KEEPS_MD) }};
 <form class="search-form" action="/search-page" method="get" role="search">
 <label class="sr-only" for="site-search{{ '-page' if autofocus else '' }}">Search pages</label>
 <input type="search" id="site-search{{ '-page' if autofocus else '' }}" name="q" value="{{ query }}" placeholder="Search…" autocomplete="off"{% if autofocus %} autofocus{% endif %}>
-<button type="submit">Search</button>
+<button type="submit" class="icon-button" title="Search" aria-label="Search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m16 16 5 5"/></svg></button>
 </form>
 {%- endmacro %}
 

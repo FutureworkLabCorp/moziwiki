@@ -127,7 +127,7 @@ cp .env.example .env
 | `<<RecentChanges(10)>>` | 최근에 바뀐 문서를 날짜별로 |
 | `<<LikePages(Plan-B)>>` | 이름의 첫 단어나 끝 단어가 같은 문서 |
 | `<<PageCount()>>` | 문서 수 |
-| `<<PageTree()>>` | 모든 문서를 폴더별로. 화면 왼쪽의 목록이 이것이다 |
+| `<<PageTree(20)>>` | 문서를 폴더별로. `Home`이나 `FrontPage`가 맨 위에 온다. 숫자를 적으면 접어 두고 그 수까지만 보여 준다. 화면 오른쪽의 목록이 이것이다. 적지 않으면 모두 펼쳐 보여 준다 |
 | ```` ```table ```` 코드 블록 | 쉼표로 나눈 줄을 표로. 첫 줄이 머리글 |
 
 직접 만든 파일은 `WIKI_PLUGIN_DIR` 폴더에 두고 서버를 다시 시작한다. 이름이 같으면 기본 플러그인 대신 쓰인다. `macro`는 `<<Hello(...)>>`에, `processor`는 ```` ```Hello ```` 코드 블록에, `action`은 주소 `/wiki/문서?action=Hello`에 답한다. 한 파일에 여럿을 함께 둘 수 있다.
@@ -171,7 +171,7 @@ my-theme/
 @media (prefers-color-scheme: dark) { :root { --accent: #4CC38A; } }
 ```
 
-틀을 바꾸려면 `base.html`이 기본 틀을 이어받아 바꿀 블록만 적는다. 블록은 `theme_head`(`<head>` 안), `header`, 그 안의 `wordmark`와 `nav`와 `color_scheme`(밝게/어둡게 선택), `sidebar`, `footer`다. `{{ super() }}`는 원래 내용이다.
+틀을 바꾸려면 `base.html`이 기본 틀을 이어받아 바꿀 블록만 적는다. 블록은 `theme_head`(`<head>` 안), `header`, 그 안의 `wordmark`와 `nav`와 `page_tools`(문서를 볼 때만 있는 역링크와 그래프 아이콘)와 `color_scheme`(밝게/어둡게 선택), `sidebar`, `footer`다. `{{ super() }}`는 원래 내용이다.
 
 ```jinja
 {% extends "default/base.html" %}
@@ -184,7 +184,7 @@ my-theme/
 
 ```jinja
 {% block sidebar %}<nav class="sidebar" aria-label="문서">
-  {{ macro("PageTree") }}
+  {{ macro("PageTree", "20") }}
   <h2>최근 변경</h2>{{ macro("RecentChanges", "5") }}
 </nav>{% endblock %}
 {% block footer %}<footer>문서 {{ macro("PageCount") }}개</footer>{% endblock %}
@@ -195,8 +195,9 @@ my-theme/
 - `TitleIndex`는 한 화면에 한 번만 쓴다. 두 번이면 글자를 눌렀을 때 늘 앞의 목록으로 간다.
 - 실패한 매크로는 그 자리에만 안내를 보이고, 없는 이름은 `<<이름()>>` 글자로 보인다.
 - 템플릿을 여러 파일로 나눠 매크로를 부르면 `{% import "parts.html" as p with context %}`처럼 `with context`를 붙인다. 없으면 아무것도 나오지 않는다.
-- `header`를 통째로 바꾼 테마는 `{{ self.color_scheme() }}`으로 밝게/어둡게 선택을 다시 넣는다.
-- 왼쪽 목록만 바꾸려면 `WIKI_PLUGIN_DIR`에 `PageTree.py`를 두어도 된다.
+- `header`를 통째로 바꾼 테마는 `{{ self.color_scheme() }}`으로 밝게/어둡게 선택을, `{{ self.page_tools() }}`으로 역링크와 그래프 아이콘을 다시 넣는다.
+- 문서 목록만 바꾸려면 `WIKI_PLUGIN_DIR`에 `PageTree.py`를 두어도 된다. 페이지와 섹션을 찾는 칸은 기본 `PageTree`에 들어 있다.
+- 목록이 든 단을 왼쪽에 두려면 `theme.css`에 `@media (min-width: 900px) { .shell-layout.has-sidebar { flex-direction: row-reverse; } }`를 적는다. 목차도 함께 옮겨 간다.
 - 화면 파일의 이름은 `moziwiki/templates/`에 있는 것과 같다. 테마에 있으면 그것을, 없으면 기본 것을 쓰고, 기본 것은 언제나 `default/이름`으로 부를 수 있다.
 - 있던 파일을 고치면 새로고침으로 보인다. 템플릿을 새로 추가하거나, 폴더를 바꾸거나, `static/`을 새로 만들었으면 서버를 다시 시작한다.
 - 폴더 맨 위의 템플릿에 문법이 틀린 것이 있으면 서버가 시작하지 않는다. 하위 폴더에 둔 템플릿의 오류는 그것을 쓰는 화면에서 드러난다.
@@ -343,7 +344,7 @@ src/moziwiki/moziwiki/
     office_preview.html               # /assets/{path}/preview 응답 — 페이지가 아니라 조각(fragment)
     js/color_scheme.js, js/edit_save.js, js/editor.js, js/page_url.js, # 인라인 <script> 본문 — 보간 없는 순수 JS
       js/graph.js, js/mermaid_init.js,
-      js/sidebar.js, js/office_preview.js,
+      js/sidebar.js, js/find_page.js, js/office_preview.js,
       js/backlinks.js
   storage/
     base.py                          # WikiStorage 추상 인터페이스
@@ -353,10 +354,10 @@ src/moziwiki/moziwiki/
   routers/
     pages.py                            # JSON API (/pages)
     wiki.py                              # 위키 전역 JSON (/recent-changes, /graph, /search, /check-links,
-                                         #  /preview, /orphan-assets, /ambiguous-targets,
+                                         #  /preview, /sections, /orphan-assets, /ambiguous-targets,
                                          #  /external-changes, /reconcile)
     views.py                              # 서버렌더 HTML 뷰 (/ → /wiki 리다이렉트, /wiki/*, /search-page,
-                                          #  /graph-page, /recent-changes-page, /tags/{tag})
+                                          #  /all-pages, /graph-page, /recent-changes-page, /tags/{tag})
     assets.py                              # /assets/* — WIKI_ROOT 아래 첨부 서빙(이미지·PDF·비디오·오디오·오피스),
                                            #  /assets/{path}/preview — .xlsx/.docx 내용 미리보기(HTML 조각)
   static/                                 # main.py가 /static에 마운트 (templating.STATIC_DIR)

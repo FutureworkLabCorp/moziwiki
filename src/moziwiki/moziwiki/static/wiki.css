@@ -212,6 +212,7 @@ its own label -- see routers/views.py's edit_page_view). */
 .site-header-inner {
   max-width: 90rem; margin: 0 auto; padding: 0.9rem 1.5rem;
   display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
+  position: relative; /* for .backlinks-box */
 }
 .wordmark {
   display: inline-flex; align-items: baseline; gap: 0.55rem;
@@ -229,14 +230,15 @@ its own label -- see routers/views.py's edit_page_view). */
 .site-tools .search-form { min-width: 0; }
 /* No background of its own: a theme that colours the header colours its
    buttons' text to match, and that has to reach this icon too. */
-.color-scheme {
+.color-scheme, .icon-button {
   flex: none; padding: 0.35rem; cursor: pointer; line-height: 0;
   color: var(--ink-dim); background: transparent; border: 1px solid transparent; border-radius: 4px;
 }
-.color-scheme:hover { color: var(--accent); border-color: var(--accent-solid); }
-.color-scheme:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 1px; }
-.color-scheme svg {
-  display: none; width: 1.25rem; height: 1.25rem;
+.color-scheme:hover, .icon-button:hover, details[open] > .icon-button { color: var(--accent); border-color: var(--accent-solid); }
+.color-scheme:focus-visible, .icon-button:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 1px; }
+.color-scheme svg { display: none; }
+.color-scheme svg, .icon-button svg {
+  width: 1.25rem; height: 1.25rem;
   fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
 }
 .color-scheme[data-scheme="auto"] .auto, .color-scheme[data-scheme="light"] .light,
@@ -253,11 +255,6 @@ its own label -- see routers/views.py's edit_page_view). */
   color: var(--ink); background: var(--bg); border: 1px solid var(--rule); border-radius: 4px;
 }
 .search-form input:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 1px; }
-.search-form button {
-  padding: 0.35rem 0.7rem; font: inherit; font-size: 0.85rem; cursor: pointer;
-  color: var(--ink-dim); background: transparent; border: 1px solid var(--rule); border-radius: 4px;
-}
-.search-form button:hover { color: var(--accent); border-color: var(--accent-solid); }
 /* The search screen's own form is the primary control on that page, so it
    gets room; the header copy stays compact. */
 .page-wrap .search-form { margin: 1rem 0 1.5rem; }
@@ -272,74 +269,65 @@ its own label -- see routers/views.py's edit_page_view). */
   overflow-wrap: anywhere;
 }
 
-/* Matches AxFlow's own actual shell (inspected directly, see
-this file's and base.html's other AxFlow notes): the *whole* 3-part
-layout is capped at 90rem and centered in the viewport (AxFlow: `mx-auto
-max-w-[90rem]` on its outer row) rather than stretching sidebar-to-edge
-and toc-to-edge -- without this, wide viewports read as "broken", not
-just "not centered". Unlike AxFlow's own prose-width-capped article
-(`max-w-6xl` inside a `justify-center`'d row, so short of that cap it
-floats as a narrow centered column with dead space before the TOC), the
-article here fills whatever width the layout actually gives it --
-`.page-wrap` is `flex: 1` (grow), not shrink-to-fit, so it takes all the
-space next to the fixed-width TOC rather than centering as a narrow pair.
-`min-width: 0` on every content-bearing flex item still matters here: a
-flex item's automatic minimum width is its content's min-content size by
-default, so one long unbroken table cell/code span could otherwise force
-a column wider than intended and spill into its neighbor.
-Below 900px everything stacks in DOM order (sidebar, then content, then
-the aside/TOC rail) instead of a hamburger/overlay toggle -- no JS
-framework here to drive one, and a plain stack degrades fine (sidebar
-folders are collapsed via native <details>, so it's not a wall of links,
-and the aside rail landing after the article at the bottom of the page
-is a reasonable place for "on this page"/backlinks on a phone anyway). */
+/* The page, and beside it one column with what is on it, the list of all pages
+and its links, as a GitHub wiki has them. The whole is capped at 90rem and
+centered: without the cap a wide screen pulls the two apart.
+`min-width: 0` on every content-bearing flex item: a flex item's automatic
+minimum width is its content's min-content size by default, so one long
+unbroken table cell/code span could otherwise force a column wider than
+intended and spill into its neighbor.
+Below 900px they stack in DOM order, the page first. */
 .shell-layout { max-width: 90rem; margin: 0 auto; }
-.shell-layout.has-sidebar { display: block; }
+.content-group, .page-wrap, .page-aside, .sidebar { min-width: 0; }
+.page-wrap { width: 100%; padding: 2rem 1.5rem 4rem; }
+.page-aside { padding: 2rem 1.5rem 4rem; font-size: 0.88rem; }
 @media (min-width: 900px) {
   .shell-layout.has-sidebar { display: flex; align-items: flex-start; }
-  .sidebar { flex: none; width: 230px; }
-  .content-group { flex: 1; min-width: 0; }
-}
-@media (min-width: 1024px) {
-  .shell-layout.has-toc .content-group { display: flex; align-items: flex-start; gap: 2.5rem; }
-  .shell-layout.has-toc .page-wrap { flex: 1; }
-  .shell-layout.has-toc .page-aside { flex: none; width: 230px; }
-}
-.sidebar, .content-group, .page-wrap, .page-aside { min-width: 0; }
-.sidebar {
-  padding: 1.5rem 1.2rem; border-bottom: 1px solid var(--rule); font-size: 0.86rem;
-}
-@media (min-width: 900px) {
-  .sidebar {
-    border-bottom: none; border-right: 1px solid var(--rule);
-    position: sticky; top: 0; height: 100vh; overflow-y: auto;
+  .content-group { flex: 1; }
+  .page-aside {
+    flex: none; width: 300px; box-sizing: border-box; padding: 2rem 1.5rem 1rem 0.5rem;
+    position: sticky; top: 0; max-height: calc(100vh - 4.5rem); /* less the header, until it scrolls away */
+    /* It does not scroll: what is on the page gives way, and scrolls by itself. */
+    display: flex; flex-direction: column;
   }
+  .page-toc { display: flex; flex-direction: column; min-height: 0; }
+  .toc-list { overflow-y: auto; }
+  .sidebar { flex: none; max-height: 70vh; overflow-y: auto; }
 }
+
+.sidebar { border: 1px solid var(--rule); border-radius: 6px; padding: 0.8rem; margin-bottom: 1.5rem; }
 .sidebar-section-label {
   font-family: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em;
   color: var(--ink-dim); margin-bottom: 0.6rem;
 }
+.sidebar-find {
+  width: 100%; margin-bottom: 0.5rem; padding: 0.4em 0.6em; font: inherit; color: var(--ink);
+  background: var(--bg); border: 1px solid var(--rule); border-radius: 4px;
+}
+.sidebar-find:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 1px; }
+.sidebar-status { margin: 0 0 0.4rem; color: var(--ink-dim); font-size: 0.8rem; }
+.sidebar-status:empty { display: none; }
+/* In a low window the lists leave room for what is on the page. */
+.sidebar .sidebar-pages > .sidebar-tree, .sidebar-results { max-height: clamp(5rem, 100vh - 24rem, 40vh); overflow-y: auto; }
+.sidebar-pages > summary { cursor: pointer; color: var(--ink-dim); font-size: 0.85rem; }
+.sidebar-more { display: block; margin-top: 0.5rem; padding: 0.28em 0.45em; font-size: 0.85rem; }
 .sidebar-tree { list-style: none; margin: 0; padding-left: 0; }
 .sidebar-tree ul { list-style: none; margin: 0; padding-left: 0.85rem; }
 .sidebar-tree li { margin: 0.1rem 0; }
+.sidebar .front { position: sticky; top: 0; margin-top: 0; background: var(--bg); }
 .sidebar-tree a {
   display: block; padding: 0.28em 0.45em; border-radius: 4px; color: var(--ink-dim);
   text-decoration: none; word-break: break-word;
 }
 .sidebar-tree a:hover { background: var(--bg-raised); color: var(--ink); }
 .sidebar-tree a.active { background: var(--bg-raised); color: var(--accent); font-weight: 600; }
+.sidebar-results > li > a { color: var(--ink); font-weight: 600; }
 .sidebar-tree summary {
   cursor: pointer; padding: 0.28em 0.45em; color: var(--ink); font-weight: 600; list-style: none;
 }
 .sidebar-tree summary::-webkit-details-marker { display: none; }
 .sidebar-tree summary::before { content: "▸ "; color: var(--ink-dim); font-size: 0.75em; }
 .sidebar-tree details[open] > summary::before { content: "▾ "; }
-
-.page-wrap { width: 100%; padding: 2rem 1.5rem 4rem; }
-.page-aside { width: 100%; padding: 2rem 1.2rem 4rem; font-size: 0.88rem; }
-@media (min-width: 1024px) {
-  .shell-layout.has-toc .page-aside { position: sticky; top: 0; height: 100vh; overflow-y: auto; }
-}
 
 /* overflow-wrap: same reasoning as `code`'s below (see that rule's
 comment) -- a heading's text is author-controlled (a page's own H1 is its
@@ -364,6 +352,10 @@ a:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visib
   display: flex; align-items: baseline; justify-content: space-between; gap: 1rem;
   flex-wrap: wrap; margin-bottom: 0.3rem;
 }
+.page-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+.page-actions .button { padding: 0.3em 0.8em; font-size: 0.85rem; }
+.button.plain { color: var(--ink) !important; background: none; border: 1px solid var(--control-border); }
+.page-meta { margin: 0 0 1rem; font-size: 0.85rem; color: var(--ink-dim); }
 .doc-path { font-family: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 0.82rem; color: var(--ink-dim); word-break: break-all; }
 
 .version-badge {
@@ -410,11 +402,10 @@ already have their own dedicated word-break rules). */
 article { max-width: none; overflow-wrap: anywhere; }
 
 /* AxFlow/Nextra's right-hand "on this page" heading nav, built by
-routers/views.py's _toc_items from the page's own rendered h2/h3 ids and
+render.py's toc_items from the page's own rendered h2/h3 ids and
 rendered by templates/view_page.html -- the first thing in .page-aside,
-ahead of the meta/edit-links/Backlinks sections that are this wiki's own
-addition on top of that structure (see view_page). */
-.page-toc { margin-bottom: 0; }
+where a long list of pages cannot push it out of sight. */
+.page-toc { margin-bottom: 1.5rem; }
 .toc-list { list-style: none; margin: 0; padding: 0; border-left: 2px solid var(--rule); }
 .toc-list li { margin: 0; }
 .toc-list a {
@@ -655,11 +646,18 @@ _MAX_SEGMENT_BYTES). */
 }
 .page-list li:last-child { border-bottom: none; }
 .backlinks li { padding: 0.25em 0; }
-/* The backlinks rail is a `<details>` -- see templates/view_page.html for why
-   (it is Obsidian's own backlinks-pane shape, and the fold is what keeps the
-   wiki-wide scan off the page load, docs/SPEC.md §4.1). */
-.backlinks-panel summary { cursor: pointer; }
-.backlinks-panel summary h2 { display: inline; }
+/* A `<details>`, because the fold is what keeps the wiki-wide scan off the
+   page load (docs/SPEC.md §4.1). The list has no `top`, so it opens below its
+   icon in a theme's header too, and its `right` is the whole header's, so that
+   it fits a narrow screen. */
+.backlinks-panel summary { list-style: none; }
+.backlinks-panel summary::-webkit-details-marker { display: none; }
+.backlinks-box {
+  position: absolute; right: 1.5rem; margin-top: 0.4rem; z-index: 5; width: 22rem; max-width: calc(100% - 3rem);
+  max-height: 60vh; overflow-y: auto; padding: 0.9rem 1rem; font-size: 0.88rem;
+  background: var(--bg); border: 1px solid var(--control-border); border-radius: 6px;
+}
+.backlinks-box .backlinks { margin: 0; }
 .backlinks-status:not(:empty) { color: var(--ink-dim); font-style: italic; margin: 0.5rem 0; }
 /* overflow-wrap: renders author/commit-message text (_macros.html's
 `meta_text` macro), neither of which has a whitespace requirement --
@@ -878,6 +876,7 @@ has no layout at all, so it would report every offset as zero. */
 }
 
 textarea.wiki-editor {
+  font-variant-ligatures: none; /* or JetBrains Mono draws --> as one arrow */
   width: 100%; min-height: 60vh; box-sizing: border-box; font-family: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 0.92rem;
   line-height: 1.6; padding: 1rem; border: 1px solid var(--control-border); border-radius: 5px;
   background: var(--bg-raised); color: var(--ink); resize: vertical;
@@ -891,6 +890,10 @@ would otherwise show as a hairline between the two. */
 }
 
 .wiki-toolbar { margin: 0.9rem 0; display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
+.page-name {
+  width: 100%; box-sizing: border-box; margin-bottom: 0.9rem; padding: 0.5em 0.7em; font: inherit; font-size: 1.1rem;
+  color: var(--ink); background: var(--bg); border: 1px solid var(--control-border); border-radius: 4px;
+}
 /* The editor's "Your name" field. WIDTH ONLY, and that restriction is the
 whole point of this rule existing separately rather than being folded into
 the shared input rule below: an id selector outscores that shared selector,

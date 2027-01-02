@@ -68,7 +68,7 @@ and never opens a template looking for a `<script>` body -- which is exactly
 why the five literal snippets above are named in prose here instead.
 
 color_scheme.js ships on EVERY screen, in the `<head>` (base.html), and
-sidebar.js on every one that renders a sidebar (base.html),
+sidebar.js and find_page.js on every one that renders a sidebar (base.html),
 mermaid_init.js on any page view whose content needs it -- and, since the
 editor gained a live preview, on the edit screen unconditionally, where it
 is inert until editor.js hands it a pane (the file is a function on
@@ -208,22 +208,18 @@ def _diff_pieces(diff_text: str) -> list[dict]:
     return pieces
 
 
-# -- shell chrome: left page-tree nav + right "on this page" TOC --------------
+# -- shell chrome: the right column's "on this page" list ----------------------
 #
 # The other AxFlow/Nextra structural piece this project's screens borrow
 # (see templating.py's module docstring for the color/font side of that same
-# reference): a persistent left sidebar listing every page, and — on the
-# rendered page view specifically — a right-hand nav of that page's own
-# headings. The first is the `PageTree` macro (moziwiki/plugin/PageTree.py),
+# reference): a list of every page, and — on the
+# rendered page view specifically — a nav of that page's own
+# headings above it. The first is the `PageTree` macro (moziwiki/plugin/PageTree.py),
 # which base.html calls with the `wiki` every screen hands it. Both are computed
 # on the fly (list_page_paths(), the page's own rendered HTML), not a second index —
 # same "no persisted index" discipline as backlinks/recent-changes/graph
 # (docs/SPEC.md §4).
 
-
-_TOC_HEADING_RE = re.compile(r'<h([23]) id="([^"]*)">(.*?)</h\1>', re.DOTALL)
-_STRIP_TAGS_RE = re.compile(r"<[^>]+>")
-_ALT_TEXT_RE = re.compile(r'alt="([^"]*)"')
 
 # HTML5 void elements: opened but never closed (no matching end tag is ever
 # emitted, e.g. render.py's own embed renderer produces a bare `<img ...>`
@@ -357,57 +353,6 @@ def _content_has_a_top_level_h1(content_html: str) -> bool:
     return parser.found_top_level_h1
 
 
-def _toc_items(content_html: str) -> list[dict]:
-    """Entries for the right-side "on this page" nav (view_page.html), built
-    by scanning the already-rendered HTML for h2/h3 ids rather than adding a
-    second traversal in render.py -- the ids markup/render.py assigns
-    (`markup.unique_id`, shared with block references, see render.py) are
-    already sitting right there in the output. h1 (the page's own title,
-    already shown as the article heading) is skipped, matching Nextra's own
-    on-this-page convention of starting at h2.
-
-    `text` comes back as already-escaped HTML text with inner markup stripped
-    (a wikilink inside a heading becomes its plain label) -- view_page.html
-    renders it with `|safe` for that reason; re-escaping would turn a
-    heading's `&amp;` into `&amp;amp;`."""
-    items: list[dict] = []
-    for level, heading_id, inner in _TOC_HEADING_RE.findall(content_html):
-        text = _STRIP_TAGS_RE.sub("", inner).strip()
-        if not text:
-            # A heading whose only content is an image/embed (e.g.
-            # `## ![[pic.png]]`) strips down to nothing here, even though
-            # it's a real, visibly-rendered heading with a genuine `id`
-            # attribute in the article -- reachable by a direct #id link,
-            # just invisible in the very nav that's supposed to enumerate
-            # this page's headings. Falling back to the image's own `alt`
-            # text (already HTML-escaped by render.py's embed renderer, so
-            # used as-is here just like `text` above -- not re-escaped)
-            # keeps the entry instead of silently dropping it (found
-            # auditing this).
-            #
-            # `finditer()` over EVERY `alt="..."` in the heading, not
-            # `.search()`'s first match alone -- found auditing this in
-            # round 39: a heading can contain more than one image (e.g.
-            # `## ![](decorative.png)![](real.png "caption")`), and
-            # `.search()` only ever looked at the FIRST one -- if THAT
-            # image's `alt` happened to be empty (a legitimate, common
-            # choice for a purely decorative image), the heading was
-            # dropped from the TOC entirely even when a LATER image in the
-            # exact same heading had perfectly good, usable alt text that
-            # could have supplied the fallback. Uses the first NON-EMPTY
-            # one found, in document order.
-            text = ""
-            for alt_match in _ALT_TEXT_RE.finditer(inner):
-                candidate = alt_match.group(1).strip()
-                if candidate:
-                    text = candidate
-                    break
-            if not text:
-                continue
-        items.append({"level": level, "id": heading_id, "text": text})
-    return items
-
-
 # -- page list ----------------------------------------------------------------
 
 
@@ -444,20 +389,13 @@ def site_root() -> RedirectResponse:
     one address that answered like a broken API.
 
     A REDIRECT rather than the page list rendered here, and that is not
-    tidiness: `base.html`'s wordmark and its "All pages" nav link are both
-    hardcoded `href="/wiki"`. Render the list at `/` and the reader sits at
-    an address that every link in their own shell disagrees with -- the
-    wordmark they just came from is now a link away from where they are.
-    (Not the sidebar's `current_path` highlight, which is sometimes offered
-    as this argument and is not one: `list_pages_view` passes no
-    `current_path` at all.)
+    tidiness: `base.html`'s wordmark is a hardcoded `href="/wiki"`, and
+    `front_page()` below decides what that opens. Draw anything at `/` and
+    the two can differ.
 
     **307, not 308.** A permanent redirect is cached indefinitely by
-    browsers and proxies, which would make "the start page is configurable"
-    -- a decision nobody has taken, and this vault has no top-level
-    `Home.md` to take it in favour of -- irreversible in every client that
-    ever visited. A 307 costs one extra round trip and keeps that decision
-    open. Do not "clean this up" to a 308;
+    browsers and proxies, so where a wiki opens could not change again for
+    a client that ever visited. Do not "clean this up" to a 308;
     `test_the_site_root_redirects_rather_than_rendering_a_second_page_list`
     excludes 301/308 for exactly that reason.
 
@@ -487,6 +425,17 @@ def site_root() -> RedirectResponse:
 
 
 @router.get("/wiki")
+def front_page(storage: Annotated[WikiStorage, Depends(get_storage)]) -> Response:
+    """The page named Home or FrontPage, as on GitHub, or the list of all pages without one."""
+    try:
+        front = markup.front_pages(storage.list_page_paths())
+    except (StorageMisconfiguredError, StorageAccessError) as exc:
+        return error_response(500, str(exc))
+    # Not permanent: a wiki gets its Home, and may lose it.
+    return RedirectResponse(markup.page_url(front[0]) if front else "/all-pages", status_code=307)
+
+
+@router.get("/all-pages")
 def list_pages_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -> HTMLResponse:
     try:
         pages = storage.list_pages()
@@ -729,9 +678,15 @@ def edit_page_view(
 
     attachments = asset_paths(storage) or []
 
+    new_name = None
+    if version is None and from_version is None:
+        # The "New page" button's address is only a free one, not a name somebody chose.
+        new_name = "" if path == _unused_new_page_path(set(page_paths)) else markup.page_name(path)
+
     return html_response(
         "edit_page.html",
-        title=f"Editing {markup.page_name(path)}",
+        title=f"Editing {markup.page_name(path)}" if new_name is None else "New page",
+        new_name=new_name,
         path=path,
         content=content,
         version=version,
@@ -1234,7 +1189,7 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         before=before.version if before else None,
         # None when the two are too large to compare.
         changed=diff.changed if diff else None,
-        toc_items=_toc_items(page_html),
+        toc_items=render.toc_items(page_html),
         backlinks=backlinks_result,
         query=request.url.query,
         # Only pages that actually contain math pay for loading KaTeX (a
@@ -1286,9 +1241,9 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         # constant, not a repeated literal -- see MERMAID_BLOCK_MARKER's
         # comment, including why page content cannot forge it).
         needs_office=render.OFFICE_ATTACHMENT_MARKER in content_html,
+        new_page_path=_unused_new_page_path(set(known_paths)),
         needs_fallback_h1=not _content_has_a_top_level_h1(page_html),
         wiki=shell_wiki(storage, path),
-        toc=True,
     )
 
 

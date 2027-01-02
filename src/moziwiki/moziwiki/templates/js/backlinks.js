@@ -20,6 +20,15 @@
   // have scripting: one click instead of one navigation.
   var details = document.getElementById("backlinks-panel");
   if (!details) return;
+  // It lies over the page, so it closes as a menu does.
+  document.addEventListener("click", function (event) {
+    if (!details.contains(event.target)) details.open = false;
+  });
+  details.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape" || !details.open) return;
+    details.open = false;
+    details.querySelector("summary").focus();
+  });
   // Absent on a view that already HAS its backlinks -- `?backlinks=1` renders
   // the list server-side and emits no script at all -- so this is defence
   // against the template and this file drifting apart, not a live case.

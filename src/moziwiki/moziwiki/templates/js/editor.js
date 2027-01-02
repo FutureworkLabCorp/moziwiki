@@ -507,6 +507,7 @@
     "fontWeight",
     "fontStyle",
     "letterSpacing",
+    "fontVariantLigatures",
     "lineHeight",
     "textIndent",
     "textTransform",

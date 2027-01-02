@@ -23,8 +23,63 @@
     See templates/office.css's own header. -#}
 <style>{{ OFFICE_CSS }}</style>
 {% endif %}{% endblock %}
+{% block page_tools %}
+{#- The backlinks, FOLDED behind an icon, and it is the fold that carries the fix.
+
+    `storage.get_backlinks()` reads and parses every other page in the wiki.
+    Measured on the real 113-page vault (round 56): that one call was
+    80.6-96.7% of this route's wall clock -- 287.2 -> 55.6 ms on the largest
+    page, 364.8 -> 20.1 ms on the median, 297.0 -> 9.8 ms on a page whose body
+    is EMPTY. See routers/views.py's comment on the call, and docs/SPEC.md
+    §4.1 for the curve and the page-count trigger.
+
+    `backlinks is none` means NOT COMPUTED -- the ordinary page view. It is
+    distinguishable from `[]` ("computed, and this page really has none")
+    precisely so this template can render two different things instead of
+    telling every reader their page has no backlinks.
+
+    The no-JS path is the `?backlinks` LINK, not the JSON endpoint: a reader
+    cannot use a `list[str]`, and `GET /pages/{path}/backlinks` is an API for
+    a script. Following the link re-renders this same screen with the panel
+    computed and open -- one extra navigation, recorded in SPEC §4.1 as a
+    deliberate cost.
+
+    `role="status"` is not decoration. backlinks.js writes "Loading…" and
+    "Could not load backlinks." into it, and without it a reader on a screen
+    reader gets a heading followed by silence -- the exact defect
+    `test_graph_page_fallback_sections_can_be_hidden_as_a_whole_when_empty`
+    was written for on the graph screen, whose comment names "page list, tag
+    view, backlinks all show an explicit empty-state" as the rule this app
+    already follows.
+
+    DO NOT make the script open this panel on load. That gives back the old
+    appearance and puts the cost back on the page load, a round-trip later. -#}
+<details class="backlinks-panel" id="backlinks-panel"{% if backlinks is not none %} open{% endif %}>
+<summary class="icon-button" title="Backlinks" aria-label="Backlinks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9V5a2 2 0 0 1 2-2h8l5 5v11a2 2 0 0 1-2 2H5M3 15h10m-4-4 4 4-4 4"/></svg></summary>
+<div class="backlinks-box"><p class="sidebar-section-label">Backlinks</p>
+{% if backlinks is not none %}
+<ul class="backlinks">{% for b in backlinks %}<li>{{ m.page_link(b) }}</li>{% else %}<li class="empty-state">No backlinks.</li>{% endfor %}</ul>
+{% else %}
+<ul class="backlinks"></ul>
+<p class="backlinks-status" role="status"><noscript><a href="{{ path|page_url }}?{% if query %}{{ query }}&amp;{% endif %}backlinks=1#backlinks-panel">Show backlinks</a></noscript></p>
+{% endif %}
+</div></details>
+<a class="icon-button" href="/graph-page?focus={{ path|urlpath }}" title="Local graph" aria-label="Local graph"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="2.5"/><circle cx="17" cy="5.5" r="2.5"/><circle cx="17" cy="18.5" r="2.5"/><path d="m8.2 10.7 6.6-3.9m-6.6 6.5 6.6 3.9"/></svg></a>
+{% if backlinks is none %}
+<script>
+const WIKI_BACKLINKS_PATH = {{ json_for_script(path) }};
+{{ m.page_url_script() }}
+{{ BACKLINKS_JS }}
+</script>
+{% endif %}
+{% endblock %}
 {% block body %}
-{{ m.doc_header(path, badge=m.history_badge(path, version, head=not old)) }}
+<div class="doc-header"><span class="doc-path">{{ path|page_name }}</span>
+<div class="page-actions">
+<a class="button plain" href="{{ path|page_url }}/edit{% if old %}?version={{ version|urlpath }}{% endif %}">{{ "Edit from this version" if old else "Edit" }}</a>
+<a class="button" href="{{ new_page_path|page_url }}/edit">New page</a>
+</div></div>
+<p class="page-meta">{{ m.meta_text(author, date) }} · {{ m.history_badge(path, version, head=not old) }}</p>
 {% if before %}{{ m.diff_notice(path, before, version, changed, "data-diff=" in content_html) }}{% elif old %}{{ m.old_version_notice(path, version, author, date, message, "raw", "source") }}{% endif %}
 {# This comment's OPENING delimiter deliberately omits the
    whitespace-stripping hyphen, while its closing one keeps it: the
@@ -151,75 +206,15 @@
 <script>{{ OFFICE_PREVIEW_JS }}</script>
 {% endif %}
 {% endblock %}
-{#- The right-hand rail: this wiki's own addition (meta/edit-links/Backlinks)
-    stacked below the AxFlow/Nextra-shaped "on this page" TOC -- a real layout
-    column (base.html's `toc` block), not nested inside the body the way it
-    used to be (see wiki.css's .shell-layout comment for why that nesting was
-    the actual layout bug).
+{#- In the right column, above base.html's list of all pages.
 
     `item.text` is `|safe` for the same reason `content_html` above is: it's
-    already-rendered, already-escaped heading markup that routers/views.py's
-    `_toc_items()` merely strips tags out of -- re-escaping it here would
+    already-rendered, already-escaped heading markup that render.py's
+    `toc_items()` merely strips tags out of -- re-escaping it here would
     double-encode an `&amp;` in a heading into `&amp;amp;`. Inner markup (e.g.
     a wikilink inside a heading) is stripped to plain text rather than
     preserved: nesting an `<a>` inside this TOC's own `<a href="#...">` would
     be invalid HTML, and text-only entries are the point of a TOC anyway. -#}
 {% block toc %}
 {% if toc_items %}<div class="page-toc"><h2>On this page</h2><ul class="toc-list">{% for item in toc_items %}<li{% if item.level == '3' %} class="toc-h3"{% endif %}><a href="#{{ item.id|urlpath }}">{{ item.text|safe }}</a></li>{% endfor %}</ul></div>{% endif %}
-<p>{{ m.meta_text(author, date) }}<br>
-  <a href="{{ path|page_url }}/edit{% if old %}?version={{ version|urlpath }}{% endif %}">{{ "Edit from this version" if old else "Edit" }}</a>
-  · <a href="{{ path|page_url }}/history">History</a>
-  · <a href="/graph-page?focus={{ path|urlpath }}">Local graph</a>
-</p>
-{#- The backlinks rail, FOLDED, and it is the fold that carries the fix.
-
-    `storage.get_backlinks()` reads and parses every other page in the wiki.
-    Measured on the real 113-page vault (round 56): that one call was
-    80.6-96.7% of this route's wall clock -- 287.2 -> 55.6 ms on the largest
-    page, 364.8 -> 20.1 ms on the median, 297.0 -> 9.8 ms on a page whose body
-    is EMPTY. See routers/views.py's comment on the call, and docs/SPEC.md
-    §4.1 for the curve and the page-count trigger.
-
-    A `<details>` rather than a heading plus a list, and principle 3
-    (Obsidian) AGREES here rather than being traded against: Obsidian's own
-    backlinks pane is a collapsible pane, so the shape a reader coming from
-    Obsidian expects is exactly the shape that lets the scan wait.
-
-    `backlinks is none` means NOT COMPUTED -- the ordinary page view. It is
-    distinguishable from `[]` ("computed, and this page really has none")
-    precisely so this template can render two different things instead of
-    telling every reader their page has no backlinks.
-
-    The no-JS path is the `?backlinks` LINK, not the JSON endpoint: a reader
-    cannot use a `list[str]`, and `GET /pages/{path}/backlinks` is an API for
-    a script. Following the link re-renders this same screen with the panel
-    computed and open -- one extra navigation, recorded in SPEC §4.1 as a
-    deliberate cost.
-
-    `role="status"` is not decoration. backlinks.js writes "Loading…" and
-    "Could not load backlinks." into it, and without it a reader on a screen
-    reader gets a heading followed by silence -- the exact defect
-    `test_graph_page_fallback_sections_can_be_hidden_as_a_whole_when_empty`
-    was written for on the graph screen, whose comment names "page list, tag
-    view, backlinks all show an explicit empty-state" as the rule this app
-    already follows.
-
-    DO NOT make the script open this panel on load. That gives back the old
-    appearance and puts the cost back on the page load, a round-trip later. -#}
-<details class="backlinks-panel" id="backlinks-panel"{% if backlinks is not none %} open{% endif %}>
-<summary><h2>Backlinks</h2></summary>
-{% if backlinks is not none %}
-<ul class="backlinks">{% for b in backlinks %}<li>{{ m.page_link(b) }}</li>{% else %}<li class="empty-state">No backlinks.</li>{% endfor %}</ul>
-{% else %}
-<ul class="backlinks"></ul>
-<p class="backlinks-status" role="status"><noscript><a href="{{ path|page_url }}?{% if query %}{{ query }}&amp;{% endif %}backlinks=1#backlinks-panel">Show backlinks</a></noscript></p>
-{% endif %}
-</details>
-{% if backlinks is none %}
-<script>
-const WIKI_BACKLINKS_PATH = {{ json_for_script(path) }};
-{{ m.page_url_script() }}
-{{ BACKLINKS_JS }}
-</script>
-{% endif %}
 {% endblock %}

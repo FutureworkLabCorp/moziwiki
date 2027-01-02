@@ -20,13 +20,42 @@
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", restore);
     return;
   }
+  // The list of pages is folded until the reader opens it, and then stays open
+  // on the next screens too.
+  var pages = nav.querySelector(".sidebar-pages");
+  if (pages) {
+    try {
+      if (window.localStorage.getItem("wiki:sidebar:pages") === "open") pages.open = true;
+    } catch (e) {}
+    pages.addEventListener("toggle", function () {
+      try {
+        window.localStorage.setItem("wiki:sidebar:pages", pages.open ? "open" : "");
+      } catch (e) {}
+      if (pages.open) reveal();
+    });
+  }
+
+  // The list scrolls by itself, so bring the page being shown into it. Not
+  // scrollIntoView(), which would scroll the whole page as well.
+  function reveal() {
+    var list = nav.querySelector(".sidebar-pages > .sidebar-tree"); // not the finder's results
+    var shown = nav.querySelector("a.active");
+    if (!list || !shown) return;
+    var box = list.getBoundingClientRect();
+    var row = shown.getBoundingClientRect();
+    if (row.bottom > box.bottom) list.scrollTop += row.top - box.top - box.height / 2;
+  }
+
   // `data-folder` carries the full slash-joined folder path, not just the
   // segment shown in the `<summary>` -- two folders can share a leaf name at
   // different depths ("notes/2026" and "archive/2026").
   var folders = nav.querySelectorAll("details[data-folder]");
   // Also the guard that keeps the prune below from wiping the saved state on
   // the sidebar's error/empty renders, which have no `<details>` at all.
-  if (!folders.length) return;
+  if (!folders.length) {
+    reveal();
+    return;
+  }
 
   function read() {
     // localStorage access itself throws in Safari private mode and under a
@@ -64,9 +93,9 @@
   }
 
   // Drop entries for folders that no longer exist (renamed, deleted, or last
-  // page moved out). Safe to do from any screen precisely because the sidebar
-  // always lists the WHOLE wiki, not the current view's subset -- so "absent
-  // from this render" really does mean "gone", not "filtered out here".
+  // page moved out). Safe to do from any screen because the sidebar lists the
+  // same pages on each, not the current view's subset -- so "absent from this
+  // render" means "gone", or past the list's end, where nobody can fold it.
   var kept = Object.keys(collapsed).filter(function (p) {
     return live[p];
   });
@@ -77,13 +106,16 @@
   // graph, or a bookmark, and a sidebar with no visible "you are here" row
   // reads as broken. Expanding is deliberately NOT written back to storage:
   // it's a reveal for this page view, and the folder stays collapsed again
-  // once they navigate elsewhere.
+  // once they navigate elsewhere. The list around the folders is not one of
+  // them: it opens only when asked to.
   var active = nav.querySelector("a.active");
   var el = active && active.parentNode;
-  while (el && el !== nav) {
+  while (el && el !== nav && el !== pages) {
     if (el.tagName === "DETAILS") el.open = true;
     el = el.parentNode;
   }
+
+  reveal();
 
   // `toggle` does not fire only for reader clicks: browsers also fire one for
   // every `<details>` that was parsed already-open, plus one for each state

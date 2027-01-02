@@ -77,7 +77,7 @@ Settings are environment variables, also read from `.env` in the working directo
 | `<<RecentChanges(10)>>` | The pages changed last, by day |
 | `<<LikePages(Plan-B)>>` | Pages whose name starts or ends with the same word |
 | `<<PageCount()>>` | How many pages there are |
-| `<<PageTree()>>` | Every page under its folder, as in the left column |
+| `<<PageTree(20)>>` | The pages under their folders, `Home` or `FrontPage` first. Folded, and no more than the number, as in the right column; without one, open and all of them |
 | a ```` ```table ```` fence | Comma-separated lines as a table, the first one its headings |
 
 A plugin is one file in `WIKI_PLUGIN_DIR`, called by the file's name. `macro` answers `<<Hello(...)>>`; `processor` gets the text of a ```` ```Hello ```` fence; `action` answers `/wiki/<page>?action=Hello`. A file may have all three.
@@ -98,7 +98,7 @@ What it returns is Markdown. For HTML, return `markupsafe.Markup`, and put value
 
 ## Themes
 
-A theme is the folder `WIKI_THEME_DIR` names. `static/theme.css` is linked after the wiki's own stylesheet, whose variables (`--accent`, `--bg`, ...) it can set again, and the rest of `static/` is served under `/theme/`. A Jinja template named like [a built-in one](https://github.com/FutureworkLabCorp/moziwiki/tree/main/src/moziwiki/moziwiki/templates) replaces it. The built-in one stays available as `default/<name>`, so `base.html`, the shell of every screen, needs only the blocks it changes: `theme_head`, `header`, `wordmark`, `nav`, `color_scheme` (the light or dark choice), `sidebar`, `footer`.
+A theme is the folder `WIKI_THEME_DIR` names. `static/theme.css` is linked after the wiki's own stylesheet, whose variables (`--accent`, `--bg`, ...) it can set again, and the rest of `static/` is served under `/theme/`. A Jinja template named like [a built-in one](https://github.com/FutureworkLabCorp/moziwiki/tree/main/src/moziwiki/moziwiki/templates) replaces it. The built-in one stays available as `default/<name>`, so `base.html`, the shell of every screen, needs only the blocks it changes: `theme_head`, `header`, `wordmark`, `nav`, `page_tools` (the icons for backlinks and the graph, on a page), `color_scheme` (the light or dark choice), `sidebar`, `footer`.
 
 ```jinja
 {% extends "default/base.html" %}
@@ -106,7 +106,7 @@ A theme is the folder `WIKI_THEME_DIR` names. `static/theme.css` is linked after
 {% block nav %}{{ super() }} <a href="/wiki/Help">Help</a>{% endblock %}
 ```
 
-A template calls a plugin's macro as `{{ macro("RecentChanges", "5") }}`, which shows what `<<RecentChanges(5)>>` shows in a page. In the shell it runs on every screen, and `RecentChanges` reads the history of every page; Markdown with a link by an alias, or to a page not written yet, reads every page. Do not count on math, mermaid diagrams or Office previews there, whose scripts load only when the page needs them, and use `TitleIndex` once per screen. The left column is `{{ macro("PageTree") }}`.
+A template calls a plugin's macro as `{{ macro("RecentChanges", "5") }}`, which shows what `<<RecentChanges(5)>>` shows in a page. In the shell it runs on every screen, and `RecentChanges` reads the history of every page; Markdown with a link by an alias, or to a page not written yet, reads every page. Do not count on math, mermaid diagrams or Office previews there, whose scripts load only when the page needs them, and use `TitleIndex` once per screen. The page list in the right column is `{{ macro("PageTree", "20") }}`.
 
 Edits to a file show on reload; restart the server after adding a template or creating `static/`. It does not start when a template at the top of the folder has a syntax error. Templates can run code, so keep the folder to people you trust with the server.
 
