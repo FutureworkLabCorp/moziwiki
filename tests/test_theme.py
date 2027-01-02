@@ -14,7 +14,14 @@ from moziwiki.config import Settings, get_settings
 from moziwiki.main import app
 from moziwiki.storage.local import LocalFileStorage
 
-SCREENS = ("/wiki", "/wiki/Home", "/wiki/Home/edit", "/wiki/Missing", "/recent-changes-page", "/search-page?q=x")
+SCREENS = (
+    "/wiki",
+    "/wiki/Home",
+    "/wiki/Home/edit",
+    "/wiki/Missing",
+    "/recent-changes-page",
+    "/wiki?action=fullsearch&value=x",
+)
 
 
 @pytest.fixture
@@ -62,7 +69,7 @@ def test_a_theme_replaces_the_header_and_can_reuse_its_parts(client: TestClient,
         }
     )
     page = client.get("/wiki").text
-    assert "<header id=ours>" in page and "Recent changes" in page and "/search-page" in page
+    assert "<header id=ours>" in page and "Recent changes" in page and "titlesearch" in page
     assert "site-header" not in page
 
 

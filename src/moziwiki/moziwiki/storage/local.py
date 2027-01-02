@@ -5546,7 +5546,7 @@ class LocalFileStorage(WikiStorage):
         # and was right to -- see that function's own docstring for the
         # measurement and for why `StorageAccessError` is the wrong answer
         # to a page directory this very class just `rmdir()`'d.
-        found_paths: list[Path] = []
+        found_paths: list[tuple[Path, str]] = []
         try:
             for dir_path, dirnames, filenames in _walk_tree(self.root):
                 # Pruned in place, so the walk never descends into a
@@ -5578,14 +5578,14 @@ class LocalFileStorage(WikiStorage):
                 # `list_history_paths()` walks the history tree
                 # deliberately and still reports its failures.
                 dirnames[:] = [name for name in dirnames if name != self.history_dirname and not name.startswith(".")]
-                found_paths.extend(dir_path / filename for filename in filenames if matches(filename))
+                folder = "" if dir_path == self.root else f"{dir_path.relative_to(self.root).as_posix()}/"
+                found_paths.extend((dir_path / name, folder + name) for name in filenames if matches(name))
         except OSError as exc:
             failing_path = getattr(exc, "filename", None) or str(self.root)
             logger.error("%s: permission/OS error scanning the wiki tree at %r: %s", caller, failing_path, exc)
             raise StorageAccessError(str(failing_path)) from exc
 
-        for fs_path in found_paths:
-            rel_path = fs_path.relative_to(self.root).as_posix()
+        for fs_path, rel_path in found_paths:
             try:
                 rel_path.encode("utf-8")
             except UnicodeEncodeError:
@@ -5679,7 +5679,9 @@ class LocalFileStorage(WikiStorage):
                 # get_link_graph()/tag_view()/get_recent_changes().
                 continue
             try:
-                is_real_file = stat.S_ISREG(_mode(fs_path))
+                mode = _mode(fs_path, follow_symlinks=False)
+                is_link = stat.S_ISLNK(mode)
+                is_real_file = stat.S_ISREG(_mode(fs_path) if is_link else mode)
             except OSError as exc:
                 # Every OTHER `.is_file()`/`.exists()` call in this class
                 # is guarded against OSError (_safe_exists() itself, this
@@ -5734,6 +5736,11 @@ class LocalFileStorage(WikiStorage):
                 # fixed for dot-prefixed segments above (found auditing
                 # this in round 13). Skipping it here, at the source, fixes
                 # every caller at once, the same reasoning as that fix.
+                continue
+            if not is_link:
+                # Its own real path, since the walk enters no symlinked folder. Every
+                # screen lists the pages, and `resolve()` was most of the time that took.
+                paths.append(rel_path)
                 continue
             resolved_fs_path = fs_path.resolve()
             if not resolved_fs_path.is_relative_to(root_resolved):

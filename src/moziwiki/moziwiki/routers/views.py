@@ -67,7 +67,8 @@ it reads the `.js` directory, this docstring and `templating.env.globals`,
 and never opens a template looking for a `<script>` body -- which is exactly
 why the five literal snippets above are named in prose here instead.
 
-color_scheme.js ships on EVERY screen, in the `<head>` (base.html), and
+color_scheme.js ships on EVERY screen, in the `<head>` (base.html), and so does
+title_search.js, at the end of the `<body>`;
 sidebar.js and find_page.js on every one that renders a sidebar (base.html),
 mermaid_init.js on any page view whose content needs it -- and, since the
 editor gained a live preview, on the edit screen unconditionally, where it
@@ -113,6 +114,7 @@ import unicodedata
 from dataclasses import asdict
 from html.parser import HTMLParser
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -425,8 +427,17 @@ def site_root() -> RedirectResponse:
 
 
 @router.get("/wiki")
-def front_page(storage: Annotated[WikiStorage, Depends(get_storage)]) -> Response:
-    """The page named Home or FrontPage, as on GitHub, or the list of all pages without one."""
+def front_page(
+    request: Request,
+    storage: Annotated[WikiStorage, Depends(get_storage)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    action: str = "",
+) -> Response:
+    """The page named Home or FrontPage, as on GitHub, or the list of all pages without one.
+
+    `?action=` is for a plugin whose answer is about no page in particular, such as a search."""
+    if (answer := _plugin_action(request, storage, settings, "", action)) is not None:
+        return answer
     try:
         front = markup.front_pages(storage.list_page_paths())
     except (StorageMisconfiguredError, StorageAccessError) as exc:
@@ -925,7 +936,10 @@ def version_view(path: str, version: str) -> RedirectResponse:
 
 
 def _plugin_action(request: Request, storage: WikiStorage, settings: Settings, path: str, name: str) -> Response | None:
-    """What the plugin called `name` answers to `?action=<name>`. None when there is none, or it has no action."""
+    """What the plugin called `name` answers to `?action=<name>`. None when there is none, or it has
+    no action, or the name is one of the wiki's own."""
+    if name in ("", "recall", "raw", "diff"):
+        return None
     wiki = Wiki(storage, path, load(settings.plugin_dir), site=str(request.base_url))
     action = wiki.find(name, "action")
     if action is None:
@@ -939,7 +953,7 @@ def _plugin_action(request: Request, storage: WikiStorage, settings: Settings, p
         logger.exception("action %s failed on %r", name, path)
         detail = f"{name}: this action failed; the server's log says why"
         return error_response(500, detail, wiki=shell_wiki(storage, path))
-    title = f"{name}: {markup.page_name(path)}"
+    title = f"{name}: {markup.page_name(path)}" if path else name
     return html_response("action.html", title=title, path=path, content_html=html, wiki=shell_wiki(storage, path))
 
 
@@ -980,10 +994,8 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         return RedirectResponse(f"{url}?{request.url.query}" if request.url.query else url, status_code=307)
     if ".md/versions/" not in path:  # else a malformed version, explained below
         path = markup.page_path_from_url(path)
-    if action not in ("", "recall", "raw", "diff"):
-        answer = _plugin_action(request, storage, settings, path, action)
-        if answer is not None:
-            return answer
+    if (answer := _plugin_action(request, storage, settings, path, action)) is not None:
+        return answer
     before = _version_or_error_page(storage, path, rev) if action == "diff" and rev else None
     if isinstance(before, HTMLResponse):
         return before
@@ -1415,62 +1427,10 @@ def recent_changes_view(storage: Annotated[WikiStorage, Depends(get_storage)]) -
     )
 
 
-#: The HTML search page's result ceiling, named once because it is read
-#: twice: `storage.search(q, limit=...)` and the `truncated` flag the
-#: template turns into "(stopped at the limit -- there may be more)". Round
-#: 50 found the number written out as a bare `100` in BOTH places, forty
-#: lines apart -- so raising only the `search()` call left `truncated` as
-#: `len(hits) >= 100`, true for every full-ish page of results and firing
-#: the banner when nothing was cut, while raising only the flag stopped it
-#: firing when everything was. Either edit is the natural one to make
-#: alone, and the whole suite stayed green through both. `routers/wiki.py`
-#: (the JSON half) already had the correct shape -- `limit=limit` and
-#: `len(hits) >= limit` -- so this was the one copy that duplicated the
-#: literal instead of reusing the value. Not shared with `storage.search`'s
-#: own default of 20: that is a different number for a different caller.
-_SEARCH_VIEW_LIMIT = 100
-
-
 @router.get("/search-page")
-def search_view(
-    storage: Annotated[WikiStorage, Depends(get_storage)],
-    q: str = "",
-) -> HTMLResponse:
-    """Full-text search for humans -- the browser half of `GET /search`.
-
-    This screen is why `search()` lives on `WikiStorage` rather than in
-    `mcp_server.py`, where it was first written: with it there, an AI agent
-    could search a 100-page wiki and a person with a browser could not.
-
-    `q` is a plain `str` with an empty default, NOT `Query(min_length=1)`
-    the way the JSON endpoint declares it: arriving here with no query at
-    all is the normal way to reach this page (the header's Search button,
-    a bookmark), and answering that with a 422 error page instead of the
-    search box would be absurd. The template renders the "type something"
-    empty state for it. A blank query never reaches storage anyway --
-    `search()` answers `[]` to one by contract.
-    """
-    try:
-        hits = storage.search(q, limit=_SEARCH_VIEW_LIMIT) if q.strip() else []
-    except (StorageMisconfiguredError, StorageAccessError) as exc:
-        # Same "HTML shell, not raw JSON" handling every other route in
-        # this file applies -- and the same StorageAccessError catch, which
-        # search() can raise transitively via list_page_paths() on a single
-        # unrelated page's permission blip mid-scan. No `wiki=` here for
-        # the same reason list_pages_view omits it: building one would hit
-        # the identical failure.
-        return error_response(500, str(exc))
-    return html_response(
-        "search.html",
-        title=f"Search: {q}" if q else "Search",
-        query=q,
-        hits=hits,
-        # `>=`, matching the JSON endpoint's own `truncated` -- scanning
-        # STOPS at the limit, so a full result set means "there may be
-        # more", not "there are exactly this many".
-        truncated=len(hits) >= _SEARCH_VIEW_LIMIT,
-        wiki=shell_wiki(storage),
-    )
+def old_search_page(q: str = "") -> RedirectResponse:
+    """The address the full-text search had before `?action=FullSearch`."""
+    return RedirectResponse(f"/wiki?action=fullsearch&value={quote(q)}", status_code=307)
 
 
 # -- link graph -----------------------------------------------------------------
