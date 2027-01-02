@@ -285,9 +285,14 @@ Below 900px they stack in DOM order, the page first. */
   .shell-layout.has-sidebar { display: flex; align-items: flex-start; }
   .content-group { flex: 1; }
   .page-aside {
-    flex: none; width: 300px; padding-left: 0.5rem;
-    position: sticky; top: 0; max-height: 100vh; overflow-y: auto;
+    flex: none; width: 300px; box-sizing: border-box; padding: 2rem 1.5rem 1rem 0.5rem;
+    position: sticky; top: 0; max-height: calc(100vh - 4.5rem); /* less the header, until it scrolls away */
+    /* It does not scroll: what is on the page gives way, and scrolls by itself. */
+    display: flex; flex-direction: column;
   }
+  .page-toc { display: flex; flex-direction: column; min-height: 0; }
+  .toc-list { overflow-y: auto; }
+  .sidebar { flex: none; max-height: 70vh; overflow-y: auto; }
 }
 
 .sidebar { border: 1px solid var(--rule); border-radius: 6px; padding: 0.8rem; margin-bottom: 1.5rem; }
@@ -302,9 +307,9 @@ Below 900px they stack in DOM order, the page first. */
 .sidebar-find:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 1px; }
 .sidebar-status { margin: 0 0 0.4rem; color: var(--ink-dim); font-size: 0.8rem; }
 .sidebar-status:empty { display: none; }
-/* The list scrolls by itself, so that what follows it stays in reach. */
-.sidebar > .sidebar-tree { max-height: max(15rem, 100vh - 16rem); overflow-y: auto; }
-.page-toc ~ .sidebar > .sidebar-tree { max-height: 45vh; }
+.sidebar-pages > .sidebar-tree, .sidebar-results { max-height: 40vh; overflow-y: auto; }
+.sidebar-pages > summary { cursor: pointer; color: var(--ink-dim); font-size: 0.85rem; }
+.sidebar-more { display: block; margin-top: 0.5rem; padding: 0.28em 0.45em; font-size: 0.85rem; }
 .sidebar-tree { list-style: none; margin: 0; padding-left: 0; }
 .sidebar-tree ul { list-style: none; margin: 0; padding-left: 0.85rem; }
 .sidebar-tree li { margin: 0.1rem 0; }
@@ -400,7 +405,6 @@ routers/views.py's _toc_items from the page's own rendered h2/h3 ids and
 rendered by templates/view_page.html -- the first thing in .page-aside,
 where a long list of pages cannot push it out of sight. */
 .page-toc { margin-bottom: 1.5rem; }
-@media (min-width: 900px) { .toc-list { max-height: 35vh; overflow-y: auto; } }
 .toc-list { list-style: none; margin: 0; padding: 0; border-left: 2px solid var(--rule); }
 .toc-list li { margin: 0; }
 .toc-list a {

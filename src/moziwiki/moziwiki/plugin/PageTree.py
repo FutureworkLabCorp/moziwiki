@@ -1,4 +1,7 @@
-"""<<PageTree()>>: every page under its folder, with the one being shown marked. In the right column of every screen."""
+"""<<PageTree()>>: every page under its folder, with the one being shown marked.
+
+<<PageTree(20)>> is folded, and stops after 20 pages. The right column of every screen has that one.
+"""
 
 import unicodedata
 
@@ -34,6 +37,12 @@ def _folder(node, shown, prefix=""):
     return rows
 
 
+def _order(path):
+    """Sorts as `_folder()` shows: at each level the folders, then the pages."""
+    *folders, page = path.lower().split("/")
+    return [*((0, name) for name in folders), (1, page)]
+
+
 def _list(rows):
     return Markup('<ul class="sidebar-tree">{}</ul>').format(Markup("").join(rows))
 
@@ -48,16 +57,17 @@ def macro(wiki, args):
         return title("Pages") + note("Unable to load the page list.")
     if not pages:
         return title("Pages") + note("No pages yet.")
+    front = front_pages(pages)
+    rest = sorted((path for path in pages if path not in front), key=_order)
+    most = int(args) if args.strip() else len(pages)
     tree = {"": []}  # "" holds a folder's own pages: no folder can have that name
-    for path in pages:
+    for path in rest[: max(most - len(front), 0)]:
         *folders, _ = path.split("/")
         node = tree
         for folder in folders:
             node = node.setdefault(folder, {"": []})
         node[""].append(path)
     shown = _shown(wiki)
-    front = front_pages(pages)
-    tree[""] = [path for path in tree[""] if path not in front]
     # wiki.css keeps the first one in sight when the list scrolls.
     rows = [_page(path, shown, "" if i else Markup(' class="front"')) for i, path in enumerate(front)]
     rows += _folder(tree, shown)
@@ -66,4 +76,7 @@ def macro(wiki, args):
         '<input type="search" class="sidebar-find" placeholder="Find a page or section…"'
         ' aria-label="Find a page or section" autocomplete="off" hidden>'
     )
-    return title(f"Pages ({len(pages)})") + find + _list(rows)
+    more = Markup('<a class="sidebar-more" href="/all-pages">All {} pages</a>').format(len(pages))
+    return Markup('{}<details class="sidebar-pages"{}><summary>Pages ({})</summary>{}{}</details>').format(
+        find, "" if args.strip() else Markup(" open"), len(pages), _list(rows), more if most < len(pages) else ""
+    )

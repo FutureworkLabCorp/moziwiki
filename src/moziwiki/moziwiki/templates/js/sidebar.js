@@ -20,6 +20,21 @@
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", restore);
     return;
   }
+  // The list of pages is folded until the reader opens it, and then stays open
+  // on the next screens too.
+  var pages = nav.querySelector(".sidebar-pages");
+  if (pages) {
+    try {
+      if (window.localStorage.getItem("wiki:sidebar:pages") === "open") pages.open = true;
+    } catch (e) {}
+    pages.addEventListener("toggle", function () {
+      try {
+        window.localStorage.setItem("wiki:sidebar:pages", pages.open ? "open" : "");
+      } catch (e) {}
+      if (pages.open) reveal();
+    });
+  }
+
   // The list scrolls by itself, so bring the page being shown into it. Not
   // scrollIntoView(), which would scroll the whole page as well.
   function reveal() {
@@ -78,9 +93,9 @@
   }
 
   // Drop entries for folders that no longer exist (renamed, deleted, or last
-  // page moved out). Safe to do from any screen precisely because the sidebar
-  // always lists the WHOLE wiki, not the current view's subset -- so "absent
-  // from this render" really does mean "gone", not "filtered out here".
+  // page moved out). Safe to do from any screen because the sidebar lists the
+  // same pages on each, not the current view's subset -- so "absent from this
+  // render" means "gone", or past the list's end, where nobody can fold it.
   var kept = Object.keys(collapsed).filter(function (p) {
     return live[p];
   });

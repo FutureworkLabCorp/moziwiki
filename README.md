@@ -127,7 +127,7 @@ cp .env.example .env
 | `<<RecentChanges(10)>>` | 최근에 바뀐 문서를 날짜별로 |
 | `<<LikePages(Plan-B)>>` | 이름의 첫 단어나 끝 단어가 같은 문서 |
 | `<<PageCount()>>` | 문서 수 |
-| `<<PageTree()>>` | 모든 문서를 폴더별로. `Home`이나 `FrontPage`가 맨 위에 온다. 화면 오른쪽의 목록이 이것이다 |
+| `<<PageTree(20)>>` | 문서를 폴더별로. `Home`이나 `FrontPage`가 맨 위에 온다. 숫자를 적으면 접어 두고 그 수까지만 보여 준다. 화면 오른쪽의 목록이 이것이다. 적지 않으면 모두 펼쳐 보여 준다 |
 | ```` ```table ```` 코드 블록 | 쉼표로 나눈 줄을 표로. 첫 줄이 머리글 |
 
 직접 만든 파일은 `WIKI_PLUGIN_DIR` 폴더에 두고 서버를 다시 시작한다. 이름이 같으면 기본 플러그인 대신 쓰인다. `macro`는 `<<Hello(...)>>`에, `processor`는 ```` ```Hello ```` 코드 블록에, `action`은 주소 `/wiki/문서?action=Hello`에 답한다. 한 파일에 여럿을 함께 둘 수 있다.
@@ -184,7 +184,7 @@ my-theme/
 
 ```jinja
 {% block sidebar %}<nav class="sidebar" aria-label="문서">
-  {{ macro("PageTree") }}
+  {{ macro("PageTree", "20") }}
   <h2>최근 변경</h2>{{ macro("RecentChanges", "5") }}
 </nav>{% endblock %}
 {% block footer %}<footer>문서 {{ macro("PageCount") }}개</footer>{% endblock %}

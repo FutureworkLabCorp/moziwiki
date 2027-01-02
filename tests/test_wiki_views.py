@@ -2194,6 +2194,21 @@ def test_the_front_page_comes_first_in_the_page_list(client):
     assert sidebar.count('class="front"') == 1
 
 
+def test_the_page_list_is_folded_and_stops_after_twenty(client):
+    for name in ("Home", *(f"p{i:02}" for i in range(18)), "notes/one"):
+        client.put(f"/pages/{name}.md", json={"content": "hi\n"})
+
+    def sidebar():
+        return client.get("/wiki/Home").text.split('class="sidebar" aria-label="Pages">', 1)[1].split("</nav>", 1)[0]
+
+    assert '<details class="sidebar-pages"><summary>Pages (20)</summary>' in sidebar()
+    assert "sidebar-more" not in sidebar()
+    client.put("/pages/zzz.md", json={"content": "hi\n"})
+    links = re.findall(r'href="/wiki/([^"]+)"', sidebar())
+    assert links == ["Home", "notes/one", *(f"p{i:02}" for i in range(18))]
+    assert '<a class="sidebar-more" href="/all-pages">All 21 pages</a>' in sidebar()
+
+
 def test_sections_lists_the_headings_a_page_shows_in_its_contents(client):
     body = (
         "---\ntitle: x\n---\n# Title\n\n## Same & `code`\n\n## Same & `code`\n\n> ### Quoted [[Other|label]]\n\n"
@@ -2213,12 +2228,12 @@ def test_sections_lists_the_headings_a_page_shows_in_its_contents(client):
     assert [s["text"] for s in found["Other.md"]["sections"]] == ["Elsewhere"]
 
 
-def test_sections_leaves_out_a_page_it_cannot_read(client, tmp_path):
+def test_sections_has_a_page_it_cannot_read_without_any(client, tmp_path):
     client.put("/pages/hello.md", json={"content": "## One\n"})
     (tmp_path / "wiki" / "broken.md").write_bytes(b"\xff\xfe## x\n")
     response = client.get("/sections")
     assert response.status_code == 200
-    assert [page["path"] for page in response.json()] == ["hello.md"]
+    assert {page["path"]: len(page["sections"]) for page in response.json()} == {"broken.md": 0, "hello.md": 1}
 
 
 def test_the_finder_ships_with_the_page_list(client):

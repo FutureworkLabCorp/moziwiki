@@ -137,7 +137,7 @@ def sections(storage: Annotated[WikiStorage, Depends(get_storage)]) -> list[Page
         try:
             body = markup.split_frontmatter(storage.read_page(path).content)[1]
         except PAGE_LEVEL_READ_ERRORS:
-            continue  # the page itself is still in the list
+            body = ""  # the page can still be found by its name
         items = _toc_items(render.render_headings_html(body))
         read = [SectionRead(id=html.unescape(item["id"]), text=html.unescape(item["text"])) for item in items]
         found.append(PageSectionsRead(path=path, url=markup.page_url(path), sections=read))

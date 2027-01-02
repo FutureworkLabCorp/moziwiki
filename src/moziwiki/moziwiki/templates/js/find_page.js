@@ -1,7 +1,8 @@
 (function setup() {
   // The box above the page list: finds pages by name, and sections by heading.
-  // The names are in the list already. The headings come from `/sections` when
-  // the reader turns to the box, because collecting them reads every page.
+  // Both come from `/sections` when the reader turns to the box, because
+  // collecting the headings reads every page. Until then there are the names
+  // in the list, which may stop before the last page.
   var MAX_ROWS = 100;
 
   var nav = document.querySelector("nav.sidebar");
@@ -17,8 +18,8 @@
     return text.normalize("NFC").toLowerCase();
   }
 
-  var tree = nav.querySelector(".sidebar-tree");
-  var pages = Array.prototype.map.call(tree.querySelectorAll("a"), function (link) {
+  var tree = nav.querySelector(".sidebar-pages");
+  var pages = Array.prototype.map.call(tree.querySelectorAll(".sidebar-tree a"), function (link) {
     var folder = link.closest("details[data-folder]");
     var name = (folder ? folder.getAttribute("data-folder") + "/" : "") + link.textContent;
     return { url: link.getAttribute("href"), name: name, key: fold(name), sections: [] };
@@ -37,26 +38,24 @@
 
   function load() {
     if (loading) return;
-    note = "Loading sections…";
+    note = "Loading…";
     loading = fetch("/sections")
       .then(function (response) {
         if (!response.ok) throw new Error(response.status);
         return response.json();
       })
       .then(function (found) {
-        var byUrl = Object.create(null);
-        found.forEach(function (page) {
-          byUrl[page.url] = page.sections;
-        });
-        pages.forEach(function (page) {
-          page.sections = (byUrl[page.url] || []).map(function (section) {
+        pages = found.map(function (page) {
+          var name = page.path.replace(/\.md$/, "");
+          var sections = page.sections.map(function (section) {
             return { url: page.url + "#" + encodeURIComponent(section.id), name: section.text, key: fold(section.text) };
           });
+          return { url: page.url, name: name, key: fold(name), sections: sections };
         });
         note = "";
       })
       .catch(function () {
-        note = "Sections could not be loaded; these are pages only.";
+        note = "The pages could not be loaded; only the list below was searched.";
         loading = null; // the next turn to the box tries again
       })
       .then(show);

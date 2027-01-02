@@ -87,7 +87,7 @@
    so a folder the reader collapsed is re-collapsed before first paint. Deferred
    to the end of the page it would instead flash open on every navigation --
    the exact annoyance it exists to remove. -#}
-{% block sidebar %}<nav class="sidebar" aria-label="Pages">{{ macro("PageTree") }}</nav>{% endblock %}
+{% block sidebar %}<nav class="sidebar" aria-label="Pages">{{ macro("PageTree", "20") }}</nav>{% endblock %}
 <script>{{ SIDEBAR_JS }}{{ FIND_PAGE_JS }}</script>
 </aside>{% endif %}
 </div>
