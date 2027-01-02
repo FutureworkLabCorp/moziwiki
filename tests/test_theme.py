@@ -154,6 +154,32 @@ def test_closed_folders_are_remembered_in_a_list_below_the_script():
     assert result.stdout == "false\n", result.stderr
 
 
+@pytest.mark.parametrize(("saved", "is_open"), [("", "false"), ("open", "true")])
+def test_the_page_list_opens_only_for_a_reader_who_left_it_open(saved, is_open):
+    """Showing the page's own folder must not open the list around it, which would then be saved."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("needs node")
+    script = f"""
+        const box = () => ({{ top: 0, bottom: 0, height: 0 }});
+        const nav = {{ addEventListener() {{}} }};
+        const pages = {{ tagName: "DETAILS", open: false, parentNode: nav, addEventListener() {{}} }};
+        const folder = {{ tagName: "DETAILS", open: true, parentNode: pages, getAttribute: () => "f" }};
+        const link = {{ parentNode: folder, getBoundingClientRect: box }};
+        const list = {{ getBoundingClientRect: box }};
+        const found = {{ ".sidebar-pages": pages, "a.active": link, ".sidebar-tree": list }};
+        nav.querySelector = (selector) => found[selector];
+        nav.querySelectorAll = () => [folder];
+        const stored = {{ "wiki:sidebar:pages": "{saved}", "wiki:sidebar:collapsed": '["f"]' }};
+        globalThis.window = {{ localStorage: {{ getItem: (key) => stored[key], setItem() {{}} }} }};
+        globalThis.document = {{ readyState: "interactive", querySelector: () => nav }};
+    """
+    script += (templating.TEMPLATE_DIR / "js" / "sidebar.js").read_text()
+    script += "console.log(folder.open, pages.open);"
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True)  # noqa: S603
+    assert result.stdout == f"true {is_open}\n", result.stderr
+
+
 def test_every_screen_offers_light_and_dark_and_a_theme_can_move_it(client: TestClient, theme):
     client.put("/pages/Home.md", json={"content": "# Home\n"})
     theme({"static/theme.css": ":root { --accent: red; }"})

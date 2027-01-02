@@ -212,9 +212,9 @@ def _diff_pieces(diff_text: str) -> list[dict]:
 #
 # The other AxFlow/Nextra structural piece this project's screens borrow
 # (see templating.py's module docstring for the color/font side of that same
-# reference): a persistent left sidebar listing every page, and — on the
-# rendered page view specifically — a right-hand nav of that page's own
-# headings. The first is the `PageTree` macro (moziwiki/plugin/PageTree.py),
+# reference): a list of every page, and — on the
+# rendered page view specifically — a nav of that page's own
+# headings above it. The first is the `PageTree` macro (moziwiki/plugin/PageTree.py),
 # which base.html calls with the `wiki` every screen hands it. Both are computed
 # on the fly (list_page_paths(), the page's own rendered HTML), not a second index —
 # same "no persisted index" discipline as backlinks/recent-changes/graph

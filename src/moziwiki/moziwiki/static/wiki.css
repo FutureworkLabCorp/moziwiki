@@ -307,13 +307,14 @@ Below 900px they stack in DOM order, the page first. */
 .sidebar-find:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 1px; }
 .sidebar-status { margin: 0 0 0.4rem; color: var(--ink-dim); font-size: 0.8rem; }
 .sidebar-status:empty { display: none; }
-.sidebar-pages > .sidebar-tree, .sidebar-results { max-height: 40vh; overflow-y: auto; }
+/* In a low window the lists leave room for what is on the page. */
+.sidebar .sidebar-pages > .sidebar-tree, .sidebar-results { max-height: clamp(5rem, 100vh - 24rem, 40vh); overflow-y: auto; }
 .sidebar-pages > summary { cursor: pointer; color: var(--ink-dim); font-size: 0.85rem; }
 .sidebar-more { display: block; margin-top: 0.5rem; padding: 0.28em 0.45em; font-size: 0.85rem; }
 .sidebar-tree { list-style: none; margin: 0; padding-left: 0; }
 .sidebar-tree ul { list-style: none; margin: 0; padding-left: 0.85rem; }
 .sidebar-tree li { margin: 0.1rem 0; }
-.sidebar-tree .front { position: sticky; top: 0; margin-top: 0; background: var(--bg); }
+.sidebar .front { position: sticky; top: 0; margin-top: 0; background: var(--bg); }
 .sidebar-tree a {
   display: block; padding: 0.28em 0.45em; border-radius: 4px; color: var(--ink-dim);
   text-decoration: none; word-break: break-word;
@@ -646,12 +647,13 @@ _MAX_SEGMENT_BYTES). */
 .page-list li:last-child { border-bottom: none; }
 .backlinks li { padding: 0.25em 0; }
 /* A `<details>`, because the fold is what keeps the wiki-wide scan off the
-   page load (docs/SPEC.md §4.1). The list hangs from the whole header and not
-   from its icon, so that it fits a narrow screen too. */
+   page load (docs/SPEC.md §4.1). The list has no `top`, so it opens below its
+   icon in a theme's header too, and its `right` is the whole header's, so that
+   it fits a narrow screen. */
 .backlinks-panel summary { list-style: none; }
 .backlinks-panel summary::-webkit-details-marker { display: none; }
 .backlinks-box {
-  position: absolute; right: 1.5rem; top: 100%; z-index: 5; width: 22rem; max-width: calc(100% - 3rem);
+  position: absolute; right: 1.5rem; margin-top: 0.4rem; z-index: 5; width: 22rem; max-width: calc(100% - 3rem);
   max-height: 60vh; overflow-y: auto; padding: 0.9rem 1rem; font-size: 0.88rem;
   background: var(--bg); border: 1px solid var(--control-border); border-radius: 6px;
 }

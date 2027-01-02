@@ -106,10 +106,11 @@
   // graph, or a bookmark, and a sidebar with no visible "you are here" row
   // reads as broken. Expanding is deliberately NOT written back to storage:
   // it's a reveal for this page view, and the folder stays collapsed again
-  // once they navigate elsewhere.
+  // once they navigate elsewhere. The list around the folders is not one of
+  // them: it opens only when asked to.
   var active = nav.querySelector("a.active");
   var el = active && active.parentNode;
-  while (el && el !== nav) {
+  while (el && el !== nav && el !== pages) {
     if (el.tagName === "DETAILS") el.open = true;
     el = el.parentNode;
   }
