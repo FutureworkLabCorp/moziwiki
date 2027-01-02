@@ -180,6 +180,7 @@ def test_a_list_in_the_middle_of_a_line_is_refused(show):
         "> <<PageCount()>>  \n> <<PageList(plan)>>",
         "> %%memo%%\n> <<PageList(plan)>>",
         "> %%memo%% <<PageList(plan)>>",
+        "> <<PageList(plan)>> <!-- memo -->",
         "> <<PageList(plan)>>\n> %%memo%%\n> <<PageList(plan)>>",
     ],
 )

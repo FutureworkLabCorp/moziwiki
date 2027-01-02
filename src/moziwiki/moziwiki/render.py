@@ -64,6 +64,7 @@ from moziwiki.markup import (
 from moziwiki.markup import (
     COMBINING_MARK_CHAR_CLASS_RANGES,
     EMBED_BLOCK_PATTERN,
+    INLINE_HTML_PATTERN,
     MACRO_BLOCK_PATTERN,
     MACRO_PATTERN,
     WIKILINK_TEXT_DISPLAY,
@@ -305,6 +306,7 @@ _SLUG_WIKILINK_RE = re.compile(
     r"(?:\|(?P<display>" + WIKILINK_TEXT_DISPLAY + r"*?))?\]\]"
 )
 
+_SLUG_CODE_RE = re.compile(r"(`+[^`]*`+)")
 _SLUG_STRIP_RE = re.compile(r"[*_`~\[\]()#]")
 # `COMBINING_MARK_CHAR_CLASS_RANGES` baked directly into the ALLOWED
 # (negated) set -- round 27, see slugify_heading()'s own docstring for the
@@ -361,6 +363,16 @@ _SLUG_WS_RE = re.compile(r"[\s_-]+")
 # reader was not linking to. Reproduced directly with the unreserved
 # `id="backlinks"` spelling, which is why the panel is not called that.
 RESERVED_STRUCTURAL_IDS = frozenset({"main-content", "page-content", "backlinks-panel"})
+
+
+def _without_comments(html: str) -> str:
+    """`html` less its `<!-- comments -->`. One that is not closed stays, for its author to see."""
+    # Not a regex: with many openers and no closer, each would search to the end.
+    kept, at = [], 0
+    while (start := html.find("<!--", at)) >= 0 and (end := html.find("-->", start + 4)) >= 0:
+        kept.append(html[at:start])
+        at = end + 3
+    return "".join(kept) + html[at:]
 
 
 def slugify_heading(text: str) -> str:
@@ -431,6 +443,8 @@ def slugify_heading(text: str) -> str:
     # above), and a link's own heading text never contains wikilink syntax,
     # so the reduction is a no-op on that side and cannot desynchronize
     # them.
+    if "<!--" in text:
+        text = "".join(p if p.startswith("`") else _without_comments(p) for p in _SLUG_CODE_RE.split(text))
     text = _SLUG_WIKILINK_RE.sub(lambda m: m.group("display") or m.group("target"), text)
     text = _SLUG_STRIP_RE.sub("", text)
     text = _SLUG_NONWORD_RE.sub("", text).strip().lower()
@@ -1482,7 +1496,8 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
 
     `link`/`image` are overridden for the same reason, to read a destination
     the way GitHub Wiki does: `[text](Page-Name)` opens that page and
-    `![alt](images/x.png)` shows that attachment.
+    `![alt](images/x.png)` shows that attachment. `block_html`/`inline_html`
+    leave out comments, as GitHub does; other HTML shows as it was typed.
     """
 
     #: Set by `build_markdown()`.
@@ -1497,8 +1512,12 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
         # a quote or a list item, a macro may show a list just as well.
         children = token.get("children") or []
         if self.wiki and token["type"] in ("paragraph", "block_text"):
-            # What a reader sees, line by line: a comment leaves no token, only the blanks around it.
-            shown = (c for c in children if c["type"] != "text" or c["raw"].strip(" \t\n\r\f\v"))
+            # What a reader sees, line by line: of a comment, only the blanks around it.
+            shown = (
+                c
+                for c in children
+                if c["type"] not in ("text", "inline_html") or _without_comments(c["raw"]).strip(" \t\n\r\f\v")
+            )
             by_line = groupby(shown, key=lambda c: c["type"] in ("softbreak", "linebreak"))
             lines = [list(line) for is_break, line in by_line if not is_break]
             if lines and all(len(line) == 1 and line[0]["type"] == "wikimacro" for line in lines):
@@ -1508,6 +1527,13 @@ class WikiHTMLRenderer(BlockRefHTMLRenderer):
                 block_id = token.get("attrs", {}).get("id")
                 return f'<div id="{escape(block_id)}">\n{html}</div>\n' if block_id else html
         return super().render_token(token, state)
+
+    def block_html(self, html: str) -> str:
+        shown = _without_comments(html)
+        return super().block_html(shown) if shown.strip() else ""
+
+    def inline_html(self, html: str) -> str:
+        return super().inline_html(_without_comments(html))
 
     def _asset_url(self, url: str) -> str:
         """`url`, or the `/assets/` URL of the attachment it names in the vault."""
@@ -2026,6 +2052,7 @@ def build_markdown(
     # directly: see that function's own docstring for why -- in short,
     # add_toc_hook only assigns ids to *top-level* headings, silently
     # skipping any heading nested inside a blockquote/callout/list item.
+    md.inline.specification["inline_html"] = INLINE_HTML_PATTERN
     md.before_render_hooks.append(_make_heading_id_hook(_make_heading_id_fn(used_ids, id_counters)))
     blockref(used_ids, id_counters)(md)
     return md
