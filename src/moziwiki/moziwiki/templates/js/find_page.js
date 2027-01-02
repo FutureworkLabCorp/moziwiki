@@ -1,0 +1,118 @@
+(function setup() {
+  // The box above the page list: finds pages by name, and sections by heading.
+  // The names are in the list already. The headings come from `/sections` when
+  // the reader turns to the box, because collecting them reads every page.
+  var MAX_ROWS = 100;
+
+  var nav = document.querySelector("nav.sidebar");
+  var input = nav && nav.querySelector(".sidebar-find");
+  if (!input) {
+    // A theme may put the list further down, which is not parsed yet.
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", setup);
+    return;
+  }
+
+  // macOS and some editors write Hangul and accents decomposed.
+  function fold(text) {
+    return text.normalize("NFC").toLowerCase();
+  }
+
+  var tree = nav.querySelector(".sidebar-tree");
+  var pages = Array.prototype.map.call(tree.querySelectorAll("a"), function (link) {
+    var folder = link.closest("details[data-folder]");
+    var name = (folder ? folder.getAttribute("data-folder") + "/" : "") + link.textContent;
+    return { url: link.getAttribute("href"), name: name, key: fold(name), sections: [] };
+  });
+
+  var results = document.createElement("ul");
+  results.className = "sidebar-tree sidebar-results";
+  results.hidden = true;
+  var status = document.createElement("p");
+  status.className = "sidebar-status";
+  status.setAttribute("role", "status");
+  input.after(status, results);
+
+  var loading = null;
+  var note = "";
+
+  function load() {
+    if (loading) return;
+    note = "Loading sections…";
+    loading = fetch("/sections")
+      .then(function (response) {
+        if (!response.ok) throw new Error(response.status);
+        return response.json();
+      })
+      .then(function (found) {
+        var byUrl = Object.create(null);
+        found.forEach(function (page) {
+          byUrl[page.url] = page.sections;
+        });
+        pages.forEach(function (page) {
+          page.sections = (byUrl[page.url] || []).map(function (section) {
+            return { url: page.url + "#" + encodeURIComponent(section.id), name: section.text, key: fold(section.text) };
+          });
+        });
+        note = "";
+      })
+      .catch(function () {
+        note = "Sections could not be loaded; these are pages only.";
+        loading = null; // the next turn to the box tries again
+      })
+      .then(show);
+  }
+
+  var left = 0; // rows this list still takes
+
+  function row(target, list) {
+    left -= 1;
+    var link = document.createElement("a");
+    link.href = target.url;
+    link.textContent = target.name;
+    var item = document.createElement("li");
+    item.appendChild(link);
+    list.appendChild(item);
+    return item;
+  }
+
+  function show() {
+    var words = fold(input.value).split(/\s+/).filter(Boolean);
+    function matches(target) {
+      return words.every(function (word) {
+        return target.key.includes(word);
+      });
+    }
+
+    tree.hidden = words.length > 0;
+    results.hidden = !tree.hidden;
+    results.textContent = "";
+    status.textContent = "";
+    if (!words.length) return;
+
+    var byName = [];
+    var bySection = [];
+    pages.forEach(function (page) {
+      var hit = { page: page, sections: page.sections.filter(matches) };
+      if (matches(page)) byName.push(hit);
+      else if (hit.sections.length) bySection.push(hit);
+    });
+
+    var hits = byName.concat(bySection);
+    left = MAX_ROWS;
+    hits.forEach(function (hit) {
+      if (left <= 0) return;
+      var item = row(hit.page, results);
+      var list = document.createElement("ul");
+      hit.sections.slice(0, left).forEach(function (section) {
+        row(section, list);
+      });
+      if (list.firstChild) item.appendChild(list);
+    });
+    var said = !hits.length ? "No page or section found." : left <= 0 ? "Only the first " + MAX_ROWS + " are shown." : "";
+    status.textContent = [said, note].filter(Boolean).join(" ");
+  }
+
+  input.addEventListener("focus", load);
+  input.addEventListener("input", show);
+  input.hidden = false;
+})();

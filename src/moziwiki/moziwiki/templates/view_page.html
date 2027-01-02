@@ -151,11 +151,8 @@
 <script>{{ OFFICE_PREVIEW_JS }}</script>
 {% endif %}
 {% endblock %}
-{#- The right-hand rail: this wiki's own addition (meta/edit-links/Backlinks)
-    stacked below the AxFlow/Nextra-shaped "on this page" TOC -- a real layout
-    column (base.html's `toc` block), not nested inside the body the way it
-    used to be (see wiki.css's .shell-layout comment for why that nesting was
-    the actual layout bug).
+{#- In the right column: what is on this page, then base.html's list of all
+    pages, then this page's links and backlinks (`page_info`).
 
     `item.text` is `|safe` for the same reason `content_html` above is: it's
     already-rendered, already-escaped heading markup that routers/views.py's
@@ -166,6 +163,8 @@
     be invalid HTML, and text-only entries are the point of a TOC anyway. -#}
 {% block toc %}
 {% if toc_items %}<div class="page-toc"><h2>On this page</h2><ul class="toc-list">{% for item in toc_items %}<li{% if item.level == '3' %} class="toc-h3"{% endif %}><a href="#{{ item.id|urlpath }}">{{ item.text|safe }}</a></li>{% endfor %}</ul></div>{% endif %}
+{% endblock %}
+{% block page_info %}
 <p>{{ m.meta_text(author, date) }}<br>
   <a href="{{ path|page_url }}/edit{% if old %}?version={{ version|urlpath }}{% endif %}">{{ "Edit from this version" if old else "Edit" }}</a>
   · <a href="{{ path|page_url }}/history">History</a>

@@ -1,5 +1,6 @@
 """Wiki-wide JSON endpoints that don't belong under `/pages/{path}`."""
 
+import html
 from dataclasses import asdict
 from typing import Annotated
 
@@ -10,6 +11,7 @@ from moziwiki.config import Settings, get_settings
 from moziwiki.dependencies import get_storage
 from moziwiki.plugins import Wiki, load
 from moziwiki.render_inputs import MAX_EMBED_EXPANSIONS, asset_paths, embed_source
+from moziwiki.routers.views import _toc_items
 from moziwiki.schemas import (
     AmbiguousTargetRead,
     AmbiguousTargetsRead,
@@ -21,6 +23,7 @@ from moziwiki.schemas import (
     GraphEdgeRead,
     GraphRead,
     OrphanAssetsRead,
+    PageSectionsRead,
     PageSummary,
     PreviewRead,
     PreviewRequest,
@@ -28,8 +31,10 @@ from moziwiki.schemas import (
     ReconcileRead,
     SearchHitRead,
     SearchRead,
+    SectionRead,
 )
 from moziwiki.storage.base import WikiStorage
+from moziwiki.storage.exceptions import PAGE_LEVEL_READ_ERRORS
 from moziwiki.storage.local import LocalFileStorage
 
 # `responses={422: {"model": ErrorDetail}}` -- same fix and reasoning as
@@ -118,6 +123,25 @@ def search(
         hits=[SearchHitRead(path=h.path, lines=list(h.lines), unreadable=h.unreadable) for h in hits],
         truncated=len(hits) >= limit,
     )
+
+
+@router.get("/sections")
+def sections(storage: Annotated[WikiStorage, Depends(get_storage)]) -> list[PageSectionsRead]:
+    """Every page's sections, for the finder above the page list.
+
+    Parses every page (269 pages of 10 MB: 1.8 s), so the browser asks once, when
+    the reader turns to the finder, and not with each screen.
+    """
+    found = []
+    for path in storage.list_page_paths():
+        try:
+            body = markup.split_frontmatter(storage.read_page(path).content)[1]
+        except PAGE_LEVEL_READ_ERRORS:
+            continue  # the page itself is still in the list
+        items = _toc_items(render.render_headings_html(body))
+        read = [SectionRead(id=html.unescape(item["id"]), text=html.unescape(item["text"])) for item in items]
+        found.append(PageSectionsRead(path=path, url=markup.page_url(path), sections=read))
+    return found
 
 
 @router.post("/check-links")

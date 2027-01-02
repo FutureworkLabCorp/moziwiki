@@ -179,6 +179,7 @@ _OFFICE_PREVIEW_JS = (TEMPLATE_DIR / "js" / "office_preview.js").read_text(encod
 #: which is a different trade from the one the global sheet made.
 _OFFICE_CSS = (TEMPLATE_DIR / "office.css").read_text(encoding="utf-8")
 _PAGE_URL_JS = (TEMPLATE_DIR / "js" / "page_url.js").read_text(encoding="utf-8")
+_FIND_PAGE_JS = (TEMPLATE_DIR / "js" / "find_page.js").read_text(encoding="utf-8")
 _SIDEBAR_JS = (TEMPLATE_DIR / "js" / "sidebar.js").read_text(encoding="utf-8")
 
 
@@ -328,6 +329,7 @@ env.globals["BACKLINKS_JS"] = Markup(_BACKLINKS_JS)  # noqa: S704
 env.globals["COLOR_SCHEME_JS"] = Markup(_COLOR_SCHEME_JS)  # noqa: S704
 env.globals["EDIT_SAVE_JS"] = Markup(_EDIT_SAVE_JS)  # noqa: S704
 env.globals["EDITOR_JS"] = Markup(_EDITOR_JS)  # noqa: S704
+env.globals["FIND_PAGE_JS"] = Markup(_FIND_PAGE_JS)  # noqa: S704
 env.globals["GRAPH_JS"] = Markup(_GRAPH_JS)  # noqa: S704
 env.globals["MERMAID_JS"] = Markup(_MERMAID_JS)  # noqa: S704
 env.globals["OFFICE_CSS"] = Markup(_OFFICE_CSS)  # noqa: S704

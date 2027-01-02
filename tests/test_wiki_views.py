@@ -1930,7 +1930,7 @@ def test_wiki_view_not_hijacked_by_edit_or_history_suffix_routes(client):
     assert "log content" in resp.text
 
 
-# -- shell chrome: left page-tree sidebar + right "on this page" TOC ----------
+# -- shell chrome: the page list + the "on this page" TOC ----------------------
 # (AxFlow/Nextra docs-site structure -- see templates.py's page_shell and
 # routers/views.py's _sidebar_html/_toc_html)
 
@@ -2132,54 +2132,70 @@ def test_page_toc_falls_back_to_a_later_images_alt_text_when_the_first_images_al
     assert ">alt text</a>" in toc
 
 
-# -- shell layout class wiring (templates.page_shell's has-sidebar/has-toc) ---
-# This exact wiring (which screens get which CSS layout classes, and how
-# .content-group nests page-wrap/page-aside) has broken in practice twice
-# already during development -- see `moziwiki/static/wiki.css`'s own
-# `.shell-layout`/`.content-group` comment (it was quoted here as
-# "templates.py's _CSS comment" for two moves of that file: into
-# `templates/wiki.css` with the Jinja port, then out to `static/wiki.css` in
-# round 56) -- so it's pinned down explicitly here, not just implied by the
-# sidebar-content/TOC-content tests above.
+# -- shell layout: what the right column holds, and in which order ------------
 
 
-def test_shell_layout_class_has_sidebar_but_not_toc_on_list_style_screens(client):
+def test_the_right_column_has_contents_then_pages_then_links(client):
+    client.put("/pages/hello.md", json={"content": "## One\n"})
+    html = client.get("/wiki/hello").text
+    order = ["</main>", '<aside class="page-aside">', 'class="page-toc"', 'class="sidebar"', "/edit", "backlinks-panel"]
+    places = [html.index(mark, html.index('<article id="page-content">')) for mark in order]
+    assert places == sorted(places)
+    assert places[-1] < html.index("</aside>")
+
+
+def test_screens_about_no_page_have_only_the_page_list_beside_them(client):
     client.put("/pages/hello.md", json={"content": "hi\n"})
     for url in ("/wiki", "/recent-changes-page", "/graph-page", "/tags/demo"):
-        resp = client.get(url)
-        assert '<div class="shell-layout has-sidebar">' in resp.text, url
-        # The whole response, not a body slice: nothing on these four screens
-        # carries the string any more now that the stylesheet with the
-        # `.has-toc` rule in it is linked rather than inlined (round 56).
-        assert "has-toc" not in resp.text, url
+        aside = client.get(url).text.split('<aside class="page-aside">', 1)[1].split("</aside>", 1)[0]
+        assert 'class="sidebar"' in aside, url
+        assert "page-toc" not in aside, url
+        assert 'id="backlinks-panel"' not in aside, url
 
 
-def test_shell_layout_class_has_both_sidebar_and_toc_on_page_view(client):
+def test_the_front_page_comes_first_in_the_page_list(client):
+    for path in ("About.md", "FrontPage.md", "Home.md", "archive/Home.md", "archive/Apple.md"):
+        client.put(f"/pages/{path}", json={"content": "hi\n"})
+    sidebar = client.get("/wiki").text.split('class="sidebar" aria-label="Pages">', 1)[1].split("</nav>", 1)[0]
+    links = re.findall(r'href="/wiki/([^"]+)"', sidebar)
+    # Only at the top: a folder's own Home is a page like the others.
+    assert links == ["Home", "FrontPage", "archive/Apple", "archive/Home", "About"]
+    assert sidebar.count('class="front"') == 1
+
+
+def test_sections_lists_the_headings_a_page_shows_in_its_contents(client):
+    body = (
+        "---\ntitle: x\n---\n# Title\n\n## Same & `code`\n\n## Same & `code`\n\n> ### Quoted [[Other|label]]\n\n"
+        "```\n## not a heading\n```\n\nSetext\n------\n\n#### Too deep\n\n![[Other]]\n\n## 한글 제목\n"
+    )
+    client.put("/pages/notes/hello.md", json={"content": body})
+    client.put("/pages/Other.md", json={"content": "## Elsewhere\n"})
+    found = {page["path"]: page for page in client.get("/sections").json()}
+
+    assert found["notes/hello.md"]["url"] == "/wiki/notes/hello"
+    sections = found["notes/hello.md"]["sections"]
+    assert [s["text"] for s in sections] == ["Same & code", "Same & code", "Quoted label", "Setext", "한글 제목"]
+    html = client.get("/wiki/notes/hello").text
+    for section in sections:
+        assert f'id="{section["id"]}"' in html
+    assert len({s["id"] for s in sections}) == len(sections)
+    assert [s["text"] for s in found["Other.md"]["sections"]] == ["Elsewhere"]
+
+
+def test_sections_leaves_out_a_page_it_cannot_read(client, tmp_path):
+    client.put("/pages/hello.md", json={"content": "## One\n"})
+    (tmp_path / "wiki" / "broken.md").write_bytes(b"\xff\xfe## x\n")
+    response = client.get("/sections")
+    assert response.status_code == 200
+    assert [page["path"] for page in response.json()] == ["hello.md"]
+
+
+def test_the_finder_ships_with_the_page_list(client):
     client.put("/pages/hello.md", json={"content": "hi\n"})
-    resp = client.get("/wiki/hello.md")
-    assert '<div class="shell-layout has-sidebar has-toc">' in resp.text
-
-
-def test_shell_layout_content_group_wraps_page_wrap_and_page_aside(client):
-    client.put("/pages/hello.md", json={"content": "hi\n"})
-    resp = client.get("/wiki/hello.md")
-    # .content-group must contain both .page-wrap (the article) and
-    # .page-aside (TOC + backlinks) -- not have toc nested inside .page-wrap
-    # (the original layout) or sitting outside .content-group entirely (an
-    # earlier version of *this* layout, before the centered-pair redesign).
-    # It's a <main>, not a <div>, since the round-6 audit's accessibility
-    # fix (a real <main> landmark) -- split on the class attribute alone so
-    # this test doesn't care which element it's on.
-    content_group = resp.text.split('class="content-group"', 1)[1]
-    page_wrap_pos = content_group.index('<div class="page-wrap">')
-    page_aside_pos = content_group.index('<aside class="page-aside">')
-    assert page_wrap_pos < page_aside_pos
-    # Both must close before some unrelated later </div> makes this a
-    # vacuous ordering check.
-    # id="page-content" (round 28) -- see that fix's own regression tests
-    # for why: templates.KATEX_HEAD's renderMathInElement() call is now
-    # scoped to this specific id, not the whole document.
-    assert '<article id="page-content">' in content_group[page_wrap_pos:page_aside_pos]
+    html = client.get("/wiki/hello").text
+    # Hidden until its script runs: without one it would do nothing.
+    assert re.search(r'<input type="search" class="sidebar-find"[^>]* hidden>', html)
+    assert 'fetch("/sections")' in html
 
 
 def test_shell_layout_has_no_sidebar_class_on_error_page_without_storage_context(client):
@@ -2196,7 +2212,7 @@ def test_shell_layout_has_no_sidebar_class_on_error_page_without_storage_context
     html = error_response(404, "not found").body.decode()
     assert '<div class="shell-layout">' in html
     assert "has-sidebar" not in html
-    assert "has-toc" not in html
+    assert "page-aside" not in html
 
 
 # -- the global stylesheet is LINKED, not inlined (round 56) ------------------

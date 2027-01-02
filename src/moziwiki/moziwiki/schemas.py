@@ -280,6 +280,19 @@ class SearchRead(BaseModel):
     )
 
 
+class SectionRead(BaseModel):
+    id: str = Field(description="What follows `#` in a link to it, not yet percent-encoded.")
+    text: str
+
+
+class PageSectionsRead(BaseModel):
+    """A page and the headings its "On this page" list has."""
+
+    path: str
+    url: str
+    sections: list[SectionRead]
+
+
 class CheckLinksRequest(BaseModel):
     """Body for `POST /check-links` — content that has not been written yet."""
 

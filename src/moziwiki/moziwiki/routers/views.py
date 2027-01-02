@@ -68,7 +68,7 @@ and never opens a template looking for a `<script>` body -- which is exactly
 why the five literal snippets above are named in prose here instead.
 
 color_scheme.js ships on EVERY screen, in the `<head>` (base.html), and
-sidebar.js on every one that renders a sidebar (base.html),
+sidebar.js and find_page.js on every one that renders a sidebar (base.html),
 mermaid_init.js on any page view whose content needs it -- and, since the
 editor gained a live preview, on the edit screen unconditionally, where it
 is inert until editor.js hands it a pane (the file is a function on
@@ -208,7 +208,7 @@ def _diff_pieces(diff_text: str) -> list[dict]:
     return pieces
 
 
-# -- shell chrome: left page-tree nav + right "on this page" TOC --------------
+# -- shell chrome: the right column's "on this page" list ----------------------
 #
 # The other AxFlow/Nextra structural piece this project's screens borrow
 # (see templating.py's module docstring for the color/font side of that same
@@ -1288,7 +1288,6 @@ def view_page(  # noqa: C901 -- one branch per storage error, plus the old-addre
         needs_office=render.OFFICE_ATTACHMENT_MARKER in content_html,
         needs_fallback_h1=not _content_has_a_top_level_h1(page_html),
         wiki=shell_wiki(storage, path),
-        toc=True,
     )
 
 

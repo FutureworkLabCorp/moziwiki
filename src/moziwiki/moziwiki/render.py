@@ -2093,6 +2093,27 @@ def render_page_html(
     return cast(str, md(body))
 
 
+def render_headings_html(body: str) -> str:
+    """A page's headings alone, as `render_page_html()` has them: with the same
+    ids, so a link to one works. Transcluded headings are not among them.
+
+    Half the cost of the page, which matters to a caller that wants every page's.
+    """
+    md = build_markdown([])
+
+    def keep_headings(_md, state) -> None:
+        def headings(tokens: list):
+            for token in tokens:
+                if token.get("type") == "heading":
+                    yield token
+                yield from headings(token.get("children") or [])
+
+        state.tokens = list(headings(state.tokens))
+
+    md.before_render_hooks.append(keep_headings)  # after the one that gives the ids
+    return cast(str, md(body))
+
+
 class EmbedExpansionsExhausted(Exception):  # noqa: N818 -- a signal, not an error state
     """A capped render hit its expansion limit. Only raised when a cap is set."""
 

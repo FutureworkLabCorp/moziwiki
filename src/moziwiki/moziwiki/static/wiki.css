@@ -272,74 +272,59 @@ its own label -- see routers/views.py's edit_page_view). */
   overflow-wrap: anywhere;
 }
 
-/* Matches AxFlow's own actual shell (inspected directly, see
-this file's and base.html's other AxFlow notes): the *whole* 3-part
-layout is capped at 90rem and centered in the viewport (AxFlow: `mx-auto
-max-w-[90rem]` on its outer row) rather than stretching sidebar-to-edge
-and toc-to-edge -- without this, wide viewports read as "broken", not
-just "not centered". Unlike AxFlow's own prose-width-capped article
-(`max-w-6xl` inside a `justify-center`'d row, so short of that cap it
-floats as a narrow centered column with dead space before the TOC), the
-article here fills whatever width the layout actually gives it --
-`.page-wrap` is `flex: 1` (grow), not shrink-to-fit, so it takes all the
-space next to the fixed-width TOC rather than centering as a narrow pair.
-`min-width: 0` on every content-bearing flex item still matters here: a
-flex item's automatic minimum width is its content's min-content size by
-default, so one long unbroken table cell/code span could otherwise force
-a column wider than intended and spill into its neighbor.
-Below 900px everything stacks in DOM order (sidebar, then content, then
-the aside/TOC rail) instead of a hamburger/overlay toggle -- no JS
-framework here to drive one, and a plain stack degrades fine (sidebar
-folders are collapsed via native <details>, so it's not a wall of links,
-and the aside rail landing after the article at the bottom of the page
-is a reasonable place for "on this page"/backlinks on a phone anyway). */
+/* The page, and beside it one column with what is on it, the list of all pages
+and its links, as a GitHub wiki has them. The whole is capped at 90rem and
+centered: without the cap a wide screen pulls the two apart.
+`min-width: 0` on every content-bearing flex item: a flex item's automatic
+minimum width is its content's min-content size by default, so one long
+unbroken table cell/code span could otherwise force a column wider than
+intended and spill into its neighbor.
+Below 900px they stack in DOM order, the page first. */
 .shell-layout { max-width: 90rem; margin: 0 auto; }
-.shell-layout.has-sidebar { display: block; }
+.content-group, .page-wrap, .page-aside, .sidebar { min-width: 0; }
+.page-wrap { width: 100%; padding: 2rem 1.5rem 4rem; }
+.page-aside { padding: 2rem 1.5rem 4rem; font-size: 0.88rem; }
 @media (min-width: 900px) {
   .shell-layout.has-sidebar { display: flex; align-items: flex-start; }
-  .sidebar { flex: none; width: 230px; }
-  .content-group { flex: 1; min-width: 0; }
-}
-@media (min-width: 1024px) {
-  .shell-layout.has-toc .content-group { display: flex; align-items: flex-start; gap: 2.5rem; }
-  .shell-layout.has-toc .page-wrap { flex: 1; }
-  .shell-layout.has-toc .page-aside { flex: none; width: 230px; }
-}
-.sidebar, .content-group, .page-wrap, .page-aside { min-width: 0; }
-.sidebar {
-  padding: 1.5rem 1.2rem; border-bottom: 1px solid var(--rule); font-size: 0.86rem;
-}
-@media (min-width: 900px) {
-  .sidebar {
-    border-bottom: none; border-right: 1px solid var(--rule);
-    position: sticky; top: 0; height: 100vh; overflow-y: auto;
+  .content-group { flex: 1; }
+  .page-aside {
+    flex: none; width: 300px; padding-left: 0.5rem;
+    position: sticky; top: 0; max-height: 100vh; overflow-y: auto;
   }
 }
+
+.sidebar { border: 1px solid var(--rule); border-radius: 6px; padding: 0.8rem; margin-bottom: 1.5rem; }
 .sidebar-section-label {
   font-family: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em;
   color: var(--ink-dim); margin-bottom: 0.6rem;
 }
+.sidebar-find {
+  width: 100%; margin-bottom: 0.5rem; padding: 0.4em 0.6em; font: inherit; color: var(--ink);
+  background: var(--bg); border: 1px solid var(--rule); border-radius: 4px;
+}
+.sidebar-find:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 1px; }
+.sidebar-status { margin: 0 0 0.4rem; color: var(--ink-dim); font-size: 0.8rem; }
+.sidebar-status:empty { display: none; }
+/* The list scrolls by itself, so that what follows it stays in reach. */
+.sidebar > .sidebar-tree { max-height: max(15rem, 100vh - 16rem); overflow-y: auto; }
+.page-toc ~ .sidebar > .sidebar-tree { max-height: 45vh; }
 .sidebar-tree { list-style: none; margin: 0; padding-left: 0; }
 .sidebar-tree ul { list-style: none; margin: 0; padding-left: 0.85rem; }
 .sidebar-tree li { margin: 0.1rem 0; }
+.sidebar-tree .front { position: sticky; top: 0; margin-top: 0; background: var(--bg); }
 .sidebar-tree a {
   display: block; padding: 0.28em 0.45em; border-radius: 4px; color: var(--ink-dim);
   text-decoration: none; word-break: break-word;
 }
 .sidebar-tree a:hover { background: var(--bg-raised); color: var(--ink); }
 .sidebar-tree a.active { background: var(--bg-raised); color: var(--accent); font-weight: 600; }
+.sidebar-results > li > a { color: var(--ink); font-weight: 600; }
 .sidebar-tree summary {
   cursor: pointer; padding: 0.28em 0.45em; color: var(--ink); font-weight: 600; list-style: none;
 }
 .sidebar-tree summary::-webkit-details-marker { display: none; }
 .sidebar-tree summary::before { content: "▸ "; color: var(--ink-dim); font-size: 0.75em; }
 .sidebar-tree details[open] > summary::before { content: "▾ "; }
-
-.page-wrap { width: 100%; padding: 2rem 1.5rem 4rem; }
-.page-aside { width: 100%; padding: 2rem 1.2rem 4rem; font-size: 0.88rem; }
-@media (min-width: 1024px) {
-  .shell-layout.has-toc .page-aside { position: sticky; top: 0; height: 100vh; overflow-y: auto; }
-}
 
 /* overflow-wrap: same reasoning as `code`'s below (see that rule's
 comment) -- a heading's text is author-controlled (a page's own H1 is its
@@ -412,9 +397,9 @@ article { max-width: none; overflow-wrap: anywhere; }
 /* AxFlow/Nextra's right-hand "on this page" heading nav, built by
 routers/views.py's _toc_items from the page's own rendered h2/h3 ids and
 rendered by templates/view_page.html -- the first thing in .page-aside,
-ahead of the meta/edit-links/Backlinks sections that are this wiki's own
-addition on top of that structure (see view_page). */
-.page-toc { margin-bottom: 0; }
+where a long list of pages cannot push it out of sight. */
+.page-toc { margin-bottom: 1.5rem; }
+@media (min-width: 900px) { .toc-list { max-height: 35vh; overflow-y: auto; } }
 .toc-list { list-style: none; margin: 0; padding: 0; border-left: 2px solid var(--rule); }
 .toc-list li { margin: 0; }
 .toc-list a {

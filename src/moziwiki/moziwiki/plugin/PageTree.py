@@ -1,4 +1,4 @@
-"""<<PageTree()>>: every page under its folder, with the one being shown marked. The left column of every screen."""
+"""<<PageTree()>>: every page under its folder, with the one being shown marked. In the right column of every screen."""
 
 import unicodedata
 
@@ -16,18 +16,29 @@ def _shown(wiki):
     return next((path for path in wiki.pages if unicodedata.normalize("NFC", path) == name), None)
 
 
+# The page a wiki opens with, first in the list: GitHub's name for it, and MoniWiki's.
+_FRONT = ("home", "frontpage")
+
+
+def _page(path, shown, kind=""):
+    here = Markup(' class="active" aria-current="page"') if path == shown else ""
+    row = Markup('<li{}><a{} href="{}">{}</a></li>')
+    return row.format(kind, here, page_url(path), page_name(path).rsplit("/", 1)[-1])
+
+
 def _folder(node, shown, prefix=""):
     # `open`, so that every page is there without a script; sidebar.js closes
     # what the reader closed before, and knows a folder by `data-folder`.
     rows = []
     for name in sorted(filter(None, node), key=str.lower):
-        inside = _folder(node[name], shown, f"{prefix}{name}/")
+        inside = _list(_folder(node[name], shown, f"{prefix}{name}/"))
         row = Markup('<li><details open data-folder="{}"><summary>{}</summary>{}</details></li>')
         rows.append(row.format(prefix + name, name, inside))
-    for path in sorted(node[""], key=str.lower):
-        here = Markup(' class="active" aria-current="page"') if path == shown else ""
-        row = Markup('<li><a{} href="{}">{}</a></li>')
-        rows.append(row.format(here, page_url(path), page_name(path).rsplit("/", 1)[-1]))
+    rows += [_page(path, shown) for path in sorted(node[""], key=str.lower)]
+    return rows
+
+
+def _list(rows):
     return Markup('<ul class="sidebar-tree">{}</ul>').format(Markup("").join(rows))
 
 
@@ -48,4 +59,15 @@ def macro(wiki, args):
         for folder in folders:
             node = node.setdefault(folder, {"": []})
         node[""].append(path)
-    return title(f"Pages ({len(pages)})") + _folder(tree, _shown(wiki))
+    shown = _shown(wiki)
+    front = [path for name in _FRONT for path in tree[""] if page_name(path).lower() == name]
+    tree[""] = [path for path in tree[""] if path not in front]
+    # wiki.css keeps the first one in sight when the list scrolls.
+    rows = [_page(path, shown, "" if i else Markup(' class="front"')) for i, path in enumerate(front)]
+    rows += _folder(tree, shown)
+    # Without its script the box would do nothing: find_page.js shows it.
+    find = Markup(
+        '<input type="search" class="sidebar-find" placeholder="Find a page or section…"'
+        ' aria-label="Find a page or section" autocomplete="off" hidden>'
+    )
+    return title(f"Pages ({len(pages)})") + find + _list(rows)

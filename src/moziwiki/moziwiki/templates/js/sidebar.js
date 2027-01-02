@@ -20,13 +20,27 @@
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", restore);
     return;
   }
+  // The list scrolls by itself, so bring the page being shown into it. Not
+  // scrollIntoView(), which would scroll the whole page as well.
+  function reveal() {
+    var list = nav.querySelector(".sidebar-tree");
+    var shown = nav.querySelector("a.active");
+    if (!list || !shown) return;
+    var box = list.getBoundingClientRect();
+    var row = shown.getBoundingClientRect();
+    if (row.bottom > box.bottom) list.scrollTop += row.top - box.top - box.height / 2;
+  }
+
   // `data-folder` carries the full slash-joined folder path, not just the
   // segment shown in the `<summary>` -- two folders can share a leaf name at
   // different depths ("notes/2026" and "archive/2026").
   var folders = nav.querySelectorAll("details[data-folder]");
   // Also the guard that keeps the prune below from wiping the saved state on
   // the sidebar's error/empty renders, which have no `<details>` at all.
-  if (!folders.length) return;
+  if (!folders.length) {
+    reveal();
+    return;
+  }
 
   function read() {
     // localStorage access itself throws in Safari private mode and under a
@@ -84,6 +98,8 @@
     if (el.tagName === "DETAILS") el.open = true;
     el = el.parentNode;
   }
+
+  reveal();
 
   // `toggle` does not fire only for reader clicks: browsers also fire one for
   // every `<details>` that was parsed already-open, plus one for each state

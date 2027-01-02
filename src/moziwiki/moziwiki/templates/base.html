@@ -1,26 +1,18 @@
 {#
   The page shell every screen extends (previously templates.page_shell).
 
-  `wiki` and `toc`, when given, render as a left and right column
-  flanking the body -- the AxFlow/Nextra docs-site structure (left page
-  tree + content + a per-page right "on this page"/backlinks rail) this
-  shell follows. Both optional, but for different reasons: `wiki` is what
-  `macro()` hands to plugins (`shell_wiki(storage, ...)`), and every route in
-  routers/views.py passes it, including its own error branches -- it stays
-  optional only so a caller whose storage cannot be read at all still degrades
-  to the old single-column layout instead of rendering an empty nav.
-  `toc`, on the other hand, really is view_page-only (its own headings +
-  backlinks -- no other screen has either), so every other route simply
-  never passes one.
-
-  See wiki.css's `.shell-layout`/`.content-group` comment for why
-  `page-wrap` + `toc` are wrapped in an extra `.content-group` div here
-  rather than the toc nesting inside the body (the original version of this).
+  With `wiki`, a right column has the page list, as a GitHub wiki does, and on
+  a page also what is on it (block `toc`, above the list) and its links and
+  backlinks (`page_info`, below). `wiki` is what `macro()` hands to plugins
+  (`shell_wiki(storage, ...)`), and every route in routers/views.py passes it,
+  including its own error branches -- it stays optional only so a caller whose
+  storage cannot be read at all still degrades to a single column instead of
+  rendering an empty nav.
 
   The blocks `theme_head`, `header`, `wordmark`, `nav`, `color_scheme`, `sidebar`
   and `footer` are for a theme's own base.html to fill (docs/SPEC.md §4.18): renaming one
-  makes themes in use lose that part without an error. So is `macro()`. `extra_head`, `body` and
-  `toc` belong to the screens.
+  makes themes in use lose that part without an error. So is `macro()`. `extra_head`, `body`,
+  `toc` and `page_info` belong to the screens.
 #}
 {%- import "_macros.html" as m -%}
 <!doctype html>
@@ -52,9 +44,8 @@
 {# Standard "skip to content" pattern: off-screen until the link itself
    receives keyboard focus (Tab from the very top of the page), then snaps
    into view above everything else. Lets a keyboard/screen-reader user jump
-   straight past the header nav + full page-tree sidebar (potentially long)
-   to #main-content in one keystroke, instead of tabbing through every nav
-   link and sidebar entry first. -#}
+   straight past the header to #main-content in one keystroke, instead of
+   tabbing through every link in it first. -#}
 <a class="skip-link" href="#main-content">Skip to content</a>
 {% block header %}<header class="site-header">
 <div class="site-header-inner">
@@ -83,21 +74,22 @@
   <strong>{{ snapshot.headline }}</strong>
   {% if snapshot.detail %}<span class="vault-warning-detail">{{ snapshot.detail }}</span>{% endif %}
 </div>{% endif %}
-<div class="shell-layout{% if wiki %} has-sidebar{% endif %}{% if toc %} has-toc{% endif %}">
+<div class="shell-layout{% if wiki %} has-sidebar{% endif %}">
+<main id="main-content" class="content-group" tabindex="-1">
+<div class="page-wrap">
+{% block body %}{% endblock %}
+</div>
+</main>
+{% if wiki %}<aside class="page-aside">{% block toc %}{% endblock %}
 {# The restore script sits immediately after the nav, inline and unconditional
    on the sidebar being present, rather than at the end of `<body>` or behind
    DOMContentLoaded: it runs while the rest of the document is still parsing,
    so a folder the reader collapsed is re-collapsed before first paint. Deferred
    to the end of the page it would instead flash open on every navigation --
    the exact annoyance it exists to remove. -#}
-{% if wiki %}{% block sidebar %}<nav class="sidebar" aria-label="Pages">{{ macro("PageTree") }}</nav>{% endblock %}
-<script>{{ SIDEBAR_JS }}</script>{% endif %}
-<main id="main-content" class="content-group" tabindex="-1">
-<div class="page-wrap">
-{% block body %}{% endblock %}
-</div>
-{% if toc %}<aside class="page-aside">{% block toc %}{% endblock %}</aside>{% endif %}
-</main>
+{% block sidebar %}<nav class="sidebar" aria-label="Pages">{{ macro("PageTree") }}</nav>{% endblock %}
+<script>{{ SIDEBAR_JS }}{{ FIND_PAGE_JS }}</script>
+{% block page_info %}{% endblock %}</aside>{% endif %}
 </div>
 {% block footer %}{% endblock -%}
 </body>

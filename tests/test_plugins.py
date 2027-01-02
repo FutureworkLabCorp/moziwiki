@@ -73,7 +73,7 @@ def test_decomposed_hangul_names_are_found_and_sorted(tmp_path: Path):
 def test_page_tree_in_a_page(show):
     html = show("<<PageTree()>>")
     assert "Pages (8)" in html
-    assert '<li><a class="active" aria-current="page" href="/wiki/Home">Home</a></li>' in html
+    assert '<li class="front"><a class="active" aria-current="page" href="/wiki/Home">Home</a></li>' in html
 
 
 def test_page_tree_finds_the_page_under_its_other_spelling(tmp_path: Path):
