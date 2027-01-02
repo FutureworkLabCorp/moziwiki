@@ -34,8 +34,8 @@ mingi가 [SimpleRCS](https://github.com/wkpark/SimpleRCS)를 가지고 만든 �
 - **마크다운 에디터** — 서식 툴바(굵게/기울임/헤딩/목록/표/콜아웃), 단축키(`Ctrl+B/I/K/S`), 목록 자동 이어쓰기, `[[` 입력 시 실제 페이지·첨부 이름 자동완성, 그리고 **좌우 분할 실시간 미리보기**. 미리보기는 `POST /preview`가 **이 앱 자신의 렌더러**로 그린다 — 브라우저 쪽 마크다운 라이브러리는 이 Vault의 위키링크·트랜스클루전·콜아웃·블록참조·태그를 하나도 모르므로, 저장할 문서와 다른 것을 보여주게 된다. textarea는 그대로 두고 그 위에 얹었다(빌드 스텝·JS 프레임워크 0개, 스펙 문서 §5.3 결정 변경)
 - **편집 화면이 누가 쓰는지 묻는다** — 툴바에 이름 칸 하나. 비워두면 기본 사용자(`WIKI_DEFAULT_AUTHOR`, 기본값 `anonymous`)로 남고(막지 않는다), 브라우저는 마지막에 쓴 이름을 기억해 **칸에 미리 채우지만 요청에 몰래 붙이지는 않는다** — 안 했을 수도 있는 편집에 사람 이름을 붙이지 않는다는 게 `(external edit)` 캡처와 같은 규칙이다(스펙 문서 §4.5). 자기신고이고 인증이 아니다(GPC-188).
 - **저장 전 링크 검사** — 편집기가 저장 직전에 `POST /check-links`로 해석 안 되는 `[[링크]]`를 확인하고 경고한다(막지는 않음)
-- **이름 변경/이동에 히스토리가 따라온다** — `POST /pages/{path}/move`. 옛 경로엔 `[moved to ...]` 툼스톤이 남고, `rewrite_links`로 `[[링크]]`까지 같이 옮길 수 있다 ([아래](https://github.com/FutureworkLabCorp/moziwiki/wiki/Moving-and-External-Edits))
-- **위키 밖에서 한 편집도 히스토리에 남는다** — 옵시디언/에디터/동기화로 직접 고친 내용을 별도 버전(`(external edit)`)으로 캡처한다. 쓰기·삭제 시 자동으로, 그 외에는 `POST /reconcile` 스윕으로 ([아래](https://github.com/FutureworkLabCorp/moziwiki/wiki/Moving-and-External-Edits#위키-밖에서-편집했을-때))
+- **이름 변경/이동에 히스토리가 따라온다** — `POST /pages/{path}/move`. 옛 경로엔 `[moved to ...]` 툼스톤이 남고, `rewrite_links`로 `[[링크]]`까지 같이 옮길 수 있다 ([문서 옮기기](https://github.com/FutureworkLabCorp/moziwiki/wiki/Moving-and-External-Edits))
+- **위키 밖에서 한 편집도 히스토리에 남는다** — 옵시디언/에디터/동기화로 직접 고친 내용을 별도 버전(`(external edit)`)으로 캡처한다. 쓰기·삭제 시 자동으로, 그 외에는 `POST /reconcile` 스윕으로 ([위키 밖 편집](https://github.com/FutureworkLabCorp/moziwiki/wiki/Moving-and-External-Edits#위키-밖에서-편집했을-때))
 - 서버렌더 HTML UI: 페이지 목록/보기/**검색**/편집/히스토리+diff/그래프
 
 ## 설치해서 띄우기
@@ -158,11 +158,11 @@ src/moziwiki/moziwiki/
 
 `scripts/`에는 한 번 쓰고 마는 것을, `tools/`에는 계속 쓰는 것을 둔다. 둘 다 엔진이 아니라서 PyPI 패키지와 도커 이미지에는 들어가지 않는다.
 
-`scripts/export_rcs.py`와 `scripts/export_srcs.py`는 git 위키를 RCS 또는 SimpleRCS 이력의 폴더로 옮긴다(위 "로컬에서 띄우기").
+`scripts/export_rcs.py`와 `scripts/export_srcs.py`는 git 위키를 RCS 또는 SimpleRCS 이력의 폴더로 옮긴다([쓰는 법](https://github.com/FutureworkLabCorp/moziwiki/wiki/History-Engines)).
 
 `scripts/import-linkbrain-wiki/`는 위키 엔진이 아니라 linkBrain-server의 GitHub Wiki를 이 위키로 옮기는 일회성 변환기다 — 그 디렉토리의 README 참고.
 
-`tools/vault-snapshot/`도 엔진이 아니라 그 옆에서 도는 백업 잡이다 — Vault를 자기 자신의 git 저장소로 스냅샷한다(아래 "Vault 백업").
+`tools/vault-snapshot/`도 엔진이 아니라 그 옆에서 도는 백업 잡이다 — Vault를 자기 자신의 git 저장소로 스냅샷한다([백업](https://github.com/FutureworkLabCorp/moziwiki/wiki/Backup)).
 
 SimpleRCS로 이력을 읽고 쓰는 곳은 `moziwiki/storage/local.py`의 `_open_history()` 하나다. 이 결합이 최소한이라 원래 저장소에서 분리하기 쉬웠고, 나중에 Linkbrain-server가 이 위키를 통합할 때도 같은 방식(패키지 의존성)으로 붙이면 된다.
 

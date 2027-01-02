@@ -2294,8 +2294,8 @@ def mask_fenced_blocks(text: str) -> str:  # noqa: C901 -- round-51 raw-HTML-blo
         # can see, while a deletion is an absent backlink, a missing graph
         # edge, and `move_page(rewrite_links=True)` reporting success while
         # leaving a visible link pointing at the old name. The price is
-        # real and is written down (SPEC §5.3.4, README's `rewrite_links`
-        # bullet): a `[[link]]` an author wrote inside an unclosed fence
+        # real and is written down (SPEC §5.3.4, the wiki's
+        # Moving-and-External-Edits): a `[[link]]` an author wrote inside an unclosed fence
         # now gets rewritten by a move.
         #
         # The delimiter RUNS stay blanked. Not for symmetry -- because

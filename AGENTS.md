@@ -28,7 +28,8 @@ docker compose up -d --build                   # containerised; see compose.yaml
 
 `.github/workflows/publish.yml` builds the package, installs it, checks that it serves a page and uploads it. It stops
 when tag and version differ. PyPI never takes a version twice, not even a deleted one. Its project page is
-`src/moziwiki/README.md`. To check before a release: `rm -rf dist && uv build && uvx twine check --strict dist/*`.
+`src/moziwiki/README.md`. No token is used: PyPI trusts this repository's `publish.yml` (a trusted publisher, set in
+the project's settings there), so renaming the repository or that file stops the upload until it is changed. To check before a release: `rm -rf dist && uv build && uvx twine check --strict dist/*`.
 
 ## Layout
 
