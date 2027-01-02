@@ -74,6 +74,7 @@ Settings are environment variables, also read from `.env` in the working directo
 |---|---|
 | `<<TitleIndex()>>`, `<<TitleIndex(A)>>` | Every page under its first letter, or one letter's |
 | `<<PageList(Plan)>>` | Pages with `Plan` in their name |
+| `<<TitleSearch(plan b)>>` | Pages with every one of the words in their name; half a Hangul syllable or its initial is enough |
 | `<<RecentChanges(10)>>` | The pages changed last, by day |
 | `<<LikePages(Plan-B)>>` | Pages whose name starts or ends with the same word |
 | `<<PageCount()>>` | How many pages there are |
@@ -92,7 +93,7 @@ def action(wiki, params):
     return macro(wiki, params.get("value", ""))
 ```
 
-`?action=LikePages` and `?action=Rss` come with the wiki. What an action returns is shown in the wiki's own layout, except a `fastapi.Response`, which is sent as it is. An action must only read, because following a link is enough to run it. Math, mermaid diagrams and Office previews are not drawn there. `wiki.site` is the wiki's address, for links that are read elsewhere. It comes from the request, so a proxy in front has to pass `Host` and `X-Forwarded-Proto`, and unless the wiki sees it at `127.0.0.1`, the address it is seen at has to be in the environment variable `FORWARDED_ALLOW_IPS`. For a proxy on the host of a wiki in Docker, that is the gateway of the Docker network, such as `172.17.0.1`. uvicorn reads it, not the wiki, so outside compose a line in `.env` does nothing.
+`?action=LikePages` and `?action=Rss` come with the wiki, and so do the two searches, `/wiki?action=TitleSearch&value=plan` by name and `/wiki?action=FullSearch&value=plan` in the text. Asked of `/wiki`, an action is about no page and `wiki.path` is empty. Your own `TitleSearch.py` takes over the header's search, so give it an `action`: without one the search only opens the front page. What an action returns is shown in the wiki's own layout, except a `fastapi.Response`, which is sent as it is. An action must only read, because following a link is enough to run it. Math, mermaid diagrams and Office previews are not drawn there. `wiki.site` is the wiki's address, for links that are read elsewhere. It comes from the request, so a proxy in front has to pass `Host` and `X-Forwarded-Proto`, and unless the wiki sees it at `127.0.0.1`, the address it is seen at has to be in the environment variable `FORWARDED_ALLOW_IPS`. For a proxy on the host of a wiki in Docker, that is the gateway of the Docker network, such as `172.17.0.1`. uvicorn reads it, not the wiki, so outside compose a line in `.env` does nothing.
 
 What it returns is Markdown. For HTML, return `markupsafe.Markup`, and put values in with `Markup("<b>{}</b>").format(value)`, which escapes them. `wiki` has `pages`, `changes`, `path`, `storage` and `link(path)`. A macro that shows a list goes on a line of its own, or alone in a paragraph of a quote or list item. Restart the server after changing a plugin.
 

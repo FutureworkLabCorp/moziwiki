@@ -19,6 +19,7 @@
     var timer;
     var turn = 0; // an answer to an earlier one is dropped
     var typed = input.value;
+    var shown = ""; // what the rows were found for
 
     function stop() {
       clearTimeout(timer);
@@ -37,6 +38,7 @@
     }
 
     function show(pages) {
+      shown = typed;
       list.textContent = "";
       pages.forEach(function (page, i) {
         var row = document.createElement("a");
@@ -80,6 +82,8 @@
     input.addEventListener("keydown", function (event) {
       // While a syllable is composed the key belongs to the input method.
       if (event.isComposing || list.hidden) return;
+      // The rows are for the text before, until the answer to this one comes.
+      if (shown !== typed && event.key !== "Escape") return;
       var rows = list.children.length;
       if (event.key === "ArrowDown") choose(at + 1 < rows ? at + 1 : -1);
       else if (event.key === "ArrowUp") choose(at < 0 ? rows - 1 : at - 1);
